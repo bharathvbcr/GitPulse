@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in research prototype for cross-file semantic collision detection via
+# DevMap inbound blast-cone intersection (docs/research/001-cross-file-semantic-collision.md).
+# Off by default; never compiled into default `gui` or headless production builds.
+research-semantic-collision = []
 
 [lib]
 name = "waylode_lib"
@@ -355,6 +359,15 @@ path = "examples/webview_regressions.rs"
 [[example]]
 name = "e2e_seed_trust"
 path = "examples/e2e_seed_trust.rs"
+
+[[example]]
+name = "research_semantic_collision_bench"
+path = "examples/research_semantic_collision_bench.rs"
+required-features = ["research-semantic-collision"]
+
+[[test]]
+name = "research_semantic_collision"
+required-features = ["research-semantic-collision"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

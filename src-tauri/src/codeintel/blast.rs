@@ -416,6 +416,115 @@ pub fn blast_since(repo_path: &str, since: &str, depth: Option<u32>) -> Codeinte
     blast_report(repo_path, Some(since), None, depth)
 }
 
+/// Evaluates a revision range `since..until_rev` using exact line-level diff hunks
+/// (`dc_regress::change::changes_between_with_program`) in a single `StoreGraph`
+/// open and `dc_regress::blast` walk, sharing [`blast_report`]'s exact repo
+/// resolution, stacked overlay, depth bounds, and [`to_payload`] conversion.
+#[cfg(feature = "research-semantic-collision")]
+pub(crate) fn blast_for_revision_range(
+    repo_path: &str,
+    since: &str,
+    until_rev: &str,
+    depth: u32,
+) -> CodeintelBlastPayload {
+    let label = format!("{since}..{until_rev}");
+    if depth == 0 || depth > MAX_BLAST_DEPTH {
+        return refused(
+            label,
+            format!("`depth` must be between 1 and {MAX_BLAST_DEPTH}; got {depth}"),
+        );
+    }
+    let repo = match resolve_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(reason) => return refused(label, reason.into_message()),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(reason) => return refused(label, reason.into_message()),
+    };
+    let graph =
+        match dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo) {
+            Ok(graph) => graph,
+            Err(error) => {
+                return refused(label, format!("Could not read the code graph: {error}"));
+            }
+        };
+    let Some(until) = graph.indexed_head().map(str::to_string) else {
+        return refused(
+            label,
+            "This map records no commit it was built at, so diff lines cannot be matched \
+             to graph spans. Rebuild the index inside a git checkout.",
+        );
+    };
+    let change = match dc_regress::change::changes_between_with_program(
+        std::ffi::OsStr::new("git"),
+        &repo,
+        since,
+        until_rev,
+    ) {
+        Ok(change) => change,
+        Err(refusal) => return refused(label, refusal.describe()),
+    };
+    let report = dc_regress::blast::blast_change_with_program(
+        std::ffi::OsStr::new("git"),
+        &repo,
+        &graph,
+        &change,
+        &label,
+        &until,
+        depth,
+    );
+    to_payload(report, &until)
+}
+
+/// Opens `StoreGraph` once and invokes `f` with a reusable closure that runs
+/// `dc_regress::blast::blast_change_with_program` over exact line-level diff
+/// hunks (`since..until_rev`) without re-reading the full symbol table on every pair.
+#[cfg(feature = "research-semantic-collision")]
+pub(crate) fn with_warm_blast_session<T, F>(repo_path: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut dyn FnMut(&str, &str, u32) -> CodeintelBlastPayload) -> T,
+{
+    let repo = resolve_repo(repo_path).map_err(|r| r.into_message())?;
+    let (store, stacked) = open_repo_map_with_stacked(repo_path).map_err(|r| r.into_message())?;
+    let graph = dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo)
+        .map_err(|e| format!("Could not read the code graph: {e}"))?;
+    let until = graph.indexed_head().map(str::to_string).ok_or_else(|| {
+        "This map records no commit it was built at, so diff lines cannot be matched \
+         to graph spans. Rebuild the index inside a git checkout."
+            .to_string()
+    })?;
+    let mut eval = |since: &str, until_rev: &str, depth: u32| -> CodeintelBlastPayload {
+        let label = format!("{since}..{until_rev}");
+        if depth == 0 || depth > MAX_BLAST_DEPTH {
+            return refused(
+                label,
+                format!("`depth` must be between 1 and {MAX_BLAST_DEPTH}; got {depth}"),
+            );
+        }
+        let change = match dc_regress::change::changes_between_with_program(
+            std::ffi::OsStr::new("git"),
+            &repo,
+            since,
+            until_rev,
+        ) {
+            Ok(change) => change,
+            Err(refusal) => return refused(label, refusal.describe()),
+        };
+        let report = dc_regress::blast::blast_change_with_program(
+            std::ffi::OsStr::new("git"),
+            &repo,
+            &graph,
+            &change,
+            &label,
+            &until,
+            depth,
+        );
+        to_payload(report, &until)
+    };
+    Ok(f(&mut eval))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
