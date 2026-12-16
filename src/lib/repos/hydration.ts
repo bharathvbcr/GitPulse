@@ -1,5 +1,5 @@
 import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
-import { ipcErrorKind } from "../ipc/invoke";
+import { ipcErrorKind, readIpcError } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";
 import { describeError } from "../ui/copy/describeFailure";
 import type { RepoChange } from "./events";
@@ -90,6 +90,26 @@ export function mergeFacets(
  */
 export function repositoryTrustRefused(cause: unknown): boolean {
   return ipcErrorKind(cause) === "repository_trust_required";
+}
+
+/**
+ * Returns the canonical directory path (or `""` if omitted in `detail`) when
+ * the backend reports a standalone non-Git directory (`not_a_git_repository`),
+ * or `null` for any other error (including subdirectories inside an enclosing
+ * Git repository).
+ */
+export function standaloneNonGitDirectory(cause: unknown): string | null {
+  const err = readIpcError(cause);
+  if (!err || err.kind !== "not_a_git_repository") return null;
+  if (
+    err.detail &&
+    typeof err.detail === "object" &&
+    "path" in err.detail &&
+    typeof (err.detail as { path?: unknown }).path === "string"
+  ) {
+    return (err.detail as { path: string }).path;
+  }
+  return "";
 }
 
 export function branchStatsKey(

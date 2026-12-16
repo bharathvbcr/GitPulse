@@ -35,6 +35,9 @@ pub use hooks::{
     cancel as cancel_hooked_git, is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
 };
 
+mod init_repo;
+pub use init_repo::init_repo;
+
 mod preflight;
 pub use preflight::{
     git_preflight, require_git_for_clone, GitPreflight, GitPreflightStatus, MIN_CLONE_GIT_VERSION,
@@ -62,11 +65,21 @@ pub struct ResolvedRepo {
     pub common_dir: Option<String>,
 }
 
+/// Result of initializing a new local Git repository via `cmd_init_repo`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InitRepoResult {
+    pub repo: ResolvedRepo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_commit_skipped_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitignore_skipped_reason: Option<String>,
+}
+
 /// Admits a Git work tree or bare repository a person trusted. The default for
 /// everything that is not plainly Git or a read: a script, an install, an agent,
 /// a copy of the repository's caches.
 pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require(&canonical)?;
     Ok(canonical)
 }
@@ -76,9 +89,53 @@ pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
 /// (`repository_trust::TrustScope::Inert`). A caller that does anything else
 /// stays on [`validate_repo`], which an inert repository does not satisfy.
 pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_repo_path(repo_path)?;
+    let canonical = validate_repo_path_typed(repo_path)?;
     crate::repository_trust::require_git_safe(&canonical)?;
     Ok(canonical)
+}
+
+/// Walks parent directories of `dir` (excluding `dir` itself) and returns the
+/// nearest ancestor that is a Git repository, if any.
+pub fn find_enclosing_git_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .skip(1)
+        .find(|ancestor| is_git_repository(ancestor))
+        .map(Path::to_path_buf)
+}
+
+fn validate_repo_path_typed(repo_path: &str) -> Result<PathBuf, CommandError> {
+    if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(|c| c.is_control())
+    {
+        return Err(CommandError::plain("Invalid repository path"));
+    }
+    let path = Path::new(repo_path);
+    if !path.is_absolute() {
+        return Err(CommandError::plain("Repository path must be absolute"));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CommandError::plain(format!("Cannot access path '{}': {}", repo_path, e)))?;
+    if !canonical.is_dir() {
+        return Err(CommandError::plain(format!(
+            "Not a directory: {}",
+            canonical.display()
+        )));
+    }
+    if is_git_repository(&canonical) {
+        return Ok(canonical);
+    }
+    if let Some(root) = find_enclosing_git_root(&canonical) {
+        return Err(CommandError::plain(format!(
+            "Not a Git repository: {} is inside Git repository {}",
+            canonical.display(),
+            root.display()
+        )));
+    }
+    Err(CommandError::typed_with_detail(
+        crate::ipc_error::IpcErrorKind::NotAGitRepository,
+        format!("Not a Git repository: {}", canonical.display()),
+        serde_json::json!({ "path": canonical.to_string_lossy() }),
+    ))
 }
 
 /// Filesystem-only discovery for trust preview and cleanup. This grants no
@@ -89,24 +146,7 @@ pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> 
 /// Discovery never invokes Git.
 /// Always returns the canonical path.
 pub fn validate_repo_path(repo_path: &str) -> Result<PathBuf, String> {
-    if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(|c| c.is_control())
-    {
-        return Err("Invalid repository path".into());
-    }
-    let path = Path::new(repo_path);
-    if !path.is_absolute() {
-        return Err("Repository path must be absolute".into());
-    }
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| format!("Cannot access path '{}': {}", repo_path, e))?;
-    if !canonical.is_dir() {
-        return Err(format!("Not a directory: {}", canonical.display()));
-    }
-    if is_git_repository(&canonical) {
-        return Ok(canonical);
-    }
-    Err(format!("Not a Git repository: {}", canonical.display()))
+    validate_repo_path_typed(repo_path).map_err(CommandError::into_message)
 }
 
 pub(crate) fn is_git_repository(canonical: &Path) -> bool {

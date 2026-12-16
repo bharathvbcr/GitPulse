@@ -10,6 +10,24 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
 }
 
 #[tauri::command(async)]
+pub async fn cmd_init_repo(
+    path: String,
+    default_branch: Option<String>,
+    gitignore_template: Option<String>,
+    initial_commit: Option<bool>,
+) -> Result<InitRepoResult, IpcError> {
+    off_thread(move || {
+        crate::engine::init_repo(
+            &path,
+            default_branch.as_deref(),
+            gitignore_template.as_deref(),
+            initial_commit.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,
 ) -> Result<crate::repository_trust::TrustPreview, IpcError> {

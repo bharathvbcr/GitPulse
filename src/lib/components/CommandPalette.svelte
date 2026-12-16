@@ -44,7 +44,7 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let { openSignal = 0, onClone, onInitRepo, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -79,7 +79,7 @@
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
   let repoPath = $derived($currentRepoPath);
   let commands = $derived([
-    ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
+    ...buildCommands($repoStore, changeMode, { onClone, onInitRepo, onRebase }),
     ...buildModPaletteItems(
       activeModPaletteCommands($modStore),
       $featureStore.disabled,

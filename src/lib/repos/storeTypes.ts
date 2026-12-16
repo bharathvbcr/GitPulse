@@ -100,6 +100,12 @@ export interface ResolvedRepo {
   common_dir?: string | null;
 }
 
+export interface InitRepoResult {
+  repo: ResolvedRepo;
+  initial_commit_skipped_reason?: string;
+  gitignore_skipped_reason?: string;
+}
+
 
 /** Wire shape of `cmd_branch_stats`; snake_case like every other command. */
 interface BranchStatsUpdate {

@@ -237,6 +237,7 @@
     "allow-cmd-idle-memory-settings",
     "allow-cmd-idle-memory-settings-save",
     "allow-cmd-idle-memory-status",
+    "allow-cmd-init-repo",
     "allow-cmd-inbox-answer",
     "allow-cmd-inbox-decompose-task",
     "allow-cmd-inbox-post",

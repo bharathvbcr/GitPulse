@@ -9,6 +9,7 @@ import { sanitizeHistoryList, type HistoryList } from "../views/historyList";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "./groupState";
 import {
   repositoryTrustRefused,
+  standaloneNonGitDirectory,
   type createHydrationController,
 } from "./hydration";
 import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
@@ -141,6 +142,7 @@ export interface TabActionsDeps {
   setError(error: string | null): void;
   askConfirm?: typeof defaultAskConfirm;
   requestRepositoryTrust?: typeof defaultRequestTrust;
+  requestInitRepo?: (path: string) => void;
   forgetRepository?: (path: string) => void;
 }
 
@@ -165,6 +167,13 @@ export function createTabActions(deps: TabActionsDeps) {
   const { familyUnknown } = sessionBook;
   const askConfirmFn = deps.askConfirm ?? defaultAskConfirm;
   const requestTrustFn = deps.requestRepositoryTrust ?? defaultRequestTrust;
+  const requestInitRepoFn =
+    deps.requestInitRepo ??
+    ((path: string) => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("gitpulse:init-repo", { detail: { path } }));
+      }
+    });
   const forgetRepositoryFn =
     deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
 
@@ -389,6 +398,21 @@ export function createTabActions(deps: TabActionsDeps) {
       } else if (refused) {
         deferredTrustMessage = message;
       } else if (!extras.allowBroken) {
+        const nonGitPath = standaloneNonGitDirectory(err);
+        const interactive = !extras.deferTrust && extras.activate !== false;
+        if (nonGitPath !== null && interactive) {
+          const targetPath = nonGitPath || rawPath;
+          const accepted = await askConfirmFn({
+            title: "Not a Git repository",
+            message: `The folder "${targetPath}" is not a Git repository yet.\n\nWould you like to initialize a new Git repository here?`,
+            confirmLabel: "Initialize repository",
+            cancelLabel: "Cancel",
+          });
+          if (accepted) {
+            requestInitRepoFn(targetPath);
+          }
+          return false;
+        }
         deps.setWorkspaceError(describeError(err, "repo"));
         deps.publish();
         return false;

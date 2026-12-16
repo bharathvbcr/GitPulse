@@ -9,6 +9,7 @@ vi.mock("../stores/modalStore", () => ({
 }));
 
 import { createCommitDraftStore } from "../stores/commitDraftStore";
+import { IpcError } from "../ipc/invoke";
 import { createSession, createProjectionCache } from "./projection";
 import { createSessionBook } from "./sessionBook";
 import type { InternalState, RepoSession } from "./storeTypes";
@@ -18,7 +19,15 @@ import { sameRepo, type PathIdentityOptions } from "./paths";
 
 const OPTIONS: PathIdentityOptions = { caseInsensitive: false };
 
-function buildHarness(paths: readonly { path: string; group?: string | null }[], terminalCounts: Record<string, number> = {}, invokeImpl?: (command: string, args?: unknown) => Promise<unknown>) {
+function buildHarness(
+  paths: readonly { path: string; group?: string | null }[],
+  terminalCounts: Record<string, number> = {},
+  invokeImpl?: (command: string, args?: unknown) => Promise<unknown>,
+  overrides: {
+    resolvePath?: (path: string) => Promise<{ path: string; name: string; is_bare: boolean; common_dir?: string | null }>;
+    requestInitRepo?: (path: string) => void;
+  } = {},
+) {
   let internal: InternalState = {
     workspace: emptyWorkspace(),
     sessions: {},
@@ -85,7 +94,10 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
       onActivated: vi.fn(),
     },
     hydration: {
-      resolvePath: vi.fn(async (p) => ({ path: p, name: p, is_bare: false, common_dir: null })),
+      resolvePath: vi.fn(
+        overrides.resolvePath ??
+          (async (p) => ({ path: p, name: p, is_bare: false, common_dir: null })),
+      ),
       resolvedFields: vi.fn((_id, r) => ({
         path: r.path,
         name: r.name,
@@ -148,6 +160,7 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
     setError: vi.fn(),
+    requestInitRepo: overrides.requestInitRepo,
     forgetRepository,
   });
 
@@ -431,5 +444,84 @@ describe("revoking trust says what it does for the repository's scope", () => {
     await harness.actions.revokeTrust(harness.getInternal().workspace.tabs[0].id);
     expect(calls).toEqual(["cmd_repository_trust"]);
     expect(harness.getInternal().workspace.tabs).toHaveLength(1);
+  });
+});
+
+describe("openRepo non-Git folder recovery", () => {
+  beforeEach(() => {
+    askConfirmMock.mockReset();
+    askConfirmMock.mockResolvedValue(true);
+  });
+
+  it("offers initialization recovery for a standalone non-Git folder and pre-fills the init dialog on confirm", async () => {
+    const requestInitRepo = vi.fn();
+    const harness = buildHarness([], {}, undefined, {
+      resolvePath: async (p) => {
+        throw new IpcError("not_a_git_repository", `Not a Git repository: ${p}`, { path: "/tmp/new-project" });
+      },
+      requestInitRepo,
+    });
+
+    const opened = await harness.actions.openRepo("/tmp/new-project");
+
+    expect(opened).toBe(false);
+    expect(askConfirmMock).toHaveBeenCalledOnce();
+    expect(requestInitRepo).toHaveBeenCalledWith("/tmp/new-project");
+    expect(harness.getInternal().workspaceError).toBeNull();
+  });
+
+  it("does not open the init dialog or set a workspaceError when the user cancels the recovery prompt", async () => {
+    askConfirmMock.mockResolvedValue(false);
+    const requestInitRepo = vi.fn();
+    const harness = buildHarness([], {}, undefined, {
+      resolvePath: async (p) => {
+        throw new IpcError("not_a_git_repository", `Not a Git repository: ${p}`, { path: p });
+      },
+      requestInitRepo,
+    });
+
+    const opened = await harness.actions.openRepo("/tmp/plain-folder");
+
+    expect(opened).toBe(false);
+    expect(askConfirmMock).toHaveBeenCalledOnce();
+    expect(requestInitRepo).not.toHaveBeenCalled();
+    expect(harness.getInternal().workspaceError).toBeNull();
+  });
+
+  it("does not offer initialization for a subfolder inside an enclosing Git repository and reports the enclosing root", async () => {
+    const requestInitRepo = vi.fn();
+    const harness = buildHarness([], {}, undefined, {
+      resolvePath: async () => {
+        throw new IpcError(
+          "unclassified",
+          "Not a Git repository: /code/outer/sub is inside Git repository /code/outer",
+        );
+      },
+      requestInitRepo,
+    });
+
+    const opened = await harness.actions.openRepo("/code/outer/sub");
+
+    expect(opened).toBe(false);
+    expect(askConfirmMock).not.toHaveBeenCalled();
+    expect(requestInitRepo).not.toHaveBeenCalled();
+    expect(harness.getInternal().workspaceError).toContain("is inside Git repository /code/outer");
+  });
+
+  it("never prompts on non-interactive openRepo calls (allowBroken, activate: false, deferTrust)", async () => {
+    const requestInitRepo = vi.fn();
+    const harness = buildHarness([], {}, undefined, {
+      resolvePath: async (p) => {
+        throw new IpcError("not_a_git_repository", `Not a Git repository: ${p}`, { path: p });
+      },
+      requestInitRepo,
+    });
+
+    await harness.actions.openRepo("/tmp/restore-broken", { allowBroken: true, activate: false });
+    await harness.actions.openRepo("/tmp/background-open", { activate: false });
+    await harness.actions.openRepo("/tmp/deferred-trust", { deferTrust: true });
+
+    expect(askConfirmMock).not.toHaveBeenCalled();
+    expect(requestInitRepo).not.toHaveBeenCalled();
   });
 });

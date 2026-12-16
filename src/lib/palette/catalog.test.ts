@@ -265,17 +265,19 @@ describe("command catalog and context", () => {
     await expect(command?.action()).resolves.toEqual({ ok: false, error: "Offline" });
   });
   it("opens host-owned dialogs and explains when a host cannot provide them", async () => {
-    const host = { onClone: vi.fn(), onRebase: vi.fn() };
+    const host = { onClone: vi.fn(), onInitRepo: vi.fn(), onRebase: vi.fn() };
     const commands = buildCommands(ready(), () => {}, host);
-    for (const id of ["clone_repo", "rebase"]) {
+    for (const id of ["clone_repo", "init_repo", "rebase"]) {
       const command = commands.find(command => command.id === id);
       expect(command?.disabledReason).toBeUndefined();
       expect(command?.closeBefore).toBe(true);
       await command?.action();
     }
     expect(host.onClone).toHaveBeenCalledOnce();
+    expect(host.onInitRepo).toHaveBeenCalledOnce();
     expect(host.onRebase).toHaveBeenCalledOnce();
     expect(buildCommands(ready(), () => {}).find(command => command.id === "clone_repo")?.disabledReason).toContain("unavailable");
+    expect(buildCommands(ready(), () => {}).find(command => command.id === "init_repo")?.disabledReason).toContain("unavailable");
     const detached = buildCommands({ ...ready(), currentBranch: null }, () => {}, host);
     expect(detached.find(command => command.id === "rebase")?.disabledReason).toContain("branch");
   });

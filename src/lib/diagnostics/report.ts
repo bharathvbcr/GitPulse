@@ -31,6 +31,7 @@ export type PanelSource =
   | "hygiene"
   | "branch-cleanup"
   | "clone"
+  | "init-repo"
   | "rebase"
   | "remotes"
   | "submodules"

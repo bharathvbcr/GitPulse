@@ -90,12 +90,16 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// A standalone directory (not inside an enclosing Git repository) is not
+    /// a Git repository yet. `detail.path` is its canonical path; interactive
+    /// open flows can offer to initialize it.
+    NotAGitRepository,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +111,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::NotAGitRepository,
     ];
 }
 
@@ -254,7 +259,7 @@ impl CommandError {
     }
 
     /// The kind of this exact text: the origin while nobody has wrapped it.
-    pub(crate) fn kind(&self) -> IpcErrorKind {
+    pub fn kind(&self) -> IpcErrorKind {
         match &self.origin {
             Some((kind, _)) if !self.wrapped => *kind,
             _ => IpcErrorKind::Unclassified,

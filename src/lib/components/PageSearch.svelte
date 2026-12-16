@@ -235,6 +235,7 @@
       onactive: (id) => (activeOption = id),
     }}
     onClone={() => window.dispatchEvent(new CustomEvent("gitpulse:clone"))}
+    onInitRepo={() => window.dispatchEvent(new CustomEvent("gitpulse:init-repo"))}
     onRebase={() => window.dispatchEvent(new CustomEvent("gitpulse:rebase"))}
   />
 {/if}

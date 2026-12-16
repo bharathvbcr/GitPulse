@@ -1562,7 +1562,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// that bypasses the cache. A refusal to commit is decided on this: a
     /// cached "set" for a key the user just removed from an included file
     /// would let git record a host-derived address.
-    fn identity_fresh(repo: &Path) -> Result<GitIdentity, CommandError> {
+    pub(crate) fn identity_fresh(repo: &Path) -> Result<GitIdentity, CommandError> {
         Ok(Self::identity_from_config(
             &config_snapshot_fresh(repo)?,
             &|name| std::env::var(name).ok(),

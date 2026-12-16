@@ -165,6 +165,7 @@
   // LazyMount keys its cache on the loader's identity.
   const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
   const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
+  const loadInitRepoModal = () => import("./lib/components/InitRepoModal.svelte");
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
@@ -178,6 +179,7 @@
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
     FolderOpen,
+    FolderGit2,
     Download,
     Clock,
     Bug,
@@ -247,6 +249,8 @@
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
+  let isInitRepoModalOpen = $state(false);
+  let initRepoInitialPath = $state<string | null>(null);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
@@ -267,6 +271,7 @@
   // cheaper and better-behaved rule is mount-once.
   let rebaseMounted = $state(false);
   let cloneMounted = $state(false);
+  let initRepoMounted = $state(false);
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
@@ -278,6 +283,10 @@
   let paletteOpenSignal = $state(0);
 
   function openCloneDialog() { isCloneModalOpen = true; }
+  function openInitRepoDialog(initialPath?: string) {
+    initRepoInitialPath = typeof initialPath === "string" && initialPath.trim() ? initialPath : null;
+    isInitRepoModalOpen = true;
+  }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
@@ -298,6 +307,7 @@
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
+    if (isInitRepoModalOpen) initRepoMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
@@ -730,6 +740,7 @@
       hasOpenModal: () =>
         isRebaseModalOpen ||
         isCloneModalOpen ||
+        isInitRepoModalOpen ||
         isSettingsModalOpen ||
         isShortcutsOpen ||
         isDiagnosticsOpen ||
@@ -847,6 +858,12 @@
     // its Clone and Rebase commands reach these dialogs by event.
     window.addEventListener("gitpulse:clone", openCloneDialog);
     track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
+    const handleInitRepoEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string }>).detail;
+      openInitRepoDialog(detail?.path);
+    };
+    window.addEventListener("gitpulse:init-repo", handleInitRepoEvent);
+    track(() => window.removeEventListener("gitpulse:init-repo", handleInitRepoEvent));
     window.addEventListener("gitpulse:rebase", openRebaseDialog);
     track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
@@ -1892,17 +1909,23 @@
           <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
         </div>
 
-        <div class="w-full flex gap-3">
-          <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
-          >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
+        <div class="w-full space-y-2.5">
+          <div class="w-full flex gap-3">
+            <button
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
+          <button onclick={() => openInitRepoDialog()} class="gp-btn w-full py-2.5! px-4!">
+            <FolderGit2 size={15} />
+            <span>Initialize repository</span>
           </button>
         </div>
 
@@ -2134,6 +2157,20 @@
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
+    {#if initRepoMounted}
+      <LazyMount
+        load={loadInitRepoModal}
+        name="The initialize repository dialog"
+        props={{
+          isOpen: isInitRepoModalOpen,
+          initialPath: initRepoInitialPath,
+          onClose: () => {
+            isInitRepoModalOpen = false;
+            initRepoInitialPath = null;
+          },
+        }}
+      />
+    {/if}
     {#if settingsMounted}
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
@@ -2141,7 +2178,7 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onInitRepo: openInitRepoDialog, onRebase: openRebaseDialog }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
