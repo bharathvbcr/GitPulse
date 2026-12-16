@@ -499,15 +499,26 @@ pub struct ScanResult {
     pub capabilities: bool,
 }
 
+/// Deserializes a nullable JSON collection field (`null`, omitted, or `[...]`)
+/// into `T::default()` when Go encodes a nil slice as `null`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Params for `work.mavi.start`.
+///
+/// Strictly matches the vendored `contracts/serve.ops.schema.json` (`dc28ce68`)
+/// so no unvendored fields are sent on the wire.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MaviStartParams {
     pub session_id: String,
     pub provider: String,
     pub cwd: String,
     pub mode: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge_bypass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,7 +612,7 @@ pub struct MaviEvent {
     pub resolved_id: String,
     #[serde(default)]
     pub cancelled_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tools: Vec<MaviTool>,
     #[serde(default)]
     pub request: Option<MaviApprovalRequest>,
@@ -614,9 +625,9 @@ pub struct MaviEvent {
 /// Result for `work.mavi.poll`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MaviPollResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<MaviEvent>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending: Vec<MaviApprovalRequest>,
     #[serde(default)]
     pub ended: bool,
@@ -642,7 +653,7 @@ pub struct MaviPollResult {
     pub budget_exceeded: bool,
     #[serde(default)]
     pub resource_tier: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resource_directives: Vec<String>,
     #[serde(default)]
     pub resource_hint: String,
@@ -669,4 +680,33 @@ pub struct MaviControlParams {
 pub struct MaviOkResult {
     #[serde(default)]
     pub ok: bool,
+}
+
+#[cfg(test)]
+mod mavi_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn mavi_poll_result_accepts_null_omitted_and_empty_collections() {
+        let with_nulls: MaviPollResult = serde_json::from_str(
+            r#"{"events":null,"pending":null,"resource_directives":null,"ended":false}"#,
+        )
+        .expect("null collections should deserialize as empty");
+        assert!(with_nulls.events.is_empty());
+        assert!(with_nulls.pending.is_empty());
+        assert!(with_nulls.resource_directives.is_empty());
+        assert!(!with_nulls.ended);
+
+        let omitted: MaviPollResult =
+            serde_json::from_str(r#"{"ended":true}"#).expect("omitted collections");
+        assert!(omitted.events.is_empty());
+        assert!(omitted.pending.is_empty());
+        assert!(omitted.resource_directives.is_empty());
+        assert!(omitted.ended);
+
+        let event_null_tools: MaviEvent =
+            serde_json::from_str(r#"{"text":"hi","tools":null}"#).expect("null tools");
+        assert!(event_null_tools.tools.is_empty());
+        assert_eq!(event_null_tools.text, "hi");
+    }
 }

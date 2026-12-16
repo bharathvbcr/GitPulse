@@ -54,32 +54,76 @@ pub(crate) fn manvi_decision_from_mavi(decision: super::wire::Decision) -> &'sta
 /// Translates a `MaviApprovalRequest` into Mavi's `control_request`
 /// (`can_use_tool`) wire format so `wire::Pending` and the Mavi UI handle it
 /// uniformly.
+///
+/// Maps supported edit/command payload fields onto the top-level `input` shape
+/// expected by `MaviApproval.svelte` and `changes.ts`, keeping Manvi metadata
+/// under `_manvi`. Edit requests whose payload does not supply `new_string`
+/// use the non-edit `"FileChange"` tool name so the UI renders the raw payload
+/// visibly instead of suppressing the fallback.
 pub fn translate_manvi_approval(req: &MaviApprovalRequest) -> String {
+    let parsed_payload = serde_json::from_str::<Value>(&req.payload).unwrap_or(Value::Null);
+    let payload_obj = parsed_payload.as_object();
+    let has_edit_fields = payload_obj
+        .and_then(|obj| obj.get("new_string"))
+        .and_then(Value::as_str)
+        .is_some();
+
     let tool_name = match req.kind.as_str() {
-        "file_change" | "edit" | "patch" => "Edit",
+        "file_change" | "edit" | "patch" => {
+            if has_edit_fields {
+                "Edit"
+            } else {
+                "FileChange"
+            }
+        }
         "command" | "exec" | "bash" => "Bash",
         other if !other.is_empty() => other,
         _ => "Tool",
     };
-    let parsed_payload = serde_json::from_str::<Value>(&req.payload).unwrap_or(Value::Null);
-    let mut input = json!({
-        "kind": req.kind,
-        "thread_id": req.thread_id,
-        "turn_id": req.turn_id,
-        "digest": req.digest,
-    });
-    if !parsed_payload.is_null() {
-        input["payload"] = parsed_payload;
+
+    let mut input_map = serde_json::Map::new();
+    const PROMOTED_KEYS: &[&str] = &[
+        "file_path",
+        "old_string",
+        "new_string",
+        "content",
+        "command",
+        "description",
+    ];
+    if let Some(obj) = payload_obj {
+        let mut has_extra = false;
+        for (k, v) in obj {
+            if PROMOTED_KEYS.contains(&k.as_str()) {
+                input_map.insert(k.clone(), v.clone());
+            } else {
+                has_extra = true;
+            }
+        }
+        if has_extra || tool_name == "FileChange" {
+            input_map.insert("payload".to_string(), parsed_payload);
+        }
+    } else if !parsed_payload.is_null() {
+        input_map.insert("payload".to_string(), parsed_payload);
     } else if !req.payload.is_empty() {
-        input["payload"] = Value::String(req.payload.clone());
+        input_map.insert("payload".to_string(), Value::String(req.payload.clone()));
     }
+    input_map.insert(
+        "_manvi".to_string(),
+        json!({
+            "kind": req.kind,
+            "thread_id": req.thread_id,
+            "turn_id": req.turn_id,
+            "digest": req.digest,
+        }),
+    );
+
     json!({
         "type": "control_request",
         "request_id": req.id,
         "request": {
             "subtype": "can_use_tool",
             "tool_name": tool_name,
-            "input": input,
+            "input": Value::Object(input_map),
             "tool_use_id": req.id,
         }
     })
@@ -173,11 +217,18 @@ pub fn translate_manvi_event(ev: &MaviEvent) -> Vec<String> {
         "completed" | "done" | "success" | "failed" | "error" | "interrupted" | "cancelled"
     );
     if terminal || ev.truncated_by_steps {
-        let is_error = matches!(
+        let status_is_error = matches!(
             status.as_str(),
             "failed" | "error" | "interrupted" | "cancelled"
         );
-        let subtype = if is_error { status.as_str() } else { "success" };
+        let is_error = status_is_error || ev.truncated_by_steps;
+        let subtype = if status_is_error {
+            status.as_str()
+        } else if ev.truncated_by_steps {
+            "error_max_turns"
+        } else {
+            "success"
+        };
         let mut result_obj = json!({
             "type": "result",
             "subtype": subtype,
@@ -258,12 +309,13 @@ pub(crate) fn spawn_manvi_driver(
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-manvi", "mavi", move || {
+        // Note: `model` is intentionally omitted from `work.mavi.start` until
+        // Manvi re-vendors `MaviStartParams.model` into `contracts/serve.ops.schema.json`.
         let start_params = MaviStartParams {
             session_id: cfg.session_id.clone(),
             provider: "manvi".to_string(),
             cwd: cfg.cwd.clone(),
             mode: cfg.mode.clone(),
-            model: cfg.model.clone(),
             acknowledge_bypass: cfg.acknowledged,
             resume: cfg.resume.clone(),
             max_turns: None,
@@ -477,6 +529,74 @@ mod tests {
             .any(|l| l.contains("\"type\":\"result\"") && l.contains("0.0125")));
     }
 
+    #[test]
+    fn translate_manvi_approval_exposes_edit_and_bash_fields_and_falls_back_on_unsupported_edit() {
+        let edit_req = MaviApprovalRequest {
+            id: "req-edit".into(),
+            thread_id: "thr-1".into(),
+            turn_id: "t-1".into(),
+            kind: "file_change".into(),
+            payload: r#"{"file_path":"/repo/a.rs","old_string":"old","new_string":"new"}"#.into(),
+            digest: "sha256:edit".into(),
+        };
+        let edit_val: Value =
+            serde_json::from_str(&translate_manvi_approval(&edit_req)).expect("valid json");
+        assert_eq!(edit_val["request"]["tool_name"], "Edit");
+        assert_eq!(edit_val["request"]["input"]["file_path"], "/repo/a.rs");
+        assert_eq!(edit_val["request"]["input"]["old_string"], "old");
+        assert_eq!(edit_val["request"]["input"]["new_string"], "new");
+        assert_eq!(
+            edit_val["request"]["input"]["_manvi"]["kind"],
+            "file_change"
+        );
+
+        let patch_req = MaviApprovalRequest {
+            id: "req-patch".into(),
+            thread_id: "thr-1".into(),
+            turn_id: "t-1".into(),
+            kind: "patch".into(),
+            payload: r#"{"diff":"--- a\n+++ b"}"#.into(),
+            digest: "sha256:patch".into(),
+        };
+        let patch_val: Value =
+            serde_json::from_str(&translate_manvi_approval(&patch_req)).expect("valid json");
+        assert_eq!(patch_val["request"]["tool_name"], "FileChange");
+        assert_eq!(
+            patch_val["request"]["input"]["payload"]["diff"],
+            "--- a\n+++ b"
+        );
+
+        let bash_req = MaviApprovalRequest {
+            id: "req-cmd".into(),
+            thread_id: "thr-1".into(),
+            turn_id: "t-1".into(),
+            kind: "command".into(),
+            payload: r#"{"command":"cargo test","description":"run tests"}"#.into(),
+            digest: "sha256:cmd".into(),
+        };
+        let bash_val: Value =
+            serde_json::from_str(&translate_manvi_approval(&bash_req)).expect("valid json");
+        assert_eq!(bash_val["request"]["tool_name"], "Bash");
+        assert_eq!(bash_val["request"]["input"]["command"], "cargo test");
+        assert_eq!(bash_val["request"]["input"]["description"], "run tests");
+    }
+
+    #[test]
+    fn translate_manvi_event_reports_truncated_by_steps_as_error_max_turns() {
+        let ev = MaviEvent {
+            turn_id: "t-limit".into(),
+            truncated_by_steps: true,
+            ..Default::default()
+        };
+        let lines = translate_manvi_event(&ev);
+        assert_eq!(lines.len(), 1);
+        let result: Value = serde_json::from_str(&lines[0]).expect("valid result json");
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["subtype"], "error_max_turns");
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["truncated_by_steps"], true);
+    }
+
     #[cfg(unix)]
     #[test]
     fn manvi_session_drives_all_work_mavi_ops_and_emits_events() {
@@ -618,54 +738,58 @@ for raw in sys.stdin:
         session.send("Run the check").expect("send turn");
 
         // Wait until the approval request is received and registered in Session.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let has_approval = emitted
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .any(|(name, payload)| {
-                    *name == super::super::session::EVENT && payload.to_string().contains("appr-1")
-                });
-            if has_approval {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                emitted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .any(|(name, payload)| {
+                        *name == super::super::session::EVENT
+                            && payload.to_string().contains("appr-1")
+                    })
+            }),
+            "expected approval request appr-1 to be emitted"
+        );
 
         session
             .answer("appr-1", super::super::wire::Decision::Allow, None)
             .expect("answer approval");
 
         // Wait until completion result arrives.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let has_result = emitted
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .any(|(name, payload)| {
-                    *name == super::super::session::EVENT && payload.to_string().contains("0.02")
-                });
-            if has_result {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                emitted
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .any(|(name, payload)| {
+                        *name == super::super::session::EVENT
+                            && payload.to_string().contains("0.02")
+                    })
+            }),
+            "expected completion result to be emitted"
+        );
 
         // Start a second turn so the session is in `Working` phase when testing interrupt.
         session
             .send("Second turn to interrupt")
             .expect("send second turn");
         session.interrupt().expect("interrupt");
-        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|text| text.contains("work.mavi.interrupt"))
+                    .unwrap_or(false)
+            }),
+            "expected work.mavi.interrupt to be dispatched before stop"
+        );
         session.stop();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !session.has_exited() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(session.has_exited(), "session should exit after stop");
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || session.has_exited()),
+            "session should exit after stop"
+        );
 
         let log_text = std::fs::read_to_string(&log_path).expect("read ops log");
         let ops: Vec<Value> = log_text
@@ -696,14 +820,18 @@ for raw in sys.stdin:
             .find(|v| v.get("op").and_then(Value::as_str) == Some("work.mavi.start"))
             .expect("work.mavi.start logged");
         assert_eq!(
-            start_call.pointer("/params/model").and_then(Value::as_str),
-            Some("manvi-pro")
-        );
-        assert_eq!(
             start_call
                 .pointer("/params/provider")
                 .and_then(Value::as_str),
             Some("manvi")
+        );
+        assert_eq!(
+            start_call.pointer("/params/mode").and_then(Value::as_str),
+            Some("ask")
+        );
+        assert!(
+            start_call.pointer("/params/model").is_none(),
+            "model must not be sent until Manvi re-vendors MaviStartParams.model"
         );
 
         let events = emitted.lock().unwrap_or_else(|p| p.into_inner());
