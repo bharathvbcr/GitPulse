@@ -23,6 +23,8 @@ pub use waylode_ptyd_proto::{
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for `Spawn` (which checks repository trust and forks).
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default capacity for the bounded [`HostEvent`] channel.
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 1024;
 
 /// Concrete wire request type used by this client.
 pub type ClientRequest = waylode_ptyd_proto::Request<SpawnRequest, serde_json::Value>;
@@ -251,6 +253,9 @@ pub struct ClientConfig {
     pub build: String,
     /// Timeout for ordinary request/reply calls.
     pub timeout: Duration,
+    /// Maximum number of unread [`HostEvent`]s buffered before the reader
+    /// closes the connection to prevent unbounded memory growth.
+    pub event_queue_capacity: usize,
 }
 
 impl ClientConfig {
@@ -260,6 +265,7 @@ impl ClientConfig {
             dir: dir.into(),
             build: build.into(),
             timeout: DEFAULT_TIMEOUT,
+            event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
         }
     }
 
@@ -272,12 +278,53 @@ impl ClientConfig {
 #[cfg(unix)]
 mod unix_impl {
     use super::*;
-    use std::io::BufReader;
+    use std::io::{BufReader, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
+
+    /// Wraps a `UnixStream` so every `read` and `write` shares one overall
+    /// deadline instead of resetting the kernel timeout on each syscall.
+    struct DeadlineStream<'a> {
+        stream: &'a mut UnixStream,
+        deadline: Instant,
+    }
+
+    impl<'a> DeadlineStream<'a> {
+        fn remaining(&self) -> io::Result<Duration> {
+            let rem = self.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "waylode-ptyd deadline exceeded",
+                ));
+            }
+            Ok(rem)
+        }
+    }
+
+    impl Read for DeadlineStream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let rem = self.remaining()?;
+            self.stream.set_read_timeout(Some(rem))?;
+            self.stream.read(buf)
+        }
+    }
+
+    impl Write for DeadlineStream<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let rem = self.remaining()?;
+            self.stream.set_write_timeout(Some(rem))?;
+            self.stream.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stream.flush()
+        }
+    }
 
     type ReplySender = mpsc::SyncSender<Result<serde_json::Value, ClientError>>;
 
@@ -333,7 +380,12 @@ mod unix_impl {
             config: ClientConfig,
         ) -> Result<(Self, mpsc::Receiver<HostEvent>), ClientError> {
             let socket = config.socket_path();
-            Self::connect_socket(&socket, config.build, config.timeout)
+            Self::connect_socket_with_capacity(
+                &socket,
+                config.build,
+                config.timeout,
+                config.event_queue_capacity,
+            )
         }
 
         /// Connects directly to `socket`, performs the `Hello` handshake, and
@@ -342,6 +394,15 @@ mod unix_impl {
             socket: &Path,
             build: impl Into<String>,
             timeout: Duration,
+        ) -> Result<(Self, mpsc::Receiver<HostEvent>), ClientError> {
+            Self::connect_socket_with_capacity(socket, build, timeout, DEFAULT_EVENT_QUEUE_CAPACITY)
+        }
+
+        fn connect_socket_with_capacity(
+            socket: &Path,
+            build: impl Into<String>,
+            timeout: Duration,
+            event_queue_capacity: usize,
         ) -> Result<(Self, mpsc::Receiver<HostEvent>), ClientError> {
             let stream = UnixStream::connect(socket)?;
             stream.set_nonblocking(false)?;
@@ -357,7 +418,7 @@ mod unix_impl {
                 closed: AtomicBool::new(false),
             });
 
-            let (events_tx, events_rx) = mpsc::channel();
+            let (events_tx, events_rx) = mpsc::sync_channel(event_queue_capacity.max(1));
             let reader_inner = Arc::clone(&inner);
             let reader = thread::Builder::new()
                 .name("waylode-ptyd-client-reader".into())
@@ -406,20 +467,30 @@ mod unix_impl {
             Self::retire_socket(&socket, DEFAULT_TIMEOUT)
         }
 
-        /// Sends a one-shot `Retire` request directly to `socket`.
+        /// Sends a one-shot `Retire` request directly to `socket`, enforcing
+        /// one overall deadline across the write and complete reply read.
         pub fn retire_socket(socket: &Path, timeout: Duration) -> Result<Retired, ClientError> {
+            let deadline = Instant::now() + timeout;
             let mut stream = UnixStream::connect(socket)?;
             stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(timeout))?;
-            stream.set_write_timeout(Some(timeout))?;
+            let mut bounded = DeadlineStream {
+                stream: &mut stream,
+                deadline,
+            };
 
             let envelope = ClientEnvelope {
                 id: 1,
                 request: ClientRequest::Retire,
             };
-            waylode_ptyd_proto::write_frame(&mut stream, &envelope, &[])?;
+            let map_timeout = |err: io::Error| match err.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ClientError::Timeout,
+                _ => ClientError::Io(err),
+            };
+            waylode_ptyd_proto::write_frame(&mut bounded, &envelope, &[]).map_err(map_timeout)?;
 
-            let Some((header, _)) = waylode_ptyd_proto::read_frame(&mut stream)? else {
+            let Some((header, _)) =
+                waylode_ptyd_proto::read_frame(&mut bounded).map_err(map_timeout)?
+            else {
                 return Err(ClientError::Closed);
             };
             let frame: ClientHostFrame = waylode_ptyd_proto::decode(&header)?;
@@ -594,7 +665,13 @@ mod unix_impl {
             };
             if let Err(err) = write_result {
                 lock(&self.inner.pending).remove(&id);
-                self.inner.close();
+                // `write_frame` returns `InvalidInput` before writing any bytes
+                // to the socket when a header or payload exceeds protocol
+                // bounds. Contain that rejection to this call so unrelated
+                // sessions on the same connection stay usable.
+                if err.kind() != io::ErrorKind::InvalidInput {
+                    self.inner.close();
+                }
                 return Err(ClientError::Io(err));
             }
 
@@ -618,7 +695,7 @@ mod unix_impl {
         }
     }
 
-    fn reader_loop(stream: UnixStream, inner: Arc<Inner>, events: mpsc::Sender<HostEvent>) {
+    fn reader_loop(stream: UnixStream, inner: Arc<Inner>, events: mpsc::SyncSender<HostEvent>) {
         let mut reader = BufReader::new(stream);
         let mut disconnect_error = None;
 
@@ -642,7 +719,7 @@ mod unix_impl {
                 }
             };
 
-            match frame {
+            let event = match frame {
                 ClientHostFrame::Reply { id, ok, error } => {
                     if let Some(waiter) = lock(&inner.pending).remove(&id) {
                         let result = match (ok, error) {
@@ -653,33 +730,31 @@ mod unix_impl {
                         };
                         let _ = waiter.send(result);
                     }
+                    continue;
                 }
-                ClientHostFrame::Output { session } => {
-                    let _ = events.send(HostEvent::Output {
-                        session,
-                        data: payload,
-                    });
-                }
-                ClientHostFrame::End { session } => {
-                    let _ = events.send(HostEvent::End { session });
-                }
-                ClientHostFrame::Loss { loss } => {
-                    let _ = events.send(HostEvent::Loss(loss));
-                }
-                ClientHostFrame::Notice { notice } => {
-                    let _ = events.send(HostEvent::Notice(notice));
-                }
-                ClientHostFrame::ScanDrops { dropped } => {
-                    let _ = events.send(HostEvent::ScanDrops { dropped });
-                }
-                ClientHostFrame::Exit { ended } => {
-                    let _ = events.send(HostEvent::Exit(ended));
-                }
+                ClientHostFrame::Output { session } => HostEvent::Output {
+                    session,
+                    data: payload,
+                },
+                ClientHostFrame::End { session } => HostEvent::End { session },
+                ClientHostFrame::Loss { loss } => HostEvent::Loss(loss),
+                ClientHostFrame::Notice { notice } => HostEvent::Notice(notice),
+                ClientHostFrame::ScanDrops { dropped } => HostEvent::ScanDrops { dropped },
+                ClientHostFrame::Exit { ended } => HostEvent::Exit(ended),
+            };
+
+            // Never block the sole reader thread on a full event queue (which
+            // would stall reply delivery). On overflow, close the connection so
+            // pending callers wake up cleanly and the consumer knows to
+            // reconnect and reattach.
+            if let Err(mpsc::TrySendError::Full(_)) = events.try_send(event) {
+                disconnect_error = Some("event queue overflow".into());
+                break;
             }
         }
 
         inner.close();
-        let _ = events.send(HostEvent::Disconnected {
+        let _ = events.try_send(HostEvent::Disconnected {
             error: disconnect_error,
         });
     }
@@ -1048,6 +1123,160 @@ mod tests {
             } if host == PROTOCOL + 1
         ));
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_write_does_not_close_connection() {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join(socket_name(PROTOCOL));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            while let Some((header, _)) = waylode_ptyd_proto::read_frame(&mut reader).unwrap() {
+                let env: ClientEnvelope = waylode_ptyd_proto::decode(&header).unwrap();
+                let ok = match env.request {
+                    ClientRequest::Hello { .. } => serde_json::to_value(Hello {
+                        protocol: PROTOCOL,
+                        build: "mock".into(),
+                        pid: 1,
+                        sessions: 0,
+                    })
+                    .unwrap(),
+                    ClientRequest::List => serde_json::json!([]),
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                waylode_ptyd_proto::write_frame(
+                    &mut writer,
+                    &ClientHostFrame::Reply {
+                        id: env.id,
+                        ok: Some(ok),
+                        error: None,
+                    },
+                    &[],
+                )
+                .unwrap();
+            }
+        });
+
+        let (mut client, _events) = PtydClient::connect_dir(dir.path(), "test-build").unwrap();
+        let oversized = vec![b'x'; MAX_PAYLOAD_BYTES + 1];
+        let err = client.write("term-1", &oversized).unwrap_err();
+        assert!(matches!(err, ClientError::Io(e) if e.kind() == io::ErrorKind::InvalidInput));
+
+        // The connection must remain usable for subsequent requests.
+        assert!(client.list().unwrap().is_empty());
+        client.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retire_socket_enforces_single_overall_deadline() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let dir = short_tempdir();
+        let sock_path = dir.path().join(socket_name(PROTOCOL));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = waylode_ptyd_proto::read_frame(&mut stream);
+            // Dribble 1 byte every 50 ms so each individual socket read would
+            // succeed under a per-read timeout of 120 ms, while the full frame
+            // exceeds the single overall deadline.
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(50));
+                if stream.write_all(&[0u8]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let err = PtydClient::retire_socket(&sock_path, Duration::from_millis(120)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(matches!(err, ClientError::Timeout), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "retire_socket exceeded overall deadline: {elapsed:?}"
+        );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn event_queue_overflow_closes_without_blocking_reader() {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join(socket_name(PROTOCOL));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (header, _) = waylode_ptyd_proto::read_frame(&mut reader)
+                .unwrap()
+                .unwrap();
+            let env: ClientEnvelope = waylode_ptyd_proto::decode(&header).unwrap();
+            waylode_ptyd_proto::write_frame(
+                &mut writer,
+                &ClientHostFrame::Reply {
+                    id: env.id,
+                    ok: Some(
+                        serde_json::to_value(Hello {
+                            protocol: PROTOCOL,
+                            build: "mock".into(),
+                            pid: 1,
+                            sessions: 1,
+                        })
+                        .unwrap(),
+                    ),
+                    error: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+            // Push more output frames than the configured capacity (2) without
+            // the client draining events.
+            for _ in 0..5 {
+                if waylode_ptyd_proto::write_frame(
+                    &mut writer,
+                    &ClientHostFrame::Output {
+                        session: "term-1".into(),
+                    },
+                    b"chunk",
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::for_dir(dir.path(), "test-build");
+        cfg.event_queue_capacity = 2;
+        let (mut client, events) = PtydClient::connect(cfg).unwrap();
+
+        // Wait until the reader exits on overflow and closes the connection.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !matches!(client.list(), Err(ClientError::Closed)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader did not close connection on event queue overflow"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Only the bounded number of events were buffered before closing.
+        let buffered: Vec<HostEvent> = events.try_iter().collect();
+        assert_eq!(buffered.len(), 2);
+
+        client.close();
         server.join().unwrap();
     }
 }
