@@ -1420,6 +1420,13 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
+    if !raw.is_object() {
+        log::warn!(
+            target: "tool_config",
+            "ignoring non-object turn_checkpoints block, checkpoints stay off"
+        );
+        return Ok(TurnCheckpointSettings::disabled());
+    }
     Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
         log::warn!(
             target: "tool_config",

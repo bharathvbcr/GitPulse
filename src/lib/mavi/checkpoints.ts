@@ -46,9 +46,10 @@ export function restorableTurnCheckpoint(
 
 /**
  * Best checkpoint to restore for `/undo` (reverting the latest turn's edits):
- * prefers the latest turn's `start` snapshot (state right before that turn
- * began), then the previous turn's `end` snapshot, then the latest restorable
- * checkpoint if only one exists.
+ * only accepts a restorable checkpoint representing the latest turn's undo
+ * boundary — the latest turn's `start` snapshot, or the immediately preceding
+ * turn's (`latest - 1`) `end` snapshot. Never falls back to an older turn's
+ * `start` checkpoint or the latest turn's `end` checkpoint.
  */
 export function selectUndoTarget(
   thread: ThreadState,
@@ -59,22 +60,16 @@ export function selectUndoTarget(
     .sort((a, b) => b - a);
   if (turns.length === 0) return null;
 
-  const latest = turns[0]!;
+  const latest = Math.max(turns[0]!, thread.turn);
   const latestEntry = thread.turnCheckpoints[latest];
   if (isCheckpointRestorable(latestEntry?.start)) {
     return { turn: latest, checkpoint: latestEntry.start };
   }
-  for (const t of turns.slice(1)) {
-    const entry = thread.turnCheckpoints[t];
-    if (isCheckpointRestorable(entry?.end)) {
-      return { turn: t, checkpoint: entry.end };
+  if (latest > 1) {
+    const prevEntry = thread.turnCheckpoints[latest - 1];
+    if (isCheckpointRestorable(prevEntry?.end)) {
+      return { turn: latest, checkpoint: prevEntry.end };
     }
-    if (isCheckpointRestorable(entry?.start)) {
-      return { turn: t, checkpoint: entry.start };
-    }
-  }
-  if (isCheckpointRestorable(latestEntry?.end)) {
-    return { turn: latest, checkpoint: latestEntry.end };
   }
   return null;
 }
@@ -141,7 +136,7 @@ export function buildRestoreConfirmOptions(
     lines.push(`Partial checkpoint note: ${warning}`);
   }
   lines.push(
-    "Waylode saves a pre-restore safety snapshot before changing any files, so this restore remains reversible.",
+    "Waylode saves a pre-restore safety snapshot of HEAD and tracked changes before restoring. Untracked files modified since this checkpoint are not included in the safety snapshot and may be overwritten.",
   );
   return {
     title: mode === "undo" ? `Undo Turn ${turn}?` : `Restore Turn ${turn}?`,

@@ -1253,7 +1253,8 @@ impl Session {
                         core.pending.clear();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            core.finishing = baseline.is_some()
+                                || matches!(self.target, MaviTarget::Local { .. });
                             core.last_turn = Some("interrupted".to_owned());
                             core.phase = MaviPhase::Idle;
                             Some((baseline, core.turns))
@@ -1304,7 +1305,8 @@ impl Session {
                         core.reconnecting = false;
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            core.finishing = baseline.is_some()
+                                || matches!(self.target, MaviTarget::Local { .. });
                             Some((baseline, core.turns))
                         } else {
                             None
@@ -1464,7 +1466,8 @@ impl Session {
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
                 let baseline = core.baseline.take();
-                core.finishing = baseline.is_some();
+                core.finishing =
+                    baseline.is_some() || matches!(self.target, MaviTarget::Local { .. });
                 turn_ended = Some((baseline, core.turns));
                 if let Some(cost) = prepared
                     .value
@@ -1704,20 +1707,27 @@ impl Session {
             }
             if matches!(self.target, MaviTarget::Local { .. }) {
                 let me = Arc::clone(self);
-                let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+                if crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
                     me.capture_local_turn_checkpoint(
                         turn,
                         crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
                         None,
                     );
                     me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
-                });
+                })
+                .is_err()
+                {
+                    self.core
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .finishing = false;
+                }
             }
             return;
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+        if crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1741,7 +1751,14 @@ impl Session {
                 None,
             );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
-        });
+        })
+        .is_err()
+        {
+            self.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finishing = false;
+        }
     }
 }
 

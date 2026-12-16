@@ -33,13 +33,17 @@
   let turnCheckpointsEnabled = $state(true);
   let turnCheckpointsBusy = $state(false);
   let turnCheckpointsLoaded = false;
+  let turnCheckpointsRevision = 0;
 
   $effect(() => {
     if (!open || turnCheckpointsLoaded) return;
     turnCheckpointsLoaded = true;
+    const readRevision = turnCheckpointsRevision;
     void getTurnCheckpointSettings()
       .then((settings) => {
-        turnCheckpointsEnabled = settings.enabled;
+        if (readRevision === turnCheckpointsRevision) {
+          turnCheckpointsEnabled = settings.enabled;
+        }
       })
       .catch(() => {
         /* keep default when host is unavailable (e.g. unit harness) */
@@ -48,6 +52,7 @@
 
   async function toggleTurnCheckpoints(next: boolean) {
     if (turnCheckpointsBusy) return;
+    turnCheckpointsRevision += 1;
     const prev = turnCheckpointsEnabled;
     turnCheckpointsEnabled = next;
     turnCheckpointsBusy = true;

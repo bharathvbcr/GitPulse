@@ -317,3 +317,82 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
   }
   return { hunks, binary };
 }
+
+/** One file's parsed section from a repository-wide unified diff (e.g. a turn checkpoint patch). */
+export interface ParsedPatchFile {
+  path: string;
+  hunks: MaviHunk[];
+  binary: boolean;
+}
+
+function stripDiffPrefix(raw: string): string {
+  const trimmed = raw.trim().replace(/^"|"$/g, "");
+  if (trimmed.startsWith("a/") || trimmed.startsWith("b/")) return trimmed.slice(2);
+  return trimmed;
+}
+
+/**
+ * Parses a multi-file unified diff (`git diff` across a whole repository) while
+ * preserving file boundaries and per-file binary indicators so headers from one
+ * file never bleed into the previous file's hunks.
+ */
+export function parseMultiFilePatch(patch: string): ParsedPatchFile[] {
+  const files: ParsedPatchFile[] = [];
+  let active: ParsedPatchFile | null = null;
+  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+
+  const ensureFile = (fallbackPath = ""): ParsedPatchFile => {
+    if (!active) {
+      active = { path: fallbackPath, hunks: [], binary: false };
+      files.push(active);
+    }
+    return active;
+  };
+
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      current = null;
+      const match = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/.exec(line);
+      const path = match ? match[2]! : "";
+      active = { path, hunks: [], binary: false };
+      files.push(active);
+      continue;
+    }
+    if (!current && line.startsWith("--- ")) {
+      const f = ensureFile();
+      const raw = line.slice(4);
+      if (raw !== "/dev/null" && !f.path) f.path = stripDiffPrefix(raw);
+      continue;
+    }
+    if (!current && line.startsWith("+++ ")) {
+      const f = ensureFile();
+      const raw = line.slice(4);
+      if (raw !== "/dev/null") f.path = stripDiffPrefix(raw);
+      continue;
+    }
+    if (/^Binary files /.test(line) || line === "GIT binary patch") {
+      const f = ensureFile();
+      f.binary = true;
+      current = null;
+      continue;
+    }
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (header) {
+      const f = ensureFile();
+      current = {
+        oldStart: Number(header[1]),
+        oldLines: header[2] === undefined ? 1 : Number(header[2]),
+        newStart: Number(header[3]),
+        newLines: header[4] === undefined ? 1 : Number(header[4]),
+        lines: [],
+      };
+      f.hunks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) current.lines.push(line);
+    else if (line.startsWith("\\")) continue;
+  }
+
+  return files.filter((f) => f.hunks.length > 0 || f.binary);
+}

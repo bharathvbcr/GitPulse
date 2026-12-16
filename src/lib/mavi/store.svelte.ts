@@ -1015,6 +1015,19 @@ class MaviStore {
     });
   }
 
+  /** Whether any local Mavi thread targeting `root` currently has an active turn. */
+  isLocalWorktreeBusy(root: string): boolean {
+    const normalized = root.replace(/\/+$/, "");
+    for (const rec of this.records) {
+      if (rec.target.kind !== "local") continue;
+      if (rec.target.root.replace(/\/+$/, "") !== normalized) continue;
+      if (!rec.sessionId) continue;
+      const phase = this.summaries[rec.sessionId]?.phase;
+      if (phase === "working" || phase === "approval") return true;
+    }
+    return false;
+  }
+
   /** Records that the conversation now lives in a terminal tab, or no longer does. */
   markMoved(key: string, moved: boolean): void {
     const record = this.record(key);

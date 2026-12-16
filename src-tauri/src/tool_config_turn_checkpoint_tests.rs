@@ -35,6 +35,7 @@ fn an_unreadable_block_or_file_is_off_and_costs_no_other_setting() {
         r#"{"version":1,"turn_checkpoints":{"enabled":true,"surprise":1}}"#,
         r#"{"version":1,"turn_checkpoints":{"enabled":"yes"}}"#,
         r#"{"version":1,"turn_checkpoints":7}"#,
+        r#"{"version":1,"turn_checkpoints":[]}"#,
     ] {
         let dir = dir_with(Some(text));
         assert!(!turn_checkpoint_settings_in(dir.path()).enabled, "{text}");

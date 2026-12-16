@@ -271,18 +271,28 @@
       toastStore.info("Local worktrees only: turn checkpoints and rewind are not available on remote SSH threads.");
       return;
     }
+    const targetRoot = record.target.root;
+    const targetKey = record.key;
+    if (working || maviStore.isLocalWorktreeBusy(targetRoot)) {
+      toastStore.warning("Wait for the active turn to finish (or stop it) before restoring a checkpoint.");
+      return;
+    }
     const confirmed = await askConfirm(buildRestoreConfirmOptions(turn, checkpoint, mode));
     if (!confirmed) return;
+    if (working || maviStore.isLocalWorktreeBusy(targetRoot)) {
+      toastStore.warning("Restore cancelled because a turn became active on this worktree.");
+      return;
+    }
     try {
-      const restored = await restoreTurnCheckpoint(record.target.root, checkpoint.refName, { force: true });
+      const restored = await restoreTurnCheckpoint(targetRoot, checkpoint.refName, { force: true });
       const actionLabel = mode === "undo" ? `Undid Turn ${turn}` : `Restored worktree to Turn ${turn}`;
       maviStore.addNotice(
-        record.key,
+        targetKey,
         `${actionLabel} (${restored.checkpoint_ref}). Pre-restore safety snapshot saved at ${restored.op_snapshot_ref}.`,
         "info",
       );
       toastStore.success(`${actionLabel}. Safety snapshot: ${restored.op_snapshot_ref}`);
-      void repoStore.refresh(record.target.root, "status");
+      void repoStore.refresh(targetRoot, "status");
     } catch (err) {
       toastStore.error(
         `Couldn't restore Turn ${turn}: ${err instanceof Error ? err.message : String(err)}`,

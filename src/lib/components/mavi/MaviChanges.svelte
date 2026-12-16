@@ -13,7 +13,7 @@
    */
   import { untrack } from "svelte";
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, History, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import { changedTurns, collectChanges, describeCode, parseMultiFilePatch, parsePatch, type ChangeScope, type FileChange, type ParsedPatchFile } from "../../mavi/changes";
   import {
     buildRestoreConfirmOptions,
     checkpointStatusWord,
@@ -71,23 +71,32 @@
   let restorableCp = $derived(restorableTurnCheckpoint(turnCheckpointEntry));
   let cpWarning = $derived(primaryCp ? checkpointWarningText(primaryCp) : null);
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
+  let worktreeBusy = $derived(liveTurn || (root ? maviStore.isLocalWorktreeBusy(root) : false));
+  let cpDiffStartId = $derived(
+    primaryCp?.id && turnCheckpointEntry?.start?.id && turnCheckpointEntry.start.id !== primaryCp.id
+      ? turnCheckpointEntry.start.id
+      : null,
+  );
+  let cpDiffKey = $derived(`${root ?? ""}|${primaryCp?.id ?? ""}|${cpDiffStartId ?? ""}|${wholeThread ? "1" : "0"}`);
 
   let cpDiffOpen = $state(false);
   let cpDiffLoading = $state(false);
   let cpDiffError = $state<string | null>(null);
   let cpDiffData = $state<{
-    hunks: MaviHunk[];
-    binary: boolean;
+    files: ParsedPatchFile[];
     truncated: boolean;
     redacted: boolean;
   } | null>(null);
+  let cpDiffRequestSeq = 0;
   let restoring = $state(false);
 
   $effect(() => {
-    // Reset checkpoint diff preview when switching turns or scope.
-    void shownTurn;
-    void wholeThread;
+    // Reset checkpoint diff preview and invalidate pending requests whenever
+    // the repository, scope, or selected checkpoint pair changes.
+    void cpDiffKey;
+    cpDiffRequestSeq += 1;
     cpDiffOpen = false;
+    cpDiffLoading = false;
     cpDiffError = null;
     cpDiffData = null;
   });
@@ -95,48 +104,66 @@
   async function toggleCheckpointDiff() {
     if (!root || !primaryCp?.id) return;
     if (cpDiffOpen) {
+      cpDiffRequestSeq += 1;
       cpDiffOpen = false;
+      cpDiffLoading = false;
       return;
     }
+    const targetRoot = root;
+    const targetId = primaryCp.id;
+    const targetStartId = cpDiffStartId;
+    const expectedKey = cpDiffKey;
+    const reqSeq = ++cpDiffRequestSeq;
     cpDiffOpen = true;
     cpDiffLoading = true;
     cpDiffError = null;
-    const startId =
-      turnCheckpointEntry?.start?.id && turnCheckpointEntry.start.id !== primaryCp.id
-        ? turnCheckpointEntry.start.id
-        : null;
     try {
-      const diff = await diffTurnCheckpoint(root, primaryCp.id, startId);
-      const parsed = parsePatch(diff.patch);
+      const diff = await diffTurnCheckpoint(targetRoot, targetId, targetStartId);
+      if (reqSeq !== cpDiffRequestSeq || expectedKey !== cpDiffKey) return;
       cpDiffData = {
-        ...parsed,
+        files: parseMultiFilePatch(diff.patch),
         truncated: diff.truncated,
         redacted: diff.redacted,
       };
     } catch (err) {
+      if (reqSeq !== cpDiffRequestSeq || expectedKey !== cpDiffKey) return;
       cpDiffError = err instanceof Error ? err.message : String(err);
       cpDiffData = null;
     } finally {
-      cpDiffLoading = false;
+      if (reqSeq === cpDiffRequestSeq && expectedKey === cpDiffKey) {
+        cpDiffLoading = false;
+      }
     }
   }
 
   async function handleRestoreTurn() {
     if (!root || !restorableCp || restoring) return;
-    const confirmed = await askConfirm(buildRestoreConfirmOptions(shownTurn, restorableCp, "rewind"));
+    const targetRoot = root;
+    const targetCp = restorableCp;
+    const targetTurn = shownTurn;
+    const targetThreadKey = threadKey;
+    if (worktreeBusy || maviStore.isLocalWorktreeBusy(targetRoot)) {
+      toastStore.warning("Wait for the active turn to finish (or stop it) before restoring a checkpoint.");
+      return;
+    }
+    const confirmed = await askConfirm(buildRestoreConfirmOptions(targetTurn, targetCp, "rewind"));
     if (!confirmed) return;
+    if (worktreeBusy || maviStore.isLocalWorktreeBusy(targetRoot)) {
+      toastStore.warning("Restore cancelled because a turn became active on this worktree.");
+      return;
+    }
     restoring = true;
     try {
-      const restored = await restoreTurnCheckpoint(root, restorableCp.refName, { force: true });
-      const notice = `Restored worktree to Turn ${shownTurn} (${restored.checkpoint_ref}). Pre-restore safety snapshot saved at ${restored.op_snapshot_ref}.`;
-      if (threadKey) maviStore.addNotice(threadKey, notice, "info");
-      onRestored?.(shownTurn, restored.op_snapshot_ref);
-      toastStore.success(`Restored Turn ${shownTurn}. Safety snapshot: ${restored.op_snapshot_ref}`);
+      const restored = await restoreTurnCheckpoint(targetRoot, targetCp.refName, { force: true });
+      const notice = `Restored worktree to Turn ${targetTurn} (${restored.checkpoint_ref}). Pre-restore safety snapshot saved at ${restored.op_snapshot_ref}.`;
+      if (targetThreadKey) maviStore.addNotice(targetThreadKey, notice, "info");
+      onRestored?.(targetTurn, restored.op_snapshot_ref);
+      toastStore.success(`Restored Turn ${targetTurn}. Safety snapshot: ${restored.op_snapshot_ref}`);
       fetched = {};
-      void repoStore.refresh(root, "status");
+      void repoStore.refresh(targetRoot, "status");
     } catch (err) {
       toastStore.error(
-        `Couldn't restore Turn ${shownTurn}: ${err instanceof Error ? err.message : String(err)}`,
+        `Couldn't restore Turn ${targetTurn}: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       restoring = false;
@@ -323,7 +350,8 @@
               data-variant="danger"
               data-size="sm"
               data-testid="mavi-checkpoint-restore-btn"
-              disabled={restoring}
+              disabled={restoring || worktreeBusy}
+              title={worktreeBusy ? "Wait for the active turn to finish before restoring" : "Restore the worktree to this turn's checkpoint"}
               onclick={() => void handleRestoreTurn()}
             >
               <History size={12} aria-hidden="true" />
@@ -339,12 +367,24 @@
           {:else if cpDiffError}
             <p class="text-meta text-danger" role="alert">{cpDiffError}</p>
           {:else if cpDiffData}
-            {#if cpDiffData.binary}
-              <p class="text-meta text-textMuted">Binary changes in this checkpoint.</p>
-            {:else if cpDiffData.hunks.length === 0}
+            {#if cpDiffData.files.length === 0}
               <p class="text-meta text-textMuted">No textual differences in this checkpoint.</p>
             {:else}
-              <MaviHunks hunks={cpDiffData.hunks} maxLines={300} />
+              <div class="flex flex-col gap-2">
+                {#each cpDiffData.files as file, idx (`${file.path}:${idx}`)}
+                  <div class="flex flex-col gap-1">
+                    {#if file.path}
+                      <div class="font-mono text-micro text-textSecondary truncate" title={file.path}>{file.path}</div>
+                    {/if}
+                    {#if file.binary}
+                      <p class="text-meta text-textMuted">Binary changes in this file.</p>
+                    {/if}
+                    {#if file.hunks.length > 0}
+                      <MaviHunks hunks={file.hunks} maxLines={300} />
+                    {/if}
+                  </div>
+                {/each}
+              </div>
             {/if}
             {#if cpDiffData.redacted}
               <p class="text-micro text-warn mt-1">Potential credentials were redacted from this patch.</p>

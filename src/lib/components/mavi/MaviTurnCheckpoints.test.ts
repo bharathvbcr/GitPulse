@@ -10,6 +10,7 @@ import MaviTimeline from "./MaviTimeline.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
 import { applyLine, emptyThread } from "../../mavi/reduce";
+import { parseMultiFilePatch } from "../../mavi/changes";
 import {
   buildRestoreConfirmOptions,
   checkpointStatusWord,
@@ -295,5 +296,128 @@ describe("Mavi checkpoint diff & confirmed restore flow", () => {
     expect(checkpointWarningText(thread.turnCheckpoints[1]!.end!)).toBeNull();
     expect(isCheckpointPartial(thread.turnCheckpoints[1]!.end!)).toBe(false);
     expect(isCheckpointRestorable(thread.turnCheckpoints[1]!.end!)).toBe(true);
+    const restorableEnd = restorableTurnCheckpoint(thread.turnCheckpoints[1])!;
+    expect(buildRestoreConfirmOptions(1, restorableEnd, "rewind").message).toContain(
+      "HEAD and tracked changes",
+    );
+  });
+
+  it("selectUndoTarget never reverts earlier turns or treats latest turn end as an undo target", () => {
+    // Turn 1 has only a restorable end (start was skipped): /undo must return null.
+    const onlyEnd = threadWithCheckpoint();
+    onlyEnd.turnCheckpoints[1] = { end: onlyEnd.turnCheckpoints[1]!.end };
+    expect(selectUndoTarget(onlyEnd)).toBeNull();
+
+    // Turn 1 has only start (no end), Turn 2 has skipped start: /undo must NOT revert Turn 1.
+    const twoTurnsNoBoundary = threadWithCheckpoint();
+    twoTurnsNoBoundary.turn = 2;
+    twoTurnsNoBoundary.turnCheckpoints[1] = { start: twoTurnsNoBoundary.turnCheckpoints[1]!.start };
+    twoTurnsNoBoundary.turnCheckpoints[2] = {
+      start: {
+        turn: 2,
+        event: "turn_start",
+        outcome: "skipped",
+        id: null,
+        refName: null,
+        commit: null,
+        omissions: null,
+        reason: "disabled",
+      },
+    };
+    expect(selectUndoTarget(twoTurnsNoBoundary)).toBeNull();
+
+    // Turn 1 has restorable end, Turn 2 has skipped start: /undo uses Turn 1's end for Turn 2.
+    const twoTurnsPrevEnd = threadWithCheckpoint();
+    twoTurnsPrevEnd.turn = 2;
+    twoTurnsPrevEnd.turnCheckpoints[2] = {
+      start: {
+        turn: 2,
+        event: "turn_start",
+        outcome: "skipped",
+        id: null,
+        refName: null,
+        commit: null,
+        omissions: null,
+        reason: "disabled",
+      },
+    };
+    const undoTarget = selectUndoTarget(twoTurnsPrevEnd);
+    expect(undoTarget?.turn).toBe(2);
+    expect(undoTarget?.checkpoint.event).toBe("turn_end");
+    expect(undoTarget?.checkpoint.refName).toBe("refs/gitpulse/turns/k1/1700000000002-0002");
+  });
+
+  it("parseMultiFilePatch preserves file boundaries and keeps text hunks alongside binary files", () => {
+    const patch = [
+      "diff --git a/assets/logo.png b/assets/logo.png",
+      "index 1111111..2222222 100644",
+      "Binary files a/assets/logo.png and b/assets/logo.png differ",
+      "diff --git a/src/a.ts b/src/a.ts",
+      "index 3333333..4444444 100644",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,2 @@",
+      "-const a = 1;",
+      "+const a = 2;",
+      " export { a };",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "index 5555555..6666666 100644",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -1,1 +1,2 @@",
+      " export const b = 1;",
+      "+export const c = 2;",
+    ].join("\n");
+
+    const parsed = parseMultiFilePatch(patch);
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0]).toEqual({ path: "assets/logo.png", hunks: [], binary: true });
+    expect(parsed[1]?.path).toBe("src/a.ts");
+    expect(parsed[1]?.binary).toBe(false);
+    expect(parsed[1]?.hunks).toHaveLength(1);
+    expect(parsed[1]?.hunks[0]?.lines).toEqual(["-const a = 1;", "+const a = 2;", " export { a };"]);
+    expect(parsed[2]?.path).toBe("src/b.ts");
+    expect(parsed[2]?.binary).toBe(false);
+    expect(parsed[2]?.hunks[0]?.lines).toEqual([" export const b = 1;", "+export const c = 2;"]);
+  });
+
+  it("isLocalWorktreeBusy detects active turns on the same local worktree root", () => {
+    maviStore.records = [
+      {
+        key: "k1",
+        title: "Active",
+        target: { kind: "local", root: "/repo/" },
+        mode: "default",
+        sessionId: "s1",
+        conversationId: null,
+        model: null,
+        createdAt: 1,
+        lastActivityAt: 1,
+        seenAt: 1,
+        movedToTerminalAt: null,
+        workSummary: null,
+      },
+    ];
+    maviStore.summaries = {
+      s1: {
+        id: "s1",
+        phase: "working",
+        turns: 1,
+        cost_usd: 0,
+        last_turn: null,
+        touched: [],
+        pending: 0,
+        background: 0,
+        reconnecting: false,
+      } as never,
+    };
+    expect(maviStore.isLocalWorktreeBusy("/repo")).toBe(true);
+    expect(maviStore.isLocalWorktreeBusy("/other")).toBe(false);
+    maviStore.summaries = {
+      s1: { ...maviStore.summaries.s1!, phase: "idle" },
+    };
+    expect(maviStore.isLocalWorktreeBusy("/repo")).toBe(false);
+    maviStore.records = [];
+    maviStore.summaries = {};
   });
 });
