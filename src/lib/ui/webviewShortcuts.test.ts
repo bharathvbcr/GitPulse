@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyShortcut,
+  shouldSkipNativeKeymapBinding,
   shouldSkipWebviewShortcut,
   type ShortcutKeyState,
 } from "./webviewShortcuts";
@@ -152,5 +153,41 @@ describe("shouldSkipWebviewShortcut", () => {
     expect(shouldSkipWebviewShortcut(key({ key: "x", ctrlKey: true }), false)).toBe(
       false,
     );
+  });
+});
+
+describe("shouldSkipNativeKeymapBinding", () => {
+  it("never skips in plain browser builds so non-macOS Push dispatches in the webview", () => {
+    expect(
+      shouldSkipNativeKeymapBinding({ nativeMenuId: "push", overridden: false, fromPreset: false }, false),
+    ).toBe(false);
+    expect(
+      shouldSkipNativeKeymapBinding({ nativeMenuId: "stage-all", overridden: true, fromPreset: false }, false),
+    ).toBe(false);
+  });
+
+  it("skips built-in native menu Git accelerators under Tauri to prevent duplicate firing", () => {
+    for (const nativeMenuId of ["refresh", "fetch", "pull", "push", "tab-code"]) {
+      expect(
+        shouldSkipNativeKeymapBinding({ nativeMenuId, overridden: false, fromPreset: false }, true),
+        nativeMenuId,
+      ).toBe(true);
+    }
+  });
+
+  it("dispatches menu-backed Git actions without a default native accel in webview unless synced via preset or override", () => {
+    expect(
+      shouldSkipNativeKeymapBinding({ nativeMenuId: "stage-all", overridden: false, fromPreset: false }, true),
+    ).toBe(false);
+    expect(
+      shouldSkipNativeKeymapBinding({ nativeMenuId: "stage-all", overridden: false, fromPreset: true }, true),
+    ).toBe(true);
+    expect(
+      shouldSkipNativeKeymapBinding({ nativeMenuId: "stage-all", overridden: true, fromPreset: false }, true),
+    ).toBe(true);
+    // Webview-only Git actions (no nativeMenuId) always dispatch in the webview.
+    expect(
+      shouldSkipNativeKeymapBinding({ overridden: true, fromPreset: false }, true),
+    ).toBe(false);
   });
 });

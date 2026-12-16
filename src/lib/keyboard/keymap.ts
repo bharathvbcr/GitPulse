@@ -1,5 +1,7 @@
 import type { HostOS } from "../platform";
 
+export type KeybindingCategory = "Navigation" | "Workspace" | "Views" | "Appearance" | "Git";
+
 export type KeybindingActionId =
   | "palette.open"
   | "shortcuts.open"
@@ -16,12 +18,26 @@ export type KeybindingActionId =
   | "view.code"
   | "view.history"
   | "view.insights"
-  | "view.mavi";
+  | "view.mavi"
+  | "git.refresh"
+  | "git.fetch"
+  | "git.pull"
+  | "git.push"
+  | "git.quick_commit"
+  | "git.amend_commit"
+  | "git.stage_all"
+  | "git.unstage_all"
+  | "git.stash"
+  | "git.stash_pop"
+  | "git.create_branch"
+  | "git.switch_branch"
+  | "git.rebase"
+  | "git.undo";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
   readonly label: string;
-  readonly category: "Navigation" | "Workspace" | "Views" | "Appearance";
+  readonly category: KeybindingCategory;
   /** macOS-first canonical chord string (e.g. `"⌘K"`, `"⌃`"`, `"⌥⌘1"`, `"F10"`). */
   readonly defaultMac: string;
   /** Windows/Linux canonical chord string. */
@@ -51,7 +67,165 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
   { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
   { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  // Core Git operations. Non-macOS Push avoids Ctrl+Shift+U (Linux IBus Unicode
+  // entry), Ctrl+Alt (AltGr layouts), and terminal control characters.
+  { id: "git.refresh", label: "Refresh repository status", category: "Git", defaultMac: "⌘R", defaultOther: "Ctrl+R", nativeMenuId: "refresh" },
+  { id: "git.fetch", label: "Fetch remotes", category: "Git", defaultMac: "⌘⇧K", defaultOther: "Ctrl+Shift+K", nativeMenuId: "fetch" },
+  { id: "git.pull", label: "Pull from remote", category: "Git", defaultMac: "⌘⇧P", defaultOther: "Ctrl+Shift+P", nativeMenuId: "pull" },
+  { id: "git.push", label: "Push to remote", category: "Git", defaultMac: "⌘⇧U", defaultOther: "Alt+Shift+P", nativeMenuId: "push" },
+  { id: "git.quick_commit", label: "Quick commit", category: "Git", defaultMac: "⌥⌘C", defaultOther: "Alt+Shift+C", nativeMenuId: "quick-commit" },
+  { id: "git.amend_commit", label: "Amend last commit", category: "Git", defaultMac: "⌥⌘M", defaultOther: "Alt+Shift+M" },
+  { id: "git.stage_all", label: "Stage all changes", category: "Git", defaultMac: "⌥⌘S", defaultOther: "Alt+Shift+S", nativeMenuId: "stage-all" },
+  { id: "git.unstage_all", label: "Unstage all changes", category: "Git", defaultMac: "⌥⌘U", defaultOther: "Alt+Shift+U", nativeMenuId: "unstage-all" },
+  { id: "git.stash", label: "Stash working tree", category: "Git", defaultMac: "⌥⌘H", defaultOther: "Alt+Shift+H", nativeMenuId: "stash" },
+  { id: "git.stash_pop", label: "Pop latest stash", category: "Git", defaultMac: "⌥⇧H", defaultOther: "Alt+Shift+O", nativeMenuId: "stash-pop" },
+  { id: "git.create_branch", label: "Create branch", category: "Git", defaultMac: "⌘⇧B", defaultOther: "Ctrl+Shift+B", nativeMenuId: "create-branch" },
+  { id: "git.switch_branch", label: "Switch branch", category: "Git", defaultMac: "⌥⌘B", defaultOther: "Alt+Shift+B" },
+  { id: "git.rebase", label: "Interactive rebase", category: "Git", defaultMac: "⌥⌘R", defaultOther: "Alt+Shift+R", nativeMenuId: "rebase" },
+  { id: "git.undo", label: "Undo last Git action", category: "Git", defaultMac: "⌥⌘Z", defaultOther: "Alt+Shift+Backspace" },
 ];
+
+export type BuiltinKeymapPresetId = "default" | "desktop-git" | "modal-git";
+
+export interface KeymapPresetSpec {
+  readonly id: BuiltinKeymapPresetId;
+  readonly name: string;
+  readonly summary: string;
+  readonly mac: Readonly<Partial<Record<KeybindingActionId, string>>>;
+  readonly other: Readonly<Partial<Record<KeybindingActionId, string>>>;
+}
+
+/**
+ * Curated, neutrally named built-in keymap presets layered beneath personal
+ * `keymapOverrides`. Every chord is conflict-free on macOS, Windows, and Linux
+ * and avoids IBus Unicode (`Ctrl+Shift+U`), AltGr (`Ctrl+Alt`), and reserved
+ * system/recovery chords.
+ */
+export const KEYMAP_PRESETS: readonly KeymapPresetSpec[] = [
+  {
+    id: "default",
+    name: "Waylode Default",
+    summary: "Built-in cross-platform shortcuts with safe non-macOS Push.",
+    mac: {},
+    other: {},
+  },
+  {
+    id: "desktop-git",
+    name: "Desktop Git",
+    summary: "Familiar desktop Git chords for syncing, branching, stashing, and amending.",
+    mac: {
+      "git.fetch": "⌘⇧G",
+      "git.pull": "⌘⇧L",
+      "git.push": "⌘⇧P",
+      "git.amend_commit": "⌘⇧Enter",
+      "git.stage_all": "⌥⌘A",
+      "git.unstage_all": "⌥⌘X",
+      "git.stash": "⌘⇧S",
+      "git.stash_pop": "⌥⇧S",
+      "git.create_branch": "⌘⇧N",
+      "git.switch_branch": "⌘B",
+      "git.rebase": "⌘⇧R",
+      "git.undo": "⌘⇧Backspace",
+    },
+    other: {
+      "git.fetch": "Ctrl+Shift+G",
+      "git.pull": "Ctrl+Shift+L",
+      "git.push": "Ctrl+Shift+P",
+      "git.amend_commit": "Ctrl+Shift+Enter",
+      "git.stage_all": "Alt+Shift+A",
+      "git.unstage_all": "Alt+Shift+X",
+      "git.stash": "Ctrl+Shift+S",
+      "git.stash_pop": "Alt+Shift+P",
+      "git.create_branch": "Ctrl+Shift+N",
+      "git.switch_branch": "Ctrl+B",
+      "git.rebase": "Ctrl+Shift+R",
+      "git.undo": "Ctrl+Shift+Backspace",
+    },
+  },
+  {
+    id: "modal-git",
+    name: "Modal Git",
+    summary: "Mnemonic Alt-chorded Git workflow tuned for modal-editor switchers.",
+    mac: {
+      "git.refresh": "⌥G",
+      "git.fetch": "⌥F",
+      "git.pull": "⌥P",
+      "git.push": "⌥⇧P",
+      "git.quick_commit": "⌥C",
+      "git.amend_commit": "⌥⇧C",
+      "git.stage_all": "⌥A",
+      "git.unstage_all": "⌥U",
+      "git.stash": "⌥S",
+      "git.stash_pop": "⌥⇧S",
+      "git.create_branch": "⌥N",
+      "git.switch_branch": "⌥B",
+      "git.rebase": "⌥R",
+      "git.undo": "⌥Z",
+    },
+    other: {
+      "git.refresh": "Alt+G",
+      "git.fetch": "Alt+F",
+      "git.pull": "Alt+P",
+      "git.push": "Alt+Shift+P",
+      "git.quick_commit": "Alt+C",
+      "git.amend_commit": "Alt+Shift+C",
+      "git.stage_all": "Alt+A",
+      "git.unstage_all": "Alt+U",
+      "git.stash": "Alt+S",
+      "git.stash_pop": "Alt+Shift+S",
+      "git.create_branch": "Alt+N",
+      "git.switch_branch": "Alt+B",
+      "git.rebase": "Alt+R",
+      "git.undo": "Alt+Z",
+    },
+  },
+];
+
+export function isKeymapPresetId(value: unknown): value is BuiltinKeymapPresetId {
+  return value === "default" || value === "desktop-git" || value === "modal-git";
+}
+
+export function getKeymapPreset(id: BuiltinKeymapPresetId): KeymapPresetSpec {
+  return KEYMAP_PRESETS.find((preset) => preset.id === id) ?? KEYMAP_PRESETS[0];
+}
+
+export function presetBindingsForHost(
+  presetId: BuiltinKeymapPresetId,
+  os: HostOS,
+): Record<string, string> {
+  const preset = getKeymapPreset(presetId);
+  const table = os === "macos" ? preset.mac : preset.other;
+  const out: Record<string, string> = {};
+  for (const [id, chord] of Object.entries(table)) {
+    if (typeof chord === "string" && chord.length > 0) out[id] = chord;
+  }
+  return out;
+}
+
+export interface PresetChordDiffRow {
+  readonly id: KeybindingActionId;
+  readonly label: string;
+  readonly fromChord: string;
+  readonly toChord: string;
+}
+
+export function presetChordDiff(
+  presetId: BuiltinKeymapPresetId,
+  os: HostOS,
+): PresetChordDiffRow[] {
+  if (presetId === "default") return [];
+  const defaults = resolveKeymap({}, os, {}, "default");
+  const next = resolveKeymap({}, os, {}, presetId);
+  const byId = new Map(defaults.map((b) => [b.id, b.chord]));
+  const rows: PresetChordDiffRow[] = [];
+  for (const binding of next) {
+    const fromChord = byId.get(binding.id) ?? binding.chord;
+    if (fromChord !== binding.chord) {
+      rows.push({ id: binding.id, label: binding.label, fromChord, toChord: binding.chord });
+    }
+  }
+  return rows;
+}
 
 export interface ParsedChord {
   readonly meta: boolean;
@@ -142,8 +316,29 @@ export function canonicalChordKey(parsed: ParsedChord): string {
   return [...mods, parsed.key].join("+");
 }
 
+const DISPLAY_KEY_LABELS: Readonly<Record<string, string>> = {
+  enter: "Enter",
+  backspace: "Backspace",
+  delete: "Delete",
+  space: "Space",
+  tab: "Tab",
+  esc: "Esc",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  arrowup: "↑",
+  arrowdown: "↓",
+  arrowleft: "←",
+  arrowright: "→",
+};
+
+function formatDisplayKeyLabel(key: string): string {
+  return DISPLAY_KEY_LABELS[key] ?? key.toUpperCase();
+}
+
 export function formatParsedChord(parsed: ParsedChord, os: HostOS): string {
-  const keyLabel = parsed.key.length === 1 ? parsed.key.toUpperCase() : parsed.key.toUpperCase();
+  const keyLabel = formatDisplayKeyLabel(parsed.key);
   if (os === "macos") {
     let prefix = "";
     if (parsed.ctrl) prefix += "⌃";
@@ -159,6 +354,29 @@ export function formatParsedChord(parsed: ParsedChord, os: HostOS): string {
   if (parsed.meta) parts.push("Meta");
   parts.push(keyLabel);
   return parts.join("+");
+}
+
+/** Splits a resolved chord into individual keycap tokens for display. */
+export function chordToDisplayTokens(chord: string, os: HostOS): string[] {
+  const parsed = parseChord(chord, os);
+  if (!parsed) return chord ? [chord] : [];
+  const keyLabel = formatDisplayKeyLabel(parsed.key);
+  if (os === "macos") {
+    const tokens: string[] = [];
+    if (parsed.ctrl) tokens.push("⌃");
+    if (parsed.alt) tokens.push("⌥");
+    if (parsed.shift) tokens.push("⇧");
+    if (parsed.meta) tokens.push("⌘");
+    tokens.push(keyLabel);
+    return tokens;
+  }
+  const tokens: string[] = [];
+  if (parsed.ctrl) tokens.push("Ctrl");
+  if (parsed.alt) tokens.push("Alt");
+  if (parsed.shift) tokens.push("Shift");
+  if (parsed.meta) tokens.push("Meta");
+  tokens.push(keyLabel);
+  return tokens;
 }
 
 export function eventMatchesChord(
@@ -204,8 +422,27 @@ const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean
 /** Whether a keydown triggers a resolved binding: exactly, or, for an un-overridden built-in, as it always has. */
 export function eventMatchesBinding(event: KeyEventLike, binding: ResolvedKeybinding, os: HostOS): boolean {
   if (eventMatchesChord(event, binding.chord, os)) return true;
-  return !binding.overridden && (LENIENT_DEFAULTS[binding.id]?.(event) ?? false);
+  return !binding.overridden && !binding.fromPreset && (LENIENT_DEFAULTS[binding.id]?.(event) ?? false);
 }
+
+const TAURI_KEY_LABELS: Readonly<Record<string, string>> = {
+  "+": "Plus",
+  "-": "Minus",
+  "=": "Equal",
+  enter: "Enter",
+  backspace: "Backspace",
+  delete: "Delete",
+  space: "Space",
+  tab: "Tab",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  arrowup: "Up",
+  arrowdown: "Down",
+  arrowleft: "Left",
+  arrowright: "Right",
+};
 
 export function chordToTauriAccelerator(chord: string, os: HostOS = "macos"): string | null {
   const parsed = parseChord(chord, os);
@@ -215,7 +452,7 @@ export function chordToTauriAccelerator(chord: string, os: HostOS = "macos"): st
   if (parsed.alt) parts.push("Alt");
   if (parsed.shift) parts.push("Shift");
   if (parsed.meta) parts.push(os === "macos" ? "Super" : "CmdOrCtrl");
-  const key = parsed.key === "+" ? "Plus" : parsed.key === "-" ? "Minus" : parsed.key === "=" ? "Equal" : parsed.key.toUpperCase();
+  const key = TAURI_KEY_LABELS[parsed.key] ?? parsed.key.toUpperCase();
   parts.push(key);
   return parts.join("+");
 }
@@ -223,6 +460,7 @@ export function chordToTauriAccelerator(chord: string, os: HostOS = "macos"): st
 export interface ResolvedKeybinding extends KeybindingSpec {
   readonly chord: string;
   readonly overridden: boolean;
+  readonly fromPreset: boolean;
 }
 
 /** Why a rebinding was refused, for the one place that judges them. */
@@ -350,20 +588,33 @@ export function takenByOthers(bound: ReadonlyMap<string, string>, actionId: stri
 
 /**
  * The overrides that may be used, judged in action order against what is
- * already bound; the rest are returned with the reason. Settings, import and
- * the key handler all go through here, so none can bind what another refuses.
+ * already bound (including any active preset chords beneath them); the rest
+ * are returned with the reason. Settings, import and the key handler all go
+ * through here, so none can bind what another refuses.
  */
 export function acceptedKeymapOverrides(
   overrides: Readonly<Record<string, string>>,
   os: HostOS,
+  presetId: BuiltinKeymapPresetId = "default",
 ): { accepted: Record<string, string>; rejected: RejectedKeybinding[] } {
+  const baseAccepted: Record<string, string> = {};
+  const owners = reservedDefaultOwners();
+  if (presetId !== "default") {
+    const presetBindings = presetBindingsForHost(presetId, os);
+    for (const spec of KEYBINDING_SPECS) {
+      const chord = presetBindings[spec.id];
+      if (typeof chord !== "string" || chord === "") continue;
+      const taken = takenByOthers(effectiveChordKeys(baseAccepted, os), spec.id);
+      const reason = overrideProblem(spec, parseChord(chord, os), taken, owners);
+      if (!reason) baseAccepted[spec.id] = chord;
+    }
+  }
   const accepted: Record<string, string> = {};
   const rejected: RejectedKeybinding[] = [];
-  const owners = reservedDefaultOwners();
   for (const spec of KEYBINDING_SPECS) {
     const chord = overrides[spec.id];
     if (typeof chord !== "string" || chord === "") continue;
-    const taken = takenByOthers(effectiveChordKeys(accepted, os), spec.id);
+    const taken = takenByOthers(effectiveChordKeys({ ...baseAccepted, ...accepted }, os), spec.id);
     const reason = overrideProblem(spec, parseChord(chord, os), taken, owners);
     if (reason) rejected.push({ actionId: spec.id, chord, reason });
     else accepted[spec.id] = chord;
@@ -380,16 +631,45 @@ export function resolveKeymap(
   overrides: Readonly<Record<string, string>>,
   os: HostOS,
   modBindings: Readonly<Record<string, string>> = {},
+  presetId: BuiltinKeymapPresetId = "default",
 ): ResolvedKeybinding[] {
-  const { accepted } = acceptedKeymapOverrides({ ...modBindings, ...overrides }, os);
+  const presetBindings = presetBindingsForHost(presetId, os);
+  const { accepted: presetAccepted } =
+    presetId === "default"
+      ? { accepted: {} as Record<string, string> }
+      : acceptedKeymapOverrides(presetBindings, os, "default");
+  const { accepted: userAndModAccepted } = acceptedKeymapOverrides(
+    { ...modBindings, ...overrides },
+    os,
+    presetId,
+  );
   return KEYBINDING_SPECS.map((spec) => {
     const defaultChord = os === "macos" ? spec.defaultMac : spec.defaultOther;
-    const rawOverride = accepted[spec.id];
-    const parsed = rawOverride ? parseChord(rawOverride, os) : null;
+    const rawUserOrMod = userAndModAccepted[spec.id];
+    const parsedUserOrMod = rawUserOrMod ? parseChord(rawUserOrMod, os) : null;
+    if (parsedUserOrMod) {
+      return {
+        ...spec,
+        chord: formatParsedChord(parsedUserOrMod, os),
+        overridden: true,
+        fromPreset: false,
+      };
+    }
+    const rawPreset = presetAccepted[spec.id];
+    const parsedPreset = rawPreset ? parseChord(rawPreset, os) : null;
+    if (parsedPreset) {
+      return {
+        ...spec,
+        chord: formatParsedChord(parsedPreset, os),
+        overridden: false,
+        fromPreset: true,
+      };
+    }
     return {
       ...spec,
-      chord: parsed ? formatParsedChord(parsed, os) : defaultChord,
-      overridden: Boolean(parsed),
+      chord: defaultChord,
+      overridden: false,
+      fromPreset: false,
     };
   });
 }

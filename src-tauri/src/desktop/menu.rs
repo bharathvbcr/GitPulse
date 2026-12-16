@@ -32,6 +32,23 @@ const FLEET_ACCEL: &str = "CmdOrCtrl+Shift+F";
 /// claim it, and it sits beside Fleet rather than on a reserved chord.
 const AGENTS_ACCEL: &str = "CmdOrCtrl+Shift+A";
 
+/// Repository Git accelerators. Push uses `Alt+Shift+P` off macOS to avoid
+/// Linux IBus Unicode entry (`Ctrl+Shift+U`), AltGr (`Ctrl+Alt`), and terminal
+/// control characters.
+const REFRESH_ACCEL: &str = "CmdOrCtrl+R";
+const FETCH_ACCEL: &str = "CmdOrCtrl+Shift+K";
+const PULL_ACCEL: &str = "CmdOrCtrl+Shift+P";
+const PUSH_ACCEL_MACOS: &str = "CmdOrCtrl+Shift+U";
+const PUSH_ACCEL_OTHER: &str = "Alt+Shift+P";
+
+fn push_accel() -> &'static str {
+    if cfg!(target_os = "macos") {
+        PUSH_ACCEL_MACOS
+    } else {
+        PUSH_ACCEL_OTHER
+    }
+}
+
 /// File-menu digit shortcuts: ⌘1–⌘8 select repository tab 1–8 and ⌘9 the last
 /// one, as a browser does. The same on every OS, and a native accelerator so it
 /// works while focus is in the terminal or an editor. The views must not reuse
@@ -89,15 +106,39 @@ fn view_tab_bindings() -> &'static [(&'static str, &'static str, &'static str)] 
 }
 
 /// The accelerator a menu item is built with, for the items a person can
-/// rebind (the view tabs); `None` for every other item.
+/// rebind (the view tabs and core Git actions); `None` for items built without
+/// a default accelerator or items that are not rebindable.
 fn default_accelerator(id: &str) -> Option<&'static str> {
     if id == actions::TAB_WORK {
         return Some(WORK_ACCEL);
     }
-    view_tab_bindings()
-        .iter()
-        .find(|(tab, _, _)| *tab == id)
-        .map(|(_, _, accel)| *accel)
+    match id {
+        actions::REFRESH => Some(REFRESH_ACCEL),
+        actions::FETCH => Some(FETCH_ACCEL),
+        actions::PULL => Some(PULL_ACCEL),
+        actions::PUSH => Some(push_accel()),
+        _ => view_tab_bindings()
+            .iter()
+            .find(|(tab, _, _)| *tab == id)
+            .map(|(_, _, accel)| *accel),
+    }
+}
+
+/// Whether `apply_presentation` should restore or clear this item's accelerator
+/// when it is absent from `state.accelerators` (e.g. after switching presets or
+/// removing a single-action override).
+fn is_rebindable_menu_item(id: &str) -> bool {
+    default_accelerator(id).is_some()
+        || matches!(
+            id,
+            actions::STASH
+                | actions::STASH_POP
+                | actions::STAGE_ALL
+                | actions::UNSTAGE_ALL
+                | actions::QUICK_COMMIT
+                | actions::REBASE
+                | actions::CREATE_BRANCH
+        )
 }
 
 /// The accelerator to put on an item now: the person's override when one
@@ -367,7 +408,12 @@ pub fn build_native_menu<R: Runtime>(
         Some("CmdOrCtrl+F"),
     )?;
     let palette_item = item(app, actions::PALETTE, "Command Palette…", None)?;
-    let refresh_item = item(app, actions::REFRESH, "Refresh", Some("CmdOrCtrl+R"))?;
+    let refresh_item = item(
+        app,
+        actions::REFRESH,
+        "Refresh",
+        default_accelerator(actions::REFRESH),
+    )?;
     let sep_three = PredefinedMenuItem::separator(app)?;
     let theme_system = item(app, actions::THEME_SYSTEM, "Use System Appearance", None)?;
     let theme_light = item(app, actions::THEME_LIGHT, "Light Appearance", None)?;
@@ -443,14 +489,29 @@ pub fn build_native_menu<R: Runtime>(
         .collect();
     let go_menu = Submenu::with_items(app, "Go", true, &section_refs)?;
 
+    #[cfg(target_os = "macos")]
+    let push_item = item(app, actions::PUSH, "Push", Some(PUSH_ACCEL_MACOS))?;
+    #[cfg(not(target_os = "macos"))]
+    let push_item = item(app, actions::PUSH, "Push", Some(PUSH_ACCEL_OTHER))?;
+
     let repo_menu = Submenu::with_items(
         app,
         "Repository",
         true,
         &[
-            &item(app, actions::FETCH, "Fetch", Some("CmdOrCtrl+Shift+K"))?,
-            &item(app, actions::PULL, "Pull", Some("CmdOrCtrl+Shift+P"))?,
-            &item(app, actions::PUSH, "Push", Some("CmdOrCtrl+Shift+U"))?,
+            &item(
+                app,
+                actions::FETCH,
+                "Fetch",
+                default_accelerator(actions::FETCH),
+            )?,
+            &item(
+                app,
+                actions::PULL,
+                "Pull",
+                default_accelerator(actions::PULL),
+            )?,
+            &push_item,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::STASH, "Stash Working Tree", None)?,
             &item(app, actions::STASH_POP, "Pop Stash", None)?,
@@ -607,8 +668,8 @@ pub fn apply_presentation<R: Runtime>(
                 MenuItemKind::Submenu(sub) => visit(sub.items()?, state)?,
                 MenuItemKind::MenuItem(item) if !dynamic && NativeAction::parse(id).is_some() => {
                     item.set_enabled(state.enabled(id))?;
-                    if let Some(accel) = accelerator_to_apply(id, &state.accelerators) {
-                        let _ = item.set_accelerator(Some(accel));
+                    if is_rebindable_menu_item(id) || state.accelerators.contains_key(id) {
+                        let _ = item.set_accelerator(accelerator_to_apply(id, &state.accelerators));
                     }
                     if let Some(label) = label {
                         item.set_text(super::state::menu_text(&label.text))?;
@@ -671,8 +732,20 @@ mod tests {
             default_accelerator(actions::TAB_CODE)
         );
         assert!(default_accelerator(actions::TAB_CODE).is_some());
+        // Rebindable Git items also restore their defaults (and Push uses its
+        // non-colliding host default).
+        assert_eq!(
+            accelerator_to_apply(actions::FETCH, &overrides),
+            Some(FETCH_ACCEL)
+        );
+        assert_eq!(
+            accelerator_to_apply(actions::PUSH, &overrides),
+            Some(push_accel())
+        );
         // Items nobody can rebind are left as built.
-        assert_eq!(accelerator_to_apply(actions::FETCH, &overrides), None);
+        assert_eq!(accelerator_to_apply(actions::OPEN_REMOTE, &overrides), None);
+        assert!(!is_rebindable_menu_item(actions::OPEN_REMOTE));
+        assert!(is_rebindable_menu_item(actions::STAGE_ALL));
     }
 
     #[test]

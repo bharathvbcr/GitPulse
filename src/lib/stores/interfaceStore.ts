@@ -17,6 +17,7 @@ import { VIEW_TABS, type ViewTab } from "../repos/persist";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
+import { isKeymapPresetId, type BuiltinKeymapPresetId } from "../keyboard/keymap";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { isStatusBarMode, type StatusBarMode } from "../ui/statusBarMode";
 import {
@@ -513,6 +514,8 @@ export interface InterfacePrefs extends AppearancePrefs {
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
+  /** Active built-in keymap preset layered beneath `keymapOverrides`. */
+  keymapPreset: BuiltinKeymapPresetId;
   /** User keybinding overrides keyed by action id (`action -> chord`). */
   keymapOverrides: Record<string, string>;
   /** Active workspace preset/profile id, or null when customized freely. */
@@ -750,6 +753,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalDockPosition: "bottom",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
+  keymapPreset: "default",
   keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
@@ -1053,6 +1057,7 @@ function readPrefs(): InterfacePrefs {
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
+      keymapPreset: isKeymapPresetId(parsed.keymapPreset) ? parsed.keymapPreset : "default",
       keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
@@ -1451,6 +1456,8 @@ function createInterfaceStore() {
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
       })),
+    setKeymapPreset: (keymapPreset: BuiltinKeymapPresetId) =>
+      patch({ keymapPreset: isKeymapPresetId(keymapPreset) ? keymapPreset : "default" }),
     setKeymapOverride: (actionId: string, chord: string | null) =>
       patch((prefs) => {
         const next = { ...prefs.keymapOverrides };

@@ -1,9 +1,16 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { COMMIT_FILTER_VIEW } from "../views/commitFilter";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 import { render } from "svelte/server";
 import ShortcutsModal from "./ShortcutsModal.svelte";
+import { interfaceStore } from "../stores/interfaceStore";
+import { resetHostPlatformForTests } from "../stores/platformStore";
+
+afterEach(() => {
+  interfaceStore.reset();
+  resetHostPlatformForTests();
+});
 
 describe("ShortcutsModal", () => {
   it("renders nothing when closed", () => {
@@ -101,5 +108,31 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Repositories — Switch tabs or open a recent repository");
     expect(body).toContain("Symbols — Search");
     expect(body).toContain("Files — Search");
+  });
+
+  it("derives Git Operations live from resolveKeymap, active presets, overrides, and host OS", () => {
+    resetHostPlatformForTests({
+      os: "linux",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const defaultLinux = render(ShortcutsModal, { props: { isOpen: true } }).body;
+    expect(defaultLinux).toContain("Push to remote");
+    expect(defaultLinux).toContain("Alt+Shift+P");
+    expect(defaultLinux).toContain("Waylode Default");
+    expect(defaultLinux).toContain("Desktop Git");
+    expect(defaultLinux).toContain("Modal Git");
+
+    interfaceStore.setKeymapPreset("desktop-git");
+    const desktopLinux = render(ShortcutsModal, { props: { isOpen: true } }).body;
+    expect(desktopLinux).toContain("Ctrl+Shift+L");
+    expect(desktopLinux).toContain("Ctrl+Shift+P");
+
+    interfaceStore.setKeymapOverride("git.push", "Alt+Shift+G");
+    const customLinux = render(ShortcutsModal, { props: { isOpen: true } }).body;
+    expect(customLinux).toContain("Alt+Shift+G");
   });
 });

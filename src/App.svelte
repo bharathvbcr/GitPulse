@@ -16,7 +16,8 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { eventMatchesBinding, resolveKeymap, type KeybindingActionId } from "./lib/keyboard/keymap";
+  import { isTerminalKeyTarget } from "./lib/keyboard/terminalFocus";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
@@ -203,7 +204,7 @@
     maybeNotifyGithubAlerts,
   } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
-  import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
+  import { shouldSkipNativeKeymapBinding, shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
@@ -276,6 +277,7 @@
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let paletteInitialQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
@@ -283,6 +285,14 @@
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
+    paletteInitialQuery = "";
+    paletteMounted = true;
+    paletteOpenSignal += 1;
+  }
+
+  /** Opens the command palette pre-seeded with a mode prefix (e.g. "@" for branches). */
+  function openCommandPaletteWithQuery(initialQuery: string) {
+    paletteInitialQuery = initialQuery;
     paletteMounted = true;
     paletteOpenSignal += 1;
   }
@@ -1010,6 +1020,85 @@
       "zoom.reset",
     ]);
 
+    let activeShellHandlers: NativeShellHandlers | null = null;
+
+    const dispatchGitKeymapAction = (actionId: KeybindingActionId, nativeMenuId?: string): boolean => {
+      if (exitRequestPending || isPromptOpen()) return false;
+      if (!$repoStore.currentPath) return false;
+      if (
+        nativeMenuId &&
+        activeShellHandlers?.canDispatch &&
+        !activeShellHandlers.canDispatch({ id: nativeMenuId })
+      ) {
+        return false;
+      }
+      switch (actionId) {
+        case "git.refresh":
+          activeShellHandlers?.refresh();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.fetch":
+          activeShellHandlers?.fetch();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.pull":
+          activeShellHandlers?.pull();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.push":
+          activeShellHandlers?.push();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.quick_commit":
+          activeShellHandlers?.quickCommit();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.amend_commit":
+          if ($repoStore.isBare) return false;
+          interfaceStore.setGlobalSurface("repository");
+          repoStore.setActiveTab("work", "overview");
+          repoStore.setAmending(true);
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.stage_all":
+          activeShellHandlers?.stageAll();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.unstage_all":
+          activeShellHandlers?.unstageAll();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.stash":
+          activeShellHandlers?.stash();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.stash_pop":
+          activeShellHandlers?.stashPop();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.create_branch":
+          activeShellHandlers?.createBranch();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.switch_branch":
+          openCommandPaletteWithQuery("@");
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.rebase":
+          activeShellHandlers?.rebase();
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        case "git.undo":
+          interfaceStore.setGlobalSurface("repository");
+          repoStore.setActiveTab("history", "graph");
+          repoStore.setHistoryList("moves");
+          dispatchKeymapSurfaceAction(actionId);
+          return true;
+        default:
+          return false;
+      }
+    };
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
@@ -1018,11 +1107,14 @@
         (e.target as HTMLElement | null)?.isContentEditable;
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
+      const prefs = get(interfaceStore);
+      const matched = resolveKeymap(prefs.keymapOverrides, os, {}, prefs.keymapPreset).find((b) => {
         if (!b.allowInInput && isInput) return false;
+        if (b.category === "Git" && isTerminalKeyTarget(e.target)) return false;
         if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
+      if (matched && shouldSkipNativeKeymapBinding(matched, isTauri())) return;
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -1145,6 +1237,25 @@
             ) {
               e.preventDefault();
               focusPageSearch();
+              return;
+            }
+            break;
+          case "git.refresh":
+          case "git.fetch":
+          case "git.pull":
+          case "git.push":
+          case "git.quick_commit":
+          case "git.amend_commit":
+          case "git.stage_all":
+          case "git.unstage_all":
+          case "git.stash":
+          case "git.stash_pop":
+          case "git.create_branch":
+          case "git.switch_branch":
+          case "git.rebase":
+          case "git.undo":
+            if (dispatchGitKeymapAction(matched.id, matched.nativeMenuId)) {
+              e.preventDefault();
               return;
             }
             break;
@@ -1380,7 +1491,10 @@
     );
     const bootPromise = runBootSequence(
       {
-        subscribeNativeShell,
+        subscribeNativeShell: (handlers) => {
+          activeShellHandlers = handlers;
+          return subscribeNativeShell(handlers);
+        },
         takePendingOpen,
         restoreWorkspace: () => repoStore.restoreWorkspace(),
         safeMode: async () => (await crashDeps.safeMode()).active,
@@ -2141,7 +2255,7 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, initialQuery: paletteInitialQuery, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />

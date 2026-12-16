@@ -70,6 +70,47 @@ export function classifyShortcut(e: ShortcutKeyState, macOS = isMacOS()): Shortc
 }
 
 /**
+ * Native menu item ids that always carry a built-in accelerator in
+ * `src-tauri/src/desktop/menu.rs`, even when the user has no preset or override.
+ * Under Tauri the native menu handles these chords, so the webview stands down
+ * to prevent duplicate firing.
+ */
+export const NATIVE_DEFAULT_ACCEL_MENU_IDS: ReadonlySet<string> = new Set([
+  "tab-work",
+  "tab-code",
+  "tab-history",
+  "tab-insights",
+  "tab-mavi",
+  "refresh",
+  "fetch",
+  "pull",
+  "push",
+]);
+
+/**
+ * True when a resolved keymap binding must NOT be executed by the webview
+ * keydown listener because the native Tauri menu accelerator owns its chord.
+ *
+ * - In plain browser builds (`tauri === false`), no native menu exists so the
+ *   webview always handles the binding.
+ * - Under Tauri, items with a built-in native accelerator (`refresh`, `fetch`,
+ *   `pull`, `push`, `tab-*`) are always owned by the native menu, and any other
+ *   `nativeMenuId` item becomes native-owned once synced by an active preset or
+ *   user override.
+ */
+export function shouldSkipNativeKeymapBinding(
+  binding: { readonly nativeMenuId?: string; readonly overridden: boolean; readonly fromPreset: boolean },
+  tauri: boolean,
+): boolean {
+  if (!tauri || !binding.nativeMenuId) return false;
+  return (
+    NATIVE_DEFAULT_ACCEL_MENU_IDS.has(binding.nativeMenuId) ||
+    binding.overridden ||
+    binding.fromPreset
+  );
+}
+
+/**
  * True when this key event must NOT be handled by the webview because the
  * native Tauri menu accelerator already performs the action.
  */

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  KEYMAP_PRESETS,
   acceptedKeymapOverrides,
   chordToTauriAccelerator,
   eventMatchesBinding,
   eventMatchesChord,
   parseChord,
+  presetBindingsForHost,
+  presetChordDiff,
   resolveKeymap,
 } from "./keymap";
 import { findKeybindingConflicts, validateKeybinding } from "./keymapEditing";
@@ -242,5 +245,106 @@ describe("built-in defaults keep the leniency the app always had", () => {
     expect(hits("palette.open", ev("k", { metaKey: true }), overrides)).toBe(false);
     expect(hits("palette.open", ev("j", { metaKey: true }), overrides)).toBe(true);
     expect(hits("dock.toggle", ev("`", { ctrlKey: true }), overrides)).toBe(false);
+  });
+});
+
+describe("unified Git keymap, layered presets, and non-macOS Push", () => {
+  const CORE_GIT_ACTIONS = [
+    "git.refresh",
+    "git.fetch",
+    "git.pull",
+    "git.push",
+    "git.quick_commit",
+    "git.amend_commit",
+    "git.stage_all",
+    "git.unstage_all",
+    "git.stash",
+    "git.stash_pop",
+    "git.create_branch",
+    "git.switch_branch",
+    "git.rebase",
+    "git.undo",
+  ] as const;
+
+  it("registers all 14 core Git actions under the Git category", () => {
+    const gitSpecs = resolveKeymap({}, "macos").filter((b) => b.category === "Git");
+    expect(gitSpecs.map((b) => b.id)).toEqual([...CORE_GIT_ACTIONS]);
+  });
+
+  it("ships conflict-free built-in presets with zero rejections on macOS, Windows, and Linux", () => {
+    for (const preset of KEYMAP_PRESETS) {
+      for (const os of ["macos", "windows", "linux"] as const) {
+        const bindings = presetBindingsForHost(preset.id, os);
+        const { rejected } = acceptedKeymapOverrides(bindings, os, "default");
+        expect(rejected, `${preset.id} on ${os}`).toEqual([]);
+        expect(findKeybindingConflicts({}, os, {}, preset.id), `${preset.id} on ${os}`).toEqual([]);
+      }
+    }
+  });
+
+  it("layers preset chords beneath personal overrides and falls back to the active preset on single-action reset", () => {
+    // Desktop Git rebinds git.push to Ctrl+Shift+P and git.pull to Ctrl+Shift+L on Linux.
+    const presetOnly = resolveKeymap({}, "linux", {}, "desktop-git");
+    expect(presetOnly.find((b) => b.id === "git.push")).toMatchObject({
+      chord: "Ctrl+Shift+P",
+      fromPreset: true,
+      overridden: false,
+    });
+    expect(presetOnly.find((b) => b.id === "git.pull")).toMatchObject({
+      chord: "Ctrl+Shift+L",
+      fromPreset: true,
+      overridden: false,
+    });
+
+    // Personal override wins over the active preset without disturbing other preset chords.
+    const withOverride = resolveKeymap({ "git.push": "Alt+Shift+G" }, "linux", {}, "desktop-git");
+    expect(withOverride.find((b) => b.id === "git.push")).toMatchObject({
+      chord: "Alt+Shift+G",
+      overridden: true,
+      fromPreset: false,
+    });
+    expect(withOverride.find((b) => b.id === "git.pull")).toMatchObject({
+      chord: "Ctrl+Shift+L",
+      fromPreset: true,
+      overridden: false,
+    });
+
+    // Resetting the single override falls back to Desktop Git's Ctrl+Shift+P (not default Alt+Shift+P).
+    const afterReset = resolveKeymap({}, "linux", {}, "desktop-git");
+    expect(afterReset.find((b) => b.id === "git.push")?.chord).toBe("Ctrl+Shift+P");
+
+    // Switching presets preserves unrelated personal overrides.
+    const switchedPreset = resolveKeymap({ "git.push": "Alt+Shift+G" }, "linux", {}, "modal-git");
+    expect(switchedPreset.find((b) => b.id === "git.push")?.chord).toBe("Alt+Shift+G");
+    expect(switchedPreset.find((b) => b.id === "git.fetch")?.chord).toBe("Alt+F");
+  });
+
+  it("gives Windows and Linux a safe non-colliding default Push chord (Alt+Shift+P)", () => {
+    for (const os of ["windows", "linux"] as const) {
+      const push = resolveKeymap({}, os).find((b) => b.id === "git.push");
+      expect(push?.chord).toBe("Alt+Shift+P");
+      const parsed = parseChord(push!.chord, os)!;
+      // Avoids Ctrl+Shift+U (IBus Unicode), Ctrl+Alt (AltGr), and Ctrl+* (terminal control).
+      expect(parsed.ctrl).toBe(false);
+      expect(parsed.alt).toBe(true);
+      expect(parsed.shift).toBe(true);
+      expect(
+        eventMatchesBinding(
+          { key: "P", code: "KeyP", metaKey: false, ctrlKey: false, altKey: true, shiftKey: true },
+          push!,
+          os,
+        ),
+      ).toBe(true);
+      expect(chordToTauriAccelerator(push!.chord, os)).toBe("Alt+Shift+P");
+    }
+    expect(resolveKeymap({}, "macos").find((b) => b.id === "git.push")?.chord).toBe("⌘⇧U");
+  });
+
+  it("computes compact preset diffs against Waylode Default", () => {
+    expect(presetChordDiff("default", "linux")).toEqual([]);
+    const desktopDiff = presetChordDiff("desktop-git", "linux");
+    expect(desktopDiff.some((row) => row.id === "git.push" && row.fromChord === "Alt+Shift+P" && row.toChord === "Ctrl+Shift+P")).toBe(true);
+    const modalDiff = presetChordDiff("modal-git", "macos");
+    expect(modalDiff.some((row) => row.id === "git.fetch" && row.toChord === "⌥F")).toBe(true);
   });
 });

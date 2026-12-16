@@ -3,7 +3,12 @@
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
   import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
-  import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
+  import {
+    KEYMAP_PRESETS,
+    chordToDisplayTokens,
+    resolveKeymap,
+    type KeybindingActionId,
+  } from "../keyboard/keymap";
   import {
     findKeybindingConflicts,
     formatKeyboardEventAsChord,
@@ -37,13 +42,26 @@
   let recordingAction = $state<KeybindingActionId | null>(null);
   let recordError = $state<string | null>(null);
 
+  const resolvedBindings = $derived(
+    resolveKeymap(
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+      {},
+      $interfaceStore.keymapPreset,
+    ),
+  );
   const customizableBindings = $derived(
-    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
+    resolvedBindings.filter(
       (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
     ),
   );
   const keyConflicts = $derived(
-    findKeybindingConflicts($interfaceStore.keymapOverrides, $hostPlatform.os),
+    findKeybindingConflicts(
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+      {},
+      $interfaceStore.keymapPreset,
+    ),
   );
   const conflictedActions = $derived(
     new Set(keyConflicts.flatMap((c) => c.actionIds)),
@@ -58,7 +76,13 @@
     }
     const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
     if (!chord) return;
-    const verdict = validateKeybinding(actionId, chord, $interfaceStore.keymapOverrides, $hostPlatform.os);
+    const verdict = validateKeybinding(
+      actionId,
+      chord,
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+      $interfaceStore.keymapPreset,
+    );
     if (!verdict.ok) {
       // Refused, not stored: the row stays in recording so another chord can be tried.
       recordError = `${chord} was not applied: ${verdict.reason}.`;
@@ -134,11 +158,12 @@
       title: "Git Operations & Views",
       icon: GitBranch,
       shortcuts: [
-        { keys: ["⌘", "R"], description: "Refresh repository status" },
-        { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
-        { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },
-        { keys: ["⌘", "⇧", "U"], description: "Push to remote" },
-        { keys: ["⌘", "Enter"], description: "Quick commit in composer" },
+        ...resolvedBindings
+          .filter((b) => b.category === "Git")
+          .map((b) => ({
+            keys: chordToDisplayTokens(b.chord, os),
+            description: b.label,
+          })),
         { keys: ["Esc"], description: "Close modal / dismiss overlay" },
         { keys: ["↑", "↓"], description: "Navigate commits or branches in list" },
         { keys: ["Enter"], description: "Select highlighted item or run action" },
@@ -359,20 +384,35 @@
         {/if}
 
         <div class="pt-4">
-          <div class="mb-2 flex items-center justify-between">
+          <div class="mb-2 flex items-center justify-between gap-2 flex-wrap">
             <div>
               <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
-              <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
+              <p class="text-meta text-textMuted">Pick a preset or click a chord to record a custom shortcut (Esc cancels)</p>
             </div>
-            {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
-              <button
-                type="button"
-                class="gp-btn text-micro px-2 py-0.5"
-                onclick={() => interfaceStore.resetKeymapOverrides()}
-              >
-                Reset all
-              </button>
-            {/if}
+            <div class="flex items-center gap-1.5 flex-wrap" data-testid="shortcuts-preset-selector">
+              {#each KEYMAP_PRESETS as preset (preset.id)}
+                <button
+                  type="button"
+                  class="gp-btn text-micro px-2 py-0.5 {$interfaceStore.keymapPreset === preset.id ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
+                  title={preset.summary}
+                  onclick={() => {
+                    recordError = null;
+                    interfaceStore.setKeymapPreset(preset.id);
+                  }}
+                >
+                  {preset.name}
+                </button>
+              {/each}
+              {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
+                <button
+                  type="button"
+                  class="gp-btn text-micro px-2 py-0.5"
+                  onclick={() => interfaceStore.resetKeymapOverrides()}
+                >
+                  Reset overrides
+                </button>
+              {/if}
+            </div>
           </div>
           {#if recordError}
             <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn" role="alert">

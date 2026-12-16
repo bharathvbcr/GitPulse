@@ -8,6 +8,7 @@ import KeybindingsSettings from "./KeybindingsSettings.svelte";
 import ViewBar from "./ViewBar.svelte";
 import { keymapStore } from "../stores/keymapStore";
 import { focusModeStore } from "../stores/focusModeStore";
+import { interfaceStore } from "../stores/interfaceStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appSource = readFileSync(join(here, "..", "..", "App.svelte"), "utf8");
@@ -76,5 +77,23 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     const maviApprovalSource = readFileSync(join(here, "mavi", "MaviApproval.svelte"), "utf8");
     expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
     expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
+  });
+
+  it("renders Git & Application Shortcuts preset selector, diff preview, and Git category filter in KeybindingsSettings", () => {
+    interfaceStore.reset();
+    const defaultBody = render(KeybindingsSettings, { props: { mode: "editor" } }).body;
+    expect(defaultBody).toContain('data-testid="app-keymap-section"');
+    expect(defaultBody).toContain("Waylode Default");
+    expect(defaultBody).toContain("Desktop Git");
+    expect(defaultBody).toContain("Modal Git");
+    expect(defaultBody).toContain('data-testid="keymap-category-git"');
+    expect(defaultBody).toContain('data-testid="app-keybinding-row-git.push"');
+    expect(defaultBody).not.toContain('data-testid="keymap-preset-diff"');
+
+    interfaceStore.setKeymapPreset("desktop-git");
+    const presetBody = render(KeybindingsSettings, { props: { mode: "editor" } }).body;
+    expect(presetBody).toContain('data-testid="keymap-preset-diff"');
+    expect(presetBody).toContain("Desktop Git changes");
+    interfaceStore.reset();
   });
 });

@@ -220,4 +220,46 @@ describe("an imported keymap is judged on the real host", () => {
       expect(res.patch.keymapOverrides, os).toEqual({});
     }
   });
+
+  it("exports and imports keymapPreset alongside layered keymapOverrides", () => {
+    interfaceStore.reset();
+    interfaceStore.setKeymapPreset("desktop-git");
+    interfaceStore.setKeymapOverride("git.push", "Alt+Shift+G");
+
+    const doc = exportProfileDocument(get(interfaceStore), "Desktop Git Custom");
+    expect(doc.settings.keymapPreset).toBe("desktop-git");
+    expect(doc.settings.keymapOverrides).toEqual({ "git.push": "Alt+Shift+G" });
+
+    const imported = validateProfileImport(doc, "linux");
+    expect(imported.ok).toBe(true);
+    expect(imported.patch.keymapPreset).toBe("desktop-git");
+    expect(imported.patch.keymapOverrides).toEqual({ "git.push": "Alt+Shift+G" });
+
+    // Unknown preset ids are skipped without breaking valid overrides.
+    const badPreset = validateProfileImport(
+      {
+        schema: PROFILE_SCHEMA_ID,
+        name: "Bad Preset",
+        settings: { keymapPreset: "unknown-preset", keymapOverrides: { "git.push": "Alt+Shift+G" } },
+      },
+      "linux",
+    );
+    expect(badPreset.patch.keymapPreset).toBeUndefined();
+    expect(badPreset.skippedFields).toContain("keymapPreset");
+    expect(badPreset.patch.keymapOverrides).toEqual({ "git.push": "Alt+Shift+G" });
+
+    // Overrides that collide with the imported preset's chords are rejected.
+    const presetCollision = validateProfileImport(
+      {
+        schema: PROFILE_SCHEMA_ID,
+        name: "Preset Collision",
+        settings: { keymapPreset: "desktop-git", keymapOverrides: { "git.push": "Ctrl+Shift+L" } },
+      },
+      "linux",
+    );
+    expect(presetCollision.patch.keymapPreset).toBe("desktop-git");
+    expect(presetCollision.patch.keymapOverrides).toEqual({});
+    expect(presetCollision.skippedFields.join()).toContain("git.push (already used by git.pull)");
+    interfaceStore.reset();
+  });
 });

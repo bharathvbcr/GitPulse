@@ -744,10 +744,11 @@ export function buildMenuState(
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
   const accelerators: Record<string, string> = {};
-  // Only overrides the keymap accepts reach the native menu: a refused chord
-  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
-    if (!binding.nativeMenuId || !binding.overridden) continue;
+  // Only overrides and active preset chords the keymap accepts reach the native
+  // menu: a refused chord (a bare key, a reserved chord, a conflict) never
+  // becomes an accelerator.
+  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os, {}, prefs.keymapPreset ?? "default")) {
+    if (!binding.nativeMenuId || (!binding.overridden && !binding.fromPreset)) continue;
     const accel = chordToTauriAccelerator(binding.chord, os);
     if (accel) accelerators[binding.nativeMenuId] = accel;
   }

@@ -4,12 +4,30 @@
     Check,
     Copy,
     Download,
+    GitBranch,
     Keyboard,
     RotateCcw,
     Upload,
   } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { isMacOS } from "../platform";
+  import { featureStore } from "../features/featureStore";
+  import { featureReason } from "../features/clamp";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import {
+    KEYMAP_PRESETS,
+    chordToDisplayTokens,
+    getKeymapPreset,
+    presetChordDiff,
+    resolveKeymap,
+    type BuiltinKeymapPresetId,
+    type KeybindingActionId,
+    type KeybindingCategory,
+  } from "../keyboard/keymap";
+  import {
+    formatKeyboardEventAsChord,
+    validateKeybinding,
+  } from "../keyboard/keymapEditing";
   import {
     KEY_ACTION_CATALOG,
     canonicalAction,
@@ -32,6 +50,71 @@
   }: {
     mode?: "all" | "editor" | "portability";
   } = $props();
+
+  type AppCategoryFilter = "All" | KeybindingCategory;
+  let activeCategory = $state<AppCategoryFilter>("All");
+  let recordingAppAction = $state<KeybindingActionId | null>(null);
+  let appRecordError = $state<string | null>(null);
+
+  const APP_PRESET_OPTIONS: readonly { value: BuiltinKeymapPresetId; label: string; title: string }[] =
+    KEYMAP_PRESETS.map((preset) => ({
+      value: preset.id,
+      label: preset.name,
+      title: preset.summary,
+    }));
+
+  const APP_CATEGORY_OPTIONS: readonly { value: AppCategoryFilter; label: string }[] = [
+    { value: "All", label: "All" },
+    { value: "Git", label: "Git" },
+    { value: "Navigation", label: "Navigation" },
+    { value: "Workspace", label: "Workspace" },
+    { value: "Views", label: "Views" },
+    { value: "Appearance", label: "Appearance" },
+  ];
+
+  const activeAppPresetSpec = $derived(getKeymapPreset($interfaceStore.keymapPreset));
+  const activePresetDiff = $derived(
+    presetChordDiff($interfaceStore.keymapPreset, $hostPlatform.os),
+  );
+  const resolvedAppBindings = $derived(
+    resolveKeymap(
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+      {},
+      $interfaceStore.keymapPreset,
+    ).filter((b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined),
+  );
+  const filteredAppBindings = $derived(
+    activeCategory === "All"
+      ? resolvedAppBindings
+      : resolvedAppBindings.filter((b) => b.category === activeCategory),
+  );
+  const overrideCount = $derived(Object.keys($interfaceStore.keymapOverrides).length);
+
+  function handleRecordAppKeydown(event: KeyboardEvent, actionId: KeybindingActionId) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      recordingAppAction = null;
+      return;
+    }
+    const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
+    if (!chord) return;
+    const verdict = validateKeybinding(
+      actionId,
+      chord,
+      $interfaceStore.keymapOverrides,
+      $hostPlatform.os,
+      $interfaceStore.keymapPreset,
+    );
+    if (!verdict.ok) {
+      appRecordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    appRecordError = null;
+    interfaceStore.setKeymapOverride(actionId, chord);
+    recordingAppAction = null;
+  }
 
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
   let activeScope = $state<EditableScope>("global");
@@ -146,7 +229,184 @@
 </script>
 
 {#if mode === "all" || mode === "editor"}
-  <div class="flex flex-col gap-3">
+  <div class="flex flex-col gap-5">
+    <!-- App & Git Keymap (layered presets + personal overrides) -->
+    <div class="flex flex-col gap-3" data-testid="app-keymap-section">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <h3 class="gp-label flex items-center gap-1.5">
+          <GitBranch size={12} class="text-accent" />
+          <span>Git &amp; Application Shortcuts</span>
+        </h3>
+        <div class="flex items-center gap-1.5">
+          {#if overrideCount > 0}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="keymap-overrides-reset"
+              onclick={() => {
+                appRecordError = null;
+                interfaceStore.resetKeymapOverrides();
+              }}
+            >
+              <RotateCcw size={11} />
+              <span>Reset overrides ({overrideCount})</span>
+            </button>
+          {/if}
+          {#if $interfaceStore.keymapPreset !== "default"}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="keymap-preset-reset"
+              onclick={() => {
+                appRecordError = null;
+                interfaceStore.setKeymapPreset("default");
+              }}
+            >
+              <span>Default preset</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-1.5" data-testid="keymap-preset-selector">
+        <span class="text-meta text-textMuted">Shortcut preset (personal overrides stay layered on top)</span>
+        <SettingSegment
+          ariaLabel="Application shortcut preset"
+          options={APP_PRESET_OPTIONS}
+          value={$interfaceStore.keymapPreset}
+          onselect={(preset) => {
+            appRecordError = null;
+            interfaceStore.setKeymapPreset(preset);
+          }}
+        />
+        <p class="text-micro text-textMuted">{activeAppPresetSpec.summary}</p>
+      </div>
+
+      {#if activePresetDiff.length > 0}
+        <div
+          class="rounded-xl bg-background/60 border border-edge p-2.5 flex flex-col gap-1.5"
+          data-testid="keymap-preset-diff"
+        >
+          <div class="text-micro font-medium text-textPrimary">
+            {activeAppPresetSpec.name} changes {activePresetDiff.length} shortcut{activePresetDiff.length === 1 ? "" : "s"} vs Waylode Default:
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            {#each activePresetDiff as row (row.id)}
+              <span class="inline-flex items-center gap-1 rounded-lg bg-surface border border-edge px-2 py-0.5 text-micro text-textMuted">
+                <span class="text-textPrimary font-medium">{row.label}:</span>
+                <span class="font-mono line-through opacity-70">{row.fromChord}</span>
+                <span>→</span>
+                <span class="font-mono text-accent">{row.toChord}</span>
+              </span>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      {#if appRecordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="app-keybindings-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <span class="text-micro">{appRecordError}</span>
+        </div>
+      {/if}
+
+      <div
+        class="flex items-center gap-1.5 flex-wrap"
+        role="tablist"
+        aria-label="Shortcut categories"
+        data-testid="keymap-category-filter"
+      >
+        {#each APP_CATEGORY_OPTIONS as cat (cat.value)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeCategory === cat.value}
+            data-testid="keymap-category-{cat.value.toLowerCase()}"
+            class="gp-btn {activeCategory === cat.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
+            data-size="sm"
+            onclick={() => {
+              activeCategory = cat.value;
+              recordingAppAction = null;
+            }}
+          >
+            {cat.label}
+          </button>
+        {/each}
+      </div>
+
+      <div class="rounded-xl bg-background p-1.5 space-y-1 max-h-72 overflow-y-auto" data-testid="app-keybindings-list">
+        {#each filteredAppBindings as binding (binding.id)}
+          {@const tokens = chordToDisplayTokens(binding.chord, $hostPlatform.os)}
+          {@const isRecording = recordingAppAction === binding.id}
+          <div
+            class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surfaceHover text-meta"
+            data-testid="app-keybinding-row-{binding.id}"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium text-textPrimary truncate">{binding.label}</span>
+                <span class="text-micro text-textMuted px-1.5 py-0.25 rounded bg-surface border border-edge">
+                  {binding.category}
+                </span>
+                {#if binding.overridden}
+                  <span class="text-micro text-accent">Custom</span>
+                {:else if binding.fromPreset}
+                  <span class="text-micro text-textMuted">Preset</span>
+                {/if}
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              {#if isRecording}
+                <input
+                  type="text"
+                  readonly
+                  value="Press chord… (Esc cancels)"
+                  class="gp-field w-44 text-center font-mono text-micro text-accent"
+                  data-testid="app-keybindings-record-input"
+                  onkeydown={(e) => handleRecordAppKeydown(e, binding.id)}
+                  onblur={() => (recordingAppAction = null)}
+                />
+              {:else}
+                <button
+                  type="button"
+                  class="gp-btn font-mono"
+                  data-size="sm"
+                  data-testid="app-keybindings-rebind-{binding.id}"
+                  onclick={() => {
+                    appRecordError = null;
+                    recordingAppAction = binding.id;
+                  }}
+                >
+                  <span class="inline-flex items-center gap-0.5">
+                    {#each tokens as tok, i (`${binding.id}:${i}:${tok}`)}<span class="gp-keycap text-micro!">{tok}</span>{/each}
+                  </span>
+                </button>
+              {/if}
+              {#if binding.overridden}
+                <button
+                  type="button"
+                  class="gp-btn text-textMuted"
+                  data-variant="ghost"
+                  data-size="sm"
+                  data-testid="app-keybindings-reset-{binding.id}"
+                  title="Reset to active preset"
+                  onclick={() => {
+                    appRecordError = null;
+                    interfaceStore.setKeymapOverride(binding.id, null);
+                  }}
+                >
+                  Reset
+                </button>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+
+    <div class="flex flex-col gap-3">
       <div class="flex items-center justify-between gap-2 flex-wrap">
         <h3 class="gp-label flex items-center gap-1.5">
           <Keyboard size={12} class="text-accent" />
@@ -271,6 +531,7 @@
           </div>
         {/each}
       </div>
+    </div>
   </div>
 {/if}
 

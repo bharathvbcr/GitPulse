@@ -2,7 +2,7 @@ import { isViewTab, VIEW_TABS, type ViewTab } from "../repos/persist";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { reconcileDisabled } from "../features/clamp";
 import { get } from "svelte/store";
-import { acceptedKeymapOverrides } from "../keyboard/keymap";
+import { acceptedKeymapOverrides, isKeymapPresetId, type BuiltinKeymapPresetId } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { hostPlatform } from "../stores/platformStore";
 import { isAccentId } from "../ui/accents";
@@ -99,6 +99,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "hiddenSections",
   "viewOrder",
   "hiddenSurfaces",
+  "keymapPreset",
   "keymapOverrides",
   "showHarnessBadges",
   "showGraphAvatars",
@@ -191,7 +192,12 @@ export function validateProfileImport(
   const skippedFields: string[] = [];
   let disabledFeatures: string[] | null = null;
 
-  for (const [key, val] of Object.entries(rawSettings as Record<string, unknown>)) {
+  const rawSettingsObj = rawSettings as Record<string, unknown>;
+  const importedPreset: BuiltinKeymapPresetId = isKeymapPresetId(rawSettingsObj.keymapPreset)
+    ? rawSettingsObj.keymapPreset
+    : "default";
+
+  for (const [key, val] of Object.entries(rawSettingsObj)) {
     if (!ALLOWLIST_SET.has(key)) {
       skippedFields.push(key);
       continue;
@@ -287,6 +293,10 @@ export function validateProfileImport(
         if (val === 2 || val === 4 || val === 8) patch.tabWidth = val;
         else skippedFields.push(key);
         break;
+      case "keymapPreset":
+        if (isKeymapPresetId(val)) patch.keymapPreset = val;
+        else skippedFields.push(key);
+        break;
       case "keymapOverrides":
         if (val && typeof val === "object" && !Array.isArray(val)) {
           const clean: Record<string, string> = {};
@@ -297,7 +307,7 @@ export function validateProfileImport(
           // The same judge Settings and the key handler use: a bare letter, Escape,
           // a reserved chord or a conflict is dropped, with the reason, and the
           // rest of the profile still applies.
-          const { accepted, rejected } = acceptedKeymapOverrides(clean, os);
+          const { accepted, rejected } = acceptedKeymapOverrides(clean, os, importedPreset);
           for (const problem of rejected) {
             skippedFields.push(`keymapOverrides: ${problem.actionId} (${problem.reason})`);
           }

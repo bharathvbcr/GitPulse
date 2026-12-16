@@ -8,9 +8,11 @@ import {
   normalizeKeyName,
   overrideProblem,
   parseChord,
+  presetBindingsForHost,
   reservedDefaultOwners,
   resolveKeymap,
   takenByOthers,
+  type BuiltinKeymapPresetId,
   type KeybindingActionId,
 } from "./keymap";
 
@@ -42,19 +44,25 @@ export function formatKeyboardEventAsChord(event: KeyboardEvent, os: HostOS): st
 }
 
 /**
- * Judges one rebinding against the current overrides, for Settings. A conflict
- * is refused here, not just reported afterwards.
+ * Judges one rebinding against the current overrides and active preset, for
+ * Settings. A conflict is refused here, not just reported afterwards.
  */
 export function validateKeybinding(
   actionId: string,
   chord: string,
   currentOverrides: Readonly<Record<string, string>>,
   os: HostOS,
+  presetId: BuiltinKeymapPresetId = "default",
 ): { ok: true } | { ok: false; reason: string } {
   const spec = KEYBINDING_SPECS.find((entry) => entry.id === actionId);
   if (!spec) return { ok: false, reason: "unknown action" };
-  const { accepted } = acceptedKeymapOverrides(currentOverrides, os);
-  const taken = takenByOthers(effectiveChordKeys(accepted, os), actionId);
+  const presetBindings = presetBindingsForHost(presetId, os);
+  const { accepted: presetAccepted } =
+    presetId === "default"
+      ? { accepted: {} as Record<string, string> }
+      : acceptedKeymapOverrides(presetBindings, os, "default");
+  const { accepted } = acceptedKeymapOverrides(currentOverrides, os, presetId);
+  const taken = takenByOthers(effectiveChordKeys({ ...presetAccepted, ...accepted }, os), actionId);
   const reason = overrideProblem(spec, parseChord(chord, os), taken, reservedDefaultOwners());
   return reason ? { ok: false, reason } : { ok: true };
 }
@@ -68,9 +76,10 @@ export function findKeybindingConflicts(
   overrides: Readonly<Record<string, string>>,
   os: HostOS,
   modBindings: Readonly<Record<string, string>> = {},
+  presetId: BuiltinKeymapPresetId = "default",
 ): KeybindingConflict[] {
   const byChord = new Map<string, KeybindingActionId[]>();
-  for (const binding of resolveKeymap(overrides, os, modBindings)) {
+  for (const binding of resolveKeymap(overrides, os, modBindings, presetId)) {
     const parsed = parseChord(binding.chord, os);
     if (!parsed) continue;
     const key = canonicalChordKey(parsed);
