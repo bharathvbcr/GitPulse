@@ -261,13 +261,18 @@
   // The changes column follows the focused pane: a file or turn it was
   // pointed at belongs to the thread it showed before.
   let changesFor: string | null = null;
+  let focusCheckpointKey: string | null = null;
+  const createdForkWorktrees = new Map<string, { path: string; branch: string }>();
   $effect(() => {
     const key = record?.key ?? null;
     if (key === changesFor) return;
     changesFor = key;
     focusPath = null;
     focusTurn = null;
-    focusCheckpointId = null;
+    if (focusCheckpointKey !== key) {
+      focusCheckpointId = null;
+      focusCheckpointKey = null;
+    }
   });
 
   function hideChanges() {
@@ -298,6 +303,7 @@
 
   function showCheckpoints(checkpointId: string | null = null) {
     focusCheckpointId = checkpointId;
+    focusCheckpointKey = checkpointId ? (maviStore.openKey ?? record?.key ?? null) : null;
     changesTab = "checkpoints";
     changesOpen = true;
   }
@@ -308,61 +314,86 @@
     undoTrigger += 1;
   }
 
-  function handleConfirmRewind(checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) {
-    if (!record) return;
+  function handleConfirmRewind(
+    checkpoint: TurnCheckpointSummary,
+    result: TurnCheckpointRestore,
+    sourceThreadKey?: string | null,
+  ) {
+    const targetKey = sourceThreadKey ?? record?.key ?? null;
+    if (!targetKey || !maviStore.record(targetKey)) return;
     const notice = `Rewound worktree to ${turnDisplayLabel(checkpoint)} (${checkpoint.ref_name}). Pre-restore snapshot: ${result.op_snapshot_ref}`;
-    maviStore.addNotice(record.key, notice, "info");
+    maviStore.addNotice(targetKey, notice, "info");
     toastStore.info(`Rewound to ${turnDisplayLabel(checkpoint)}.`);
   }
 
   async function handleConfirmFork(checkpoint: TurnCheckpointSummary) {
-    if (!record || !root) {
+    // Capture source thread, root, and pane before the first await so a pane
+    // switch during worktree creation cannot redirect the new thread or throw.
+    const sourceRecord = record;
+    const sourceRoot = root;
+    const sourcePaneId = maviStore.focusedPaneId;
+    if (!sourceRecord || !sourceRoot) {
       toastStore.warning("Worktree fork is only available for local repository threads.");
       return;
     }
-    const plan = planWorktree(root, slugFromCheckpoint(checkpoint));
-    if (!plan) {
-      throw new Error("Couldn't work out where to put a sibling worktree for this repository.");
+    const existing = createdForkWorktrees.get(checkpoint.id);
+    let createdPath: string;
+    let branchName: string;
+    if (existing) {
+      createdPath = existing.path;
+      branchName = existing.branch;
+    } else {
+      const plan = planWorktree(sourceRoot, slugFromCheckpoint(checkpoint));
+      if (!plan) {
+        throw new Error("Couldn't work out where to put a sibling worktree for this repository.");
+      }
+      const normalizedRoot = sourceRoot.replace(/\/+$/, "");
+      const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
+      if (normalizedRoot !== normalizedCurrent) {
+        const opened = await repoStore.openRepo(sourceRoot);
+        if (!opened) {
+          throw new Error("Couldn't switch to the checkpoint's repository.");
+        }
+      }
+      const outcome = await repoStore.addWorktree(
+        {
+          targetPath: plan.path,
+          newBranch: plan.branch,
+          startPoint: checkpoint.commit,
+          detach: false,
+          cowCaches: true,
+          runHooks: false,
+          zeroCopyDevmap: false,
+          seedDevmap: true,
+          sparsePaths: null,
+        },
+        repoStore.captureTarget() ?? undefined,
+        true,
+      );
+      if (!outcome.ok) {
+        if (outcome.refused) reportFailure(outcome, "Couldn't fork worktree");
+        throw new Error(outcome.error ?? "Couldn't create the forked worktree.");
+      }
+      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) {
+        toastStore.warning(notice);
+      }
+      createdPath = outcome.output?.path ?? plan.path;
+      branchName = plan.branch;
+      createdForkWorktrees.set(checkpoint.id, { path: createdPath, branch: branchName });
     }
-    const normalizedRoot = root.replace(/\/+$/, "");
-    const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
-    if (normalizedRoot !== normalizedCurrent) {
-      await repoStore.openRepo(root);
-    }
-    const outcome = await repoStore.addWorktree(
-      {
-        targetPath: plan.path,
-        newBranch: plan.branch,
-        startPoint: checkpoint.commit,
-        detach: false,
-        cowCaches: true,
-        runHooks: false,
-        zeroCopyDevmap: false,
-        seedDevmap: true,
-        sparsePaths: null,
-      },
-      repoStore.captureTarget() ?? undefined,
-      true,
-    );
-    if (!outcome.ok) {
-      if (outcome.refused) reportFailure(outcome, "Couldn't fork worktree");
-      throw new Error(outcome.error ?? "Couldn't create the forked worktree.");
-    }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) {
-      toastStore.warning(notice);
-    }
-    const createdPath = outcome.output?.path ?? plan.path;
     const label = turnDisplayLabel(checkpoint);
-    const mode = (record.mode === "bypass" ? "ask" : record.mode) as MaviModeId;
+    const mode = (sourceRecord.mode === "bypass" ? "ask" : sourceRecord.mode) as MaviModeId;
     await maviStore.create({
       target: { kind: "local", repoPath: createdPath },
       mode,
-      model: record.model ?? undefined,
+      model: sourceRecord.model ?? undefined,
+      paneId: sourcePaneId,
       firstMessage: "",
-      title: `${record.title} (${label} fork)`,
-      initialNotice: `Forked sibling worktree from ${label} (${checkpoint.ref_name}) on branch ${plan.branch} at ${createdPath}.`,
+      title: `${sourceRecord.title} (${label} fork)`,
+      initialNotice: `Forked sibling worktree from ${label} (${checkpoint.ref_name}) on branch ${branchName} at ${createdPath}.`,
     });
-    toastStore.info(`Opened forked thread in ${plan.branch}.`);
+    createdForkWorktrees.delete(checkpoint.id);
+    toastStore.info(`Opened forked thread in ${branchName}.`);
   }
 
   async function confirmEndSession(
@@ -495,6 +526,7 @@
       {#key record.key}
         <MaviChanges
           {thread}
+          threadKey={record.key}
           {root}
           sessionId={record.sessionId}
           remote={record.target.kind === "ssh"}

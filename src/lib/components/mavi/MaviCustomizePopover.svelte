@@ -32,13 +32,17 @@
   let triggerEl: HTMLButtonElement | undefined = $state();
   let turnCheckpointsEnabled = $state(true);
   let turnCheckpointsSaving = $state(false);
+  let turnCheckpointsRevision = 0;
 
   $effect(() => {
     if (!open || !isTauri()) return;
     let cancelled = false;
+    const revision = turnCheckpointsRevision;
     void getTurnCheckpointSettings()
       .then((settings) => {
-        if (!cancelled) turnCheckpointsEnabled = settings.enabled;
+        if (!cancelled && revision === turnCheckpointsRevision) {
+          turnCheckpointsEnabled = settings.enabled;
+        }
       })
       .catch(() => {
         /* keep current value */
@@ -49,6 +53,7 @@
   });
 
   async function toggleTurnCheckpoints(next: boolean) {
+    turnCheckpointsRevision += 1;
     turnCheckpointsEnabled = next;
     if (!isTauri() || turnCheckpointsSaving) return;
     turnCheckpointsSaving = true;

@@ -92,3 +92,12 @@ export function slugFromCheckpoint(checkpoint: TurnCheckpointSummary): string {
   const stamp = shortCheckpointStamp(checkpoint.commit || checkpoint.id) || "fork";
   return `fork-${base || "turn"}-${stamp}`;
 }
+
+/**
+ * Returns true only when `restore_turn_checkpoint` refused because the worktree
+ * has uncommitted changes (as opposed to a parked merge/rebase or missing ref),
+ * so the UI only offers a forced rewind retry for dirty-worktree refusals.
+ */
+export function isDirtyWorktreeRestoreError(message: string): boolean {
+  return /working tree has uncommitted changes|pass force=true/i.test(message);
+}

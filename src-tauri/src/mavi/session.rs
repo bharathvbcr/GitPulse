@@ -891,10 +891,16 @@ impl Session {
                     }
                 }
             }
-            // The last turn's closing fingerprint first, so this turn's edits
-            // are never counted in it.
-            if !core.finishing || started.elapsed() > FINISH_WAIT {
+            // The last turn's closing fingerprint and checkpoint capture must
+            // complete first, so this turn's edits are never counted in it.
+            if !core.finishing {
                 break;
+            }
+            if started.elapsed() > FINISH_WAIT {
+                return Err(
+                    "The previous turn is still finalizing its checkpoint; try again in a moment."
+                        .into(),
+                );
             }
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
@@ -902,10 +908,12 @@ impl Session {
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(
-                core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
-            ) {
+            if core.finishing
+                || matches!(
+                    core.phase,
+                    MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
+                )
+            {
                 return Err("The thread changed state; try again.".into());
             }
             core.turns += 1;
@@ -1248,7 +1256,7 @@ impl Session {
                         core.pending.clear();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            core.finishing = self.needs_finish(&baseline);
                             core.last_turn = Some("interrupted".to_owned());
                             core.phase = MaviPhase::Idle;
                             Some((baseline, core.turns))
@@ -1299,7 +1307,7 @@ impl Session {
                         core.reconnecting = false;
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            core.finishing = self.needs_finish(&baseline);
                             Some((baseline, core.turns))
                         } else {
                             None
@@ -1459,7 +1467,7 @@ impl Session {
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
                 let baseline = core.baseline.take();
-                core.finishing = baseline.is_some();
+                core.finishing = self.needs_finish(&baseline);
                 turn_ended = Some((baseline, core.turns));
                 if let Some(cost) = prepared
                     .value
@@ -1656,34 +1664,48 @@ impl Session {
         }
     }
 
+    fn needs_finish(&self, baseline: &Option<Fingerprint>) -> bool {
+        baseline.is_some() || matches!(self.target, MaviTarget::Local { .. })
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
-        let Some(baseline) = baseline else {
+        if baseline.is_none() {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
             }
-            return;
-        };
+            if !matches!(self.target, MaviTarget::Local { .. }) {
+                self.core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finishing = false;
+                return;
+            }
+        }
         let target = self.target.clone();
         let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            match take_fingerprint(&target).and_then(|print| {
-                print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
-            }) {
-                Ok(after) => {
-                    let moved = worktree::moved(&baseline, &after);
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
-                    );
-                }
-                Err(reason) => {
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": false, "reason": reason}),
-                    );
+        let spawned = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            if let Some(baseline) = baseline {
+                match take_fingerprint(&target).and_then(|print| {
+                    print.ok_or_else(|| {
+                        "The directory is no longer in a Git repository.".to_string()
+                    })
+                }) {
+                    Ok(after) => {
+                        let moved = worktree::moved(&baseline, &after);
+                        me.note(
+                            "mavi_turn_files",
+                            json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
+                        );
+                    }
+                    Err(reason) => {
+                        me.note(
+                            "mavi_turn_files",
+                            json!({"turn": turn, "available": false, "reason": reason}),
+                        );
+                    }
                 }
             }
             if let MaviTarget::Local { ref root } = target {
@@ -1699,6 +1721,12 @@ impl Session {
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+        if spawned.is_err() {
+            self.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finishing = false;
+        }
     }
 }
 

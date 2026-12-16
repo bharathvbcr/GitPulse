@@ -34,6 +34,7 @@
 
   let {
     thread,
+    threadKey = null,
     root,
     sessionId,
     remote = false,
@@ -49,6 +50,7 @@
     onConfirmFork,
   }: {
     thread: ThreadState;
+    threadKey?: string | null;
     root: string | null;
     sessionId: string | null;
     remote?: boolean;
@@ -66,12 +68,16 @@
     initialCheckpoints?: readonly TurnCheckpointSummary[];
     onHide: () => void;
     onInspectDiff?: (checkpoint: TurnCheckpointSummary, diff: TurnCheckpointDiff) => void;
-    onConfirmRewind?: (checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) => void;
+    onConfirmRewind?: (
+      checkpoint: TurnCheckpointSummary,
+      result: TurnCheckpointRestore,
+      sourceThreadKey?: string | null,
+    ) => void;
     onConfirmFork?: (checkpoint: TurnCheckpointSummary) => Promise<void> | void;
   } = $props();
 
   const macos = isMacOS();
-  const [sendSelection, receiveSelection] = crossfade(liquidSelection);
+  const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let wholeThread = $derived(scopeTab === "thread");
   let checkpointsActive = $derived(scopeTab === "checkpoints");
@@ -272,6 +278,7 @@
   {#if checkpointsActive}
     <TurnRewindTimeline
       repoPath={root}
+      {threadKey}
       {sessionId}
       {remote}
       {focusedCheckpointId}

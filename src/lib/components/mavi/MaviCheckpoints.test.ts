@@ -6,6 +6,7 @@ import { applyLine, emptyThread } from "../../mavi/reduce";
 import {
   buildTurnRewindPlan,
   filterCheckpointsForSession,
+  isDirtyWorktreeRestoreError,
   shortCheckpointStamp,
   slugFromCheckpoint,
 } from "../../ops/turnRewind";
@@ -185,5 +186,19 @@ describe("Mavi Checkpoints tab, timeline chips, rewind, and fork", () => {
     ];
     expect(filterCheckpointsForSession(entries, "sess-a", false).map((e) => e.id)).toEqual(["t2"]);
     expect(filterCheckpointsForSession(entries, "sess-a", true).map((e) => e.id)).toEqual(["t2", "t1"]);
+  });
+
+  it("identifies dirty-worktree restore refusals without matching parked-op errors", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "cannot restore checkpoint while a merge is in progress; finish or abort it first",
+      ),
+    ).toBe(false);
+    expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
   });
 });

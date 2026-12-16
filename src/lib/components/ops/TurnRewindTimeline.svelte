@@ -35,6 +35,7 @@
   import {
     buildTurnRewindPlan,
     filterCheckpointsForSession,
+    isDirtyWorktreeRestoreError,
     shortCheckpointStamp,
     turnDisplayLabel,
     type TurnRewindActionMode,
@@ -43,6 +44,7 @@
 
   interface Props {
     repoPath: string | null;
+    threadKey?: string | null;
     sessionId?: string | null;
     remote?: boolean;
     focusedCheckpointId?: string | null;
@@ -50,12 +52,17 @@
     undoTrigger?: number;
     initialEntries?: readonly TurnCheckpointSummary[];
     onInspectDiff?: (checkpoint: TurnCheckpointSummary, diff: TurnCheckpointDiff) => void;
-    onConfirmRewind?: (checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) => void;
+    onConfirmRewind?: (
+      checkpoint: TurnCheckpointSummary,
+      result: TurnCheckpointRestore,
+      sourceThreadKey?: string | null,
+    ) => void;
     onConfirmFork?: (checkpoint: TurnCheckpointSummary) => Promise<void> | void;
   }
 
   let {
     repoPath,
+    threadKey = null,
     sessionId = null,
     remote = false,
     focusedCheckpointId = null,
@@ -200,18 +207,20 @@
   export async function confirmPlan(force = false) {
     if (!pendingPlan || !repoPath || actionBusy) return;
     const plan = pendingPlan;
+    const targetRepoPath = repoPath;
+    const sourceThreadKey = threadKey;
     actionBusy = true;
     actionError = null;
     try {
       if (plan.mode === "rewind") {
-        const result = await restoreTurnCheckpoint(repoPath, plan.checkpoint.ref_name, {
-          worktreePath: repoPath,
+        const result = await restoreTurnCheckpoint(targetRepoPath, plan.checkpoint.ref_name, {
+          worktreePath: targetRepoPath,
           force,
         });
         pendingPlan = null;
         forceRewindAvailable = false;
         lastRestoreNotice = `Rewound to ${turnDisplayLabel(plan.checkpoint)}. Pre-restore snapshot: ${result.op_snapshot_ref}`;
-        onConfirmRewind?.(plan.checkpoint, result);
+        onConfirmRewind?.(plan.checkpoint, result, sourceThreadKey);
         void refresh();
       } else {
         await onConfirmFork?.(plan.checkpoint);
@@ -221,7 +230,7 @@
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       actionError = message;
-      if (plan.mode === "rewind" && !force) {
+      if (plan.mode === "rewind" && !force && isDirtyWorktreeRestoreError(message)) {
         forceRewindAvailable = true;
       }
     } finally {
@@ -237,7 +246,15 @@
     void refresh();
     return () => {
       listGuard?.cancel();
+    };
+  });
+
+  $effect(() => {
+    void repoPath;
+    void remote;
+    return () => {
       diffGuard?.cancel();
+      diffLoading = false;
     };
   });
 
