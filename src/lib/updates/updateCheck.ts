@@ -453,9 +453,9 @@ async function performUpdateCheck(
   manual: boolean,
 ): Promise<UpdateCheck> {
   const seq = ++checkSequence;
-  const expectedChannel = includeBetas ? "beta" : "stable";
+  const expectedChannel = includeBetas ? "labs" : "stable";
   const commitResult = (outcome: UpdateCheck) => {
-    const activeChannel = get(interfaceStore).includeBetaUpdates === true ? "beta" : "stable";
+    const activeChannel = get(interfaceStore).includeBetaUpdates === true ? "labs" : "stable";
     if (seq > lastCommittedSeq && activeChannel === expectedChannel) {
       lastCommittedSeq = seq;
       lastUpdateCheck.set(outcome);

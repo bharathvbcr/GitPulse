@@ -1307,12 +1307,26 @@ pub fn validate_pinned_update_url(
 ) -> Result<String, UpdaterError> {
     let url = validate_https_url(raw)?;
     let base = allowed_base_url.unwrap_or(OFFICIAL_DOWNLOAD_BASE_URL);
-    let normalized_base = base.trim_end_matches('/');
-    let matches = url == normalized_base
-        || url
-            .strip_prefix(normalized_base)
-            .is_some_and(|rest| rest.starts_with('/'));
-    if !matches {
+    let normalized_base = validate_https_url(base)?;
+    let parsed_url =
+        Url::parse(&url).map_err(|e| UpdaterError::InsecureUrl(format!("malformed URL: {e}")))?;
+    let parsed_base = Url::parse(&normalized_base)
+        .map_err(|e| UpdaterError::InsecureUrl(format!("malformed base URL: {e}")))?;
+
+    let same_origin = parsed_url.scheme() == parsed_base.scheme()
+        && parsed_url.host_str() == parsed_base.host_str()
+        && parsed_url.port_or_known_default() == parsed_base.port_or_known_default();
+    let base_path = parsed_base.path().trim_end_matches('/');
+    let url_path = parsed_url.path();
+    let path_matches = if base_path.is_empty() {
+        true
+    } else {
+        url_path == base_path
+            || url_path
+                .strip_prefix(base_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if !(same_origin && path_matches) {
         return Err(UpdaterError::UntrustedUrlOrigin {
             expected_base: base.to_string(),
             actual: url,
@@ -1932,6 +1946,17 @@ pub fn prepare_rollback_snapshot(
     Ok(pending)
 }
 
+/// Clears a staged pending-update record and removes its backup snapshot when
+/// an update fails before installation completes.
+pub fn clear_pending_rollback(state_path: &Path) -> Result<(), UpdaterError> {
+    let mut state = load_updater_state_from(state_path)?;
+    if let Some(pending) = state.pending_update.take() {
+        let _ = remove_path_if_exists(Path::new(&pending.backup_path));
+        save_updater_state_to(state_path, &state)?;
+    }
+    Ok(())
+}
+
 /// Action taken by the launch-health supervisor during early startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchHealthStartupAction {
@@ -2167,6 +2192,20 @@ pub fn evaluate_update_readiness_with_policy(
 pub fn channel_status() -> Result<UpdaterChannelStatus, UpdaterError> {
     let state_path = default_updater_state_path()?;
     let policy = load_updater_policy();
+    let install_method = crate::updates::detect_install_method();
+    if let UpdaterPolicyOutcome::Rejected { ref reason, .. } = policy {
+        return Ok(UpdaterChannelStatus {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            channel: ReleaseChannel::Stable.as_str().to_string(),
+            config_path: state_path.to_string_lossy().into_owned(),
+            ptyd_preserves_terminals: true,
+            policy_locked: true,
+            updates_disabled: true,
+            eligibility_note: Some(format!("enterprise policy rejected: {reason}")),
+            install_method: install_method.to_string(),
+            in_app_supported: supports_in_app_update(install_method),
+        });
+    }
     let (policy_locked, updates_disabled) = match &policy {
         UpdaterPolicyOutcome::Loaded { policy, .. } => (
             policy.pinned_channel.is_some(),
@@ -2177,7 +2216,6 @@ pub fn channel_status() -> Result<UpdaterChannelStatus, UpdaterError> {
     };
     let (channel, eligibility_note) =
         resolve_effective_channel_with(&state_path, &policy, check_channel_eligibility)?;
-    let install_method = crate::updates::detect_install_method();
     Ok(UpdaterChannelStatus {
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         channel: channel.as_str().to_string(),

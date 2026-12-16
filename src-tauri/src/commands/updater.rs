@@ -310,8 +310,25 @@ pub async fn cmd_updater_install(
     }
 
     let policy = updater::load_updater_policy();
+    // Enforce enterprise policy unconditionally regardless of caller's defer_if_busy preference.
+    match &policy {
+        UpdaterPolicyOutcome::Loaded { policy: p, .. } if p.updates_disabled == Some(true) => {
+            return Err(IpcError::from(
+                "updates are disabled by enterprise policy".to_string(),
+            ));
+        }
+        UpdaterPolicyOutcome::Rejected { reason, .. } => {
+            return Err(IpcError::from(format!(
+                "updates are disabled because enterprise policy failed validation: {reason}"
+            )));
+        }
+        _ => {}
+    }
+
     let state_path =
         updater::default_updater_state_path().map_err(|e| IpcError::from(e.to_string()))?;
+    let state =
+        updater::load_updater_state_from(&state_path).map_err(|e| IpcError::from(e.to_string()))?;
     let (channel, _) = updater::resolve_effective_channel_with(
         &state_path,
         &policy,
@@ -335,31 +352,38 @@ pub async fn cmd_updater_install(
         });
     }
 
-    // Snapshot known-good bundle & write pending-update state atomically BEFORE install.
-    if let (Ok(exe), Ok(cfg_dir)) = (
-        std::env::current_exe(),
-        updater::default_updater_config_dir(),
-    ) {
-        let backup_dir = cfg_dir.join("rollback-backups");
-        if let Err(err) = updater::prepare_rollback_snapshot(
-            &state_path,
-            env!("CARGO_PKG_VERSION"),
-            &version,
-            &exe,
-            &backup_dir,
-        ) {
-            log::warn!(
-                target: "updater",
-                "could not snapshot current bundle before update: {err}"
-            );
-        }
-    }
-
     let custom_base = match &policy {
         UpdaterPolicyOutcome::Loaded { policy, .. } => policy.custom_update_base_url.as_deref(),
         _ => None,
     };
     let manifest_url = updater::channel_manifest_url(channel, custom_base);
+
+    // Fetch and verify the signed channel manifest BEFORE querying the plugin or staging rollback.
+    let manifest_raw = fetch_manifest_json(&manifest_url)
+        .await
+        .map_err(IpcError::from)?;
+    let manifest: ChannelManifest = serde_json::from_str(&manifest_raw)
+        .map_err(|e| IpcError::from(format!("invalid channel manifest JSON: {e}")))?;
+    let pubkey = updater::embedded_updater_pubkey().map_err(|e| IpcError::from(e.to_string()))?;
+    let target = updater::current_platform_target();
+    let verified = updater::verify_channel_manifest(
+        &manifest,
+        env!("CARGO_PKG_VERSION"),
+        &state,
+        channel,
+        target,
+        &pubkey,
+        &policy,
+    )
+    .map_err(|e| IpcError::from(e.to_string()))?;
+
+    if verified.version.trim_start_matches('v') != version.trim_start_matches('v') {
+        return Err(IpcError::from(format!(
+            "channel feed now serves {} instead of requested {}; re-check for updates before installing",
+            verified.version, version
+        )));
+    }
+
     let endpoint = url::Url::parse(&manifest_url)
         .map_err(|e| IpcError::from(format!("invalid endpoint URL: {e}")))?;
 
@@ -387,11 +411,37 @@ pub async fn cmd_updater_install(
         });
     };
 
+    if update.version.trim_start_matches('v') != verified.version.trim_start_matches('v') {
+        return Err(IpcError::from(format!(
+            "updater plugin resolved {} which does not match verified release {}",
+            update.version, verified.version
+        )));
+    }
+
+    // Snapshot known-good bundle & write pending-update state atomically only after
+    // the exact verified release is confirmed ready for download/install.
+    let exe = std::env::current_exe().map_err(|e| {
+        IpcError::from(format!(
+            "cannot locate current executable for rollback: {e}"
+        ))
+    })?;
+    let cfg_dir =
+        updater::default_updater_config_dir().map_err(|e| IpcError::from(e.to_string()))?;
+    let backup_dir = cfg_dir.join("rollback-backups");
+    updater::prepare_rollback_snapshot(
+        &state_path,
+        env!("CARGO_PKG_VERSION"),
+        &verified.version,
+        &exe,
+        &backup_dir,
+    )
+    .map_err(|e| IpcError::from(format!("failed to snapshot bundle before update: {e}")))?;
+
     let progress_app = app.clone();
     let progress_ver = update.version.clone();
     let mut downloaded: u64 = 0;
 
-    update
+    if let Err(err) = update
         .download_and_install(
             move |chunk_len, content_len| {
                 downloaded = downloaded.saturating_add(chunk_len as u64);
@@ -412,7 +462,10 @@ pub async fn cmd_updater_install(
             || {},
         )
         .await
-        .map_err(|e| IpcError::from(e.to_string()))?;
+    {
+        let _ = updater::clear_pending_rollback(&state_path);
+        return Err(IpcError::from(err.to_string()));
+    }
 
     let _ = app.emit(
         UPDATER_PROGRESS_EVENT,
