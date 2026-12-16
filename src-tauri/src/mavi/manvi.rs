@@ -682,7 +682,7 @@ mod tests {
     use crate::mavi::StartRequest;
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct MockState {
@@ -852,13 +852,12 @@ mod tests {
         assert_eq!(session.summary().backend, MaviBackend::Manvi);
 
         // Wait for system/init so conversation_id is populated.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if session.summary().conversation_id.as_deref() == Some("manvi-thread-99") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                session.summary().conversation_id.as_deref() == Some("manvi-thread-99")
+            }),
+            "timed out waiting for system/init conversation_id"
+        );
         assert_eq!(
             session.summary().conversation_id.as_deref(),
             Some("manvi-thread-99")
@@ -867,14 +866,13 @@ mod tests {
         // Send a turn; the mock delivers streaming text + an approval request.
         session.send("check status").expect("send should succeed");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let s = session.summary();
-            if s.phase == MaviPhase::Approval && s.pending > 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                let s = session.summary();
+                s.phase == MaviPhase::Approval && s.pending > 0
+            }),
+            "timed out waiting for approval phase"
+        );
 
         let summary = session.summary();
         assert_eq!(summary.phase, MaviPhase::Approval);
@@ -887,24 +885,21 @@ mod tests {
         session.interrupt().expect("interrupt should succeed");
 
         // Wait until the second poll's telemetry & completion are processed.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let events = emitted.lock().unwrap();
-            let has_supervisor = events.iter().any(|(name, payload)| {
-                *name == EVENT && payload.to_string().contains("mavi_manvi_supervisor")
-            });
-            if has_supervisor {
-                break;
-            }
-            drop(events);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                let events = emitted.lock().unwrap();
+                events.iter().any(|(name, payload)| {
+                    *name == EVENT && payload.to_string().contains("mavi_manvi_supervisor")
+                })
+            }),
+            "timed out waiting for supervisor telemetry event"
+        );
 
         session.stop();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !session.has_exited() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || session.has_exited()),
+            "timed out waiting for session to exit"
+        );
         assert!(session.has_exited());
         assert_eq!(session.summary().phase, MaviPhase::Ended);
 
