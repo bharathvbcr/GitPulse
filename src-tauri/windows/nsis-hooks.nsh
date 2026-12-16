@@ -109,3 +109,22 @@
   Pop $R1
   Pop $R0
 !macroend
+
+; BEGIN GENERATED: identity-migration-url-schemes
+; Registers canonical and legacy URL schemes from contracts/identity-migration.json.
+!macro NSIS_HOOK_POSTINSTALL
+  WriteRegStr HKCU "Software\Classes\waylode" "" "URL:Waylode Protocol"
+  WriteRegStr HKCU "Software\Classes\waylode" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\waylode\DefaultIcon" "" '"$INSTDIR\waylode.exe",0'
+  WriteRegStr HKCU "Software\Classes\waylode\shell\open\command" "" '"$INSTDIR\waylode.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\gitpulse" "" "URL:Waylode Protocol"
+  WriteRegStr HKCU "Software\Classes\gitpulse" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\gitpulse\DefaultIcon" "" '"$INSTDIR\waylode.exe",0'
+  WriteRegStr HKCU "Software\Classes\gitpulse\shell\open\command" "" '"$INSTDIR\waylode.exe" "%1"'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Classes\waylode"
+  DeleteRegKey HKCU "Software\Classes\gitpulse"
+!macroend
+; END GENERATED: identity-migration-url-schemes

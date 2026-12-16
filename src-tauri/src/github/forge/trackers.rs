@@ -13,8 +13,10 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
-pub const JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
+pub const LINEAR_KEYCHAIN_SERVICE: &str = "dev.vbcr.waylode.tracker.linear";
+pub const LEGACY_LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
+pub const JIRA_KEYCHAIN_SERVICE: &str = "dev.vbcr.waylode.tracker.jira";
+pub const LEGACY_JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
 const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 /// Supported external issue trackers.

@@ -2377,6 +2377,20 @@ pub fn legacy_config_dir() -> Option<PathBuf> {
     platform_config_dir("GitPulse", "gitpulse")
 }
 
+/// Ordered legacy application support / config directories (newest-first),
+/// matching `contracts/identity-migration.json`:
+/// `Waylode-Labs` -> `GitPulse-Labs` -> `GitPulse`.
+pub fn legacy_config_dirs() -> Vec<PathBuf> {
+    [
+        ("Waylode-Labs", "waylode-labs"),
+        ("GitPulse-Labs", "gitpulse-labs"),
+        ("GitPulse", "gitpulse"),
+    ]
+    .into_iter()
+    .filter_map(|(app_name, linux_name)| platform_config_dir(app_name, linux_name))
+    .collect()
+}
+
 /// Where the platform keeps Waylode state that can be rebuilt at any time:
 /// deleting it costs recomputation, never data. Derived from the per-user
 /// home like [`default_config_dir`], never `temp_dir()`, which agent hosts
@@ -3070,6 +3084,31 @@ pub fn migrate_profile_in(
     Ok(ProfileMigrationOutcome::Copied { files })
 }
 
+/// Migrates from the first ordered legacy directory in `candidates` that exists
+/// and contains profile state into `target_dir`, leaving all legacy directories
+/// intact for non-destructive rollback.
+pub fn migrate_profile_from_candidates(
+    candidates: &[PathBuf],
+    target_dir: &Path,
+) -> Result<ProfileMigrationOutcome, String> {
+    if target_has_profile_state(target_dir)? {
+        return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+    }
+    for candidate in candidates {
+        if candidate == target_dir || !candidate.is_dir() {
+            continue;
+        }
+        if !target_has_profile_state(candidate)? {
+            continue;
+        }
+        let outcome = migrate_profile_in(candidate, target_dir)?;
+        if !matches!(outcome, ProfileMigrationOutcome::NothingToMigrate) {
+            return Ok(outcome);
+        }
+    }
+    Ok(ProfileMigrationOutcome::NothingToMigrate)
+}
+
 /// Bundle-ID-gated profile migration, matching `identity_migration::run`:
 /// unbundled binaries (`cargo run`, `tauri dev`, tests) and non-shipped bundle
 /// identifiers must never migrate the user's real `Application Support/GitPulse`.
@@ -3175,19 +3214,21 @@ pub fn migrate_profile_dir(
     if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
         return Ok(());
     }
-    let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
+    let Some(target) = default_config_dir() else {
+        return Ok(());
+    };
+    let candidates = legacy_config_dirs();
+    let Some(primary_legacy) = candidates.first() else {
         return Ok(());
     };
     resolve_profile_migration_with(
-        &legacy,
+        primary_legacy,
         &target,
         || {
-            migrate_profile_in_for_bundle(
-                &legacy,
-                &target,
-                own.as_deref(),
-                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
-            )
+            if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
+                return Ok(ProfileMigrationOutcome::NothingToMigrate);
+            }
+            migrate_profile_from_candidates(&candidates, &target)
         },
         on_blocked,
     )

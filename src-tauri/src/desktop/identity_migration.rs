@@ -24,9 +24,15 @@ use std::path::{Path, PathBuf};
 /// Current Waylode bundle identifier.
 pub const SHIPPED_IDENTIFIER: &str = "dev.vbcr.waylode";
 
-/// Legacy GitPulse bundle identifiers, ordered newest-first so `dev.vbcr.gitpulse`
-/// always beats stale `com.gitpulse.desktop` data.
-pub const LEGACY_IDENTIFIERS: [&str; 2] = ["dev.vbcr.gitpulse", "com.gitpulse.desktop"];
+/// Legacy Waylode Labs and GitPulse bundle identifiers, ordered newest-first
+/// matching `contracts/identity-migration.json`.
+pub const LEGACY_IDENTIFIERS: [&str; 5] = [
+    "dev.vbcr.waylode.labs",
+    "dev.vbcr.gitpulse.labs",
+    "com.gitpulse.labs",
+    "dev.vbcr.gitpulse",
+    "com.gitpulse.desktop",
+];
 
 /// Most recent legacy identifier (kept for callers inspecting the primary predecessor).
 pub const LEGACY_IDENTIFIER: &str = LEGACY_IDENTIFIERS[0];

@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "canonical": {
+    "product_name": "Waylode",
+    "main_binary_name": "waylode",
+    "bundle_identifier": "dev.vbcr.waylode",
+    "config_dir": {
+      "macos": "Waylode",
+      "windows": "Waylode",
+      "linux": "waylode"
+    },
+    "cloud_relay_url": "wss://relay.waylode.dev",
+    "legacy_cloud_relay_urls": [
+      "wss://relay.gitpulse.dev"
+    ]
+  },
+  "legacy_bundle_identifiers": [
+    "dev.vbcr.waylode.labs",
+    "dev.vbcr.gitpulse.labs",
+    "com.gitpulse.labs",
+    "dev.vbcr.gitpulse",
+    "com.gitpulse.desktop"
+  ],
+  "legacy_config_dirs": [
+    {
+      "id": "waylode-labs",
+      "macos": "Waylode-Labs",
+      "windows": "Waylode-Labs",
+      "linux": "waylode-labs"
+    },
+    {
+      "id": "gitpulse-labs",
+      "macos": "GitPulse-Labs",
+      "windows": "GitPulse-Labs",
+      "linux": "gitpulse-labs"
+    },
+    {
+      "id": "gitpulse",
+      "macos": "GitPulse",
+      "windows": "GitPulse",
+      "linux": "gitpulse"
+    }
+  ],
+  "legacy_app_bundles": [
+    {
+      "name": "Waylode-Labs.app",
+      "path": "/Applications/Waylode-Labs.app",
+      "server_bin": "waylode-mcp",
+      "allow_legacy_manifest_uri": false
+    },
+    {
+      "name": "GitPulse-Labs.app",
+      "path": "/Users/Shared/GitPulse-Labs/GitPulse-Labs.app",
+      "server_bin": "gitpulse-mcp",
+      "allow_legacy_manifest_uri": true
+    },
+    {
+      "name": "GitPulse.app",
+      "path": "/Applications/GitPulse.app",
+      "server_bin": "gitpulse-mcp",
+      "allow_legacy_manifest_uri": true
+    }
+  ],
+  "keychain": {
+    "access_groups": {
+      "canonical": "dev.vbcr.waylode.shared",
+      "legacy": [
+        "com.gitpulse.desktop.shared"
+      ]
+    },
+    "trust_anchor_services": {
+      "canonical": "dev.vbcr.waylode.remote-trust",
+      "legacy": [
+        "com.gitpulse.desktop.remote-trust"
+      ]
+    },
+    "claude_api_key": {
+      "canonical": "dev.vbcr.waylode.anthropic-api-key.app",
+      "account": "manvi",
+      "legacy": [
+        "dev.vbcr.waylode.labs.anthropic-api-key.app",
+        "dev.vbcr.waylode.labs.anthropic-api-key",
+        "dev.vbcr.gitpulse.labs.anthropic-api-key",
+        "com.gitpulse.labs.anthropic-api-key",
+        "dev.vbcr.waylode.anthropic-api-key",
+        "dev.vbcr.gitpulse.anthropic-api-key",
+        "com.gitpulse.desktop.anthropic-api-key"
+      ]
+    },
+    "claude_setup_token": {
+      "canonical": "dev.vbcr.waylode.claude-setup-token.app",
+      "account": "remote-hosts",
+      "legacy": [
+        "dev.vbcr.waylode.labs.claude-setup-token.app",
+        "dev.vbcr.waylode.labs.claude-setup-token",
+        "dev.vbcr.gitpulse.labs.claude-setup-token",
+        "com.gitpulse.labs.claude-setup-token",
+        "dev.vbcr.waylode.claude-setup-token"
+      ]
+    },
+    "forge_and_tracker_aliases": {
+      "gitlab": {
+        "canonical": "dev.vbcr.waylode.forge.gitlab",
+        "legacy": [
+          "dev.vbcr.waylode.connector.gitlab",
+          "dev.vbcr.gitpulse.connector.gitlab",
+          "com.gitpulse.desktop.forge.gitlab",
+          "dev.vbcr.gitpulse.forge.gitlab"
+        ]
+      },
+      "bitbucket": {
+        "canonical": "dev.vbcr.waylode.forge.bitbucket",
+        "legacy": [
+          "dev.vbcr.waylode.connector.bitbucket",
+          "dev.vbcr.gitpulse.connector.bitbucket",
+          "com.gitpulse.desktop.forge.bitbucket",
+          "dev.vbcr.gitpulse.forge.bitbucket"
+        ]
+      },
+      "linear": {
+        "canonical": "dev.vbcr.waylode.tracker.linear",
+        "legacy": [
+          "dev.vbcr.waylode.connector.linear",
+          "dev.vbcr.gitpulse.connector.linear",
+          "com.gitpulse.desktop.tracker.linear",
+          "dev.vbcr.gitpulse.tracker.linear"
+        ]
+      },
+      "jira": {
+        "canonical": "dev.vbcr.waylode.tracker.jira",
+        "legacy": [
+          "dev.vbcr.waylode.connector.jira",
+          "dev.vbcr.gitpulse.connector.jira",
+          "com.gitpulse.desktop.tracker.jira",
+          "dev.vbcr.gitpulse.tracker.jira"
+        ]
+      }
+    }
+  },
+  "url_schemes": {
+    "canonical": "waylode",
+    "legacy": [
+      "gitpulse"
+    ],
+    "all": [
+      "waylode",
+      "gitpulse"
+    ]
+  },
+  "packaging": {
+    "macos": {
+      "hardened_runtime": true
+    },
+    "windows": {
+      "nsis_install_mode": "both",
+      "nsis_hooks": "windows/nsis-hooks.nsh"
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK"
+    }
+  }
+}

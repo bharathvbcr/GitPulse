@@ -19,7 +19,10 @@
 //!   `KeychainLocked`) and `wayloded --relay` refuses with exit code `4`.
 //! - [`InMemoryTrustAnchor`] is strictly `#[cfg(test)]`-only.
 
-use crate::remote::config::{probe_keychain_status, KeychainStatus};
+use crate::remote::config::{
+    probe_keychain_status, KeychainStatus, DEFAULT_KEYCHAIN_ACCESS_GROUP,
+    LEGACY_KEYCHAIN_ACCESS_GROUP,
+};
 use std::collections::HashSet;
 use std::time::Duration;
 pub use waylode_protocol::crypto::{
@@ -33,8 +36,10 @@ use zeroize::Zeroizing;
 /// Default staleness ceiling for the host's cached revocation list (15 minutes).
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// Keychain service identifier for Waylode remote-control trust anchors.
-pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
+/// Canonical Keychain service identifier for Waylode remote-control trust anchors.
+pub const TRUST_ANCHOR_SERVICE: &str = "dev.vbcr.waylode.remote-trust";
+/// Legacy GitPulse Keychain service identifier checked as read fallback.
+pub const LEGACY_TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
@@ -134,11 +139,41 @@ impl PlatformTrustAnchor {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_data_protection::read_item_32(&self.access_group, &self.service, account)
+            match macos_data_protection::read_item_32(&self.access_group, &self.service, account) {
+                Ok(key) => Ok(key),
+                Err(TrustAnchorError::Unavailable(primary_err)) => {
+                    if self.service == TRUST_ANCHOR_SERVICE
+                        && self.access_group == DEFAULT_KEYCHAIN_ACCESS_GROUP
+                    {
+                        if let Ok(key) = macos_data_protection::read_item_32(
+                            LEGACY_KEYCHAIN_ACCESS_GROUP,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        ) {
+                            return Ok(key);
+                        }
+                    } else if self.service == TRUST_ANCHOR_SERVICE {
+                        if let Ok(key) = macos_data_protection::read_item_32(
+                            &self.access_group,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        ) {
+                            return Ok(key);
+                        }
+                    }
+                    Err(TrustAnchorError::Unavailable(primary_err))
+                }
+                Err(other) => Err(other),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = account;
+            let _ = (
+                account,
+                DEFAULT_KEYCHAIN_ACCESS_GROUP,
+                LEGACY_KEYCHAIN_ACCESS_GROUP,
+                LEGACY_TRUST_ANCHOR_SERVICE,
+            );
             Err(TrustAnchorError::Unavailable(
                 "OS Secret Service trust anchor is not provisioned on this platform".into(),
             ))

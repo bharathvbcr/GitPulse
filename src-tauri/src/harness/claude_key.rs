@@ -39,10 +39,15 @@ pub(crate) const CLAUDE_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// item under the previous name was made by `security` and keeps an access
 /// list that trusts it, and an update or an overwrite would keep that list.
 pub(crate) const SERVICE: &str = "dev.vbcr.waylode.anthropic-api-key.app";
-/// Items made by `/usr/bin/security`, ordered newest-first: the pre-in-process
-/// name of the current service, then the pre-rename names. Read as a fallback
-/// and moved to [`SERVICE`] on first use; see [`Keychain::load`].
-const LEGACY_SERVICES: [&str; 3] = [
+/// Items made by `/usr/bin/security` or legacy Labs installs, ordered
+/// newest-first: Labs services, the pre-in-process name of the current
+/// service, then the pre-rename names. Read as a fallback and moved to
+/// [`SERVICE`] on first use; see [`Keychain::load`].
+pub(crate) const LEGACY_SERVICES: [&str; 7] = [
+    "dev.vbcr.waylode.labs.anthropic-api-key.app",
+    "dev.vbcr.waylode.labs.anthropic-api-key",
+    "dev.vbcr.gitpulse.labs.anthropic-api-key",
+    "com.gitpulse.labs.anthropic-api-key",
     "dev.vbcr.waylode.anthropic-api-key",
     "dev.vbcr.gitpulse.anthropic-api-key",
     "com.gitpulse.desktop.anthropic-api-key",
@@ -52,10 +57,17 @@ pub(crate) const ACCOUNT: &str = "manvi";
 /// The app-owned item for the `claude setup-token` token (spec 004 T-54).
 /// Named apart from the item `/usr/bin/security` made for it before, for the
 /// same reason as [`SERVICE`].
-const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token.app";
-/// The token's item as `/usr/bin/security` made it: read once, moved to
-/// [`SETUP_TOKEN_SERVICE`], and deleted, like [`LEGACY_SERVICES`].
-const LEGACY_SETUP_TOKEN_SERVICES: [&str; 1] = ["dev.vbcr.waylode.claude-setup-token"];
+pub(crate) const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token.app";
+/// The token's item as `/usr/bin/security` or legacy Labs installs made it:
+/// read once, moved to [`SETUP_TOKEN_SERVICE`], and deleted, like
+/// [`LEGACY_SERVICES`].
+pub(crate) const LEGACY_SETUP_TOKEN_SERVICES: [&str; 5] = [
+    "dev.vbcr.waylode.labs.claude-setup-token.app",
+    "dev.vbcr.waylode.labs.claude-setup-token",
+    "dev.vbcr.gitpulse.labs.claude-setup-token",
+    "com.gitpulse.labs.claude-setup-token",
+    "dev.vbcr.waylode.claude-setup-token",
+];
 const SETUP_TOKEN_ACCOUNT: &str = "remote-hosts";
 /// The variable Claude Code reads that token from.
 pub(crate) const SETUP_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -640,6 +652,7 @@ mod tests {
         let legacy_v2 = dir.join("item-v2");
         let legacy_v1 = dir.join("item-v1");
         let setup = dir.join("item-setup");
+        let labs_dir = dir.join("labs-items");
         let refuse = if protect_legacy {
             r#"[ "$item" = '{legacy_v2}' ] || [ "$item" = '{legacy_v1}' ] && exit 1"#
                 .replace("{legacy_v2}", &legacy_v2.display().to_string())
@@ -652,6 +665,7 @@ mod tests {
 printf '%s\n' "$*" >> '{argv}'
 pick() {{
   case "$1" in
+    dev.vbcr.waylode.labs.anthropic-api-key.app|dev.vbcr.waylode.labs.anthropic-api-key|dev.vbcr.gitpulse.labs.anthropic-api-key|com.gitpulse.labs.anthropic-api-key|dev.vbcr.waylode.labs.claude-setup-token.app|dev.vbcr.waylode.labs.claude-setup-token|dev.vbcr.gitpulse.labs.claude-setup-token|com.gitpulse.labs.claude-setup-token) item='{labs_dir}/'"$1" ;;
     dev.vbcr.waylode.anthropic-api-key) item='{tier3}' ;;
     dev.vbcr.waylode.claude-setup-token) item='{setup}' ;;
     dev.vbcr.gitpulse*) item='{legacy_v2}' ;;
@@ -673,6 +687,7 @@ esac
 exit 2
 "#,
             argv = argv.display(),
+            labs_dir = labs_dir.display(),
             tier3 = tier3.display(),
             legacy_v2 = legacy_v2.display(),
             legacy_v1 = legacy_v1.display(),
@@ -870,6 +885,10 @@ exit 2
         assert_eq!(
             LEGACY_SERVICES,
             [
+                "dev.vbcr.waylode.labs.anthropic-api-key.app",
+                "dev.vbcr.waylode.labs.anthropic-api-key",
+                "dev.vbcr.gitpulse.labs.anthropic-api-key",
+                "com.gitpulse.labs.anthropic-api-key",
                 "dev.vbcr.waylode.anthropic-api-key",
                 "dev.vbcr.gitpulse.anthropic-api-key",
                 "com.gitpulse.desktop.anthropic-api-key",
@@ -879,7 +898,11 @@ exit 2
 
     #[test]
     fn a_key_saved_by_security_is_read_once_moved_to_the_app_item_and_deleted() {
-        for tier in ["item", "item-v2", "item-v1"] {
+        for (tier, service) in [
+            ("item", "dev.vbcr.waylode.anthropic-api-key"),
+            ("item-v2", "dev.vbcr.gitpulse.anthropic-api-key"),
+            ("item-v1", "com.gitpulse.desktop.anthropic-api-key"),
+        ] {
             let dir = tempfile::TempDir::new().unwrap();
             let (keychain, mem) = fake_security(dir.path());
             std::fs::write(dir.path().join(tier), KEY).unwrap();
@@ -898,11 +921,7 @@ exit 2
                 .filter(|l| l.starts_with("find-generic-password") && l.contains(" -w"))
                 .count();
             // One read per legacy tier up to the one that held the key.
-            let expected = ["item", "item-v2", "item-v1"]
-                .iter()
-                .position(|t| *t == tier)
-                .unwrap()
-                + 1;
+            let expected = LEGACY_SERVICES.iter().position(|s| *s == service).unwrap() + 1;
             assert_eq!(reads, expected, "legacy must be read once ({tier})");
             // Idempotent: the second read is served by the app item alone.
             let before = argv(dir.path());

@@ -12,7 +12,8 @@ use http::Method;
 use serde::Deserialize;
 use url::Url;
 
-pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
+pub const GITLAB_KEYCHAIN_SERVICE: &str = "dev.vbcr.waylode.forge.gitlab";
+pub const LEGACY_GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
 const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.

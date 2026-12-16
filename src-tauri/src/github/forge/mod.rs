@@ -573,16 +573,58 @@ pub(crate) fn validate_forge_token(raw: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Looks up a forge or tracker token via the OS Keychain first (non-interactive, zero GUI prompts),
-/// then falls back to the supplied environment variable names.
+/// Returns ordered legacy Keychain service aliases for a canonical forge or
+/// tracker service, matching `contracts/identity-migration.json`.
+pub(crate) fn legacy_forge_service_aliases(service: &str) -> &'static [&'static str] {
+    if service == gitlab::GITLAB_KEYCHAIN_SERVICE {
+        &[
+            "dev.vbcr.waylode.connector.gitlab",
+            "dev.vbcr.gitpulse.connector.gitlab",
+            gitlab::LEGACY_GITLAB_KEYCHAIN_SERVICE,
+            "dev.vbcr.gitpulse.forge.gitlab",
+        ]
+    } else if service == bitbucket::BITBUCKET_KEYCHAIN_SERVICE {
+        &[
+            "dev.vbcr.waylode.connector.bitbucket",
+            "dev.vbcr.gitpulse.connector.bitbucket",
+            bitbucket::LEGACY_BITBUCKET_KEYCHAIN_SERVICE,
+            "dev.vbcr.gitpulse.forge.bitbucket",
+        ]
+    } else if service == trackers::LINEAR_KEYCHAIN_SERVICE {
+        &[
+            "dev.vbcr.waylode.connector.linear",
+            "dev.vbcr.gitpulse.connector.linear",
+            trackers::LEGACY_LINEAR_KEYCHAIN_SERVICE,
+            "dev.vbcr.gitpulse.tracker.linear",
+        ]
+    } else if service == trackers::JIRA_KEYCHAIN_SERVICE {
+        &[
+            "dev.vbcr.waylode.connector.jira",
+            "dev.vbcr.gitpulse.connector.jira",
+            trackers::LEGACY_JIRA_KEYCHAIN_SERVICE,
+            "dev.vbcr.gitpulse.tracker.jira",
+        ]
+    } else {
+        &[]
+    }
+}
+
+/// Looks up a forge or tracker token via the OS Keychain first (checking the
+/// canonical `dev.vbcr.waylode.*` service, then ordered legacy aliases,
+/// non-interactively with zero GUI prompts), then falls back to the supplied
+/// environment variable names.
 pub(crate) fn lookup_forge_token(
     service: &str,
     account: &str,
     env_vars: &[&str],
 ) -> Option<Zeroizing<String>> {
-    if let Ok(Some(secret)) = keychain::load_non_interactive(service, account) {
-        if validate_forge_token(&secret).is_ok() {
-            return Some(Zeroizing::new(secret.trim().to_string()));
+    for candidate in
+        std::iter::once(service).chain(legacy_forge_service_aliases(service).iter().copied())
+    {
+        if let Ok(Some(secret)) = keychain::load_non_interactive(candidate, account) {
+            if validate_forge_token(&secret).is_ok() {
+                return Some(Zeroizing::new(secret.trim().to_string()));
+            }
         }
     }
 

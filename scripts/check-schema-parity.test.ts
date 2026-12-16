@@ -14,6 +14,7 @@ import {
   gitpulseToolNames,
   jarvisPin,
   judge,
+  loadLegacyAppBundles,
   manviPin,
   parseArgs,
   pinReading,
@@ -606,4 +607,12 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+
+  it("loads legacy app bundle paths from contracts/identity-migration.json and gates probing behind --check-legacy-apps", () => {
+    expect(parseArgs(["--check-legacy-apps"])).toMatchObject({ checkLegacyApps: true });
+    const bundles = loadLegacyAppBundles();
+    expect(bundles.length).toBeGreaterThanOrEqual(2);
+    expect(bundles.some((b) => b.name === "GitPulse-Labs.app")).toBe(true);
+    expect(bundles.some((b) => b.name === "GitPulse.app")).toBe(true);
+  });
 });

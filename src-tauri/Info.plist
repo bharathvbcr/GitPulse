@@ -8,6 +8,20 @@
   <true/>
   <key>NSRequiresAquaSystemAppearance</key>
   <false/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>dev.vbcr.waylode</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>waylode</string>
+        <string>gitpulse</string>
+      </array>
+    </dict>
+  </array>
   <key>NSDesktopFolderUsageDescription</key>
   <string>Waylode accesses repositories you open on your Desktop to read changes and perform the Git operations you request.</string>
   <key>NSDocumentsFolderUsageDescription</key>

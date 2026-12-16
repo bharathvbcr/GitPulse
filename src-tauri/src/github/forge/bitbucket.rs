@@ -13,7 +13,8 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub const BITBUCKET_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.bitbucket";
+pub const BITBUCKET_KEYCHAIN_SERVICE: &str = "dev.vbcr.waylode.forge.bitbucket";
+pub const LEGACY_BITBUCKET_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.bitbucket";
 const BITBUCKET_TOKEN_ENVS: &[&str] = &["BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD"];
 
 /// One file entry from Bitbucket's `GET /pullrequests/{id}/diffstat` endpoint.

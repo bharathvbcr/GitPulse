@@ -2,6 +2,7 @@ pub mod accessibility;
 pub mod actions;
 pub mod awake;
 pub mod confirm;
+pub mod deep_link;
 pub mod diagnostics;
 pub mod editor;
 pub mod exit;
@@ -13,6 +14,7 @@ pub mod instance;
 pub mod launch;
 pub mod launch_agent;
 mod menu;
+pub mod migration_coordinator;
 pub mod peer_wake;
 pub mod permissions;
 pub mod popover;
@@ -45,6 +47,7 @@ use tray::GlyphVariant;
 
 pub const MENU_EVENT: &str = "gitpulse-menu";
 pub const OPEN_REPO_EVENT: &str = "gitpulse-open-repo";
+pub const DEEP_LINK_EVENT: &str = "gitpulse-deep-link";
 pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
 pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
 pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
@@ -56,6 +59,7 @@ pub struct DesktopState {
     menu_state: Mutex<MenuState>,
     menu_slot: std::sync::Arc<MenuStateSlot>,
     pending_open: Mutex<Option<String>>,
+    pending_deep_link: Mutex<Option<deep_link::DeepLinkRouteSummary>>,
     exit: exit::ExitGate,
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
@@ -410,7 +414,12 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
         #[cfg(target_os = "macos")]
         RunEvent::Opened { urls } => {
             for url in urls {
-                if let Ok(path) = url.to_file_path() {
+                let scheme = url.scheme();
+                if scheme.eq_ignore_ascii_case(deep_link::CANONICAL_SCHEME)
+                    || scheme.eq_ignore_ascii_case(deep_link::LEGACY_SCHEME)
+                {
+                    queue_and_emit_deep_link(app, url.as_str());
+                } else if let Ok(path) = url.to_file_path() {
                     queue_and_emit_open(app, &path);
                 }
             }
@@ -490,8 +499,25 @@ pub fn repository_arg(argv: &[String]) -> Option<&str> {
 ///
 /// `cwd` is the second launch's directory, not ours: `gitpulse .` typed in a
 /// terminal names the repository the terminal is in.
+/// Returns whether `arg` begins with the canonical `waylode://` or legacy
+/// `gitpulse://` deep-link scheme (case-insensitive).
+pub fn is_deep_link_uri(arg: &str) -> bool {
+    arg.len() >= 10
+        && (arg[..10].eq_ignore_ascii_case("waylode://")
+            || (arg.len() >= 11 && arg[..11].eq_ignore_ascii_case("gitpulse://")))
+}
+
+/// Extracts a `waylode://` or `gitpulse://` deep-link argument from `argv`, if present.
+pub fn deep_link_arg(argv: &[String]) -> Option<&str> {
+    repository_arg(argv).filter(|arg| is_deep_link_uri(arg))
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn handle_second_instance<R: Runtime>(app: &AppHandle<R>, argv: &[String], cwd: &str) {
+    if let Some(uri) = deep_link_arg(argv) {
+        queue_and_emit_deep_link(app, uri);
+        return;
+    }
     match second_launch(argv) {
         // Reveals the window itself, after queuing the repository.
         SecondLaunch::Open(path) => queue_and_emit_open(app, &launch_path(path, Path::new(cwd))),
@@ -1409,6 +1435,45 @@ pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
                     target: "desktop",
                     "open-error emit failed for {}: {e}",
                     path.display()
+                );
+            }
+        }
+    }
+}
+
+/// Validates an incoming `waylode://` / `gitpulse://` deep link through the
+/// closed core grammar in [`deep_link::inspect_deep_link`] before touching UI
+/// state, reveals the main window, and delivers the parsed summary via
+/// [`DEEP_LINK_EVENT`] (falling back to `pending_deep_link` until the frontend
+/// mounts).
+pub fn queue_and_emit_deep_link<R: Runtime>(app: &AppHandle<R>, raw_url: &str) {
+    match deep_link::inspect_deep_link(raw_url) {
+        Ok(summary) => {
+            let desktop_state = app.state::<DesktopState>();
+            {
+                let mut pending = desktop_state
+                    .pending_deep_link
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *pending = Some(summary.clone());
+            }
+            if let Err(error) = reveal_main(app) {
+                log::warn!(target: "desktop", "Could not reveal main window for deep link: {error}");
+            }
+            if app.emit(DEEP_LINK_EVENT, summary).is_ok() {
+                let mut pending = desktop_state
+                    .pending_deep_link
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *pending = None;
+            }
+        }
+        Err(error) => {
+            log::warn!(target: "desktop", "Rejected deep link: {error}");
+            if let Err(emit_err) = app.emit(OPEN_ERROR_EVENT, format!("Invalid link: {error}")) {
+                log::warn!(
+                    target: "desktop",
+                    "open-error emit failed for deep link: {emit_err}"
                 );
             }
         }

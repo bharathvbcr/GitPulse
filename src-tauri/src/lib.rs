@@ -289,8 +289,9 @@ pub fn run() {
     // `Waylode/` profile (which would cause permanent `TargetAlreadyExists`
     // lockout on later launches).
     #[cfg(target_os = "macos")]
-    if let Err(reason) = tool_config::migrate_profile_dir(
+    if let Err(reason) = desktop::migration_coordinator::run_startup_migration(
         Some(desktop::identity_migration::SHIPPED_IDENTIFIER),
+        &desktop::migration_coordinator::NoopMigrationExtension,
         prompt_blocked_profile_migration,
     ) {
         log::error!(
@@ -354,8 +355,9 @@ pub fn run() {
             // profile data here (gated on the shipped bundle identifier) before
             // WebView migration or any store writes into `Waylode/`.
             #[cfg(not(target_os = "macos"))]
-            if let Err(reason) = tool_config::migrate_profile_dir(
+            if let Err(reason) = desktop::migration_coordinator::run_startup_migration(
                 Some(&app.config().identifier),
+                &desktop::migration_coordinator::NoopMigrationExtension,
                 prompt_blocked_profile_migration,
             ) {
                 log::error!(

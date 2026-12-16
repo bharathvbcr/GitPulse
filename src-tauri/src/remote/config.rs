@@ -26,11 +26,17 @@ pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
 pub const RELAY_LOCK_FILE: &str = "wayloded-relay.lock";
 
 /// Default cloud relay WebSocket URL for `pro` and `team` tiers.
-pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
+pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.waylode.dev";
+
+/// Legacy GitPulse cloud relay WebSocket URL accepted for backwards compatibility.
+pub const LEGACY_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
 
 /// Default macOS Data Protection Keychain Access Group shared between
 /// Waylode Desktop and `wayloded --relay` in notarized builds.
-pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "com.gitpulse.desktop.shared";
+pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "dev.vbcr.waylode.shared";
+
+/// Legacy GitPulse macOS Keychain Access Group checked as read fallback.
+pub const LEGACY_KEYCHAIN_ACCESS_GROUP: &str = "com.gitpulse.desktop.shared";
 
 /// Persisted config file name inside the Waylode config directory.
 pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";

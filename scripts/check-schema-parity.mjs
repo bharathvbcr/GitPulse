@@ -62,10 +62,28 @@ import { DEFAULT_TIMEOUT_MS, SERVER_BIN, probeServer, resolveOnPath } from "./ch
 import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
 
 const LEGACY_SERVER_BIN = "gitpulse-mcp";
-const DEFAULT_LEGACY_APP = "/Applications/GitPulse.app";
-const DEFAULT_LEGACY_LABS_APP = "/Users/Shared/GitPulse-Labs/GitPulse-Labs.app";
+const IDENTITY_MANIFEST_REL = path.join("contracts", "identity-migration.json");
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/**
+ * Loads declarative legacy app bundle entries from `contracts/identity-migration.json`.
+ * @param {string} [repoRoot]
+ * @returns {Array<{ name: string, path: string, server_bin: string, allow_legacy_manifest_uri?: boolean }>}
+ */
+export function loadLegacyAppBundles(repoRoot = REPO_ROOT) {
+  const manifestPath = path.join(repoRoot, IDENTITY_MANIFEST_REL);
+  if (!existsSync(manifestPath)) return [];
+  const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (!Array.isArray(doc?.legacy_app_bundles)) return [];
+  return doc.legacy_app_bundles.filter(
+    (entry) =>
+      entry &&
+      typeof entry.name === "string" &&
+      typeof entry.path === "string" &&
+      typeof entry.server_bin === "string",
+  );
+}
 
 /** The schemas DevCouncil owns: where each constant is declared, by key. */
 export const SCHEMAS = Object.freeze({
@@ -648,7 +666,7 @@ function checkout(name, override) {
  * @param {{ app: string, timeoutMs: number, env?: NodeJS.ProcessEnv }} options
  * @returns {Promise<{ owner: Required<Schemas> | null, ownerError: string | null, devcouncil: string | null, rows: Row[] }>}
  */
-export async function collect({ app, timeoutMs, env = process.env }) {
+export async function collect({ app, timeoutMs, checkLegacyApps = false, env = process.env }) {
   const devcouncil = checkout("DevCouncil", env.WAYLODE_DEVCOUNCIL_ROOT ?? env.GITPULSE_DEVCOUNCIL_ROOT);
   if (devcouncil === null) {
     return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, rows: [] };
@@ -690,27 +708,47 @@ export async function collect({ app, timeoutMs, env = process.env }) {
     `no ${app}`,
     timeoutMs,
   ));
-  const legacyApp = env.WAYLODE_LEGACY_APP ?? DEFAULT_LEGACY_APP;
-  const legacyAppBin = path.join(legacyApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
-  if (existsSync(legacyAppBin)) {
-    readings.push(await serverReading(
-      `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyAppBin,
-      `no ${legacyApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
-  }
-  const legacyLabsApp = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP ?? DEFAULT_LEGACY_LABS_APP;
-  const legacyLabsBin = path.join(legacyLabsApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
-  if (existsSync(legacyLabsBin)) {
-    readings.push(await serverReading(
-      `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyLabsBin,
-      `no ${legacyLabsApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
+  const probeLegacyApps =
+    checkLegacyApps ||
+    env.WAYLODE_CHECK_LEGACY_APPS === "1" ||
+    Boolean(env.WAYLODE_LEGACY_APP || env.WAYLODE_LEGACY_LABS_APP || env.GITPULSE_LABS_APP);
+  if (probeLegacyApps) {
+    const manifestBundles = loadLegacyAppBundles(REPO_ROOT);
+    /** @type {Array<{ name: string, path: string, server_bin: string, allow_legacy_manifest_uri?: boolean }>} */
+    const legacyTargets = [];
+    if (checkLegacyApps || env.WAYLODE_CHECK_LEGACY_APPS === "1") {
+      legacyTargets.push(...manifestBundles);
+    }
+    if (env.WAYLODE_LEGACY_APP) {
+      legacyTargets.push({
+        name: "GitPulse.app",
+        path: env.WAYLODE_LEGACY_APP,
+        server_bin: LEGACY_SERVER_BIN,
+        allow_legacy_manifest_uri: true,
+      });
+    }
+    const explicitLabs = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP;
+    if (explicitLabs) {
+      legacyTargets.push({
+        name: "GitPulse-Labs.app",
+        path: explicitLabs,
+        server_bin: LEGACY_SERVER_BIN,
+        allow_legacy_manifest_uri: true,
+      });
+    }
+    const seen = new Set();
+    for (const bundle of legacyTargets) {
+      const binPath = path.join(bundle.path, "Contents", "MacOS", bundle.server_bin);
+      if (seen.has(binPath) || !existsSync(binPath)) continue;
+      seen.add(binPath);
+      readings.push(await serverReading(
+        `${bundle.name} (legacy bundled ${bundle.server_bin})`,
+        binPath,
+        `no ${bundle.path}`,
+        timeoutMs,
+        { allowLegacyManifestUri: Boolean(bundle.allow_legacy_manifest_uri) },
+      ));
+    }
   }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
   readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
@@ -728,6 +766,7 @@ export function usage() {
     summary: "Ask every installed reader which DevCouncil schemas it reads, and compare them with what DevCouncil writes.",
     flags: [
       { flag: "--app <path>", description: "The Waylode.app bundle to ask (default /Applications/Waylode.app)" },
+      { flag: "--check-legacy-apps", description: "Opt in to probing legacy app bundles declared in contracts/identity-migration.json" },
       { flag: "--timeout <ms>", description: `Per-server handshake budget (default ${DEFAULT_TIMEOUT_MS})` },
       { flag: "--json", description: "Machine-readable result" },
       { flag: "--help, -h", description: "Show this message" },
@@ -744,16 +783,18 @@ export function parseArgs(argv) {
   let app = "/Applications/Waylode.app";
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let json = false;
+  let checkLegacyApps = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") json = true;
+    else if (arg === "--check-legacy-apps") checkLegacyApps = true;
     else if (arg === "--app" && argv[i + 1]) app = argv[++i];
     else if (arg === "--timeout" && argv[i + 1]) {
       timeoutMs = Number(argv[++i]);
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return { error: "--timeout takes a positive whole number of milliseconds" };
     } else return { error: `unknown option ${JSON.stringify(arg)}` };
   }
-  return { app, timeoutMs, json };
+  return checkLegacyApps ? { app, timeoutMs, json, checkLegacyApps } : { app, timeoutMs, json };
 }
 
 /** @param {string[]} argv */
