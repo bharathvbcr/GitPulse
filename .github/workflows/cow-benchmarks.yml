@@ -1,0 +1,163 @@
+name: Copy-on-Write Benchmarks
+
+# Measures copy-on-write dependency cache cloning across APFS (macos-latest),
+# loopback Btrfs / XFS reflink=1 / ext4 (ubuntu-latest), and NTFS
+# (windows-latest). ReFS remains explicitly unmeasured on GitHub-hosted Windows
+# runners because hosted runners cannot mount ReFS VHDs.
+#
+# Scheduled and manual only, never on pull requests, so wall-clock jitter on
+# shared runners does not block unrelated PRs.
+on:
+  schedule:
+    - cron: "19 6 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  apfs:
+    name: CoW bench (APFS, macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Measure APFS clonefile
+        run: |
+          mkdir -p cow-results
+          node scripts/cow-benchmark.mjs --measure --fs apfs --work-dir "$RUNNER_TEMP/cow-apfs" --rounds 5 --out cow-results/apfs.json
+
+      - name: Upload APFS result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-apfs
+          path: cow-results/apfs.json
+          if-no-files-found: error
+
+  linux-loopback:
+    name: CoW bench (Btrfs / XFS / ext4, ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Install filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y btrfs-progs xfsprogs e2fsprogs
+
+      - name: Measure loopback Btrfs, XFS (reflink=1), and ext4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cow-results
+          measure_loop() {
+            local fs="$1"
+            local img="$RUNNER_TEMP/cow-${fs}.img"
+            local mnt="$RUNNER_TEMP/mnt-${fs}"
+            truncate -s 1G "$img"
+            mkdir -p "$mnt"
+            if [[ "$fs" == "btrfs" ]]; then
+              mkfs.btrfs -q "$img"
+            elif [[ "$fs" == "xfs" ]]; then
+              mkfs.xfs -q -m reflink=1 "$img"
+            else
+              mkfs.ext4 -q "$img"
+            fi
+            sudo mount -o loop "$img" "$mnt"
+            sudo chown "$(id -u):$(id -g)" "$mnt"
+            trap 'sudo umount "$mnt" || true; rm -f "$img"' RETURN
+            node scripts/cow-benchmark.mjs --measure --fs "$fs" --work-dir "$mnt/work" --rounds 5 --out "cow-results/${fs}.json"
+          }
+          measure_loop btrfs
+          measure_loop xfs
+          measure_loop ext4
+
+      - name: Upload Linux CoW results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-linux
+          path: cow-results/*.json
+          if-no-files-found: error
+
+  windows-ntfs:
+    name: CoW bench (NTFS control, windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Measure NTFS non-CoW control (ReFS unmeasured on hosted runners)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path cow-results | Out-Null
+          node scripts/cow-benchmark.mjs --measure --fs ntfs --work-dir "$env:RUNNER_TEMP\cow-ntfs" --rounds 5 --out cow-results/ntfs.json
+
+      - name: Upload Windows NTFS result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-windows
+          path: cow-results/ntfs.json
+          if-no-files-found: error
+
+  publish-manifest:
+    name: Assemble schema-1 CoW benchmark manifest
+    needs: [apfs, linux-loopback, windows-ntfs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download per-OS results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: cow-all
+          merge-multiple: true
+
+      - name: Merge schema-1 cow-cache-benchmark.json
+        run: |
+          node scripts/cow-benchmark.mjs --merge --in-dir cow-all --base docs/benchmarks/cow-cache-benchmark.json --out cow-cache-benchmark.json
+
+      - name: Upload assembled manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-cache-benchmark
+          path: cow-cache-benchmark.json
+          if-no-files-found: error

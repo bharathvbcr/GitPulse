@@ -2422,6 +2422,13 @@ It has not run, for two reasons:
    be quit, and no other WebKit host app can be running. On 2026-10-14 the
    load average was 32 on 18 cores, with 10 agent sessions live.
 
+**Verified status (2026-12-16):** `scripts/tui-redraw-bench.mjs` fails closed
+with `exit 2` (`decided: false, ships: null`) on headless Linux CI (where macOS
+`ps -M` and an attended WKWebView session with `OSC 7700` frame probe are
+unavailable) and when summarized without 7 interleaved macOS rounds per arm.
+Per the win rule above, no WebGL redraw speedup claim is published until a
+quiet attended macOS run exits 0.
+
 Known limits of the apparatus, as built:
 
 * The "main thread" is the first thread `ps -M` lists. That is inferred from

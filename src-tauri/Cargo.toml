@@ -597,6 +597,16 @@ name = "worktree_create"
 harness = false
 test = false
 
+[[bench]]
+name = "merge_train"
+harness = false
+test = false
+
+[[bench]]
+name = "governor_load"
+harness = false
+test = false
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"

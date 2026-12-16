@@ -1,0 +1,140 @@
+{
+  "schema": 1,
+  "runner_class": "macos-latest",
+  "os": "macos",
+  "arch": "aarch64",
+  "benches": {
+    "governor_load": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "governed_2slot_4w_wave": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "slots": 2,
+            "worker_mem_mib": 16,
+            "workers": 4
+          }
+        },
+        "governed_2slot_8w_wave": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "slots": 2,
+            "worker_mem_mib": 16,
+            "workers": 8
+          }
+        },
+        "sigstop_relief_4w": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "workers": 4
+          }
+        },
+        "ungoverned_4w_wave": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "slots": 0,
+            "worker_mem_mib": 16,
+            "workers": 4
+          }
+        },
+        "ungoverned_8w_wave": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "slots": 0,
+            "worker_mem_mib": 16,
+            "workers": 8
+          }
+        }
+      }
+    },
+    "merge_train": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 3,
+      "load1": null,
+      "rows": {
+        "aimd_10br_20pct_conflict": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "conflicts": 2,
+            "landed": 8
+          }
+        },
+        "aimd_10br_clean": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "conflicts": 0,
+            "landed": 10
+          }
+        },
+        "bare_git_merge_10br_clean": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "conflicts": 0,
+            "landed": 10
+          }
+        },
+        "fixed_1_10br_clean": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "conflicts": 0,
+            "landed": 10
+          }
+        },
+        "fixed_4_10br_clean": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "conflicts": 0,
+            "landed": 10
+          }
+        },
+        "git_rebase_10br_dirty": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "restacked": 10
+          }
+        },
+        "git_replay_restack_10br_dirty": {
+          "n": 0,
+          "time_gated": false,
+          "min_ns": 0,
+          "counters": {
+            "branches": 10,
+            "restacked": 10
+          }
+        }
+      }
+    }
+  }
+}
