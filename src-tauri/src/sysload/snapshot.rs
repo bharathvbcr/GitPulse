@@ -55,6 +55,10 @@ use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_FILE_NAME: &str = "host-load.v1";
 pub const LOCK_FILE_NAME: &str = "host-load.v1.lock";
+/// Advisory lock held by the desktop app sampler while running so headless
+/// `waylode-mcp` fallback writers yield `host-load.v1.lock` when the desktop
+/// app starts.
+pub const DESKTOP_LOCK_FILE_NAME: &str = "host-load.v1.desktop.lock";
 const MAGIC: [u8; 4] = *b"GPHL";
 /// The version this build writes. Version 2 appends the extension block
 /// ([`EXTENDED_LEN`]); everything version 1 held is where it was.
@@ -1311,6 +1315,39 @@ pub(crate) fn report_on(
     (report, Some(snapshot))
 }
 
+/// Advisory claim held by the desktop app sampler so headless `waylode-mcp`
+/// writers yield `host-load.v1.lock` as soon as the desktop app starts.
+pub(crate) struct DesktopClaim {
+    _lock: File,
+}
+
+impl DesktopClaim {
+    /// Attempts to claim desktop writer presence in `dir`. Returns `Ok(None)`
+    /// if another desktop instance already holds the claim.
+    pub(crate) fn acquire(dir: &Path) -> Result<Option<Self>, String> {
+        let lock = crate::fs_entry::open_private_record(&dir.join(DESKTOP_LOCK_FILE_NAME))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(Self { _lock: lock })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(format!(
+                "could not lock {}: {e}",
+                dir.join(DESKTOP_LOCK_FILE_NAME).display()
+            )),
+        }
+    }
+}
+
+/// Returns `true` when a desktop app sampler currently holds
+/// [`DESKTOP_LOCK_FILE_NAME`] in `dir`. Never creates the lock file.
+pub(crate) fn desktop_writer_active(dir: &Path) -> bool {
+    let Ok(Some(file)) =
+        crate::fs_entry::open_private_record_readonly(&dir.join(DESKTOP_LOCK_FILE_NAME))
+    else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
 /// The elected writer: holds the lock for as long as it lives.
 pub struct Writer {
     file: File,
@@ -2067,7 +2104,7 @@ mod tests {
         );
         assert!(handed_back.is_none());
         #[cfg(windows)]
-        assert_eq!(Platform::current(), Platform::Unavailable);
+        assert_eq!(Platform::current(), Platform::Governed);
     }
 
     /// Replayed: one snapshot read at the four ages that bound the states.

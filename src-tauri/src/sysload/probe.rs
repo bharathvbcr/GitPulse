@@ -13,6 +13,9 @@ use super::sensor::{CpuUsage, Power, Reading, Why};
 #[path = "linux_pressure.rs"]
 pub(crate) mod linux_pressure;
 
+#[path = "windows_pressure.rs"]
+pub(crate) mod windows_pressure;
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -1741,7 +1744,136 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+mod imp {
+    use super::super::sensor::{Cores, CpuUsage, HostSample, Reading, Why};
+    use super::windows_pressure::{
+        score_windows_memory_pressure, win32, windows_cpu_usage_from_times, windows_memory_sample,
+        windows_swap_readings, WindowsCpuTimes,
+    };
+    use std::path::PathBuf;
+
+    pub(crate) fn shared_monotonic_ns() -> u64 {
+        win32::monotonic_ns()
+    }
+
+    pub(crate) fn thread_cpu_ns() -> Option<u64> {
+        win32::thread_cpu_ns()
+    }
+
+    pub(crate) fn boot_id() -> u64 {
+        0
+    }
+
+    pub(super) fn set_user_initiated_qos() -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(crate) struct Activity;
+
+    impl Activity {
+        pub(crate) fn begin(_reason: &str) -> Result<Self, String> {
+            Ok(Self)
+        }
+    }
+
+    pub(crate) struct HostProbe {
+        disk_path: PathBuf,
+        cores: Reading<Cores>,
+        prev_cpu: Option<WindowsCpuTimes>,
+    }
+
+    impl HostProbe {
+        pub(crate) fn new(disk_path: &std::path::Path) -> Self {
+            let logical = std::thread::available_parallelism()
+                .map(|n| u16::try_from(n.get()).unwrap_or(u16::MAX))
+                .map_or(Reading::Unavailable(Why::Failed), |logical| {
+                    Reading::Value(Cores {
+                        logical,
+                        levels: 0,
+                        perf0: logical,
+                        perf1: 0,
+                    })
+                });
+            Self {
+                disk_path: disk_path.to_path_buf(),
+                cores: logical,
+                prev_cpu: None,
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {
+            self.prev_cpu = None;
+        }
+
+        pub(crate) fn sample(&mut self) -> HostSample {
+            let (pressure, memsize, memory, swap_used, swap_total) =
+                match win32::query_memory_status() {
+                    Ok(mem) => {
+                        let (su, st) = windows_swap_readings(&mem);
+                        (
+                            Reading::Value(score_windows_memory_pressure(&mem)),
+                            Reading::Value(mem.total_phys),
+                            Reading::Value(windows_memory_sample(&mem)),
+                            su,
+                            st,
+                        )
+                    }
+                    Err(why) => (
+                        Reading::Unavailable(why),
+                        Reading::Unavailable(why),
+                        Reading::Unavailable(why),
+                        Reading::Unavailable(why),
+                        Reading::Unavailable(why),
+                    ),
+                };
+            let (free_disk, total_disk) = super::super::disk::volume_bytes(&self.disk_path);
+            HostSample {
+                pressure,
+                swap_used,
+                swap_total,
+                compressor: Reading::Unavailable(Why::Unsupported),
+                compressed_bytes: Reading::Unavailable(Why::Unsupported),
+                compressor_segments: Reading::Unavailable(Why::Unsupported),
+                load: Reading::Unavailable(Why::Unsupported),
+                cores: self.cores,
+                memsize,
+                open_files: Reading::Unavailable(Why::Unsupported),
+                max_files: Reading::Unavailable(Why::Unsupported),
+                free_disk,
+                thermal: Reading::Unavailable(Why::Unsupported),
+                power: Reading::Unavailable(Why::Unsupported),
+                cpu_usage: self.cpu_usage(),
+                gpu: Reading::Unavailable(Why::Unsupported),
+                memory,
+                total_disk,
+                thermal_temp_c: Reading::Unavailable(Why::Unsupported),
+                battery_pct: Reading::Unavailable(Why::Unsupported),
+                battery_charging: Reading::Unavailable(Why::Unsupported),
+                battery_present: Reading::Unavailable(Why::Unsupported),
+                instant_watts: Reading::Unavailable(Why::Unsupported),
+            }
+        }
+
+        fn cpu_usage(&mut self) -> Reading<CpuUsage> {
+            let now = match win32::query_system_times() {
+                Ok(times) => times,
+                Err(why) => return Reading::Unavailable(why),
+            };
+            let Some(prev) = self.prev_cpu else {
+                self.prev_cpu = Some(now);
+                return Reading::Unavailable(Why::NotYet);
+            };
+            let reading = windows_cpu_usage_from_times(prev, now);
+            if matches!(reading, Reading::Value(_)) {
+                self.prev_cpu = Some(now);
+            }
+            reading
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::super::sensor::HostSample;
 

@@ -1311,6 +1311,7 @@ fn main() {
         exit_reaping(run_one_shot(&args));
     }
 
+    let headless_sampler = waylode_lib::sysload::start_headless_default();
     let wire = Arc::new(Wire::new());
     let code = match serve(Arc::clone(&wire)) {
         Stop::EndOfInput => {
@@ -1334,6 +1335,9 @@ fn main() {
             1
         }
     };
+    if let Some(handle) = headless_sampler {
+        handle.stop();
+    }
     // Exit without waiting on abandoned workers. They hold no lock the client
     // can observe, and blocking here would let one wedged git subprocess turn
     // the documented "close stdin and wait" shutdown into a forced kill.

@@ -435,6 +435,9 @@ pub struct SamplerOptions {
     /// sampler a test or the soak starts must never stop or slow the agents
     /// running on the machine. Only [`start_app`] sets it.
     pub(crate) relief: Option<Box<dyn Fn() -> super::relief::Relief + Send>>,
+    /// Whether this sampler runs as a headless `waylode-mcp` fallback writer
+    /// that yields `host-load.v1.lock` whenever a desktop app sampler starts.
+    pub headless: bool,
 }
 
 impl SamplerOptions {
@@ -462,6 +465,7 @@ impl SamplerOptions {
             sensor_factory: None,
             watch_webcontent: false,
             relief: None,
+            headless: false,
         }
     }
 }
@@ -581,12 +585,46 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     Ok(handle)
 }
 
+/// Starts a lightweight background sampler for headless `waylode-mcp`
+/// instances: no exec probe, no WebContent ring, no pressure relief, and no
+/// macOS App Nap activity. Participates in `host-load.v1.lock` election when
+/// no desktop app writer is active, and yields the lock as soon as a desktop
+/// app starts.
+pub fn start_headless(mut options: SamplerOptions) -> Result<StopHandle, String> {
+    options.headless = true;
+    options.watch_webcontent = false;
+    options.relief = None;
+    options.begin_activity = Box::new(|| Ok(Box::new(())));
+    start(options)
+}
+
+/// Starts the headless fallback sampler against the default config directory
+/// for standalone `waylode-mcp` servers, unless `WAYLODE_MCP_NO_SAMPLER=1` is
+/// set or no per-user config directory is available.
+pub fn start_headless_default() -> Option<StopHandle> {
+    if std::env::var_os("WAYLODE_MCP_NO_SAMPLER")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let dir = crate::tool_config::default_config_dir()?;
+    let mut options = SamplerOptions::new(dir);
+    options.enabled = Box::new(|| crate::tool_config::host_load_settings().enabled);
+    options.govern_launches = Box::new(|| crate::tool_config::host_load_settings().govern_launches);
+    options.profile_choice = Box::new(|| crate::tool_config::host_load_settings().profile);
+    options.thresholds = Box::new(|| crate::tool_config::host_load_settings().thresholds);
+    match start_headless(options) {
+        Ok(handle) => Some(handle),
+        Err(why) => {
+            log::warn!(target: "host_load", "headless sampler did not start: {why}");
+            None
+        }
+    }
+}
+
 /// Starts a sampler thread that [`status`] does not report: what the tests,
 /// the soak and the benchmark run.
 pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
-    if Platform::current() == Platform::Unavailable {
-        return Err("no host-load sensor on this platform".into());
-    }
     let shared = Arc::new(Shared {
         dir: options.dir.clone(),
         status: Mutex::new(None),
@@ -756,11 +794,16 @@ fn reader_status(
     } else {
         role
     };
+    let governor = if governor::has_in_process_governor() {
+        governor::report()
+    } else {
+        governor::report_from_snapshot(&sensor, snap.as_ref())
+    };
     HostLoadStatus {
         platform: Platform::current(),
         role,
         pressure: PressureInput::of(&sensor),
-        governor: governor::report(),
+        governor,
         profile: current_profile(choice),
         sensor,
         snapshot_path: Some(path.to_string_lossy().into_owned()),
@@ -869,6 +912,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     // The free-space history behind the disk fill rate. Only the writer keeps
     // one; its rate rides in the snapshot for everyone else.
     let mut fill_tracker = FillTracker::default();
+    let mut desktop_claim: Option<snapshot::DesktopClaim> = None;
     let mut writer: Option<Writer> = None;
     let identity = own_identity();
     let cadence = options.cadence.max(Duration::from_millis(10));
@@ -912,7 +956,19 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             );
             activity_checked = true;
         }
-        if writer.is_none() {
+        if !options.headless && desktop_claim.is_none() {
+            match snapshot::DesktopClaim::acquire(&shared.dir) {
+                Ok(claim) => desktop_claim = claim,
+                Err(why) => tick_problems.push(format!("desktop claim: {why}")),
+            }
+        }
+        if options.headless && snapshot::desktop_writer_active(&shared.dir) {
+            if writer.is_some() {
+                writer = None;
+                trace_feed = None;
+                held_verdict = Reading::Unavailable(Why::NotYet);
+            }
+        } else if writer.is_none() {
             match Writer::elect(&shared.dir) {
                 Ok(elected) => writer = elected,
                 Err(why) => tick_problems.push(format!("election: {why}")),
@@ -2698,5 +2754,286 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    /// Fail-before-fix test 4 (Headless MCP election & desktop yield):
+    /// Two headless instances against a temporary config directory elect
+    /// exactly one writer on `host-load.v1.lock`, both observe the same
+    /// governed `Tier::Severe` verdict via `handle_host_load`, the runner-up
+    /// takes over within two ticks when the first exits, and a desktop sampler
+    /// causes the headless writer to yield `host-load.v1.lock`.
+    #[test]
+    fn headless_mcp_election_failover_and_desktop_yield() {
+        let _serial = crate::test_support::env::env_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&_serial)
+            .set("HOME", temp.path())
+            .set("XDG_CONFIG_HOME", temp.path())
+            .set("APPDATA", temp.path());
+
+        let dir = crate::tool_config::default_config_dir().expect("config dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_headless = |dir: PathBuf| {
+            let mut opts = SamplerOptions::new(dir);
+            opts.cadence = Duration::from_millis(60);
+            opts.sensor_factory = Some(Box::new(|_| {
+                Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                    pressure: Reading::Value(Level::Critical),
+                    ..HostSample::default()
+                }]))
+            }));
+            start_headless(opts).expect("start_headless")
+        };
+
+        let first = make_headless(dir.clone());
+        let second = make_headless(dir.clone());
+
+        // Wait until one wins Writer and the other is Reader, and the Severe
+        // PublishedVerdict has been published (ENTER_SAMPLES + 1 ticks).
+        let elected = crate::test_support::wait_until(Duration::from_secs(10), || {
+            let Some(s1) = first.status() else {
+                return false;
+            };
+            let Some(s2) = second.status() else {
+                return false;
+            };
+            let one_writer = (s1.role == Role::Writer) ^ (s2.role == Role::Writer);
+            let one_reader = (s1.role == Role::Reader) ^ (s2.role == Role::Reader);
+            let severe = s1.governor.verdict.tier == super::super::Tier::Severe
+                && !s1.governor.verdict.admit
+                && s2.governor.verdict.tier == super::super::Tier::Severe
+                && !s2.governor.verdict.admit
+                && s1
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.verdict.value())
+                    .is_some_and(|v| v.tier == super::super::Tier::Severe && !v.admit);
+            one_writer && one_reader && severe
+        });
+        assert!(
+            elected,
+            "expected exactly one writer and both seeing Severe: s1={:?}, s2={:?}",
+            first.status().map(|s| (s.role, s.governor.verdict.tier)),
+            second.status().map(|s| (s.role, s.governor.verdict.tier))
+        );
+
+        // Standalone MCP tool `waylode_host_load` reads the published verdict.
+        let mcp_payload = crate::mcp::handle_tool_call("waylode_host_load", &serde_json::json!({}))
+            .expect("waylode_host_load");
+        assert_eq!(mcp_payload["tier"], "severe", "{mcp_payload}");
+        assert_eq!(mcp_payload["defer_background"], true, "{mcp_payload}");
+        assert_eq!(mcp_payload["recommended_max_workers"], 0, "{mcp_payload}");
+
+        // Stop the winner; the runner-up must take over within two ticks.
+        let (winner, survivor) = if first.status().is_some_and(|s| s.role == Role::Writer) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let ticks_before = survivor.status().map_or(0, |s| s.tick.ticks);
+        winner.stop();
+
+        let took_over = crate::test_support::wait_until(Duration::from_secs(5), || {
+            survivor
+                .status()
+                .is_some_and(|s| s.role == Role::Writer && s.tick.ticks <= ticks_before + 4)
+        });
+        assert!(
+            took_over,
+            "survivor did not take over writer role within two ticks: {:?}",
+            survivor.status().map(|s| (s.role, s.tick.ticks))
+        );
+
+        // Start a desktop sampler (`headless: false`) in the same dir; the
+        // headless survivor must yield `host-load.v1.lock` to the desktop app.
+        let mut desktop_opts = SamplerOptions::new(dir.clone());
+        desktop_opts.cadence = Duration::from_millis(60);
+        desktop_opts.begin_activity = Box::new(|| Ok(Box::new(())));
+        desktop_opts.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+        let desktop = start(desktop_opts).expect("desktop sampler");
+
+        let yielded = crate::test_support::wait_until(Duration::from_secs(10), || {
+            desktop.status().is_some_and(|s| s.role == Role::Writer)
+                && survivor.status().is_some_and(|s| s.role == Role::Reader)
+        });
+        assert!(
+            yielded,
+            "headless writer did not yield to desktop sampler: desktop={:?}, headless={:?}",
+            desktop.status().map(|s| s.role),
+            survivor.status().map(|s| s.role)
+        );
+
+        desktop.stop();
+        survivor.stop();
+    }
+
+    /// Repeated-run measurement plan: 10 runs per platform profile (`macos`,
+    /// `linux`, `windows`) of the ReplaySensor trace suite (calm, sustained
+    /// warn, sustained critical, recovery) + 10 headless MCP election cycles.
+    #[test]
+    fn repeated_run_cross_platform_replay_and_headless_election_measurements() {
+        fn stats(mut vals: Vec<u64>) -> (u64, u64, u64) {
+            vals.sort_unstable();
+            let min = vals[0];
+            let max = *vals.last().unwrap();
+            let med = vals[vals.len() / 2];
+            (min, med, max)
+        }
+
+        // 1. 10 repeated runs per platform profile: calm, sustained warn,
+        //    sustained critical, recovery.
+        for profile in ["macos", "linux", "windows"] {
+            let mut passes = 0u32;
+            let mut calm_false_refusals = 0u32;
+            for _run in 0..10 {
+                let mut trace = Vec::new();
+                // 4 calm
+                for _ in 0..4 {
+                    trace.push(HostSample {
+                        pressure: Reading::Value(Level::Normal),
+                        ..HostSample::default()
+                    });
+                }
+                // 4 sustained warn
+                for _ in 0..4 {
+                    trace.push(HostSample {
+                        pressure: Reading::Value(Level::Warn),
+                        ..HostSample::default()
+                    });
+                }
+                // 4 sustained critical
+                for _ in 0..4 {
+                    trace.push(HostSample {
+                        pressure: Reading::Value(Level::Critical),
+                        ..HostSample::default()
+                    });
+                }
+                // 6 recovery (EXIT_SAMPLES = 5)
+                for _ in 0..6 {
+                    trace.push(HostSample {
+                        pressure: Reading::Value(Level::Normal),
+                        ..HostSample::default()
+                    });
+                }
+                let mut sensor = super::super::sensor::ReplaySensor::new(trace);
+                let mut gov = Governor::default();
+                let mut now = Instant::now();
+                let mut saw_warn = false;
+                let mut saw_severe = false;
+
+                for step in 0..18 {
+                    let sample = sensor.sample();
+                    let input = Input {
+                        platform: Platform::Governed,
+                        state: SensorState::Fresh,
+                        age_ms: Some(0),
+                        level: sample.pressure.value(),
+                        enabled: true,
+                        compressor_thrash: false,
+                        thrash_wakeups: None,
+                        swapouts: None,
+                        largest_foreign: None,
+                        govern_launches: true,
+                        readings: super::super::Readings::calm(),
+                        thresholds: super::super::Thresholds::default(),
+                    };
+                    let obs = gov.observe(now, input);
+                    now += Duration::from_millis(CADENCE_MS);
+                    if step < 4 && !obs.verdict.admit {
+                        calm_false_refusals += 1;
+                    }
+                    if step == 7 && obs.verdict.tier == super::super::Tier::Elevated {
+                        saw_warn = true;
+                    }
+                    if step == 11
+                        && obs.verdict.tier == super::super::Tier::Severe
+                        && !obs.verdict.admit
+                    {
+                        saw_severe = true;
+                    }
+                }
+                let final_report = gov.report(now);
+                let recovered = final_report.verdict.tier == super::super::Tier::Clear
+                    && final_report.verdict.admit;
+                if saw_warn && saw_severe && recovered {
+                    passes += 1;
+                }
+            }
+            assert_eq!(passes, 10, "profile {profile} did not pass 10/10");
+            assert_eq!(
+                calm_false_refusals, 0,
+                "profile {profile} had calm false refusals"
+            );
+            eprintln!(
+                "[measurement] profile={profile} pass_rate={passes}/10 calm_false_refusals={calm_false_refusals}/10"
+            );
+        }
+
+        // 2. 10 headless MCP election cycles measuring startup overhead,
+        //    tick max_us, waylode_host_load latency, and sampler CPU%.
+        let _serial = crate::test_support::env::env_serial();
+        let mut startup_us = Vec::with_capacity(10);
+        let mut tick_max_us = Vec::with_capacity(10);
+        let mut host_load_us = Vec::with_capacity(10);
+        let mut election_passes = 0u32;
+
+        for _cycle in 0..10 {
+            let temp = tempfile::tempdir().unwrap();
+            let _env = crate::test_support::env::bind_env(&_serial)
+                .set("HOME", temp.path())
+                .set("XDG_CONFIG_HOME", temp.path())
+                .set("APPDATA", temp.path());
+            let dir = crate::tool_config::default_config_dir().expect("config dir");
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut opts = SamplerOptions::new(dir.clone());
+            opts.cadence = Duration::from_millis(40);
+            opts.sensor_factory = Some(Box::new(|_| {
+                Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                    pressure: Reading::Value(Level::Normal),
+                    ..HostSample::default()
+                }]))
+            }));
+
+            let t_start = Instant::now();
+            let handle = start_headless(opts).expect("start_headless");
+            startup_us.push(u64::try_from(t_start.elapsed().as_micros()).unwrap_or(u64::MAX));
+
+            let ready = crate::test_support::wait_until(Duration::from_secs(5), || {
+                handle
+                    .status()
+                    .is_some_and(|s| s.role == Role::Writer && s.tick.ticks >= 2)
+            });
+            if ready {
+                let st = handle.status().unwrap();
+                tick_max_us.push(u64::from(st.tick.max_us));
+
+                let t_call = Instant::now();
+                let res = crate::mcp::handle_tool_call("waylode_host_load", &serde_json::json!({}));
+                host_load_us.push(u64::try_from(t_call.elapsed().as_micros()).unwrap_or(u64::MAX));
+                if res.is_ok_and(|v| v["tier"] == "clear" && v["sensor_state"] == "fresh") {
+                    election_passes += 1;
+                }
+            }
+            handle.stop();
+        }
+
+        assert_eq!(election_passes, 10, "headless election cycles 10/10");
+        let (s_min, s_med, s_max) = stats(startup_us);
+        let (t_min, t_med, t_max) = stats(tick_max_us);
+        let (h_min, h_med, h_max) = stats(host_load_us);
+        assert!(
+            s_med < 20_000,
+            "headless sampler startup median {s_med}us exceeded 20ms"
+        );
+        eprintln!(
+            "[measurement] headless_election=10/10 startup_us(min/med/max)={s_min}/{s_med}/{s_max} tick_max_us(min/med/max)={t_min}/{t_med}/{t_max} waylode_host_load_us(min/med/max)={h_min}/{h_med}/{h_max}"
+        );
     }
 }

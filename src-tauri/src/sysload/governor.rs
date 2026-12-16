@@ -1607,6 +1607,159 @@ pub(super) fn register_app(governor: Arc<Mutex<Governor>>) -> bool {
     APP_GOVERNOR.set(governor).is_ok()
 }
 
+/// Whether this process has an active in-process governor (the app's sampler
+/// or a thread-local test injection).
+pub(super) fn has_in_process_governor() -> bool {
+    #[cfg(test)]
+    if INJECTED.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
+    APP_GOVERNOR.get().is_some()
+}
+
+/// Hydrates a [`GovernorReport`] from an out-of-process `host-load.v1`
+/// snapshot's [`super::snapshot::PublishedVerdict`] when no in-process governor
+/// is running (e.g. standalone `waylode-mcp`).
+pub(super) fn report_from_snapshot(
+    sensor: &super::SensorReport,
+    snapshot: Option<&super::Snapshot>,
+) -> GovernorReport {
+    if !sensor.state.governs() {
+        return report();
+    }
+    let Some(snap) = snapshot else {
+        return report();
+    };
+    if !snap.enabled {
+        return GovernorReport {
+            disk_fill: None,
+            exec_latency: None,
+            verdict: GovernorVerdict {
+                admit: true,
+                shed: Shed::default(),
+                reason: Reason::SwitchedOff,
+                tier: Tier::Clear,
+                binding: None,
+                sensor: sensor.state,
+                age_ms: sensor.age_ms,
+                message: "host-load measurement is switched off".to_string(),
+                warnings: Vec::new(),
+            },
+            refusing_for_s: None,
+            notice: false,
+            largest_foreign: snap.largest_foreign.value(),
+            override_remaining_s: None,
+            advisory: latest_advisory(),
+        };
+    }
+    match snap.verdict {
+        super::sensor::Reading::Value(published) => {
+            let reason = if !published.admit {
+                Reason::Pressure
+            } else if published.tier == Tier::Severe {
+                Reason::LaunchGateOff
+            } else if published.tier == Tier::Elevated {
+                Reason::Elevated
+            } else {
+                Reason::Healthy
+            };
+            let cause = (published.shed_background || published.shed_reactive)
+                .then_some(published.binding)
+                .flatten();
+            let mut warnings = Vec::new();
+            if sensor.state == SensorState::StaleRecent {
+                warnings.push(format!(
+                    "the load sensor is stale ({}s old); acting on its last verdict",
+                    sensor.age_ms.unwrap_or(0) / 1000
+                ));
+            }
+            let message = match reason {
+                Reason::Pressure => format!(
+                    "refusing launches under severe {}",
+                    published.binding.map_or("host load", Binding::cause_phrase)
+                ),
+                Reason::LaunchGateOff => format!(
+                    "severe {} (launch refusal is switched off)",
+                    published.binding.map_or("host load", Binding::cause_phrase)
+                ),
+                Reason::Elevated => format!(
+                    "elevated {}; deferring background work",
+                    published.binding.map_or("host load", Binding::cause_phrase)
+                ),
+                _ => "host load is clear".to_string(),
+            };
+            GovernorReport {
+                disk_fill: None,
+                exec_latency: None,
+                verdict: GovernorVerdict {
+                    admit: published.admit,
+                    shed: Shed {
+                        background: published.shed_background,
+                        reactive: published.shed_reactive,
+                        cause,
+                    },
+                    reason,
+                    tier: published.tier,
+                    binding: published.binding,
+                    sensor: sensor.state,
+                    age_ms: sensor.age_ms,
+                    message,
+                    warnings,
+                },
+                refusing_for_s: None,
+                notice: false,
+                largest_foreign: snap.largest_foreign.value(),
+                override_remaining_s: None,
+                advisory: latest_advisory(),
+            }
+        }
+        super::sensor::Reading::Unavailable(super::sensor::Why::Disabled) => GovernorReport {
+            disk_fill: None,
+            exec_latency: None,
+            verdict: GovernorVerdict {
+                admit: true,
+                shed: Shed::default(),
+                reason: Reason::SwitchedOff,
+                tier: Tier::Clear,
+                binding: None,
+                sensor: sensor.state,
+                age_ms: sensor.age_ms,
+                message: "host-load measurement is switched off".to_string(),
+                warnings: Vec::new(),
+            },
+            refusing_for_s: None,
+            notice: false,
+            largest_foreign: snap.largest_foreign.value(),
+            override_remaining_s: None,
+            advisory: latest_advisory(),
+        },
+        super::sensor::Reading::Unavailable(why) => GovernorReport {
+            disk_fill: None,
+            exec_latency: None,
+            verdict: GovernorVerdict {
+                admit: true,
+                shed: Shed::default(),
+                reason: Reason::SensorUnavailable,
+                tier: Tier::Clear,
+                binding: None,
+                sensor: sensor.state,
+                age_ms: sensor.age_ms,
+                message: format!(
+                    "the snapshot carries no governor verdict ({why:?}); failing open"
+                ),
+                warnings: vec![format!(
+                    "no published governor verdict yet ({why:?}); failing open"
+                )],
+            },
+            refusing_for_s: None,
+            notice: false,
+            largest_foreign: snap.largest_foreign.value(),
+            override_remaining_s: None,
+            advisory: latest_advisory(),
+        },
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static INJECTED: std::cell::RefCell<Option<(Input, Governor)>> = const { std::cell::RefCell::new(None) };
@@ -1827,7 +1980,9 @@ pub fn grant_override() -> Result<(), String> {
 /// dialog, changes nothing.
 pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, String> {
     let verdict = report().verdict;
-    let sessions = if verdict.reason.recorded() {
+    let sessions_enabled = verdict.reason != Reason::SwitchedOff
+        && (verdict.reason.recorded() || crate::tool_config::host_load_settings().enabled);
+    let sessions = if sessions_enabled {
         read_sessions()
     } else {
         SessionReading::Count(0)
@@ -1887,9 +2042,12 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
 /// is not "ungoverned" is recorded in the ledger.
 pub fn admit(site: Site, repo_path: &str) -> Result<Admitted, Refused> {
     let report = report();
-    // A process the governor does not govern, or a switched-off governor, does
-    // not count sessions either.
-    let reading = if report.verdict.reason.recorded() {
+    // Enforce session caps on all platforms whenever host_load.enabled is true,
+    // even if the OS pressure sensor is temporarily unavailable or no in-process
+    // governor is running.
+    let sessions_enabled = report.verdict.reason != Reason::SwitchedOff
+        && (report.verdict.reason.recorded() || crate::tool_config::host_load_settings().enabled);
+    let reading = if sessions_enabled {
         read_sessions()
     } else {
         SessionReading::Count(0)
@@ -1949,7 +2107,7 @@ pub fn admit_with_sessions(
     take_override: &mut dyn FnMut(Site, &str) -> bool,
 ) -> Result<Admitted, Refused> {
     let admitted = admit_on(site, report)?;
-    if !report.verdict.reason.recorded() {
+    if report.verdict.reason == Reason::SwitchedOff {
         return Ok(admitted);
     }
     match session_stance(reading, caps, &report.verdict) {
@@ -2013,7 +2171,7 @@ fn record(
         Err(refused) => &refused.verdict,
         Ok(_) => &report.verdict,
     };
-    if !report.verdict.reason.recorded() {
+    if !verdict.reason.recorded() {
         return;
     }
     let (action, outcome) = match decision {

@@ -18404,6 +18404,48 @@ mod deferral_retry_tests {
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
     }
+
+    /// Fail-before-fix test 1 (MCP verdict hydration): standalone `waylode-mcp`
+    /// (`app_governor() == None`) must hydrate `GovernorReport` from a fresh
+    /// `host-load.v1` `PublishedVerdict` at `Tier::Severe` / `admit: false`.
+    #[test]
+    fn handle_host_load_hydrates_severe_published_verdict_without_app_governor() {
+        let _serial = crate::test_support::env::env_serial();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&_serial)
+            .set("HOME", temp.path())
+            .set("XDG_CONFIG_HOME", temp.path())
+            .set("APPDATA", temp.path());
+
+        let dir = crate::tool_config::default_config_dir().expect("config dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut snap = crate::sysload::Snapshot::empty(
+            crate::sysload::Clock::now(),
+            crate::sysload::WriterIdentity::default(),
+            true,
+        );
+        snap.cadence_ms = crate::sysload::CADENCE_MS as u32;
+        snap.host.pressure = crate::sysload::Reading::Value(crate::sysload::Level::Critical);
+        snap.verdict = crate::sysload::Reading::Value(crate::sysload::PublishedVerdict {
+            tier: crate::sysload::Tier::Severe,
+            binding: Some(crate::sysload::Binding::MemoryPressure),
+            admit: false,
+            shed_background: true,
+            shed_reactive: true,
+        });
+        let mut writer = crate::sysload::SnapshotWriter::elect(&dir)
+            .unwrap()
+            .expect("elected writer");
+        writer.publish(&snap).unwrap();
+
+        let payload = handle_host_load(HostLoadArgs { repo_path: None }).expect("host load ok");
+        assert_eq!(payload["tier"], "severe", "{payload}");
+        assert_eq!(payload["binding"], "memory_pressure", "{payload}");
+        assert_eq!(payload["defer_background"], true, "{payload}");
+        assert_eq!(payload["recommended_max_workers"], 0, "{payload}");
+        assert_eq!(payload["sensor_state"], "fresh", "{payload}");
+    }
 }
 
 #[cfg(test)]

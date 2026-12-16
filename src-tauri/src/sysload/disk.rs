@@ -142,8 +142,20 @@ pub fn physical_memory() -> Option<u64> {
     })
 }
 
-/// Windows has no reader here: the automatic floors are the fixed ones.
-#[cfg(not(unix))]
+/// Physical memory in bytes on Windows, via `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+pub fn physical_memory() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        super::probe::windows_pressure::win32::query_memory_status()
+            .ok()
+            .map(|m| m.total_phys)
+            .filter(|&b| b > 0)
+    })
+}
+
+/// Other targets have no reader here: the automatic floors are the fixed ones.
+#[cfg(not(any(unix, windows)))]
 pub fn physical_memory() -> Option<u64> {
     None
 }

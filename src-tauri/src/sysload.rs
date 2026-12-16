@@ -33,8 +33,8 @@
 //!
 //! # Platforms
 //!
-//! macOS is governed. Linux is observe-and-advise through PSI, which has not
-//! been verified on a real Linux host. Windows reports unavailable. See
+//! macOS, Linux (PSI + cgroup v2), and Windows (`GlobalMemoryStatusEx`,
+//! `GetSystemTimes`, and `GetDiskFreeSpaceExW`) are all governed. See
 //! [`Platform`].
 
 pub mod activity;
@@ -94,8 +94,9 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    profile, pulse_of, set_app_hibernated, start, start_app, start_headless,
+    start_headless_default, status, HostLoadPulse, HostLoadStatus, PressureInput, Role,
+    SamplerOptions, StopHandle,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,
@@ -253,9 +254,9 @@ pub const LEGACY_RUN_ID_ENV: &str = "GITPULSE_RUN_ID";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
-    /// macOS: measured, and the cards that consume it may govern on it.
+    /// Measured, and the cards that consume it may govern on it (macOS, Linux, Windows).
     Governed,
-    /// Linux: measured through PSI and advised on, never governed.
+    /// Measured and advised on, never governed.
     Advise,
     /// Anything else: no sensor. Readers see [`SensorState::Dead`].
     Unavailable,
@@ -263,10 +264,12 @@ pub enum Platform {
 
 impl Platform {
     pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
             Self::Governed
-        } else if cfg!(target_os = "linux") {
-            Self::Advise
         } else {
             Self::Unavailable
         }
@@ -570,9 +573,9 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(Platform::current(), Platform::Governed);
         #[cfg(target_os = "linux")]
-        assert_eq!(Platform::current(), Platform::Advise);
+        assert_eq!(Platform::current(), Platform::Governed);
         #[cfg(windows)]
-        assert_eq!(Platform::current(), Platform::Unavailable);
+        assert_eq!(Platform::current(), Platform::Governed);
     }
 }
 

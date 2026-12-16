@@ -1166,3 +1166,131 @@ fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
         HostLoadSessions::from_stored(serde_json::json!({"warn_at": 90, "refuse_at": 40}));
     assert!(crossed.warn_at <= crossed.refuse_at, "{crossed:?}");
 }
+
+#[test]
+fn linux_pressure_governance_refuses_after_sustained_critical_psi_samples() {
+    use super::super::probe::linux_pressure::{
+        parse_psi_resource, score_linux_pressure, PsiSnapshot,
+    };
+
+    let crit_psi = PsiSnapshot {
+        memory: parse_psi_resource(
+            "some avg10=62.00 avg60=35.00 avg300=15.00 total=5000\n\
+             full avg10=18.50 avg60=9.20 avg300=3.10 total=2500\n",
+        ),
+        cpu: None,
+        io: None,
+    };
+    let level = score_linux_pressure(&crit_psi, None).expect("critical PSI level");
+    assert_eq!(level, Level::Critical);
+
+    let sample = Input {
+        platform: Platform::current(),
+        ..input(level)
+    };
+    let mut governor = Governor::default();
+    let (seen, _) = feed(&mut governor, Instant::now(), vec![sample; 4]);
+    assert_eq!(seen.verdict.tier, Tier::Severe);
+    assert!(!seen.verdict.admit);
+    assert_eq!(seen.verdict.reason, Reason::Pressure);
+
+    // Escape hatches stay intact on all platforms.
+    let gate_off = Input {
+        platform: Platform::current(),
+        govern_launches: false,
+        ..input(level)
+    };
+    let (seen_gate_off, _) = feed(&mut Governor::default(), Instant::now(), vec![gate_off; 4]);
+    assert_eq!(seen_gate_off.verdict.tier, Tier::Severe);
+    assert!(seen_gate_off.verdict.admit);
+    assert_eq!(seen_gate_off.verdict.reason, Reason::LaunchGateOff);
+
+    let switched_off = Input {
+        platform: Platform::current(),
+        enabled: false,
+        ..input(level)
+    };
+    let (seen_off, _) = feed(
+        &mut Governor::default(),
+        Instant::now(),
+        vec![switched_off; 4],
+    );
+    assert!(seen_off.verdict.admit);
+    assert_eq!(seen_off.verdict.reason, Reason::SwitchedOff);
+}
+
+#[test]
+fn windows_memory_scorer_and_session_cap_enforcement_work_across_all_platforms() {
+    use super::super::probe::windows_pressure::{
+        score_windows_memory_pressure, WindowsMemoryStatus,
+    };
+
+    let gib = 1024 * 1024 * 1024;
+    let critical_win = WindowsMemoryStatus {
+        memory_load_pct: 95,
+        total_phys: 32 * gib,
+        avail_phys: 1 * gib,
+        total_page_file: 40 * gib,
+        avail_page_file: 2 * gib,
+    };
+    assert_eq!(
+        score_windows_memory_pressure(&critical_win),
+        Level::Critical
+    );
+
+    // Sampler startup succeeds without a Platform::Unavailable error.
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = super::super::SamplerOptions::new(dir.path().to_path_buf());
+    opts.cadence = Duration::from_millis(50);
+    opts.sensor_factory = Some(Box::new(|_| {
+        Box::new(super::super::ReplaySensor::new(vec![
+            super::super::HostSample {
+                pressure: super::super::Reading::Value(Level::Normal),
+                ..super::super::HostSample::default()
+            },
+        ]))
+    }));
+    let handle = super::super::start(opts).expect("sampler::start succeeds");
+    handle.stop();
+
+    // Session caps are enforced at refuse_at with Reason::SessionCap even when
+    // the report is SensorUnavailable or NotGoverned (as long as not SwitchedOff).
+    let caps = HostLoadSessions::default();
+    let ungoverned = GovernorReport::ungoverned();
+    let refused = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &ungoverned,
+        &SessionReading::Count(caps.refuse_at),
+        &caps,
+        &mut |_, _| false,
+    )
+    .unwrap_err();
+    assert_eq!(refused.verdict.reason, Reason::SessionCap);
+    assert!(!refused.verdict.admit);
+
+    // SwitchedOff still bypasses session caps (host_load.enabled = false escape hatch).
+    let mut off = Governor::default();
+    let (off_obs, off_t) = feed(
+        &mut off,
+        Instant::now(),
+        vec![
+            Input {
+                enabled: false,
+                ..input(Level::Normal)
+            };
+            2
+        ],
+    );
+    assert_eq!(off_obs.verdict.reason, Reason::SwitchedOff);
+    let off_report = off.report(off_t);
+    assert!(admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &off_report,
+        &SessionReading::Count(caps.refuse_at),
+        &caps,
+        &mut |_, _| false,
+    )
+    .is_ok());
+}

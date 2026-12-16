@@ -529,4 +529,84 @@ full avg10=0.05 avg60=0.01 avg300=0.00 total=123\n";
             Reading::Unavailable(Why::Unsupported)
         );
     }
+
+    #[test]
+    fn calibrates_linux_memory_io_cpu_contention_traces_and_fails_open_without_psi() {
+        // Calm multi-resource trace stays Normal.
+        let calm = PsiSnapshot {
+            memory: parse_psi_resource(
+                "some avg10=1.20 avg60=0.80 avg300=0.40 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            ),
+            cpu: parse_psi_resource("some avg10=8.50 avg60=5.20 avg300=3.10 total=200\n"),
+            io: parse_psi_resource(
+                "some avg10=4.00 avg60=2.50 avg300=1.00 total=50\nfull avg10=0.50 avg60=0.10 avg300=0.00 total=5\n",
+            ),
+        };
+        assert_eq!(score_linux_pressure(&calm, None), Some(Level::Normal));
+
+        // Memory contention escalation: Warn then Critical.
+        let mem_warn = PsiSnapshot {
+            memory: parse_psi_resource(
+                "some avg10=14.00 avg60=6.00 avg300=2.00 total=1000\nfull avg10=2.50 avg60=1.00 avg300=0.50 total=100\n",
+            ),
+            ..calm
+        };
+        assert_eq!(score_linux_pressure(&mem_warn, None), Some(Level::Warn));
+
+        let mem_crit = PsiSnapshot {
+            memory: parse_psi_resource(
+                "some avg10=55.00 avg60=28.00 avg300=12.00 total=9000\nfull avg10=12.00 avg60=6.50 avg300=2.00 total=3000\n",
+            ),
+            ..calm
+        };
+        assert_eq!(score_linux_pressure(&mem_crit, None), Some(Level::Critical));
+
+        // Sustained CPU contention escalates to Critical only when both avg10 and avg60 are hot.
+        let cpu_spike_only = PsiSnapshot {
+            cpu: parse_psi_resource("some avg10=65.00 avg60=20.00 avg300=5.00 total=400\n"),
+            ..calm
+        };
+        assert_eq!(
+            score_linux_pressure(&cpu_spike_only, None),
+            Some(Level::Warn)
+        );
+        let cpu_sustained = PsiSnapshot {
+            cpu: parse_psi_resource("some avg10=65.00 avg60=45.00 avg300=20.00 total=800\n"),
+            ..calm
+        };
+        assert_eq!(
+            score_linux_pressure(&cpu_sustained, None),
+            Some(Level::Critical)
+        );
+
+        // I/O contention escalation: Warn then Critical.
+        let io_warn = PsiSnapshot {
+            io: parse_psi_resource(
+                "some avg10=22.00 avg60=11.00 avg300=4.00 total=500\nfull avg10=6.00 avg60=3.00 avg300=1.00 total=100\n",
+            ),
+            ..calm
+        };
+        assert_eq!(score_linux_pressure(&io_warn, None), Some(Level::Warn));
+        let io_crit = PsiSnapshot {
+            io: parse_psi_resource(
+                "some avg10=45.00 avg60=30.00 avg300=15.00 total=2000\nfull avg10=28.00 avg60=18.00 avg300=8.00 total=900\n",
+            ),
+            ..calm
+        };
+        assert_eq!(score_linux_pressure(&io_crit, None), Some(Level::Critical));
+
+        // Kernel with /proc/pressure disabled and unbounded cgroup v2 fails open (None).
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let cg_root = dir.path().join("cgroup");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(&cg_root).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "0::/\n").unwrap();
+        std::fs::write(cg_root.join("memory.current"), "4096000\n").unwrap();
+        std::fs::write(cg_root.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            read_linux_pressure_in(&proc_root, &cg_root),
+            Reading::Unavailable(Why::Unsupported)
+        );
+    }
 }

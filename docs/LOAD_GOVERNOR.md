@@ -9,13 +9,12 @@ limits are, and what has been verified.
 
 ## Scope
 
-- **macOS is governed.** The sensor's readings are complete there, and the
-  cards that consume them may refuse, defer or shed work on them.
-- **Linux is observe-and-advise through PSI.** The sensor reads
-  `/proc/pressure/memory` and `/proc`. The PSI-to-level mapping has **not been
-  verified on a real Linux host**, so Linux never governs; it advises.
-- **Windows reports unavailable.** No sensor runs there. Readers see the
-  sensor as dead, and Health says "ungoverned: no sensor".
+- **macOS, Linux, and Windows are governed.**
+  - **macOS** reads sysctls, `host_statistics64`, `IOAccelerator`, `NSProcessInfo.thermalState`, and IOKit power/thermal sensors.
+  - **Linux** governs through PSI (`/proc/pressure/{memory,cpu,io}`), cgroup v2 memory limits (`memory.{current,high,max}`), `/proc/meminfo`, `/proc/stat`, `/proc/loadavg`, and `statvfs`. When `/proc/pressure/*` is disabled in the kernel and no cgroup v2 limit is configured, the sensor fails open with `Reason::SensorUnavailable`.
+  - **Windows** governs through `GlobalMemoryStatusEx`, `GetSystemTimes`, and `GetDiskFreeSpaceExW`. When Win32 memory queries fail (e.g. access errors), the sensor fails open with `Reason::SensorUnavailable`.
+- **Headless `waylode-mcp` fallback sampling.** Standalone `waylode-mcp` servers read `host-load.v1` and hydrate `GovernorReport` directly from `PublishedVerdict`. When no desktop app writer is active (`host-load.v1.desktop.lock` is not held), `waylode-mcp` participates in `host-load.v1.lock` single-writer election on a lightweight background thread at `CADENCE_MS` (`2_000 ms`), yields cleanly when the desktop app starts, and releases `host-load.v1.lock` on exit.
+- **Session caps (`host_load_sessions`)** are enforced on all platforms whenever `host_load.enabled` is true, even if the OS pressure sensor is temporarily `SensorUnavailable`.
 - **Cursor and Codex get advice only.** Their sessions are counted (Codex by
   executable), but Waylode holds no lease over them.
 - **"Time slots" means a priority queue with leases, not calendar booking.**
