@@ -41,7 +41,8 @@ pub struct SingleRunSample {
     pub initial_render_ms: f64,
     pub state_update_frame_p50_ms: f64,
     pub state_update_frame_p95_ms: f64,
-    pub rss_mib: f64,
+    pub rss_mib: Option<f64>,
+    pub peak_rss_mib: Option<f64>,
     pub idle_cpu_pct: f64,
 }
 
@@ -51,12 +52,14 @@ pub struct ViewBenchReport {
     pub view: String,
     pub gpui_version: String,
     pub platform: String,
+    pub harness: String,
     pub runs: usize,
     pub updates_per_run: usize,
     pub idle_window_ms: u64,
     pub initial_render_ms: SpreadStats,
     pub state_update_frame_ms: SpreadStats,
-    pub rss_mib: SpreadStats,
+    pub rss_mib: Option<SpreadStats>,
+    pub peak_rss_mib: Option<SpreadStats>,
     pub idle_cpu_pct: SpreadStats,
     pub samples: Vec<SingleRunSample>,
 }
@@ -101,8 +104,12 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-/// Reads current process resident set size (RSS) in MiB.
-pub fn current_rss_mib() -> f64 {
+/// Reads current process resident set size (RSS) in MiB when supported by the OS.
+///
+/// Returns `None` on platforms without a current-RSS reader rather than
+/// substituting peak RSS (`ru_maxrss`), which is reported separately by
+/// [`peak_rss_mib`].
+pub fn current_rss_mib() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -110,13 +117,18 @@ pub fn current_rss_mib() -> f64 {
                 if let Some(rest) = line.strip_prefix("VmRSS:") {
                     if let Some(kb_str) = rest.split_whitespace().next() {
                         if let Ok(kb) = kb_str.parse::<f64>() {
-                            return kb / 1024.0;
+                            return Some(kb / 1024.0);
                         }
                     }
                 }
             }
         }
     }
+    None
+}
+
+/// Reads process peak resident set size (`ru_maxrss`) in MiB on Unix platforms.
+pub fn peak_rss_mib() -> Option<f64> {
     #[cfg(unix)]
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -124,15 +136,15 @@ pub fn current_rss_mib() -> f64 {
         if rc == 0 {
             #[cfg(target_os = "macos")]
             {
-                return usage.ru_maxrss as f64 / (1024.0 * 1024.0);
+                return Some(usage.ru_maxrss as f64 / (1024.0 * 1024.0));
             }
             #[cfg(not(target_os = "macos"))]
             {
-                return usage.ru_maxrss as f64 / 1024.0;
+                return Some(usage.ru_maxrss as f64 / 1024.0);
             }
         }
     }
-    0.0
+    None
 }
 
 /// Returns total process CPU time (user + system) in seconds.
@@ -173,15 +185,22 @@ pub fn run_view_benchmark(runs: usize) -> ViewBenchReport {
     let mut all_initial_ms = Vec::with_capacity(runs);
     let mut all_update_frames_ms = Vec::with_capacity(runs * UPDATES_PER_RUN);
     let mut all_rss_mib = Vec::with_capacity(runs);
+    let mut all_peak_rss_mib = Vec::with_capacity(runs);
     let mut all_idle_cpu_pct = Vec::with_capacity(runs);
 
     for run_idx in 1..=runs {
-        let (initial_ms, frame_times_ms, rss_mib, idle_cpu_pct) = run_single_iteration(run_idx);
+        let (initial_ms, frame_times_ms, rss_mib, peak_rss_mib, idle_cpu_pct) =
+            run_single_iteration(run_idx);
         let run_update_spread = compute_spread(&frame_times_ms);
 
         all_initial_ms.push(initial_ms);
         all_update_frames_ms.extend_from_slice(&frame_times_ms);
-        all_rss_mib.push(rss_mib);
+        if let Some(rss) = rss_mib {
+            all_rss_mib.push(rss);
+        }
+        if let Some(peak) = peak_rss_mib {
+            all_peak_rss_mib.push(peak);
+        }
         all_idle_cpu_pct.push(idle_cpu_pct);
 
         samples.push(SingleRunSample {
@@ -189,7 +208,8 @@ pub fn run_view_benchmark(runs: usize) -> ViewBenchReport {
             initial_render_ms: round4(initial_ms),
             state_update_frame_p50_ms: run_update_spread.p50,
             state_update_frame_p95_ms: run_update_spread.p95,
-            rss_mib: round4(rss_mib),
+            rss_mib: rss_mib.map(round4),
+            peak_rss_mib: peak_rss_mib.map(round4),
             idle_cpu_pct: round4(idle_cpu_pct),
         });
     }
@@ -198,18 +218,20 @@ pub fn run_view_benchmark(runs: usize) -> ViewBenchReport {
         view: "LappiSettingsView".to_string(),
         gpui_version: "0.3.0".to_string(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        harness: "headless TestAppContext + VisualTestContext + InMemoryLappiBackend".to_string(),
         runs,
         updates_per_run: UPDATES_PER_RUN,
         idle_window_ms: IDLE_WINDOW.as_millis() as u64,
         initial_render_ms: compute_spread(&all_initial_ms),
         state_update_frame_ms: compute_spread(&all_update_frames_ms),
-        rss_mib: compute_spread(&all_rss_mib),
+        rss_mib: (!all_rss_mib.is_empty()).then(|| compute_spread(&all_rss_mib)),
+        peak_rss_mib: (!all_peak_rss_mib.is_empty()).then(|| compute_spread(&all_peak_rss_mib)),
         idle_cpu_pct: compute_spread(&all_idle_cpu_pct),
         samples,
     }
 }
 
-fn run_single_iteration(seed: usize) -> (f64, Vec<f64>, f64, f64) {
+fn run_single_iteration(seed: usize) -> (f64, Vec<f64>, Option<f64>, Option<f64>, f64) {
     gpui::run_test_once(
         seed as u64,
         Box::new(move |dispatcher| {
@@ -243,10 +265,11 @@ fn run_single_iteration(seed: usize) -> (f64, Vec<f64>, f64, f64) {
                 frame_times_ms.push(frame_start.elapsed().as_secs_f64() * 1_000.0);
             }
 
-            // 3. Resident memory after layout & updates
+            // 3. Current RSS and peak RSS after layout & updates
             let rss_mib = current_rss_mib();
+            let peak_rss_mib = peak_rss_mib();
 
-            // 4. Idle CPU (%) over a quiet window with the view mounted
+            // 4. Idle CPU (%) over a quiet sleep window in the headless harness
             let cpu_before = process_cpu_seconds();
             let wall_before = Instant::now();
             std::thread::sleep(IDLE_WINDOW);
@@ -254,7 +277,13 @@ fn run_single_iteration(seed: usize) -> (f64, Vec<f64>, f64, f64) {
             let cpu_delta = (process_cpu_seconds() - cpu_before).max(0.0);
             let idle_cpu_pct = (cpu_delta / wall_secs) * 100.0;
 
-            (initial_ms, frame_times_ms, rss_mib, idle_cpu_pct)
+            (
+                initial_ms,
+                frame_times_ms,
+                rss_mib,
+                peak_rss_mib,
+                idle_cpu_pct,
+            )
         }),
     )
 }
@@ -269,23 +298,32 @@ pub fn format_markdown_report(report: &ViewBenchReport) -> String {
     ));
     out.push_str(&format!("- **GPUI version**: `{}`\n", report.gpui_version));
     out.push_str(&format!("- **Platform**: `{}`\n", report.platform));
+    out.push_str(&format!("- **Harness**: `{}`\n", report.harness));
     out.push_str(&format!(
-        "- **Runs**: `{}` (`{}` state-update frames/run, `{} ms` idle window/run)\n",
+        "- **Runs**: `{}` (`{}` state-update frames/run, `{} ms` idle sleep window/run)\n",
         report.runs, report.updates_per_run, report.idle_window_ms
     ));
     out.push_str(
         "- **Command**: `cargo run --release --manifest-path crates/waylode-gpui-views/Cargo.toml -- --bench-view --runs 7`\n\n",
     );
+    out.push_str(
+        "> **Scope note**: These figures measure the isolated headless GPUI benchmark harness (`TestAppContext` + `InMemoryLappiBackend`, with idle CPU sampled around `thread::sleep`) and do not represent full native desktop application resource usage.\n\n",
+    );
 
     out.push_str("## Summary Spread\n\n");
     out.push_str("| Metric | min | p25 | median (p50) | p75 | IQR | p95 | max |\n");
     out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
-    let rows = [
+    let mut rows: Vec<(&str, &SpreadStats)> = vec![
         ("Initial render/layout (ms)", &report.initial_render_ms),
         ("State-update frame (ms)", &report.state_update_frame_ms),
-        ("Resident memory (RSS MiB)", &report.rss_mib),
-        ("Idle CPU (%)", &report.idle_cpu_pct),
     ];
+    if let Some(rss) = &report.rss_mib {
+        rows.push(("Current resident memory (VmRSS MiB)", rss));
+    }
+    if let Some(peak_rss) = &report.peak_rss_mib {
+        rows.push(("Peak resident memory (ru_maxrss MiB)", peak_rss));
+    }
+    rows.push(("Harness idle CPU (%)", &report.idle_cpu_pct));
     for (label, s) in rows {
         out.push_str(&format!(
             "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
@@ -295,17 +333,26 @@ pub fn format_markdown_report(report: &ViewBenchReport) -> String {
 
     out.push_str("\n## Per-Run Samples\n\n");
     out.push_str(
-        "| Run | Initial render (ms) | Update frame p50 (ms) | Update frame p95 (ms) | RSS (MiB) | Idle CPU (%) |\n",
+        "| Run | Initial render (ms) | Update frame p50 (ms) | Update frame p95 (ms) | Current RSS (MiB) | Peak RSS (MiB) | Idle CPU (%) |\n",
     );
-    out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for sample in &report.samples {
+        let rss_str = sample
+            .rss_mib
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let peak_rss_str = sample
+            .peak_rss_mib
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "n/a".to_string());
         out.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+            "| {} | {:.4} | {:.4} | {:.4} | {} | {} | {:.4} |\n",
             sample.run,
             sample.initial_render_ms,
             sample.state_update_frame_p50_ms,
             sample.state_update_frame_p95_ms,
-            sample.rss_mib,
+            rss_str,
+            peak_rss_str,
             sample.idle_cpu_pct
         ));
     }

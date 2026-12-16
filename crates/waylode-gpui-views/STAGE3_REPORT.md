@@ -1,6 +1,6 @@
 # Stage 3 Native GPUI View Migration Report
 
-> **Merge gate**: This PR is intentionally isolated (`crates/waylode-gpui-views` is **not** wired into `src-tauri/Cargo.toml`) and merge is **gated on owner sign-off of Stages 1 & 2**. The embedded browser pane remains untouched on `wry`.
+> **Merge gate**: This PR is intentionally isolated (`crates/waylode-gpui-views` is **not** wired into `src-tauri/Cargo.toml`) and merge is **gated on owner sign-off of Stages 1 & 2**. The embedded browser pane remains untouched on `wry`. Because the Svelte panel and its 2 IPC commands are deleted in this PR while the GPUI crate remains isolated, a desktop release must not ship from this branch until Stages 1 & 2 are signed off and `LappiSettingsView` is mounted in the desktop app with a production `LappiBackend` reading/writing `src-tauri/src/tool_config.rs` and live `src-tauri/src/lappi/record` status.
 
 ## 1. Migrated View
 
@@ -23,7 +23,7 @@
 
 ## 3. Repeated-Run Benchmark Summary (`--bench-view --runs 7`)
 
-Executed in release mode on `linux-x86_64` via:
+Executed in release mode on `linux-x86_64` using the headless benchmark harness (`TestAppContext` + `VisualTestContext` + `InMemoryLappiBackend`, with idle CPU sampled around `std::thread::sleep(80ms)`) via:
 
 ```bash
 cargo run --release --manifest-path crates/waylode-gpui-views/Cargo.toml -- --bench-view --runs 7 \
@@ -33,18 +33,19 @@ cargo run --release --manifest-path crates/waylode-gpui-views/Cargo.toml -- --be
 
 | Metric | min | p25 | median (p50) | p75 | IQR | p95 | max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Initial render/layout (ms) | 0.4293 | 0.4452 | 0.4819 | 0.6116 | 0.1664 | 0.7086 | 0.7489 |
-| State-update frame (ms) | 0.0837 | 0.0877 | 0.0935 | 0.1045 | 0.0168 | 0.1601 | 0.2754 |
-| Resident memory (RSS MiB) | 5.2852 | 5.5117 | 5.5313 | 5.5410 | 0.0293 | 5.5539 | 5.5586 |
-| Idle CPU (%) | 0.0835 | 0.0897 | 0.0947 | 0.1383 | 0.0485 | 0.1747 | 0.1753 |
+| Initial render/layout (ms) | 0.3945 | 0.4375 | 0.5088 | 0.6106 | 0.1730 | 0.6653 | 0.6837 |
+| State-update frame (ms) | 0.0853 | 0.0899 | 0.0936 | 0.1059 | 0.0160 | 0.1628 | 0.4840 |
+| Current resident memory (VmRSS MiB) | 5.5195 | 5.6836 | 5.7070 | 5.7207 | 0.0371 | 5.7320 | 5.7344 |
+| Peak resident memory (ru_maxrss MiB) | 74.4648 | 74.4648 | 74.4648 | 74.4648 | 0.0000 | 74.4648 | 74.4648 |
+| Harness idle CPU (%) | 0.0785 | 0.0903 | 0.0972 | 0.1065 | 0.0162 | 0.1374 | 0.1482 |
 
 Full per-run samples are recorded in `docs/perf-data/stage3-gpui-view-bench.json` and `docs/perf-data/stage3-gpui-view-bench.md`.
 
 ## 4. GPUI Strengths (Observed in Stage 3)
 
 1. **Direct Rust state binding**: `LappiSettingsView` binds directly to the Rust `LappiBackend` trait (`LappiSettings`, `StoreStatus`, `LappiViewState`), eliminating duplicate TypeScript interfaces (`lappiStore.ts`), `check-coverage-types.mjs` drift contracts, and capability allowlist entries.
-2. **Zero JSON IPC round-trip**: Toggling a switch calls directly into Rust state without serializing/deserializing JSON across a WebView IPC bridge, yielding sub-100 µs median state-update frames (`0.0935 ms` p50, `0.1601 ms` p95).
-3. **Smaller resident memory & fast initial layout**: The isolated GPUI view process settles at `5.53 MiB` median RSS with `0.48 ms` median initial layout/render time and `< 0.10%` median idle CPU — orders of magnitude smaller than hosting a WebView process.
+2. **Zero JSON IPC round-trip**: Toggling a switch calls directly into Rust state without serializing/deserializing JSON across a WebView IPC bridge, yielding sub-100 µs median state-update frames in the headless harness (`0.0936 ms` p50, `0.1628 ms` p95).
+3. **Low headless-harness overhead**: In the isolated headless benchmark harness (`TestAppContext` + `InMemoryLappiBackend`), the benchmark process settles at `5.71 MiB` median current RSS (`VmRSS`; `74.46 MiB` process peak `ru_maxrss`), `0.51 ms` median initial layout/render time, and `< 0.10%` median idle CPU (sampled around `thread::sleep`). These figures measure the headless harness only and do not establish full native-application resource usage or a direct WebView comparison.
 4. **Deterministic headless UI testing**: `gpui 0.3.0`'s `TestAppContext` / `VisualTestContext` lets unit tests exercise real layout, focus handles, and action dispatch without spinning up a browser or WebView.
 
 ## 5. GPUI Weaknesses & Tradeoffs (Plain Assessment)

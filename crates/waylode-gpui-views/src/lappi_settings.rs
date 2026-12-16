@@ -208,9 +208,13 @@ pub struct LappiSettingsView {
     state: LappiViewState,
     busy: bool,
     attempted_initial_load: bool,
+    loaded: bool,
     error: Option<String>,
     focused_control: FocusedControl,
     focus_handle: FocusHandle,
+    ask_focus_handle: FocusHandle,
+    record_focus_handle: FocusHandle,
+    retry_focus_handle: FocusHandle,
 }
 
 impl LappiSettingsView {
@@ -221,9 +225,13 @@ impl LappiSettingsView {
             state: LappiViewState::default(),
             busy: false,
             attempted_initial_load: false,
+            loaded: false,
             error: None,
             focused_control: FocusedControl::AskToggle,
             focus_handle: cx.focus_handle(),
+            ask_focus_handle: cx.focus_handle(),
+            record_focus_handle: cx.focus_handle(),
+            retry_focus_handle: cx.focus_handle(),
         };
         view.request_initial_load(cx);
         view
@@ -248,6 +256,7 @@ impl LappiSettingsView {
         match self.backend.load() {
             Ok(next) => {
                 self.state = next;
+                self.loaded = true;
                 if self.focused_control == FocusedControl::RetryButton {
                     self.focused_control = FocusedControl::AskToggle;
                 }
@@ -261,8 +270,11 @@ impl LappiSettingsView {
     }
 
     /// Saves updated switches directly through the Rust backend.
+    ///
+    /// Requires a successful prior [`LappiBackend::load`] so a failed initial
+    /// read cannot overwrite persisted switches with default `false` values.
     pub fn save_settings(&mut self, next: LappiSettings, cx: &mut Context<Self>) {
-        if self.busy || !self.state.transport_supported {
+        if self.busy || !self.loaded || !self.state.transport_supported {
             return;
         }
         self.busy = true;
@@ -310,7 +322,34 @@ impl LappiSettingsView {
 
     /// Returns whether toggles are currently disabled.
     pub fn toggles_disabled(&self) -> bool {
-        self.busy || !self.state.transport_supported
+        self.busy || !self.loaded || !self.state.transport_supported
+    }
+
+    /// Returns the persistent GPUI [`FocusHandle`] for a specific control.
+    pub fn control_focus_handle(&self, control: FocusedControl) -> FocusHandle {
+        self.focus_handle_for(control).clone()
+    }
+
+    fn focus_handle_for(&self, control: FocusedControl) -> &FocusHandle {
+        match control {
+            FocusedControl::AskToggle => &self.ask_focus_handle,
+            FocusedControl::RecordToggle => &self.record_focus_handle,
+            FocusedControl::RetryButton => &self.retry_focus_handle,
+        }
+    }
+
+    /// Resolves the active control from native GPUI focus first so AccessKit
+    /// and keyboard selection stay synchronized, falling back to logical focus.
+    fn active_control(&self, window: &Window) -> FocusedControl {
+        if self.ask_focus_handle.is_focused(window) {
+            FocusedControl::AskToggle
+        } else if self.record_focus_handle.is_focused(window) {
+            FocusedControl::RecordToggle
+        } else if self.error.is_some() && self.retry_focus_handle.is_focused(window) {
+            FocusedControl::RetryButton
+        } else {
+            self.focused_control
+        }
     }
 
     fn focus_order(&self) -> Vec<FocusedControl> {
@@ -321,43 +360,58 @@ impl LappiSettingsView {
         order
     }
 
-    fn on_focus_next(&mut self, _: &FocusNext, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.focus_order();
-        let current_idx = order
-            .iter()
-            .position(|c| *c == self.focused_control)
-            .unwrap_or(0);
-        self.focused_control = order[(current_idx + 1) % order.len()];
+        let current = self.active_control(window);
+        let current_idx = order.iter().position(|c| *c == current).unwrap_or(0);
+        let next = order[(current_idx + 1) % order.len()];
+        self.focused_control = next;
+        let handle = self.focus_handle_for(next).clone();
+        window.focus(&handle, cx);
         cx.notify();
     }
 
-    fn on_focus_prev(&mut self, _: &FocusPrev, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.focus_order();
-        let current_idx = order
-            .iter()
-            .position(|c| *c == self.focused_control)
-            .unwrap_or(0);
-        self.focused_control = order[(current_idx + order.len() - 1) % order.len()];
+        let current = self.active_control(window);
+        let current_idx = order.iter().position(|c| *c == current).unwrap_or(0);
+        let prev = order[(current_idx + order.len() - 1) % order.len()];
+        self.focused_control = prev;
+        let handle = self.focus_handle_for(prev).clone();
+        window.focus(&handle, cx);
         cx.notify();
     }
 
     fn on_toggle_focused(
         &mut self,
         _: &ToggleFocused,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.focused_control {
+        let active = self.active_control(window);
+        self.focused_control = active;
+        match active {
             FocusedControl::AskToggle => self.toggle_ask(cx),
             FocusedControl::RecordToggle => self.toggle_record(cx),
-            FocusedControl::RetryButton => self.reload(cx),
+            FocusedControl::RetryButton => {
+                self.reload(cx);
+                if self.error.is_none() {
+                    let handle = self.ask_focus_handle.clone();
+                    window.focus(&handle, cx);
+                }
+            }
         }
     }
 
-    fn on_retry_load(&mut self, _: &RetryLoad, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_retry_load(&mut self, _: &RetryLoad, window: &mut Window, cx: &mut Context<Self>) {
         self.reload(cx);
+        if self.error.is_none() && self.retry_focus_handle.is_focused(window) {
+            let handle = self.ask_focus_handle.clone();
+            window.focus(&handle, cx);
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_switch_row(
         &self,
         id: &'static str,
@@ -365,10 +419,11 @@ impl LappiSettingsView {
         description: &'static str,
         checked: bool,
         control: FocusedControl,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let disabled = self.toggles_disabled();
-        let is_focused = self.focused_control == control;
+        let is_focused = self.active_control(window) == control;
         let toggled = if checked {
             Toggled::True
         } else {
@@ -389,7 +444,7 @@ impl LappiSettingsView {
 
         div()
             .id(id)
-            .focusable()
+            .track_focus(self.focus_handle_for(control))
             .tab_stop(true)
             .role(Role::Switch)
             .aria_label(label)
@@ -400,16 +455,21 @@ impl LappiSettingsView {
                 let entity = cx.entity().downgrade();
                 move |_, _, cx| {
                     entity
-                        .update(cx, |this, cx| match control {
-                            FocusedControl::AskToggle => this.toggle_ask(cx),
-                            FocusedControl::RecordToggle => this.toggle_record(cx),
-                            FocusedControl::RetryButton => this.reload(cx),
+                        .update(cx, |this, cx| {
+                            this.focused_control = control;
+                            match control {
+                                FocusedControl::AskToggle => this.toggle_ask(cx),
+                                FocusedControl::RecordToggle => this.toggle_record(cx),
+                                FocusedControl::RetryButton => this.reload(cx),
+                            }
                         })
                         .ok();
                 }
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.focused_control = control;
+                let handle = this.focus_handle_for(control).clone();
+                window.focus(&handle, cx);
                 match control {
                     FocusedControl::AskToggle => this.toggle_ask(cx),
                     FocusedControl::RecordToggle => this.toggle_record(cx),
@@ -472,7 +532,7 @@ impl Focusable for LappiSettingsView {
 }
 
 impl Render for LappiSettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
             .id("lappi-settings")
             .key_context("LappiSettings")
@@ -505,6 +565,7 @@ impl Render for LappiSettingsView {
                 ASK_TOGGLE_DESCRIPTION,
                 self.state.settings.ask_on_ambiguous_commit_type,
                 FocusedControl::AskToggle,
+                window,
                 cx,
             ))
             .child(self.render_switch_row(
@@ -513,6 +574,7 @@ impl Render for LappiSettingsView {
                 RECORD_TOGGLE_DESCRIPTION,
                 self.state.settings.record_caller_data,
                 FocusedControl::RecordToggle,
+                window,
                 cx,
             ));
 
@@ -543,7 +605,7 @@ impl Render for LappiSettingsView {
 
         if let Some(err) = &self.error {
             let err_text = SharedString::from(err.clone());
-            let retry_focused = self.focused_control == FocusedControl::RetryButton;
+            let retry_focused = self.active_control(window) == FocusedControl::RetryButton;
             root = root
                 .child(
                     div()
@@ -557,7 +619,7 @@ impl Render for LappiSettingsView {
                 .child(
                     div()
                         .id("lappi-retry")
-                        .focusable()
+                        .track_focus(&self.retry_focus_handle)
                         .tab_stop(true)
                         .role(Role::Button)
                         .aria_label(RETRY_BUTTON_LABEL)
@@ -568,9 +630,15 @@ impl Render for LappiSettingsView {
                                 entity.update(cx, |this, cx| this.reload(cx)).ok();
                             }
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.focused_control = FocusedControl::RetryButton;
+                            let retry_handle = this.retry_focus_handle.clone();
+                            window.focus(&retry_handle, cx);
                             this.reload(cx);
+                            if this.error.is_none() {
+                                let ask_handle = this.ask_focus_handle.clone();
+                                window.focus(&ask_handle, cx);
+                            }
                         }))
                         .px_2()
                         .py_1()
@@ -783,6 +851,107 @@ mod tests {
             assert_eq!(v.error(), None);
             assert!(v.state().collect_forced_off);
             assert_eq!(v.focused_control(), FocusedControl::AskToggle);
+        });
+    }
+
+    #[gpui::test]
+    async fn failed_initial_load_disables_saves_until_retry_succeeds(cx: &mut TestAppContext) {
+        let mut state = supported_state();
+        state.settings = LappiSettings {
+            ask_on_ambiguous_commit_type: true,
+            record_caller_data: true,
+        };
+        let backend = Arc::new(InMemoryLappiBackend::new(state));
+        backend.fail_next_load("read failed");
+        let backend_dyn: Arc<dyn LappiBackend> = backend.clone();
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| LappiSettingsView::new(backend_dyn, cx))
+                })
+            })
+            .await
+            .expect("open test window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).expect("root view");
+
+        // Toggles stay disabled and cannot overwrite persisted state before first successful read.
+        let focus = view.read_with(&vcx, |v, _| v.focus_handle.clone());
+        vcx.update(|window, cx| {
+            focus.dispatch_action(&ToggleFocused, window, cx);
+        });
+        assert_eq!(backend.save_calls(), 0);
+        view.read_with(&vcx, |v, _| {
+            assert!(v.toggles_disabled());
+            assert_eq!(v.error(), Some("read failed"));
+        });
+
+        // Retrying succeeds, restores persisted flags, and re-enables saving.
+        vcx.update(|window, cx| {
+            focus.dispatch_action(&RetryLoad, window, cx);
+        });
+        assert_eq!(backend.load_calls(), 2);
+        view.read_with(&vcx, |v, _| {
+            assert!(!v.toggles_disabled());
+            assert!(v.state().settings.ask_on_ambiguous_commit_type);
+            assert!(v.state().settings.record_caller_data);
+        });
+
+        vcx.update(|window, cx| {
+            focus.dispatch_action(&ToggleFocused, window, cx);
+        });
+        assert_eq!(backend.save_calls(), 1);
+        view.read_with(&vcx, |v, _| {
+            assert!(!v.state().settings.ask_on_ambiguous_commit_type);
+            assert!(v.state().settings.record_caller_data);
+        });
+    }
+
+    #[gpui::test]
+    async fn native_focus_and_keyboard_navigation_stay_synchronized(cx: &mut TestAppContext) {
+        let backend = Arc::new(InMemoryLappiBackend::new(supported_state()));
+        let backend_dyn: Arc<dyn LappiBackend> = backend.clone();
+
+        cx.update(bind_keys);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| LappiSettingsView::new(backend_dyn, cx))
+                })
+            })
+            .await
+            .expect("open test window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let view = window.root(&mut vcx).expect("root view");
+
+        let (ask_handle, record_handle) = view.read_with(&vcx, |v, _| {
+            (
+                v.control_focus_handle(FocusedControl::AskToggle),
+                v.control_focus_handle(FocusedControl::RecordToggle),
+            )
+        });
+
+        // Simulating AccessKit focusing Record directly while focused_control is still Ask.
+        vcx.update(|window, cx| {
+            window.focus(&record_handle, cx);
+            record_handle.dispatch_action(&ToggleFocused, window, cx);
+        });
+        assert_eq!(backend.save_calls(), 1);
+        view.read_with(&vcx, |v, _| {
+            assert!(!v.state().settings.ask_on_ambiguous_commit_type);
+            assert!(v.state().settings.record_caller_data);
+            assert_eq!(v.focused_control(), FocusedControl::RecordToggle);
+        });
+
+        // FocusPrev moves native GPUI focus back to AskToggle.
+        vcx.update(|window, cx| {
+            record_handle.dispatch_action(&FocusPrev, window, cx);
+            assert!(ask_handle.is_focused(window));
+            assert!(!record_handle.is_focused(window));
         });
     }
 }

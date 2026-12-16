@@ -3,26 +3,30 @@
 - **View**: `LappiSettingsView` (migrated from `src/lib/components/LappiSettings.svelte`)
 - **GPUI version**: `0.3.0`
 - **Platform**: `linux-x86_64`
-- **Runs**: `7` (`25` state-update frames/run, `80 ms` idle window/run)
+- **Harness**: `headless TestAppContext + VisualTestContext + InMemoryLappiBackend`
+- **Runs**: `7` (`25` state-update frames/run, `80 ms` idle sleep window/run)
 - **Command**: `cargo run --release --manifest-path crates/waylode-gpui-views/Cargo.toml -- --bench-view --runs 7`
+
+> **Scope note**: These figures measure the isolated headless GPUI benchmark harness (`TestAppContext` + `InMemoryLappiBackend`, with idle CPU sampled around `thread::sleep`) and do not represent full native desktop application resource usage.
 
 ## Summary Spread
 
 | Metric | min | p25 | median (p50) | p75 | IQR | p95 | max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Initial render/layout (ms) | 0.4293 | 0.4452 | 0.4819 | 0.6116 | 0.1664 | 0.7086 | 0.7489 |
-| State-update frame (ms) | 0.0837 | 0.0877 | 0.0935 | 0.1045 | 0.0168 | 0.1601 | 0.2754 |
-| Resident memory (RSS MiB) | 5.2852 | 5.5117 | 5.5313 | 5.5410 | 0.0293 | 5.5539 | 5.5586 |
-| Idle CPU (%) | 0.0835 | 0.0897 | 0.0947 | 0.1383 | 0.0485 | 0.1747 | 0.1753 |
+| Initial render/layout (ms) | 0.3945 | 0.4375 | 0.5088 | 0.6106 | 0.1730 | 0.6653 | 0.6837 |
+| State-update frame (ms) | 0.0853 | 0.0899 | 0.0936 | 0.1059 | 0.0160 | 0.1628 | 0.4840 |
+| Current resident memory (VmRSS MiB) | 5.5195 | 5.6836 | 5.7070 | 5.7207 | 0.0371 | 5.7320 | 5.7344 |
+| Peak resident memory (ru_maxrss MiB) | 74.4648 | 74.4648 | 74.4648 | 74.4648 | 0.0000 | 74.4648 | 74.4648 |
+| Harness idle CPU (%) | 0.0785 | 0.0903 | 0.0972 | 0.1065 | 0.0162 | 0.1374 | 0.1482 |
 
 ## Per-Run Samples
 
-| Run | Initial render (ms) | Update frame p50 (ms) | Update frame p95 (ms) | RSS (MiB) | Idle CPU (%) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.7489 | 0.0932 | 0.1567 | 5.2852 | 0.0885 |
-| 2 | 0.4580 | 0.0937 | 0.1668 | 5.5000 | 0.0910 |
-| 3 | 0.4819 | 0.0941 | 0.1646 | 5.5234 | 0.0835 |
-| 4 | 0.6146 | 0.0947 | 0.1548 | 5.5313 | 0.1034 |
-| 5 | 0.6085 | 0.0953 | 0.1363 | 5.5391 | 0.1731 |
-| 6 | 0.4323 | 0.0934 | 0.1463 | 5.5430 | 0.1753 |
-| 7 | 0.4293 | 0.0926 | 0.1516 | 5.5586 | 0.0947 |
+| Run | Initial render (ms) | Update frame p50 (ms) | Update frame p95 (ms) | Current RSS (MiB) | Peak RSS (MiB) | Idle CPU (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.5988 | 0.0935 | 0.1518 | 5.5195 | 74.4648 | 0.0785 |
+| 2 | 0.6837 | 0.0940 | 0.1497 | 5.6719 | 74.4648 | 0.0972 |
+| 3 | 0.6223 | 0.0915 | 0.1660 | 5.6953 | 74.4648 | 0.0885 |
+| 4 | 0.3945 | 0.0962 | 0.1500 | 5.7070 | 74.4648 | 0.1482 |
+| 5 | 0.4105 | 0.0941 | 0.1546 | 5.7148 | 74.4648 | 0.1009 |
+| 6 | 0.5088 | 0.0955 | 0.1570 | 5.7266 | 74.4648 | 0.1121 |
+| 7 | 0.4645 | 0.0935 | 0.1586 | 5.7344 | 74.4648 | 0.0922 |
