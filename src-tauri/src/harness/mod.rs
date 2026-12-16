@@ -216,6 +216,7 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
     if let Some(protected) = command_protected_write_target(repo_path, command) {
         return ScopedVerdict {
             bound: false,
+            has_command_allowlist: false,
             unscoped: None,
             verdict: protected_agent_write_verdict(command, &protected),
         };
@@ -223,23 +224,30 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
     let ask =
         |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
     let caller = match hook_scope(repo_path) {
-        HookScope::Declared(scope) => ScopedVerdict {
-            bound: true,
-            unscoped: None,
-            verdict: ask(Some(&scope)),
-        },
+        HookScope::Declared(scope) => {
+            let has_command_allowlist = !scope.allowed_commands.is_empty();
+            ScopedVerdict {
+                bound: true,
+                has_command_allowlist,
+                unscoped: None,
+                verdict: ask(Some(&scope)),
+            }
+        }
         HookScope::Unbound => ScopedVerdict {
             bound: false,
+            has_command_allowlist: false,
             unscoped: None,
             verdict: ask(None),
         },
         HookScope::Untrusted => ScopedVerdict {
             bound: false,
+            has_command_allowlist: false,
             unscoped: Some(UNSCOPED_UNTRUSTED),
             verdict: ask(None),
         },
         HookScope::Unresolved(failure) => ScopedVerdict {
             bound: true,
+            has_command_allowlist: false,
             unscoped: None,
             verdict: failure.verdict(command),
         },
@@ -253,6 +261,7 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
         if let Some(clause) = unresolved_git_c(command) {
             return ScopedVerdict {
                 bound: true,
+                has_command_allowlist: caller.has_command_allowlist,
                 unscoped: None,
                 verdict: unresolved_git_c_verdict(command, clause, &caller.verdict.task_id),
             };
@@ -264,13 +273,20 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
         };
         match hook_scope(sib_str) {
             HookScope::Declared(sib_scope) => {
+                let sib_has_allowlist = !sib_scope.allowed_commands.is_empty();
                 let sib_verdict =
                     policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
                 let real_sibling_block = sib_verdict.blocks()
                     && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
-                if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {
+                let unexpected_sibling_demotion =
+                    sib_has_allowlist && sib_verdict.status == PolicyStatus::Demoted;
+                if real_sibling_block
+                    || unexpected_sibling_demotion
+                    || sib_verdict.status == PolicyStatus::Unchecked
+                {
                     return ScopedVerdict {
                         bound: true,
+                        has_command_allowlist: sib_has_allowlist,
                         unscoped: None,
                         verdict: sib_verdict,
                     };
@@ -279,6 +295,7 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             HookScope::Unresolved(failure) => {
                 return ScopedVerdict {
                     bound: true,
+                    has_command_allowlist: false,
                     unscoped: None,
                     verdict: failure.verdict(command),
                 };
@@ -1638,6 +1655,7 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
         if let Some(kind) = is_protected_agent_write_path(repo_path, file_path) {
             return FileScopeCheck::Judged(Box::new(ScopedVerdict {
                 bound: false,
+                has_command_allowlist: false,
                 unscoped: None,
                 verdict: protected_agent_write_verdict(file_path, kind),
             }));
@@ -1646,6 +1664,7 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
     match hook_scope(repo_path) {
         HookScope::Declared(scope) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
+            has_command_allowlist: false,
             unscoped: None,
             verdict: check_file(repo_path, file_path, op, Some(&scope)),
         })),
@@ -1655,6 +1674,7 @@ pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) ->
         },
         HookScope::Unresolved(failure) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
+            has_command_allowlist: false,
             unscoped: None,
             verdict: failure.verdict(file_path),
         })),
@@ -1690,6 +1710,7 @@ pub(crate) fn check_file_in_other_checkout(
         if let Some(kind) = is_protected_agent_write_path(owner_root, owner_target) {
             return FileScopeCheck::Judged(Box::new(ScopedVerdict {
                 bound: false,
+                has_command_allowlist: false,
                 unscoped: None,
                 verdict: protected_agent_write_verdict(owner_target, kind),
             }));
@@ -1733,6 +1754,7 @@ pub(crate) fn check_file_in_other_checkout(
                 };
                 return FileScopeCheck::Judged(Box::new(ScopedVerdict {
                     bound: true,
+                    has_command_allowlist: false,
                     unscoped: None,
                     verdict,
                 }));
@@ -1740,6 +1762,7 @@ pub(crate) fn check_file_in_other_checkout(
             HookScope::Unresolved(failure) => {
                 return FileScopeCheck::Judged(Box::new(ScopedVerdict {
                     bound: true,
+                    has_command_allowlist: false,
                     unscoped: None,
                     verdict: failure.verdict(owner_target),
                 }));
@@ -1798,6 +1821,9 @@ pub(crate) struct ScopedVerdict {
     /// True when the checkout is bound to a task, or a binding could not be
     /// ruled out. Never inferred from `verdict.task_id`.
     pub bound: bool,
+    /// True when the bound task declared a non-empty `allowed_commands`
+    /// allowlist, so the hook fails closed if a stale sidecar demotes it.
+    pub has_command_allowlist: bool,
     /// Set when the verdict was reached without a scope that might exist —
     /// [`UNSCOPED_UNTRUSTED`] — so the answer can say so rather than read as
     /// an unbound checkout's.

@@ -383,6 +383,9 @@ pub(crate) fn check_command_on(
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if scope.is_some_and(|s| !s.allowed_commands.is_empty()) {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
@@ -1171,6 +1174,93 @@ mod contract_tests {
         assert_eq!(
             PolicyVerdict::from_decision("t", denied).status,
             PolicyStatus::Blocked
+        );
+    }
+
+    /// `check_command_on` sends `"enforce_allowlist": true` when the bound task
+    /// declares non-empty `HostScope.allowed_commands`, and omits it when
+    /// `allowed_commands` is empty.
+    #[cfg(unix)]
+    #[test]
+    fn check_command_on_sets_enforce_allowlist_for_scoped_allowed_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("requests.jsonl");
+        let script = dir.path().join("recording-manvi");
+        let body = format!(
+            r#"#!/bin/sh
+LOG="{}"
+reply() {{
+  id=$(printf '%s' "$1" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  printf '{{"id":"%s","ok":true,"result":%s}}\n' "$id" "$2"
+}}
+IFS= read -r line || exit 1
+reply "$line" '{{"protocol":1,"ops":["hello","policy.check.command","policy.check.file"],"posture":"host"}}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  reply "$line" '{{"action":"allow","rule":"","severity":"","reason":"","target":"","task_id":"","demoted":"","degraded":[]}}'
+done
+"#,
+            log_path.display()
+        );
+        std::fs::write(&script, body).expect("write fake sidecar");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, script.to_string_lossy());
+
+        let scoped_with_cmds = HostScope {
+            task_id: "TASK-1".into(),
+            planned_files: vec!["src/lib.rs".into()],
+            forbidden_changes: Vec::new(),
+            worktree: "/repo".into(),
+            allowed_commands: vec!["cargo test*".into()],
+        };
+        let _ = check_command_on(
+            Lane::Shared,
+            "/repo",
+            "python3 --version",
+            Some(&scoped_with_cmds),
+            &[],
+        );
+
+        let scoped_empty = HostScope {
+            task_id: "TASK-2".into(),
+            planned_files: vec!["src/lib.rs".into()],
+            forbidden_changes: Vec::new(),
+            worktree: "/repo".into(),
+            allowed_commands: Vec::new(),
+        };
+        let _ = check_command_on(
+            Lane::Shared,
+            "/repo",
+            "cargo build",
+            Some(&scoped_empty),
+            &[],
+        );
+
+        let raw = std::fs::read_to_string(&log_path).expect("read recorded requests");
+        let requests: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected 2 recorded requests: {requests:?}"
+        );
+        assert_eq!(
+            requests[0]["params"].get("enforce_allowlist"),
+            Some(&serde_json::Value::Bool(true)),
+            "non-empty HostScope.allowed_commands must send enforce_allowlist=true: {:?}",
+            requests[0]
+        );
+        assert!(
+            requests[1]["params"].get("enforce_allowlist").is_none(),
+            "empty HostScope.allowed_commands must omit enforce_allowlist: {:?}",
+            requests[1]
         );
     }
 }

@@ -2552,6 +2552,25 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
             "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
              It ran UNGATED."
         )),
+        // Fail closed if a stale Manvi sidecar returns a demoted verdict for a
+        // bound task that declared non-empty `allowed_commands`.
+        PolicyStatus::Demoted
+            if what == Judged::Command && judged.bound && judged.has_command_allowlist =>
+        {
+            HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "Blocked by task command allowlist fail-closed guard [{}]: a bound task \
+                         with allowed_commands cannot silently accept a demoted verdict ({}).",
+                        or_unknown(&verdict.rule),
+                        or_unknown(&verdict.reason)
+                    ),
+                )),
+                system_message: None,
+            }
+        }
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(
@@ -2710,6 +2729,7 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
             if harness::has_divergent_relative_git_c(Path::new(cwd), &root, command) {
                 return ScopedVerdict {
                     bound: false,
+                    has_command_allowlist: false,
                     unscoped: None,
                     verdict: harness::PolicyVerdict {
                         status: PolicyStatus::Blocked,
@@ -2737,6 +2757,7 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
         None => ScopedVerdict {
             verdict: harness::policy::check_command_on(lane, cwd, command, None, &[]),
             bound: false,
+            has_command_allowlist: false,
             unscoped: None,
         },
     }
@@ -2747,6 +2768,8 @@ pub(crate) fn judge_command(lane: harness::Lane, cwd: &str, command: &str) -> Sc
 struct GateReply {
     verdict: harness::PolicyVerdict,
     bound: bool,
+    #[serde(default)]
+    has_command_allowlist: bool,
     /// [`harness::UNSCOPED_UNTRUSTED`] is the only reason a verdict carries for
     /// having been reached without a scope, so a flag says it.
     untrusted: bool,
@@ -2779,6 +2802,7 @@ pub fn serve_gate(cwd: &str, command: &str) -> Result<Value, String> {
     serde_json::to_value(GateReply {
         verdict: judged.verdict,
         bound: judged.bound,
+        has_command_allowlist: judged.has_command_allowlist,
         untrusted,
     })
     .map_err(|error| error.to_string())
@@ -2859,6 +2883,7 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
     Some(ScopedVerdict {
         verdict: reply.verdict,
         bound: reply.bound,
+        has_command_allowlist: reply.has_command_allowlist,
         unscoped: reply.untrusted.then_some(harness::UNSCOPED_UNTRUSTED),
     })
 }
@@ -7569,6 +7594,7 @@ mod tests {
         command_gate_decision(&ScopedVerdict {
             verdict: verdict.clone(),
             bound: false,
+            has_command_allowlist: false,
             unscoped: None,
         })
     }
@@ -8733,6 +8759,7 @@ mod tests {
         command_gate_decision(&ScopedVerdict {
             verdict: verdict.clone(),
             bound,
+            has_command_allowlist: false,
             unscoped: None,
         })
     }
@@ -11267,6 +11294,7 @@ done
         let output = command_gate_decision(&ScopedVerdict {
             verdict,
             bound: false,
+            has_command_allowlist: false,
             unscoped: Some(harness::UNSCOPED_UNTRUSTED),
         });
         let reason = output
@@ -11277,6 +11305,46 @@ done
         assert!(
             reason.contains("scope: unscoped: repository not trusted"),
             "{reason}"
+        );
+    }
+
+    /// A bound task that declared `allowed_commands` must fail closed if an
+    /// older Manvi binary unexpectedly returns `PolicyStatus::Demoted`.
+    #[test]
+    fn bound_task_with_command_allowlist_denies_unexpected_demotion() {
+        let mut verdict = allowed_verdict();
+        verdict.status = PolicyStatus::Demoted;
+        verdict.rule = "command.not_allowed".to_string();
+        verdict.severity = "soft".to_string();
+        verdict.reason = "command not in task allowlist".to_string();
+        verdict.demoted =
+            "serve.posture=host: allowlist not enforced (enforce_allowlist=false)".to_string();
+
+        let output = command_gate_decision(&ScopedVerdict {
+            verdict: verdict.clone(),
+            bound: true,
+            has_command_allowlist: true,
+            unscoped: None,
+        });
+        assert_eq!(
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny),
+            "bound task with command allowlist must fail closed on demoted verdict"
+        );
+
+        // File-only bound tasks (empty allowed_commands) keep demotion silent.
+        let file_only = command_gate_decision(&ScopedVerdict {
+            verdict,
+            bound: true,
+            has_command_allowlist: false,
+            unscoped: None,
+        });
+        assert!(
+            file_only.hook_specific_output.is_none() && file_only.system_message.is_none(),
+            "file-only bound task without command allowlist should remain silent on demoted verdict"
         );
     }
 
@@ -13402,6 +13470,10 @@ done
                 "{label}: the verdicts differ"
             );
             assert_eq!(a.bound, b.bound, "{label}: bound differs");
+            assert_eq!(
+                a.has_command_allowlist, b.has_command_allowlist,
+                "{label}: has_command_allowlist differs"
+            );
             assert_eq!(a.unscoped, b.unscoped, "{label}: unscoped differs");
         }
 
