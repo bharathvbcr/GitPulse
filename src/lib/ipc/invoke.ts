@@ -7,6 +7,7 @@ import { MAX_DEFERRED_RETRIES, jitteredRetryDelayMs } from "../async/deferral";
 import { withDeadline } from "../async/deadline";
 import { whenDocumentShown } from "../runtime/foreground";
 import { activity, observeSettled } from "../diagnostics/activity";
+import { createTransportInvoke } from "./gpuiBridge";
 
 /**
  * What a command's error is, as far as the frontend acts on it. Mirrors
@@ -679,7 +680,7 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
 // a rejection leaves here as an `IpcError` when the backend sent one.
 export const invoke = withDeferralRetry(
   observeSettled(
-    tauriInvoke,
+    createTransportInvoke(tauriInvoke),
     (cmd) => activity.noteCommandSettled(cmd),
     (error) => readIpcError(error) ?? error,
   ),
