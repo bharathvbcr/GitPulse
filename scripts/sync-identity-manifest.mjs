@@ -23,7 +23,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 export const IDENTITY_MANIFEST_REL = path.join("contracts", "identity-migration.json");
 export const EDITION_CONTRACT_REL = path.join("contracts", "edition-boundary.schema.json");
-export const CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
+export const CHECKSUMS_REL = path.join("contracts", "EDITION_CHECKSUMS");
 export const TAURI_CONF_REL = path.join("src-tauri", "tauri.conf.json");
 export const INFO_PLIST_REL = path.join("src-tauri", "Info.plist");
 export const NSIS_HOOKS_REL = path.join("src-tauri", "windows", "nsis-hooks.nsh");
@@ -133,7 +133,7 @@ export function renderTauriConf(currentText, manifest) {
  */
 export function renderUrlTypesBlock(manifest) {
   const schemesXml = manifest.url_schemes.all
-    .map((scheme) => `        <string>${scheme}</string>`)
+    .map((/** @type {string} */ scheme) => `        <string>${scheme}</string>`)
     .join("\n");
   return [
     "  <key>CFBundleURLTypes</key>",
@@ -185,7 +185,7 @@ export function renderNsisProtocolHooks(manifest) {
   const bin = manifest.canonical.main_binary_name;
   const schemes = manifest.url_schemes.all;
 
-  const registerLines = schemes.flatMap((scheme) => [
+  const registerLines = schemes.flatMap((/** @type {string} */ scheme) => [
     `  WriteRegStr HKCU "Software\\Classes\\${scheme}" "" "URL:${product} Protocol"`,
     `  WriteRegStr HKCU "Software\\Classes\\${scheme}" "URL Protocol" ""`,
     `  WriteRegStr HKCU "Software\\Classes\\${scheme}\\DefaultIcon" "" '"$INSTDIR\\${bin}.exe",0'`,
@@ -193,7 +193,7 @@ export function renderNsisProtocolHooks(manifest) {
   ]);
 
   const unregisterLines = schemes.map(
-    (scheme) => `  DeleteRegKey HKCU "Software\\Classes\\${scheme}"`,
+    (/** @type {string} */ scheme) => `  DeleteRegKey HKCU "Software\\Classes\\${scheme}"`,
   );
 
   return [

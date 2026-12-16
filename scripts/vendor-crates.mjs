@@ -745,13 +745,28 @@ export function contractFiles(dir) {
 export const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json"]);
 
 /**
- * The vendored contract files, without the ones Manvi owns.
+ * Edition-boundary & identity-migration contracts shared between Primary and
+ * Labs (`scripts/check-edition-parity.mjs` + `scripts/sync-identity-manifest.mjs`).
+ * DevCouncil never owns or vendors these files, so `vendor-crates.mjs` ignores them.
+ */
+export const EDITION_OWNED_CONTRACTS = new Set([
+  "EDITION_CHECKSUMS",
+  "edition-boundary.schema.json",
+  "identity-migration.json",
+]);
+
+/**
+ * The vendored contract files, without the ones Manvi or edition sync owns.
  * @param {string} dir
  */
 function vendoredContractFiles(dir) {
   const files = contractFiles(dir);
   if (files === null) return null;
-  return Object.fromEntries(Object.entries(files).filter(([name]) => !MANVI_OWNED_CONTRACTS.has(name)));
+  return Object.fromEntries(
+    Object.entries(files).filter(
+      ([name]) => !MANVI_OWNED_CONTRACTS.has(name) && !EDITION_OWNED_CONTRACTS.has(name),
+    ),
+  );
 }
 
 /**

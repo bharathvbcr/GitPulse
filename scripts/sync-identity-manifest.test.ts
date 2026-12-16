@@ -34,7 +34,7 @@ function seedFixtureRepo(): string {
   );
   writeFile(repo, "contracts/identity-migration.json", realManifest);
   writeFile(repo, "contracts/edition-boundary.schema.json", realBoundary);
-  writeFile(repo, "contracts/CHECKSUMS", "");
+  writeFile(repo, "contracts/EDITION_CHECKSUMS", "");
   writeFile(
     repo,
     "src-tauri/tauri.conf.json",

@@ -52,6 +52,25 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
         handlers.openError(event.payload);
       }),
     );
+    listeners.track(
+      await listen<{
+        kind: string;
+        repo_path?: string | null;
+        trusted?: boolean;
+        trust_reason?: string | null;
+      }>("gitpulse-deep-link", (event) => {
+        const payload = event.payload;
+        if (payload?.kind === "repo" && payload.repo_path) {
+          if (payload.trusted) {
+            handlers.openRepo(payload.repo_path);
+          } else {
+            handlers.openError(
+              payload.trust_reason ?? `Repository ${payload.repo_path} is not trusted.`,
+            );
+          }
+        }
+      }),
+    );
 
     // Dynamic import mirrors windowChrome.ts: a static import here would pin
     // @tauri-apps/api/window and terminal drop-zone helpers into the startup

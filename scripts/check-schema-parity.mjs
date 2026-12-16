@@ -77,7 +77,7 @@ export function loadLegacyAppBundles(repoRoot = REPO_ROOT) {
   const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
   if (!Array.isArray(doc?.legacy_app_bundles)) return [];
   return doc.legacy_app_bundles.filter(
-    (entry) =>
+    (/** @type {any} */ entry) =>
       entry &&
       typeof entry.name === "string" &&
       typeof entry.path === "string" &&
@@ -663,7 +663,7 @@ function checkout(name, override) {
 }
 
 /**
- * @param {{ app: string, timeoutMs: number, env?: NodeJS.ProcessEnv }} options
+ * @param {{ app: string, timeoutMs: number, checkLegacyApps?: boolean, env?: NodeJS.ProcessEnv }} options
  * @returns {Promise<{ owner: Required<Schemas> | null, ownerError: string | null, devcouncil: string | null, rows: Row[] }>}
  */
 export async function collect({ app, timeoutMs, checkLegacyApps = false, env = process.env }) {
@@ -777,7 +777,7 @@ export function usage() {
 
 /**
  * @param {string[]} argv
- * @returns {{ app: string, timeoutMs: number, json: boolean } | { error: string }}
+ * @returns {{ app: string, timeoutMs: number, json: boolean, checkLegacyApps?: boolean } | { error: string }}
  */
 export function parseArgs(argv) {
   let app = "/Applications/Waylode.app";
@@ -812,7 +812,7 @@ export async function main(argv = process.argv.slice(2)) {
   return failOnGitBound(() => report(args));
 }
 
-/** @param {{ app: string, timeoutMs: number, json: boolean }} args */
+/** @param {{ app: string, timeoutMs: number, json: boolean, checkLegacyApps?: boolean }} args */
 async function report(args) {
   const result = await collect(args);
   if (result.owner === null) {

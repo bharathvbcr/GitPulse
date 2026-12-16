@@ -43,7 +43,26 @@ export const SPEC_CONTRACT_REL = path.join(
   "contracts",
   "edition-boundary.schema.json",
 );
-export const CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
+export const CHECKSUMS_REL = path.join("contracts", "EDITION_CHECKSUMS");
+const LEGACY_CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
+
+/**
+ * Resolves the checksums file path, preferring `contracts/EDITION_CHECKSUMS`
+ * and falling back to `contracts/CHECKSUMS` for older checkouts/fixtures.
+ * @param {string} repoRoot
+ */
+function resolveChecksumsPath(repoRoot) {
+  const editionPath = path.join(repoRoot, CHECKSUMS_REL);
+  if (existsSync(editionPath)) return editionPath;
+  const legacyPath = path.join(repoRoot, LEGACY_CHECKSUMS_REL);
+  if (existsSync(legacyPath)) return legacyPath;
+  return editionPath;
+}
+
+/** @param {string} rel */
+function toPosix(rel) {
+  return rel.split(path.sep).join("/");
+}
 export const ALLOWLIST_REL = path.join("contracts", "svelte-parity-allowlist.json");
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
@@ -283,19 +302,19 @@ function listSvelteFiles(root, sub = "src") {
 export function checkLocalContractChecksum(repoRoot) {
   const reader = "contracts/edition-boundary.schema.json (local checksum)";
   const contractPath = path.join(repoRoot, EDITION_CONTRACT_REL);
-  const checksumsPath = path.join(repoRoot, CHECKSUMS_REL);
+  const checksumsPath = resolveChecksumsPath(repoRoot);
   if (!existsSync(contractPath)) {
-    return { reader, verdict: "unverifiable", detail: `${EDITION_CONTRACT_REL} is missing` };
+    return { reader, verdict: "unverifiable", detail: `${toPosix(EDITION_CONTRACT_REL)} is missing` };
   }
   if (!existsSync(checksumsPath)) {
-    return { reader, verdict: "unverifiable", detail: `${CHECKSUMS_REL} is missing` };
+    return { reader, verdict: "unverifiable", detail: `${toPosix(CHECKSUMS_REL)} is missing` };
   }
   const contractBytes = readFileSync(contractPath);
   const actualHash = sha256Hex(contractBytes);
   const checksums = parseChecksums(readFileSync(checksumsPath, "utf8"));
   const recordedHash = checksums.get("edition-boundary.schema.json");
   if (!recordedHash) {
-    return { reader, verdict: "stale", detail: "edition-boundary.schema.json missing from contracts/CHECKSUMS" };
+    return { reader, verdict: "stale", detail: "edition-boundary.schema.json missing from contracts/EDITION_CHECKSUMS" };
   }
   if (actualHash !== recordedHash) {
     return {
@@ -309,14 +328,14 @@ export function checkLocalContractChecksum(repoRoot) {
     return {
       reader,
       verdict: "unverifiable",
-      detail: `${SPEC_CONTRACT_REL} is missing`,
+      detail: `${toPosix(SPEC_CONTRACT_REL)} is missing`,
     };
   }
   if (!contractBytes.equals(readFileSync(specPath))) {
     return {
       reader,
       verdict: "stale",
-      detail: `${EDITION_CONTRACT_REL} differs from ${SPEC_CONTRACT_REL}`,
+      detail: `${toPosix(EDITION_CONTRACT_REL)} differs from ${toPosix(SPEC_CONTRACT_REL)}`,
     };
   }
   return { reader, verdict: "match", detail: `sha256 ${actualHash.slice(0, 12)}` };
@@ -523,12 +542,12 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot) {
 export function checkIdentityManifestChecksum(repoRoot) {
   const reader = "contracts/identity-migration.json (local checksum)";
   const manifestPath = path.join(repoRoot, IDENTITY_MANIFEST_REL);
-  const checksumsPath = path.join(repoRoot, CHECKSUMS_REL);
+  const checksumsPath = resolveChecksumsPath(repoRoot);
   if (!existsSync(manifestPath)) {
-    return { reader, verdict: "unverifiable", detail: `${IDENTITY_MANIFEST_REL} is missing` };
+    return { reader, verdict: "unverifiable", detail: `${toPosix(IDENTITY_MANIFEST_REL)} is missing` };
   }
   if (!existsSync(checksumsPath)) {
-    return { reader, verdict: "unverifiable", detail: `${CHECKSUMS_REL} is missing` };
+    return { reader, verdict: "unverifiable", detail: `${toPosix(CHECKSUMS_REL)} is missing` };
   }
   try {
     loadIdentityManifest(repoRoot);

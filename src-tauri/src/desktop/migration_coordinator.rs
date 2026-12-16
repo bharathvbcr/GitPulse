@@ -478,6 +478,8 @@ pub struct FaultInjection {
     pub fail_extension: bool,
 }
 
+type LogSink<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
+
 /// Unified journaled startup migration coordinator.
 pub struct MigrationCoordinator<'a> {
     manifest: IdentityMigrationManifest,
@@ -486,7 +488,7 @@ pub struct MigrationCoordinator<'a> {
     extension: &'a dyn MigrationExtension,
     core_keychain_items: Vec<CoreKeychainItemSpec>,
     fault: FaultInjection,
-    log_sink: Option<Box<dyn Fn(&str) + Send + Sync + 'a>>,
+    log_sink: Option<LogSink<'a>>,
 }
 
 impl<'a> MigrationCoordinator<'a> {

@@ -46,6 +46,14 @@ const NO_TS_MIRROR = new Map<string, string>([
     "LegacyError",
     "reaches the frontend only as its Display message in a command's error string; nothing branches on the variant",
   ],
+  [
+    "MigrationPhaseId",
+    "persisted only to `.waylode-migration-journal.json` by Rust startup migration (`desktop::migration_coordinator`); never crosses Tauri IPC to the frontend",
+  ],
+  [
+    "PhaseStatus",
+    "persisted only to `.waylode-migration-journal.json` by Rust startup migration (`desktop::migration_coordinator`); never crosses Tauri IPC to the frontend",
+  ],
   ["CoverageFormat", "the frontend renders `format` as an opaque label and never branches on it"],
   [
     "ResumeReason",

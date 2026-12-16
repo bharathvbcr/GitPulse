@@ -149,6 +149,7 @@ pub(crate) fn store_non_interactive(
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        use crate::procguard::LockedSpawn as _;
         use std::io::Write as _;
         use std::process::{Command, Stdio};
         let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
@@ -161,7 +162,7 @@ pub(crate) fn store_non_interactive(
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
             .map_err(|_| "Secret service spawn failed".to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
