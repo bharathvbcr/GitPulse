@@ -556,10 +556,11 @@ pub(crate) fn spawn_manvi_driver(
                         }
 
                         for req in &poll.pending {
-                            if !req.id.is_empty() && emitted_approvals.insert(req.id.clone()) {
-                                if msg_tx.send(Msg::Line(translate_manvi_approval(req))).is_err() {
-                                    return;
-                                }
+                            if !req.id.is_empty()
+                                && emitted_approvals.insert(req.id.clone())
+                                && msg_tx.send(Msg::Line(translate_manvi_approval(req))).is_err()
+                            {
+                                return;
                             }
                         }
 
