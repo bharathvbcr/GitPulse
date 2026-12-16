@@ -1229,7 +1229,7 @@ fn windows_memory_scorer_and_session_cap_enforcement_work_across_all_platforms()
     let critical_win = WindowsMemoryStatus {
         memory_load_pct: 95,
         total_phys: 32 * gib,
-        avail_phys: 1 * gib,
+        avail_phys: gib,
         total_page_file: 40 * gib,
         avail_page_file: 2 * gib,
     };

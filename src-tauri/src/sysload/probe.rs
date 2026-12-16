@@ -2071,13 +2071,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut probe = HostProbe::new(dir.path());
         // What a probe with no baseline yet reads: not-yet where there is a
-        // sensor, and (Windows) unsupported, which has no baseline to clear.
-        let unprimed =
-            Reading::Unavailable(if cfg!(any(target_os = "macos", target_os = "linux")) {
+        // sensor, and unsupported on platforms without a CPU probe.
+        let unprimed = Reading::Unavailable(
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            )) {
                 Why::NotYet
             } else {
                 Why::Unsupported
-            });
+            },
+        );
         let first = probe.sample();
         assert_eq!(first.cpu_usage, unprimed);
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2224,7 +2229,27 @@ mod tests {
             assert_eq!(sample.cpu_usage, Reading::Unavailable(Why::NotYet));
             assert_ne!(boot_id(), 0);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(sample.pressure, Reading::Value(_)), "{sample:?}");
+            assert!(
+                matches!(sample.memsize, Reading::Value(v) if v > 0),
+                "{sample:?}"
+            );
+            assert!(
+                matches!(sample.memory, Reading::Value(m) if m.used_bytes > 0),
+                "{sample:?}"
+            );
+            assert!(
+                matches!(
+                    (sample.free_disk, sample.total_disk),
+                    (Reading::Value(f), Reading::Value(t)) if t >= f && t > 0
+                ),
+                "{sample:?}"
+            );
+            assert_eq!(sample.cpu_usage, Reading::Unavailable(Why::NotYet));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         assert_eq!(sample.pressure, Reading::Unavailable(Why::Unsupported));
     }
 
