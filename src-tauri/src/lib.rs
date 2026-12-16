@@ -743,6 +743,7 @@ pub fn run() {
             cmd_deadbranch_list_backups,
             cmd_deadbranch_restore,
             cmd_clone_repo,
+            cmd_cancel_clone,
             cmd_conflict_snapshot,
             cmd_save_conflict,
             cmd_save_export,

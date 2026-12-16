@@ -45,6 +45,15 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // take over, not hand its request to one that is leaving.
     #[cfg(all(target_os = "macos", feature = "gui"))]
     crate::desktop::launch::shutdown();
+    // Signal any background clones to stop immediately so their child Git
+    // processes exit and staging directories are cleaned up before sweep.
+    let cancelled_clones = crate::engine::GitWriter::cancel_all_clones();
+    if cancelled_clones > 0 {
+        log::info!(
+            target: "shutdown",
+            "signalled {cancelled_clones} in-flight clone(s) to cancel"
+        );
+    }
     // Before anything that can stall, so a hung terminal shutdown cannot lose it.
     crate::logging::performance::flush();
     // Anything the pressure relief stopped or slowed is continued and put back

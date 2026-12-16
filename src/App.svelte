@@ -68,6 +68,7 @@
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
+  import { cloneStore } from "./lib/stores/cloneStore";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
@@ -165,6 +166,7 @@
   // LazyMount keys its cache on the loader's identity.
   const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
   const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
+  const loadCloneDrawer = () => import("./lib/components/CloneDrawer.svelte");
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
@@ -267,6 +269,7 @@
   // cheaper and better-behaved rule is mount-once.
   let rebaseMounted = $state(false);
   let cloneMounted = $state(false);
+  let cloneDrawerMounted = $state(false);
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
@@ -298,6 +301,7 @@
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
+    if ($cloneStore.jobs.length > 0) cloneDrawerMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
@@ -669,6 +673,7 @@
       cancelNativeExitRequest();
       return;
     }
+    void cloneStore.cancelAll();
     flushBeforeExit();
     exitApproved = true;
     try {
@@ -1863,8 +1868,11 @@
   {/if}
   </svelte:boundary>
 
-  <!-- Global Toast Notification Queue -->
+  <!-- Global Toast Notification Queue & Background Clone Drawer -->
   <ToastContainer />
+  {#if cloneDrawerMounted}
+    <LazyMount load={loadCloneDrawer} name="Background clone tasks" />
+  {/if}
   <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   {#if !isPopoutMode}
     <LazyMount load={loadCrashReportDialog} name="The crash report dialog" />

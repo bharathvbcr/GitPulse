@@ -481,11 +481,13 @@ impl CloneProgress {
 }
 
 /// Splits git's stderr into progress lines (git rewrites one line with `\r`)
-/// and hands each change of phase or percentage to `sink`.
+/// and hands each change of phase or percentage to `sink`, while polling
+/// `cancel` so an in-flight clone stops cleanly when requested.
 struct CloneProgressObserver<'a> {
     pending: Vec<u8>,
     last: Option<CloneProgress>,
     sink: &'a mut dyn FnMut(&CloneProgress),
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CloneProgressObserver<'_> {
@@ -494,6 +496,10 @@ impl CloneProgressObserver<'_> {
 }
 
 impl ProcessObserver for CloneProgressObserver<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
         if !matches!(stream, OutputStream::Stderr) {
             return;
@@ -512,6 +518,68 @@ impl ProcessObserver for CloneProgressObserver<'_> {
                 self.pending.push(byte);
             }
         }
+    }
+}
+
+/// Cancel flags of active clones, keyed by their `progress_id` (or an internal
+/// key when a caller did not supply one, so shutdown still cancels them all).
+fn clone_cancels() -> &'static Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>> {
+    static CANCELS: OnceLock<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
+        OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// A cancel request that arrived before its clone registered, by `progress_id`.
+/// A clone that registers within [`CLONE_CANCEL_INTENT_LIFETIME`] starts
+/// already cancelled so an early Cancel click is never lost to the window
+/// between the IPC call and worker registration.
+fn clone_cancel_intents() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// How long an unanswered clone cancel waits for its clone to register.
+const CLONE_CANCEL_INTENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Registers a clone's cancel flag (already set when a cancel intent was
+/// waiting for it) and unregisters it on drop, however the clone ends.
+struct CloneCancelRegistration(String);
+
+impl CloneCancelRegistration {
+    fn register(progress_id: Option<&str>) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static INTERNAL_NEXT: AtomicU64 = AtomicU64::new(0);
+        let key = match progress_id.filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => format!(
+                "__internal_clone_{}",
+                INTERNAL_NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
+        };
+        let mut flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some_and(|asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        let flag = Arc::new(AtomicBool::new(waiting));
+        flags.insert(key.clone(), Arc::clone(&flag));
+        (Self(key), flag)
+    }
+}
+
+impl Drop for CloneCancelRegistration {
+    fn drop(&mut self) {
+        clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -4221,6 +4289,58 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: &CloneOptions,
         on_progress: &mut dyn FnMut(&CloneProgress),
     ) -> Result<String, CommandError> {
+        Self::clone_repo_cancellable(url, target_dir, options, None, on_progress)
+    }
+
+    /// Requests cancellation of an in-flight clone registered under
+    /// `progress_id`. Returns `true` if an active clone was found and signalled.
+    /// When no clone is registered under `progress_id` yet, records a short-lived
+    /// intent so a clone that registers moments later stops before spawning git.
+    pub fn cancel_clone(progress_id: &str) -> bool {
+        if progress_id.is_empty() {
+            return false;
+        }
+        let flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = flags.get(progress_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+        let mut intents = clone_cancel_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intents.retain(|_, asked| asked.elapsed() <= CLONE_CANCEL_INTENT_LIFETIME);
+        intents.insert(progress_id.to_string(), std::time::Instant::now());
+        false
+    }
+
+    /// Signals every active clone in this process to cancel so shutdown leaves
+    /// no orphan git processes or partial staging directories behind.
+    pub fn cancel_all_clones() -> usize {
+        let flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for flag in flags.values() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        flags.len()
+    }
+
+    /// Clones with `options`, registering the clone under `progress_id` so
+    /// [`Self::cancel_clone`] or [`Self::cancel_all_clones`] can terminate the
+    /// child Git process and clean up its staging directory.
+    pub fn clone_repo_cancellable(
+        url: &str,
+        target_dir: &str,
+        options: &CloneOptions,
+        progress_id: Option<&str>,
+        on_progress: &mut dyn FnMut(&CloneProgress),
+    ) -> Result<String, CommandError> {
+        let (_cancel_guard, cancel_flag) = CloneCancelRegistration::register(progress_id);
+        if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Clone cancelled".into());
+        }
         validate_clone_url(url)?;
         options.validate()?;
         super::git_cli::require_git_for_clone(options.recurse_submodules)?;
@@ -4277,30 +4397,44 @@ Unset the local override with `git config --local --unset-all user.name` and \
             pending: Vec::new(),
             last: None,
             sink: on_progress,
+            cancel: Arc::clone(&cancel_flag),
         };
-        let result = git_global_observed_with_env(
-            &args,
-            NETWORK_TIMEOUT,
-            &mut observer,
-            &options.child_env(),
-        )
-        .and_then(|run| {
-            if run.success {
-                Ok(())
-            } else {
-                Err(clone_failure(&run).into())
-            }
-        })
-        .and_then(|_| {
-            crate::fs_entry::rename_noreplace(&staging, &clone_path)
-                .map_err(|error| {
-                    format!(
-                        "Cannot publish clone at {} without replacing an existing entry: {error}",
-                        clone_path.display()
-                    )
-                })
-                .map_err(CommandError::from)
-        });
+        let mut was_cancelled = false;
+        let result = if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            was_cancelled = true;
+            Err(CommandError::from("Clone cancelled"))
+        } else {
+            git_global_observed_with_env(
+                &args,
+                NETWORK_TIMEOUT,
+                &mut observer,
+                &options.child_env(),
+            )
+            .and_then(|run| {
+                if run.cancelled || cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    was_cancelled = true;
+                    Err(CommandError::from("Clone cancelled"))
+                } else if run.success {
+                    Ok(())
+                } else {
+                    Err(clone_failure(&run).into())
+                }
+            })
+            .and_then(|_| {
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    was_cancelled = true;
+                    return Err(CommandError::from("Clone cancelled"));
+                }
+                crate::fs_entry::rename_noreplace(&staging, &clone_path)
+                    .map_err(|error| {
+                        format!(
+                            "Cannot publish clone at {} without replacing an existing entry: {error}",
+                            clone_path.display()
+                        )
+                    })
+                    .map_err(CommandError::from)
+            })
+        };
         if let Err(clone_err) = result {
             // This attempt exclusively created staging. Never remove `.git`
             // at the requested destination: another client may own it now.
@@ -4308,6 +4442,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
             };
+            if was_cancelled || cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return match removal {
+                    Ok(()) => Err("Clone cancelled".into()),
+                    Err(rm_err) => Err(format!(
+                        "Clone cancelled; this attempt's staging directory at {} could not be \
+                         removed ({rm_err}); it is retained for manual recovery",
+                        staging.display()
+                    )
+                    .into()),
+                };
+            }
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
         Ok(clone_str)
@@ -11282,6 +11427,140 @@ mod tests {
             missing.contains("fatal:"),
             "the diagnosis survives: {missing}",
             missing = missing.message()
+        );
+    }
+
+    #[test]
+    fn clone_cancel_intent_before_registration_aborts_cleanly() {
+        let src = init_repo_with_commit();
+        let parent = tempfile::TempDir::new().unwrap();
+        let dest = parent.path().join("early-cancel");
+        let id = "clone-early-cancel-test";
+
+        assert!(!GitWriter::cancel_clone(id));
+
+        let err = GitWriter::clone_repo_cancellable(
+            src.path().to_str().unwrap(),
+            dest.to_str().unwrap(),
+            &CloneOptions::default(),
+            Some(id),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.message(), "Clone cancelled");
+        assert!(
+            !dest.exists(),
+            "cancelled clone must not publish destination"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(parent.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".gitpulse-clone-")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "cancelled clone must leave no staging directories: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn clone_progress_observer_polls_cancel_flag_and_cancel_all_signals_registered() {
+        let id = "clone-registry-test";
+        let (_guard, flag) = CloneCancelRegistration::register(Some(id));
+        let mut seen = Vec::new();
+        let mut sink = |p: &CloneProgress| seen.push(p.clone());
+        let observer = CloneProgressObserver {
+            pending: Vec::new(),
+            last: None,
+            sink: &mut sink,
+            cancel: Arc::clone(&flag),
+        };
+        assert!(!observer.cancelled());
+        assert!(GitWriter::cancel_all_clones() >= 1);
+        assert!(observer.cancelled());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_active_clone_terminates_git_and_removes_staging_dir() {
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // Bind a local TCP listener that accepts and holds the connection open
+        // without responding, simulating a stalled remote server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(30));
+            }
+        });
+
+        let parent = tempfile::TempDir::new().unwrap();
+        let dest = parent.path().join("stalled-repo");
+        let dest_str = dest.to_string_lossy().into_owned();
+        let url = format!("http://127.0.0.1:{port}/stalled.git");
+        let id = "clone-stalled-cancel-test";
+
+        let handle = thread::spawn(move || {
+            GitWriter::clone_repo_cancellable(
+                &url,
+                &dest_str,
+                &CloneOptions::default(),
+                Some(id),
+                &mut |_| {},
+            )
+        });
+
+        // Wait until the clone registers itself and creates its staging dir.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut signalled = false;
+        while Instant::now() < deadline {
+            let has_staging = std::fs::read_dir(parent.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".gitpulse-clone-")
+                });
+            if has_staging {
+                signalled = GitWriter::cancel_clone(id);
+                if signalled {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            signalled,
+            "expected active clone to be registered and signalled"
+        );
+
+        let result = handle.join().expect("clone thread panicked");
+        let err = result.unwrap_err();
+        assert_eq!(err.message(), "Clone cancelled");
+        assert!(
+            !dest.exists(),
+            "cancelled clone must not create destination"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(parent.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".gitpulse-clone-")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "cancelled clone must remove its staging directory: {leftover:?}"
         );
     }
 
