@@ -5,7 +5,8 @@
 //!    against a **Tauri JSON IPC Baseline** (JSON request serialization +
 //!    string command dispatch + JSON response serialization/deserialization +
 //!    JSON event envelope framing),
-//! 2. **Resident Memory (`RSS` MiB)** sampled from the OS, and
+//! 2. **Peak Resident Memory (`Peak RSS` MiB)** sampled from the OS (`VmHWM` on
+//!    Linux, `ru_maxrss` on macOS/BSD), and
 //! 3. **Idle CPU (%)** measured over a quiet idle interval while the bridge
 //!    and event subscribers remain live.
 //!
@@ -13,9 +14,9 @@
 //! `p95`, `max`) across all runs and writes machine-readable JSON.
 
 use crate::bridge::{
-    format_event_push_script, AccessibilityDisplay, BridgeCommand, BridgeEvent, BridgeResponse,
-    DirectBridge, FrontendLogEntry, HostLoadPulseEvent, IdleMemoryMode, IdleMemorySettings,
-    Transparency,
+    format_event_push_script_from_json, AccessibilityDisplay, BridgeCommand, BridgeEvent,
+    BridgeResponse, DirectBridge, FrontendLogEntry, HostLoadPulseEvent, IdleMemoryMode,
+    IdleMemorySettings, Transparency,
 };
 use serde::{Deserialize, Serialize};
 use std::hint::black_box;
@@ -68,7 +69,7 @@ pub struct RunSample {
     pub direct_event_p95_us: f64,
     pub tauri_json_event_p50_us: f64,
     pub tauri_json_event_p95_us: f64,
-    pub rss_mib: f64,
+    pub peak_rss_mib: f64,
     pub idle_cpu_pct: f64,
 }
 
@@ -81,6 +82,7 @@ pub struct BenchReport {
     pub wry_version: String,
     pub target_os: String,
     pub target_arch: String,
+    pub rss_metric: String,
     pub runs: usize,
     pub iterations_per_run: usize,
     pub idle_window_ms: u64,
@@ -103,7 +105,7 @@ pub struct BenchSummary {
     pub tauri_json_event_p95_us: SpreadStats,
     pub event_p50_speedup_ratio: f64,
     pub event_p95_speedup_ratio: f64,
-    pub rss_mib: SpreadStats,
+    pub peak_rss_mib: SpreadStats,
     pub idle_cpu_pct: SpreadStats,
 }
 
@@ -143,7 +145,7 @@ pub fn run_bridge_benchmark(config: BenchConfig) -> BenchReport {
         compute_spread(&collect_metric(&samples, |s| s.tauri_json_event_p50_us));
     let tauri_json_event_p95_us =
         compute_spread(&collect_metric(&samples, |s| s.tauri_json_event_p95_us));
-    let rss_mib = compute_spread(&collect_metric(&samples, |s| s.rss_mib));
+    let peak_rss_mib = compute_spread(&collect_metric(&samples, |s| s.peak_rss_mib));
     let idle_cpu_pct = compute_spread(&collect_metric(&samples, |s| s.idle_cpu_pct));
 
     let cmd_p50_speedup_ratio = safe_ratio(tauri_json_cmd_p50_us.median, direct_cmd_p50_us.median);
@@ -160,6 +162,7 @@ pub fn run_bridge_benchmark(config: BenchConfig) -> BenchReport {
         wry_version: "0.58.2".to_owned(),
         target_os: std::env::consts::OS.to_owned(),
         target_arch: std::env::consts::ARCH.to_owned(),
+        rss_metric: peak_rss_metric_source().to_owned(),
         runs,
         iterations_per_run: iterations,
         idle_window_ms: config.idle_window_ms,
@@ -177,7 +180,7 @@ pub fn run_bridge_benchmark(config: BenchConfig) -> BenchReport {
             tauri_json_event_p95_us,
             event_p50_speedup_ratio,
             event_p95_speedup_ratio,
-            rss_mib,
+            peak_rss_mib,
             idle_cpu_pct,
         },
     }
@@ -253,14 +256,15 @@ fn measure_single_run(run_index: usize, iterations: usize, idle_window_ms: u64) 
     }
 
     // 4. Tauri-equivalent JSON event dispatch baseline:
-    //    serialize event payload -> frame JS/IPC delivery message -> parse on
-    //    subscriber side.
+    //    serialize event payload once -> frame JS/IPC delivery message -> parse
+    //    on subscriber side.
     let mut tauri_event_us = Vec::with_capacity(iterations);
     for i in 0..iterations {
         let event = bench_event(i as u64 + 1);
         let start = Instant::now();
-        let script = format_event_push_script(&event).expect("format event");
         let payload_json = event.payload_json().expect("payload json");
+        let script = format_event_push_script_from_json(event.channel(), &payload_json)
+            .expect("format event");
         let decoded: serde_json::Value =
             serde_json::from_str(&payload_json).expect("decode event payload");
         let elapsed_us = start.elapsed().as_secs_f64() * 1_000_000.0;
@@ -268,8 +272,8 @@ fn measure_single_run(run_index: usize, iterations: usize, idle_window_ms: u64) 
         tauri_event_us.push(elapsed_us);
     }
 
-    // 5. Measure resident memory and idle CPU% while bridge + subscriber stay live.
-    let rss_mib = read_rss_mib();
+    // 5. Measure peak resident memory and idle CPU% while bridge + subscriber stay live.
+    let peak_rss_mib = read_peak_rss_mib();
     let idle_cpu_pct = measure_idle_cpu_pct(Duration::from_millis(idle_window_ms));
 
     bridge.unsubscribe(sub_id);
@@ -290,7 +294,7 @@ fn measure_single_run(run_index: usize, iterations: usize, idle_window_ms: u64) 
         direct_event_p95_us: round3(direct_event_p95_us),
         tauri_json_event_p50_us: round3(tauri_json_event_p50_us),
         tauri_json_event_p95_us: round3(tauri_json_event_p95_us),
-        rss_mib: round3(rss_mib),
+        peak_rss_mib: round3(peak_rss_mib),
         idle_cpu_pct: round3(idle_cpu_pct),
     }
 }
@@ -420,11 +424,28 @@ fn round3(value: f64) -> f64 {
     (value * 1_000.0).round() / 1_000.0
 }
 
+const fn peak_rss_metric_source() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "peak_rss_vm_hwm"
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        "peak_rss_ru_maxrss"
+    }
+    #[cfg(not(unix))]
+    {
+        "unsupported"
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn read_rss_mib() -> f64 {
+fn read_peak_rss_mib() -> f64 {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        // Read `VmHWM` (peak resident set size) so Linux and macOS/BSD (`ru_maxrss`)
+        // report the same peak-RSS metric.
         for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
                 if let Some(kb_str) = rest.split_whitespace().next() {
                     if let Ok(kb) = kb_str.parse::<f64>() {
                         return kb / 1024.0;
@@ -437,7 +458,7 @@ fn read_rss_mib() -> f64 {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn read_rss_mib() -> f64 {
+fn read_peak_rss_mib() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` writes into a valid `rusage` struct for `RUSAGE_SELF`.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
@@ -457,7 +478,7 @@ fn read_rss_mib() -> f64 {
 }
 
 #[cfg(not(unix))]
-fn read_rss_mib() -> f64 {
+fn read_peak_rss_mib() -> f64 {
     0.0
 }
 

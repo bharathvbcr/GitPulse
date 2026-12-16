@@ -698,14 +698,24 @@ pub fn parse_command(cmd: &str, args: serde_json::Value) -> Result<BridgeCommand
     }
 }
 
+/// Formats the JavaScript call evaluated on the `wry` webview using an
+/// already-serialized JSON event payload so callers do not serialize the
+/// payload twice.
+pub fn format_event_push_script_from_json(
+    channel: &str,
+    payload_json: &str,
+) -> Result<String, serde_json::Error> {
+    let channel = serde_json::to_string(channel)?;
+    Ok(format!(
+        "window.__WAYLODE_GPUI_BRIDGE__&&window.__WAYLODE_GPUI_BRIDGE__.__emit({channel},{payload_json});"
+    ))
+}
+
 /// Formats the JavaScript call evaluated on the `wry` webview to deliver a typed
 /// [`BridgeEvent`] to `window.__WAYLODE_GPUI_BRIDGE__.__emit`.
 pub fn format_event_push_script(event: &BridgeEvent) -> Result<String, serde_json::Error> {
-    let channel = serde_json::to_string(event.channel())?;
     let payload = event.payload_json()?;
-    Ok(format!(
-        "window.__WAYLODE_GPUI_BRIDGE__&&window.__WAYLODE_GPUI_BRIDGE__.__emit({channel},{payload});"
-    ))
+    format_event_push_script_from_json(event.channel(), &payload)
 }
 
 /// Initialization script injected into the `wry` webview before the Svelte bundle

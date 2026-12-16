@@ -50,12 +50,12 @@ and
 
 | Metric | Direct Rust Bridge (Median, IQR) | Tauri JSON IPC Baseline (Median, IQR) | Speedup |
 | --- | ---: | ---: | ---: |
-| Command round-trip `p50` | **0.054 µs** (IQR 0.000) | **2.585 µs** (IQR 0.008) | **47.87×** |
-| Command round-trip `p95` | **0.388 µs** (IQR 0.008) | **4.580 µs** (IQR 0.185) | **11.80×** |
-| Event dispatch `p50` | **0.089 µs** (IQR 0.000) | **2.710 µs** (IQR 0.086) | **30.45×** |
-| Event dispatch `p95` | **0.091 µs** (IQR 0.002) | **2.855 µs** (IQR 0.087) | **31.37×** |
-| Resident Memory (`RSS`) | **1.723 MiB** (IQR 0.035) | — (headless process; excludes live WebView renderer) | — |
-| Idle CPU | **0.070%** (IQR 0.004) | — | — |
+| Command round-trip `p50` | **0.053 µs** (IQR 0.001) | **2.562 µs** (IQR 0.013) | **48.34×** |
+| Command round-trip `p95` | **0.390 µs** (IQR 0.014) | **4.382 µs** (IQR 0.313) | **11.24×** |
+| Event dispatch `p50` | **0.090 µs** (IQR 0.001) | **2.178 µs** (IQR 0.033) | **24.20×** |
+| Event dispatch `p95` | **0.092 µs** (IQR 0.002) | **2.331 µs** (IQR 0.057) | **25.34×** |
+| Peak Resident Memory (`Peak RSS`) | **1.723 MiB** (IQR 0.039) | — (headless process, `peak_rss_vm_hwm`; excludes live WebView renderer) | — |
+| Idle CPU | **0.083%** (IQR 0.006) | — | — |
 
 > **Measurement caveat**: The direct Rust bridge numbers measure native GPUI
 > view ↔ Rust backend calls (zero JSON). Calls originating inside the hosted
@@ -83,7 +83,7 @@ and
    - `DirectBridge::dispatch` replaces macro-generated string routing and
      request/response JSON serialization with an exhaustive Rust `match` over
      typed `BridgeCommand` / `BridgeResponse` enums (~48× lower p50 latency for
-     native callers, ~30× lower p50 for typed events).
+     native callers, ~24× lower p50 for typed events).
 3. **Incremental strangler-fig migration path**:
    - Hosting the existing Svelte frontend inside `wry` while moving one command
      family at a time onto `DirectBridge` (and later native GPUI panels) avoids

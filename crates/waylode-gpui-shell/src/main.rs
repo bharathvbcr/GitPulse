@@ -110,7 +110,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             println!(
-                "Wrote {} ({} runs x {} iterations; cmd p50 median {:.3} us direct vs {:.3} us Tauri JSON = {:.2}x; event p50 median {:.3} us direct vs {:.3} us Tauri JSON = {:.2}x; RSS median {:.2} MiB; idle CPU median {:.3}%)",
+                "Wrote {} ({} runs x {} iterations; cmd p50 median {:.3} us direct vs {:.3} us Tauri JSON = {:.2}x; event p50 median {:.3} us direct vs {:.3} us Tauri JSON = {:.2}x; Peak RSS median {:.2} MiB; idle CPU median {:.3}%)",
                 path.display(),
                 report.runs,
                 report.iterations_per_run,
@@ -120,7 +120,7 @@ fn main() -> ExitCode {
                 report.summary.direct_event_p50_us.median,
                 report.summary.tauri_json_event_p50_us.median,
                 report.summary.event_p50_speedup_ratio,
-                report.summary.rss_mib.median,
+                report.summary.peak_rss_mib.median,
                 report.summary.idle_cpu_pct.median,
             );
         } else {
