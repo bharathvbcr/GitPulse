@@ -54,7 +54,6 @@ fn refuse(message: impl Into<String>) -> Error {
     Error {
         code: "invalid_scope",
         message: format!("scope: {}", message.into()),
-        cap: None,
     }
 }
 

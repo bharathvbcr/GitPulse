@@ -55,7 +55,7 @@ fn reported_language(ext: &Extraction) -> &str {
     }
 }
 
-pub(crate) fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
+fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
     match reported_language(ext) {
         "python" => !sym.name.starts_with('_'),
         "rust" => sym.is_exported,
@@ -125,8 +125,6 @@ pub fn semantic_snapshots(
     let resp = budget_take(out, req.token_budget, snapshot_tokens);
     let hidden = total.saturating_sub(resp.shown);
     Response {
-        index_state: resp.index_state,
-        recovery_action: resp.recovery_action,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -140,25 +138,16 @@ pub fn semantic_snapshots(
         items: resp.items,
         resolution: resp.resolution,
         walk_incomplete: None,
-        honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         // A snapshot re-frames one answer's counters; it does not produce a
         // dead-code answer, so it carries neither cluster field.
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
-        unreachable_files: None,
-        unwired_candidates: None,
-        unwired_candidates_detailed: None,
-        unwired_excluded: None,
-        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
-        recovery: None,
-        access_accounting: None,
-        delta_basis: None,
     }
 }
 
@@ -183,8 +172,6 @@ mod tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
-            php_namespace: None,
-            is_test_scoped: false,
         }
     }
 

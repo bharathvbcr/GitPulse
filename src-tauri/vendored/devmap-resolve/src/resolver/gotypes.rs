@@ -40,7 +40,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devmap_extract::gofacts::*;
 use devmap_extract::model::{Extraction, ParseOutcome};
 
-use super::deps::{self, Fingerprint, TableId, TrackedMap, TrackedSet};
 use super::Resolver;
 
 /// `(directory, package clause)`: a directory holds `package foo` and its
@@ -134,8 +133,6 @@ enum Op<'a> {
     Fun(FunRef<'a>),
     /// An interface method value; calling it yields its declared results.
     IfaceFun(Vec<Ty>),
-    /// A member selected off an external package (`os.Stdout`, `exec.Command`).
-    ExternalPkgMember(String),
     Builtin(String),
     Unknown,
 }
@@ -158,12 +155,7 @@ struct FunRef<'a> {
 
 /// A selector's answer on a type.
 enum Member<'a> {
-    Field {
-        ty: Ty,
-        file: String,
-        key: TypeKey,
-        field_name: String,
-    },
+    Field(Ty),
     Method {
         info: &'a FuncInfo,
         owner: Vec<(String, Ty)>,
@@ -209,70 +201,21 @@ pub(super) enum GoCall {
     Pass,
 }
 
-/// The evaluator's answer for one non-call Go member reference (`recv.Field`
-/// or `recv.Method`).
-pub(super) enum GoMemberRef {
-    Field {
-        file: String,
-        symbol: String,
-        receiver_type: String,
-    },
-    MethodValue {
-        file: String,
-        symbol: String,
-        receiver_type: String,
-    },
-    External(String),
-    Absent {
-        receiver_type: String,
-    },
-    Pass,
-}
+/// Implementers per `(interface, caller is a test file)`; `None` when unbounded.
+type ImplementerCache = HashMap<(TypeKey, bool), Option<Arc<Vec<TypeKey>>>>;
 
-impl Fingerprint for GoPkg {
-    fn fingerprint(&self, h: &mut deps::DetHasher) {
-        deps::fingerprint_debug(self, h);
-    }
-}
-
-/// Implementers per `(interface, caller is a test file)`; `None` when unbounded,
-/// paired with the index buckets read while computing the entry.
-type ImplementerCache = HashMap<(TypeKey, bool), (Option<Arc<Vec<TypeKey>>>, Vec<u64>)>;
-
-type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
-type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
-
+#[derive(Default)]
 pub(super) struct GoModel {
-    pkgs: TrackedMap<PkgKey, GoPkg>,
-    imports: TrackedMap<String, Vec<(Option<String>, String)>>,
-    resolved_imports: BTreeMap<String, OnceLock<CachedGoImports>>,
-    dot_importers: TrackedSet<String>,
-    incomplete_dirs: TrackedSet<String>,
-    type_method_names: Mutex<HashMap<TypeKey, CachedMethodNames>>,
+    pkgs: BTreeMap<PkgKey, GoPkg>,
+    imports: BTreeMap<String, Vec<(Option<String>, String)>>,
+    resolved_imports: BTreeMap<String, OnceLock<BTreeMap<String, ImportTarget>>>,
+    dot_importers: BTreeSet<String>,
+    incomplete_dirs: BTreeSet<String>,
+    type_method_names: Mutex<HashMap<TypeKey, Arc<BTreeSet<String>>>>,
     implementers: Mutex<ImplementerCache>,
 }
 
-impl Default for GoModel {
-    fn default() -> Self {
-        Self {
-            pkgs: TrackedMap::new(TableId::GoModelPkgs),
-            imports: TrackedMap::new(TableId::GoModelImports),
-            resolved_imports: BTreeMap::new(),
-            dot_importers: TrackedSet::new(TableId::GoModelDotImporters),
-            incomplete_dirs: TrackedSet::new(TableId::GoModelIncompleteDirs),
-            type_method_names: Mutex::new(HashMap::new()),
-            implementers: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
 impl GoModel {
-    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
-        self.pkgs.write_fingerprints(out);
-        self.imports.write_fingerprints(out);
-        self.dot_importers.write_fingerprints(out);
-        self.incomplete_dirs.write_fingerprints(out);
-    }
     pub(super) fn index(&mut self, ext: &Extraction, dir: &str, package: &str) {
         let key: PkgKey = (dir.to_string(), package.to_string());
         let clean = matches!(ext.parse_outcome, ParseOutcome::Clean);
@@ -336,7 +279,6 @@ pub(super) struct GoFileIndex<'a> {
     locals: HashMap<&'a str, Vec<&'a GoLocal>>,
     local_types: HashMap<&'a str, Vec<&'a GoLocalType>>,
     sites: HashMap<(usize, usize), &'a GoCallSite>,
-    member_sites: HashMap<(usize, usize), &'a GoMemberSite>,
 }
 
 impl<'a> GoFileIndex<'a> {
@@ -358,17 +300,11 @@ impl<'a> GoFileIndex<'a> {
             .iter()
             .map(|site| ((site.start, site.end), site))
             .collect();
-        let member_sites = facts
-            .member_sites
-            .iter()
-            .map(|site| ((site.start, site.end), site))
-            .collect();
         Some(Self {
             facts,
             locals,
             local_types,
             sites,
-            member_sites,
         })
     }
 
@@ -459,10 +395,8 @@ impl Resolver {
 
     /// The imports of `file`, local name to target, resolved once.
     fn go_imports(&self, file: &str) -> Option<&BTreeMap<String, ImportTarget>> {
-        deps::record_bucket(deps::bucket_id(TableId::GoModelImports, file));
         let cell = self.go_model.resolved_imports.get(file)?;
-        let (imports, captured) = cell.get_or_init(|| {
-            let guard = deps::DepRecordGuard::push();
+        Some(cell.get_or_init(|| {
             let mut out = BTreeMap::new();
             for (alias, spec) in self.go_model.imports.get(file).into_iter().flatten() {
                 if matches!(alias.as_deref(), Some("_") | Some(".")) {
@@ -496,10 +430,8 @@ impl Resolver {
                 };
                 out.insert(local, target);
             }
-            (out, guard.finish_sorted())
-        });
-        deps::record_buckets(captured);
-        Some(imports)
+            out
+        }))
     }
 
     fn go_import_ref(&self, file: &str, name: &str) -> Option<ImportTargetRef> {
@@ -665,9 +597,6 @@ impl Resolver {
             for ty in &level {
                 match ty {
                     Ty::External { path } => external = external.take().or(Some(path.clone())),
-                    Ty::Basic(basic) if basic == "error" && name == "Error" => {
-                        external = external.take().or(Some("error".to_string()));
-                    }
                     Ty::Named { key, args } => {
                         if !seen.insert(key.clone()) {
                             continue;
@@ -723,8 +652,7 @@ impl Resolver {
                         match &info.decl.body {
                             GoTypeBody::Struct(fields) => {
                                 self.go_struct_level(
-                                    &info.file, key, fields, &decl_cx, &owner, name, &mut hits,
-                                    &mut next,
+                                    fields, &decl_cx, &owner, name, &mut hits, &mut next,
                                 );
                             }
                             GoTypeBody::Interface { .. } => {
@@ -759,8 +687,6 @@ impl Resolver {
                                                 under_info.decl.type_params.clone(),
                                             );
                                             self.go_struct_level(
-                                                &under_info.file,
-                                                &under,
                                                 fields,
                                                 &under_cx,
                                                 &[],
@@ -799,11 +725,8 @@ impl Resolver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn go_struct_level<'a>(
         &'a self,
-        file: &str,
-        key: &TypeKey,
         fields: &[GoField],
         decl_cx: &Cx,
         owner: &[(String, Ty)],
@@ -814,12 +737,7 @@ impl Resolver {
         for field in fields {
             if field.name == name {
                 let ty = self.go_ty(decl_cx, &field.ty, 0);
-                hits.push(Member::Field {
-                    ty: self.go_subst(ty, owner),
-                    file: file.to_string(),
-                    key: key.clone(),
-                    field_name: field.name.clone(),
-                });
+                hits.push(Member::Field(self.go_subst(ty, owner)));
             }
             if field.embedded {
                 let ty = self.go_ty(decl_cx, &field.ty, 0);
@@ -922,17 +840,15 @@ impl Resolver {
 
     /// Method names `ty` has, declared or promoted.
     fn go_method_names(&self, key: &TypeKey, from: &str) -> Arc<BTreeSet<String>> {
-        if let Some((cached, captured)) = self
+        if let Some(cached) = self
             .go_model
             .type_method_names
             .lock()
             .ok()
             .and_then(|cache| cache.get(key).cloned())
         {
-            deps::record_buckets(&captured);
             return cached;
         }
-        let guard = deps::DepRecordGuard::push();
         let mut names = BTreeSet::new();
         let mut seen: HashSet<TypeKey> = HashSet::new();
         let mut level = vec![key.clone()];
@@ -977,11 +893,9 @@ impl Resolver {
             }
             level = next;
         }
-        let captured = guard.finish_sorted();
-        deps::record_buckets(&captured);
         let names = Arc::new(names);
         if let Ok(mut cache) = self.go_model.type_method_names.lock() {
-            cache.insert(key.clone(), (Arc::clone(&names), captured));
+            cache.insert(key.clone(), Arc::clone(&names));
         }
         names
     }
@@ -998,22 +912,18 @@ impl Resolver {
     /// satisfied only by types of its own package, as Go requires.
     fn go_implementers(&self, iface: &TypeKey, from: &str) -> Option<Arc<Vec<TypeKey>>> {
         let from_test = from.ends_with("_test.go");
-        if let Some((cached, captured)) = self
+        if let Some(cached) = self
             .go_model
             .implementers
             .lock()
             .ok()
             .and_then(|cache| cache.get(&(iface.clone(), from_test)).cloned())
         {
-            deps::record_buckets(&captured);
             return cached;
         }
-        let guard = deps::DepRecordGuard::push();
         let computed = self.compute_go_implementers(iface, from).map(Arc::new);
-        let captured = guard.finish_sorted();
-        deps::record_buckets(&captured);
         if let Ok(mut cache) = self.go_model.implementers.lock() {
-            cache.insert((iface.clone(), from_test), (computed.clone(), captured));
+            cache.insert((iface.clone(), from_test), computed.clone());
         }
         computed
     }
@@ -1028,7 +938,7 @@ impl Resolver {
             .any(|method| Self::go_name_is_unexported(&method.name));
         let from_test = from.ends_with("_test.go");
         let mut out = Vec::new();
-        for (pkg_key, pkg) in self.go_model.pkgs.iter() {
+        for (pkg_key, pkg) in &self.go_model.pkgs {
             if same_package_only && *pkg_key != iface.pkg {
                 continue;
             }
@@ -1233,10 +1143,9 @@ impl Resolver {
     fn go_eval_selector<'a>(&'a self, cx: &Cx, base: Op<'a>, name: &str) -> Op<'a> {
         match base {
             Op::Pkg(ImportTargetRef::Repo(key)) => self.go_pkg_member(&key, name, cx.file),
-            Op::Pkg(ImportTargetRef::External(path)) => Op::ExternalPkgMember(path),
-            Op::ExternalPkgMember(path) => Op::Val(Ty::External { path }),
+            Op::Pkg(ImportTargetRef::External(_)) => Op::Unknown,
             Op::Val(ty) | Op::Type(ty) => match self.go_member(&ty, name, cx.file) {
-                Member::Field { ty, .. } => Op::Val(ty),
+                Member::Field(field) => Op::Val(field),
                 Member::Method { info, owner, .. } => Op::Fun(FunRef {
                     info,
                     owner,
@@ -1277,7 +1186,6 @@ impl Resolver {
             Op::IfaceFun(results) => Self::go_pack(results),
             Op::Type(ty) => Op::Val(ty),
             Op::Val(Ty::Func(_, results)) => Self::go_pack(results),
-            Op::ExternalPkgMember(path) if targs.is_empty() => Op::Val(Ty::External { path }),
             Op::Builtin(name) => {
                 let Some(first) = arg0 else {
                     return Op::Unknown;
@@ -1382,7 +1290,6 @@ impl Resolver {
             GoBinding::Expr(expr) => match self.go_eval(cx, expr, depth + 1) {
                 Op::Val(Ty::Tuple(_)) => None,
                 Op::Val(ty) => known(ty),
-                Op::ExternalPkgMember(path) => Some(Ty::External { path }),
                 _ => None,
             },
             GoBinding::Tuple { source, index } => {
@@ -1402,7 +1309,6 @@ impl Resolver {
                 }
                 match self.go_eval(cx, source, depth + 1) {
                     Op::Val(Ty::Tuple(items)) => items.into_iter().nth(*index).and_then(known),
-                    Op::Val(Ty::External { path }) => Some(Ty::External { path }),
                     _ => None,
                 }
             }
@@ -1458,7 +1364,6 @@ impl Resolver {
         };
         let receiver = match self.go_eval(&cx, &site.recv, 0) {
             Op::Val(ty) | Op::Type(ty) => ty,
-            Op::ExternalPkgMember(path) => Ty::External { path },
             _ => return GoCall::Pass,
         };
         let described = |ty: &Ty| match deref(ty) {
@@ -1493,105 +1398,7 @@ impl Resolver {
                 },
                 _ => GoCall::Pass,
             },
-            Member::Field { .. } | Member::Unknown => GoCall::Pass,
-        }
-    }
-
-    /// What a non-call Go member reference (`recv.Field` or `recv.Method`)
-    /// names, evaluated through `GoFacts::member_sites` and `GoModel`.
-    pub(super) fn go_member_reference(
-        &self,
-        ext: &Extraction,
-        index: &GoFileIndex,
-        reference: &devmap_extract::model::ExtractedReference,
-    ) -> GoMemberRef {
-        if index.facts.truncated || self.go_model.dot_importers.contains(&ext.file_path) {
-            return GoMemberRef::Pass;
-        }
-        let Some(site) = index
-            .member_sites
-            .get(&(reference.span.start_byte, reference.span.end_byte))
-            .filter(|site| site.name == reference.name)
-        else {
-            return GoMemberRef::Pass;
-        };
-        let mut tparams = Vec::new();
-        if let Some(func) = index.func_at(reference.span.start_byte) {
-            tparams.extend(func.type_params.iter().cloned());
-            if let Some(recv) = &func.recv {
-                tparams.extend(recv.type_params.iter().cloned());
-            }
-        }
-        let cx = Cx {
-            file: &ext.file_path,
-            pos: reference.span.start_byte,
-            index: Some(index),
-            tparams,
-        };
-        let receiver = match self.go_eval(&cx, &site.recv, 0) {
-            Op::Val(ty) | Op::Type(ty) => ty,
-            Op::ExternalPkgMember(path) => Ty::External { path },
-            _ => return GoMemberRef::Pass,
-        };
-        let described = |ty: &Ty| match deref(ty) {
-            Ty::Named { key, .. } => key.name.clone(),
-            _ => String::new(),
-        };
-        match self.go_member(&receiver, &site.name, &ext.file_path) {
-            Member::Field {
-                file,
-                key,
-                field_name,
-                ..
-            } => {
-                let symbol = format!("{file}::{}.{field_name}", key.name);
-                let indexed = self
-                    .symbol_index
-                    .get(&symbol)
-                    .is_some_and(|entries| entries.iter().any(|(f, _, _, _)| f == &file));
-                if !indexed {
-                    return GoMemberRef::Pass;
-                }
-                let receiver_type = match described(&receiver) {
-                    s if !s.is_empty() => s,
-                    _ => key.name,
-                };
-                GoMemberRef::Field {
-                    file,
-                    symbol,
-                    receiver_type,
-                }
-            }
-            Member::Method { info, .. } => GoMemberRef::MethodValue {
-                file: info.file.clone(),
-                symbol: info.func.qualified_name.clone(),
-                receiver_type: described(&receiver),
-            },
-            Member::Interface {
-                key, file, method, ..
-            } => {
-                let symbol = format!("{file}::{}.{}", key.name, method.name);
-                let indexed = self
-                    .symbol_index
-                    .get(&symbol)
-                    .is_some_and(|entries| entries.iter().any(|(f, _, _, _)| f == &file));
-                if !indexed {
-                    return GoMemberRef::Pass;
-                }
-                GoMemberRef::MethodValue {
-                    file,
-                    symbol,
-                    receiver_type: described(&receiver),
-                }
-            }
-            Member::External(path) => GoMemberRef::External(path),
-            Member::Absent => match deref(&receiver) {
-                Ty::Named { key, .. } => GoMemberRef::Absent {
-                    receiver_type: key.name.clone(),
-                },
-                _ => GoMemberRef::Pass,
-            },
-            Member::Unknown => GoMemberRef::Pass,
+            Member::Field(_) | Member::Unknown => GoCall::Pass,
         }
     }
 

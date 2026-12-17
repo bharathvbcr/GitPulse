@@ -35,7 +35,7 @@ use super::*;
 
 /// One file's object facts, indexed once by const name so a call is a lookup
 /// and not a scan of the file.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct FileObjects {
     declarations: BTreeMap<String, Vec<JsObjectFact>>,
     /// Writes and escapes, by the name they were written through, in source
@@ -89,13 +89,6 @@ impl FileObjects {
             }
         }
         index
-    }
-
-    pub(super) fn alias_target(&self, name: &str) -> Option<&str> {
-        let [decl] = self.declarations.get(name)?.as_slice() else {
-            return None;
-        };
-        decl.alias_of.as_deref()
     }
 
     /// `name` and every name that is, transitively, an alias of it declared in

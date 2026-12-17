@@ -166,22 +166,9 @@ impl Resolver {
         current_file: &str,
         lang: &str,
         specifier: &str,
-    ) -> Vec<ResolvedImportTarget> {
+    ) -> Vec<String> {
         if lang == "go" {
-            return self
-                .resolve_go_import(specifier)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
-        }
-        // C# `using` directives name semantic namespaces or type FQNs rather
-        // than directory paths (namespaces need not mirror folder structure).
-        if lang == "csharp" {
-            return self
-                .resolve_csharp_import(current_file, specifier)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
+            return self.resolve_go_import(specifier);
         }
         // A Swift specifier names a **module**. Falling through to file-path
         // resolution would look for a file called `Foundation` and either miss
@@ -189,11 +176,7 @@ impl Resolver {
         // `Foundation.swift`. Empty here means the module is outside the
         // corpus, which `classify_unresolved` records as External.
         if lang == "swift" {
-            return self
-                .resolve_swift_import(specifier)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
+            return self.resolve_swift_import(specifier);
         }
         // A JVM wildcard import names a package, and a package is every file in
         // one directory. `import com.foo.*;` and `import foo.bar._` really do
@@ -207,28 +190,16 @@ impl Resolver {
         // by nothing, turning a bound into a false finding. The bound here is
         // the repository's own size, which already bounds everything else.
         if let Some(package) = specifier.strip_suffix(".*") {
-            return self
-                .resolve_package_wildcard(lang, package)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
+            return self.resolve_package_wildcard(lang, package);
         }
         // A Terraform `module` source names a directory of `.tf` files, for the
         // same reason and with the same answer.
         if lang == "hcl" {
-            return self
-                .resolve_terraform_module(current_file, specifier)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
+            return self.resolve_terraform_module(current_file, specifier);
         }
         let by_path = self.resolve_import_path(current_file, lang, specifier);
         if by_path.is_none() && matches!(lang, "kotlin" | "java") {
-            return self
-                .resolve_jvm_import(current_file, specifier)
-                .into_iter()
-                .map(ResolvedImportTarget::exact)
-                .collect();
+            return self.resolve_jvm_import(current_file, specifier);
         }
         by_path.into_iter().collect()
     }
@@ -398,11 +369,7 @@ impl Resolver {
         load: &devmap_extract::model::PathLoad,
     ) -> Option<String> {
         if load.kind == PathLoadKind::ModuleName {
-            let mut targets: Vec<String> = self
-                .resolve_import_targets_or_search_dirs(ext, imp)
-                .into_iter()
-                .map(ResolvedImportTarget::into_path)
-                .collect();
+            let mut targets = self.resolve_import_targets_or_search_dirs(ext, imp);
             targets.sort();
             targets.dedup();
             return match targets.as_slice() {
@@ -620,14 +587,13 @@ impl Resolver {
         &self,
         ext: &Extraction,
         imp: &ExtractedImport,
-    ) -> Vec<ResolvedImportTarget> {
+    ) -> Vec<String> {
         let targets =
             self.resolve_import_targets(&ext.file_path, &ext.language, &imp.module_specifier);
         if ext.language != "python" {
             return targets;
         }
         if !targets.is_empty() {
-            let target_paths: Vec<String> = targets.iter().map(|t| t.path.clone()).collect();
             // A directory this file put on `sys.path` before the import that
             // holds a *different* file for the module outranks the ordinary
             // rule at run time, so the ordinary answer may be the wrong
@@ -636,7 +602,7 @@ impl Resolver {
                 ext,
                 imp.span.start_byte,
                 &imp.module_specifier,
-                &target_paths,
+                &targets,
             ) {
                 Vec::new()
             } else {
@@ -649,7 +615,7 @@ impl Resolver {
         // probed, and only for names that are real files, so a name that is
         // an attribute of a missing module still yields no edge.
         if imp.module_specifier.starts_with('.') {
-            let mut submodules: Vec<ResolvedImportTarget> = imp
+            let mut submodules: Vec<String> = imp
                 .imported_names
                 .iter()
                 .filter(|name| !name.is_empty() && name.as_str() != "*")
@@ -669,7 +635,6 @@ impl Resolver {
         }
         self.resolve_via_search_dirs(ext, imp.span.start_byte, &imp.module_specifier)
             .into_iter()
-            .map(ResolvedImportTarget::exact)
             .collect()
     }
 

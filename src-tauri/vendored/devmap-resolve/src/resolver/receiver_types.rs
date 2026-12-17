@@ -135,340 +135,14 @@ impl Resolver {
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
         let ty = self.receiver_type_unchecked(file, scope, name, binding)?;
-        if self.family_of_file(file) == Some(LangFamily::Swift) {
-            return self.resolve_swift_type_alias(file, scope, &ty);
-        }
-        Some(ty)
-    }
-
-    /// Resolve a Swift typealias `ty` in `(file, scope)` using structured
-    /// [`SwiftTypeAlias`] records: member/extension aliases matching the
-    /// enclosing type resolve to their target (`sw.Y1`), top-level aliases
-    /// resolve when unambiguous, and untyped/conflicting aliases abstain.
-    pub(super) fn resolve_swift_type_alias(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        ty: &str,
-    ) -> Option<String> {
-        let mut current = ty.to_string();
-        let owner_bare = scope
-            .and_then(|s| self.self_type_at(file, LangFamily::Swift, s))
-            .map(|owner| owner.rsplit('.').next().unwrap_or(&owner).to_string());
-        for _ in 0..4 {
-            let Some(aliases) = self.swift_type_aliases.get(current.as_str()) else {
-                return Some(current);
-            };
-            let member_hits: Vec<&devmap_extract::model::SwiftTypeAlias> = owner_bare
-                .as_deref()
-                .map(|owner| {
-                    aliases
-                        .iter()
-                        .filter(|a| a.owner.as_deref() == Some(owner))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !member_hits.is_empty() {
-                let target = member_hits[0].target.as_deref()?;
-                if member_hits
-                    .iter()
-                    .all(|a| a.target.as_deref() == Some(target))
-                {
-                    current = target.to_string();
-                    continue;
-                }
-                return None;
-            }
-            let top_hits: Vec<&devmap_extract::model::SwiftTypeAlias> =
-                aliases.iter().filter(|a| a.owner.is_none()).collect();
-            if !top_hits.is_empty() {
-                let target = top_hits[0].target.as_deref()?;
-                if top_hits.iter().all(|a| a.target.as_deref() == Some(target)) {
-                    current = target.to_string();
-                    continue;
-                }
-                return None;
-            }
-            scope?;
-            return Some(current);
-        }
-        None
-    }
-
-    pub(super) fn kotlin_stdlib_string_method(method: &str) -> bool {
-        matches!(
-            method,
-            "lowercase"
-                | "uppercase"
-                | "trim"
-                | "trimStart"
-                | "trimEnd"
-                | "trimIndent"
-                | "trimMargin"
-                | "replace"
-                | "replaceFirst"
-                | "replaceBefore"
-                | "replaceAfter"
-                | "substring"
-                | "substringBefore"
-                | "substringAfter"
-                | "removePrefix"
-                | "removeSuffix"
-                | "removeSurrounding"
-                | "padStart"
-                | "padEnd"
-                | "repeat"
-                | "reversed"
-                | "capitalize"
-                | "decapitalize"
-                | "drop"
-                | "dropLast"
-                | "take"
-                | "takeLast"
-                | "plus"
-                | "format"
-                | "toString"
-        )
-    }
-
-    fn swift_collection_element_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        source_shape: &str,
-    ) -> Option<String> {
-        let (callee_file, callee) = match self.swift_bare_call_member(file, scope, source_shape) {
-            // A bare `load()` inside a type body names the type's own (or an
-            // inherited) `load` before any free function, wherever the member
-            // is declared: an extension or base class in another file shadows
-            // the same-file free function the extractor could see.
-            Some(member) => member?,
-            None => self.resolve_factory_callee(LangFamily::Swift, file, scope, source_shape)?,
-        };
-        let written = self
-            .return_types
-            .get(&(callee_file.clone(), callee.clone()))?
-            .trim();
-        // Extract element type from `[T]` or `Array<T>` (refuse optionals and dictionaries).
-        let inner = if let Some(body) = written.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        {
-            if body.contains(':') {
-                return None;
-            }
-            body.trim()
-        } else {
-            let body = written
-                .strip_prefix("Array<")
-                .and_then(|s| s.strip_suffix('>'))?;
-            body.trim()
-        };
-        let nominal = Self::admissible_nominal_type(inner)?;
-        let nominal = self.resolve_swift_type_alias(&callee_file, Some(&callee), &nominal)?;
-        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = self
-            .symbol_index
-            .get(nominal.as_str())?
-            .iter()
-            .filter(|(path, kind, family, identity)| {
-                *family == LangFamily::Swift
-                    && matches!(
-                        kind,
-                        SymbolKind::Class
-                            | SymbolKind::Struct
-                            | SymbolKind::Enum
-                            | SymbolKind::Interface
-                    )
-                    && self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
-            })
-            .collect();
-        declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
-        (declarations.len() == 1).then_some(nominal)
-    }
-
-    fn jsts_collection_element_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        source_shape: &str,
-    ) -> Option<String> {
-        let elem_name = if source_shape.starts_with("this.") {
-            let owner_scope = scope
-                .and_then(|s| self.jsts_enclosing_or_self_class(file, s))
-                .map(|owner| format!("{file}::{owner}"));
-            owner_scope
-                .as_deref()
-                .and_then(|s| {
-                    self.declared_types
-                        .get(&format!("{file}:{s}:{source_shape}@elem"))
-                })
-                .or_else(|| {
-                    scope.and_then(|s| {
-                        self.declared_types
-                            .get(&format!("{file}:{s}:{source_shape}@elem"))
-                    })
-                })
-        } else {
-            let mut found = scope.and_then(|s| {
-                self.declared_types
-                    .get(&format!("{file}:{s}:{source_shape}@elem"))
-            });
-            if found.is_none() {
-                if let Some(mut cur_scope) = scope {
-                    while let Some((parent_scope, _)) = cur_scope.rsplit_once('.') {
-                        if !parent_scope.contains("::") {
-                            break;
-                        }
-                        if let Some(ty) = self
-                            .declared_types
-                            .get(&format!("{file}:{parent_scope}:{source_shape}@elem"))
-                        {
-                            found = Some(ty);
-                            break;
-                        }
-                        cur_scope = parent_scope;
-                    }
-                }
-            }
-            found.or_else(|| {
-                self.declared_types
-                    .get(&format!("{file}:{source_shape}@elem"))
-            })
-        }?;
-        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), elem_name)?;
-        if let Some((target_file, original)) = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(&nominal))
-        {
-            let target_name = if !original.is_empty() && original != "*" && original != "default" {
-                original.as_str()
-            } else {
-                nominal.as_str()
-            };
-            let exists = self.symbol_index.get(target_name).is_some_and(|entries| {
-                entries.iter().any(|(path, kind, family, _)| {
-                    path == target_file
-                        && LangFamily::JsTs.admits(*family)
-                        && matches!(
-                            kind,
-                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                        )
-                })
-            });
-            return exists.then(|| target_name.to_string());
-        }
-        if self.names_a_non_local_import(file, &nominal) {
-            return None;
-        }
-        let candidates = self.symbol_index.get(nominal.as_str())?;
-        let mut same_file: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
-            .iter()
-            .filter(|(path, kind, family, _)| {
-                path == file
-                    && LangFamily::JsTs.admits(*family)
-                    && matches!(
-                        kind,
-                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                    )
-            })
-            .collect();
-        same_file.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
-        if !same_file.is_empty() {
-            return (same_file.len() == 1).then_some(nominal);
-        }
-        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
-            .iter()
-            .filter(|(path, kind, family, identity)| {
-                LangFamily::JsTs.admits(*family)
-                    && matches!(
-                        kind,
-                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                    )
-                    && self.candidate_is_visible_from(LangFamily::JsTs, file, path, identity)
-            })
-            .collect();
-        declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
-        (declarations.len() == 1).then_some(nominal)
-    }
-
-    /// Swift: whether a bare call `name()` written inside a type's body names a
-    /// member of that type or of one of its supertypes rather than a free
-    /// function. `None`: no member of the name is declared anywhere in the
-    /// hierarchy, so the free-function lookup applies. `Some(None)`: a member
-    /// shadows the free function but which one is not known (abstain).
-    /// `Some(Some(hit))`: the one member the call names.
-    fn swift_bare_call_member(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        name: &str,
-    ) -> Option<Option<(String, String)>> {
-        if !Self::is_plain_ident(name) {
-            return None;
-        }
-        let owner = scope.and_then(|s| self.self_type_at(file, LangFamily::Swift, s))?;
-        let owner_bare = owner.rsplit('.').next().unwrap_or(&owner).to_string();
-        let key = |ty: &str| (LangFamily::Swift, ty.to_string(), name.to_string());
-        for ty in [owner.as_str(), owner_bare.as_str()] {
-            if let Some(hits) = self.type_methods.get(&key(ty)) {
-                return Some(match hits.as_slice() {
-                    [hit] => Some(hit.clone()),
-                    _ => None,
-                });
-            }
-        }
-        if let Some((found_file, found, _)) = self.inherited_method(LangFamily::Swift, &owner, name)
-        {
-            return Some(Some((found_file, found)));
-        }
-        // Any supertype level declaring the name still shadows the free
-        // function, even where the inherited lookup above abstained.
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut frontier = vec![owner.clone(), owner_bare];
-        for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
-            let mut next = Vec::new();
-            for ty in frontier.drain(..) {
-                if !seen.insert(ty.clone()) {
-                    continue;
-                }
-                for sup in self
-                    .supertypes
-                    .get(&(LangFamily::Swift, ty))
-                    .into_iter()
-                    .flatten()
-                {
-                    let sup_bare = sup.rsplit('.').next().unwrap_or(sup.as_str());
-                    if self.type_methods.contains_key(&key(sup))
-                        || self.type_methods.contains_key(&key(sup_bare))
-                    {
-                        return Some(None);
-                    }
-                    next.push(sup.clone());
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
-        }
-        None
-    }
-
-    fn kotlin_lambda_param_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        callee_shape: &str,
-        param_idx: usize,
-    ) -> Option<String> {
-        let (callee_file, callee) =
-            self.resolve_factory_callee(LangFamily::Kotlin, file, scope, callee_shape)?;
-        let fact = self.kotlin_fn_facts.get(&(callee_file, callee))?;
-        let raw = fact.lambda_param_types.get(param_idx)?.as_deref()?;
-        let nominal = Self::admissible_nominal_type(raw)?;
-        if fact.type_params.contains(&nominal) {
-            return None;
-        }
-        Some(nominal)
+        // A Swift file that writes `Entry` cannot tell a top-level `Entry` from
+        // a member alias another file introduces (`extension Host { typealias
+        // Entry = Item }`); only this pass sees every file. A name some file
+        // declares with `typealias` types nothing, as the in-file case already
+        // does in the extractor.
+        let aliased = self.family_of_file(file) == Some(LangFamily::Swift)
+            && self.swift_type_aliases.contains(ty.as_str());
+        (!aliased).then_some(ty)
     }
 
     pub(super) fn receiver_type_unchecked(
@@ -513,58 +187,9 @@ impl Resolver {
         if let Some(chained) = self.swift_chained_receiver(file, scope, name, binding) {
             return Some(chained);
         }
-        if (name.contains('.') || name.contains("->"))
-            && (!name.contains("::") || self.family_of_file(file) == Some(LangFamily::Rust))
-        {
+        if name.contains('.') && !name.contains("::") {
             if let Some(chained) = self.resolve_chained_receiver_type(file, scope, name, binding) {
                 return Some(chained);
-            }
-        }
-        if name.ends_with('?')
-            && !name.contains('.')
-            && self.family_of_file(file) == Some(LangFamily::Rust)
-        {
-            if let Some(unwrapped) =
-                self.rust_call_or_chain_nominal_type(file, scope, name, binding)
-            {
-                return Some(unwrapped);
-            }
-        }
-        if name.contains("->")
-            && matches!(
-                self.family_of_file(file),
-                Some(LangFamily::CStyle | LangFamily::Php)
-            )
-        {
-            if let Some(chained) = self.resolve_arrow_receiver_chain(file, scope, name, binding) {
-                return Some(chained);
-            }
-        }
-        // A bare JS/TS destructured call receiver (`const { dispatch } = useControlPlane()`,
-        // emitted as `useControlPlane()`): resolve the factory's nominal return type unless
-        // the current scope shadows the callee with a local binding or nested declaration.
-        if self.family_of_file(file) == Some(LangFamily::JsTs) {
-            if let Some(callee) = Self::called_receiver(name).filter(|c| !c.contains('.')) {
-                let shadowed = binding.is_some_and(|b| {
-                    b.name == callee
-                        && b.scope
-                            .as_deref()
-                            .is_some_and(|s| !s.is_empty() && s != file)
-                }) || scope.is_some_and(|s| {
-                    self.scope_declares_local(file, s, callee)
-                        || (!s.is_empty()
-                            && s != file
-                            && self.symbol_index.get(callee).is_some_and(|hits| {
-                                let expected = format!("{s}.{callee}");
-                                hits.iter().any(|(path, _, _, identity)| {
-                                    path == file && **identity == *expected
-                                })
-                            }))
-                });
-                if shadowed {
-                    return None;
-                }
-                return self.factory_return_type(LangFamily::JsTs, file, scope, callee);
             }
         }
         if let Some((root, field)) = Self::one_hop_field(name) {
@@ -621,8 +246,7 @@ impl Resolver {
         }
 
         if let Some(binding) = binding {
-            let family = self.family_of_file(file);
-            if let Some(from_facts) = Self::type_from_binding_facts_for(family, binding) {
+            if let Some(from_facts) = Self::type_from_binding_facts(binding) {
                 return Some(from_facts);
             }
             if let Some(from_header) = self.type_from_rust_header(file, scope, binding) {
@@ -632,72 +256,9 @@ impl Resolver {
             // the factory's declaration says what it returns.
             if let Some(from_factory) = binding.initializer.as_deref().and_then(|shape| {
                 let family = self.family_of_file(file)?;
-                let cta = match family {
-                    LangFamily::Kotlin => binding
-                        .scope
-                        .as_deref()
-                        .or(scope)
-                        .and_then(|bscope| {
-                            self.kotlin_binding_type_args.get(&(
-                                file.to_string(),
-                                bscope.to_string(),
-                                binding.name.clone(),
-                            ))
-                        })
-                        .map(value_types::CallTypeArgs::Kotlin),
-                    LangFamily::CStyle => {
-                        let bscope = binding.scope.as_deref().or(scope).unwrap_or(file);
-                        self.cpp_binding_type_args
-                            .get(&(file.to_string(), bscope.to_string(), binding.name.clone()))
-                            .and_then(Option::as_ref)
-                            .map(value_types::CallTypeArgs::Cpp)
-                    }
-                    _ => None,
-                };
-                self.factory_return_type_with_args(
-                    family,
-                    file,
-                    binding.scope.as_deref(),
-                    shape,
-                    cta,
-                )
+                self.factory_return_type(family, file, binding.scope.as_deref(), shape)
             }) {
                 return Some(from_factory);
-            }
-            if let Some(source_shape) = binding.element_of.as_deref() {
-                match self.family_of_file(file) {
-                    Some(LangFamily::Swift) => {
-                        if let Some(elem) = self.swift_collection_element_type(
-                            file,
-                            binding.scope.as_deref().or(scope),
-                            source_shape,
-                        ) {
-                            return Some(elem);
-                        }
-                    }
-                    Some(LangFamily::JsTs) => {
-                        if let Some(elem) = self.jsts_collection_element_type(
-                            file,
-                            binding.scope.as_deref().or(scope),
-                            source_shape,
-                        ) {
-                            return Some(elem);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some((callee_shape, param_idx)) = binding.lambda_param_of.as_ref() {
-                if self.family_of_file(file) == Some(LangFamily::Kotlin) {
-                    if let Some(ty) = self.kotlin_lambda_param_type(
-                        file,
-                        binding.scope.as_deref().or(scope),
-                        callee_shape,
-                        *param_idx,
-                    ) {
-                        return Some(ty);
-                    }
-                }
             }
             // A Kotlin local whose initializer states no type (`val vm =
             // createViewModel()`) is still the name the file types everywhere
@@ -708,13 +269,6 @@ impl Resolver {
                 self.scoped_receiver_types
                     .get(&format!("{file}:{declaring_scope}:{name}"))
                     .cloned()
-                    .or_else(|| {
-                        (self.family_of_file(file) == Some(LangFamily::Python))
-                            .then(|| {
-                                self.python_pyfacts_receiver_type(file, declaring_scope, name, 0)
-                            })
-                            .flatten()
-                    })
             });
             if scoped.is_some() || self.family_of_file(file) != Some(LangFamily::Kotlin) {
                 return scoped;
@@ -751,12 +305,7 @@ impl Resolver {
                 .declared_types
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
-                return Self::admissible_nominal_type_for(self.family_of_file(file), typed);
-            }
-            if self.family_of_file(file) == Some(LangFamily::Python) {
-                if let Some(typed) = self.python_pyfacts_receiver_type(file, scope, name, 0) {
-                    return Some(typed);
-                }
+                return Self::admissible_nominal_type(typed);
             }
             if self.scope_declares_local(file, scope, name) {
                 return None;
@@ -805,300 +354,10 @@ impl Resolver {
             // A Go package-level value is in scope in every file of its
             // package, with no import between them.
             .or_else(|| self.module_value_type(file, name))
-            // A Svelte auto-subscription (`$store` in a `.svelte` file): only
-            // after every literal-name lookup above returned `None` and only
-            // when neither the enclosing scope nor the file declares a literal
-            // `$store` variable.
-            .or_else(|| {
-                if !file.ends_with(".svelte") {
-                    return None;
-                }
-                if self.scope_declares_local(file, file, name) {
-                    return None;
-                }
-                let bare = Self::svelte_store_name(name)?;
-                self.svelte_store_payload_for(file, scope, bare, 0)
-            })
             // A Rust call's own value, used as a receiver: `make().run()`,
             // `open(p)?.read()`. Last, because a name this file binds is a
             // value and every rung above has already looked for it.
             .or_else(|| self.rust_call_value_type(file, scope, name))
-    }
-
-    pub(super) fn index_svelte_store_payloads(&mut self, ext: &Extraction) {
-        use devmap_extract::model::SvelteStorePayloadKind;
-
-        fn merge_payload<K: Ord>(map: &mut TrackedMap<K, Option<String>>, key: K, payload: &str) {
-            match map.entry(key) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(Some(payload.to_string()));
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    if slot.get().as_deref() != Some(payload) {
-                        slot.insert(None);
-                    }
-                }
-            }
-        }
-
-        for fact in &ext.svelte_store_payloads {
-            match fact.kind {
-                SvelteStorePayloadKind::Binding => {
-                    merge_payload(
-                        &mut self.svelte_store_bindings,
-                        (ext.file_path.clone(), fact.scope.clone(), fact.name.clone()),
-                        &fact.payload_type,
-                    );
-                }
-                SvelteStorePayloadKind::StoreType => {
-                    merge_payload(
-                        &mut self.svelte_store_types,
-                        (ext.file_path.clone(), fact.name.clone()),
-                        &fact.payload_type,
-                    );
-                    merge_payload(
-                        &mut self.svelte_store_types_by_name,
-                        fact.name.clone(),
-                        &fact.payload_type,
-                    );
-                }
-                SvelteStorePayloadKind::Factory => {
-                    merge_payload(
-                        &mut self.svelte_store_factories,
-                        (ext.file_path.clone(), fact.name.clone()),
-                        &fact.payload_type,
-                    );
-                }
-            }
-        }
-    }
-
-    /// `store` for a Svelte store auto-subscription `$store`, excluding Svelte
-    /// 5 runes (`$state`, `$derived`, ...) and `$$` compiler variables.
-    pub(super) fn svelte_store_name(name: &str) -> Option<&str> {
-        let store = name.strip_prefix('$')?;
-        let mut chars = store.chars();
-        let first = chars.next()?;
-        if !(first.is_ascii_alphabetic() || first == '_') {
-            return None;
-        }
-        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        (!devmap_extract::languages::is_svelte_rune(store)).then_some(store)
-    }
-
-    /// Unwrap a Svelte store binding `store_name` visible in `(file, scope)` to
-    /// its nominal payload type `T`.
-    fn svelte_store_payload_for(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        store_name: &str,
-        depth: usize,
-    ) -> Option<String> {
-        if depth >= Self::REEXPORT_CHAIN_MAX_DEPTH {
-            return None;
-        }
-
-        // 1. Scoped binding in the current function/method.
-        if let Some(s) = scope {
-            if let Some(payload) = self
-                .svelte_store_bindings
-                .get(&(
-                    file.to_string(),
-                    Some(s.to_string()),
-                    store_name.to_string(),
-                ))
-                .and_then(Option::as_deref)
-            {
-                return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
-            }
-            if let Some(declared) = self
-                .declared_types
-                .get(&format!("{file}:{s}:{store_name}@type"))
-            {
-                if let Some(payload) = self.svelte_store_type_payload(file, declared) {
-                    return Some(payload);
-                }
-            }
-            if self.scope_declares_local(file, s, store_name) {
-                return None;
-            }
-        }
-
-        // 2. Module-level binding in the current file (including local factories,
-        //    store-type annotations, and `const alias = onboardingStore.wizard`).
-        if let Some(payload) = self.svelte_store_payload_in_module(file, store_name, depth) {
-            return Some(payload);
-        }
-
-        // 3. Named import (following re-export chains).
-        if let Some((declaring_file, declared)) = self
-            .value_imports
-            .get(&(file.to_string(), store_name.to_string()))
-        {
-            if let Some(payload) =
-                self.svelte_store_payload_in_module(declaring_file, declared, depth + 1)
-            {
-                return Some(payload);
-            }
-            if let Some(terminal) = self
-                .reexport_chains
-                .get(&format!("{declaring_file}::{declared}"))
-            {
-                if let Some((orig_file, orig_name)) = terminal.rsplit_once("::") {
-                    return self.svelte_store_payload_in_module(orig_file, orig_name, depth + 1);
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Resolve a module-scope store binding `name` declared in `file` to its
-    /// unwrapped nominal payload type `T`.
-    fn svelte_store_payload_in_module(
-        &self,
-        file: &str,
-        name: &str,
-        depth: usize,
-    ) -> Option<String> {
-        if depth >= Self::REEXPORT_CHAIN_MAX_DEPTH {
-            return None;
-        }
-
-        // Direct store binding (`Readable<T>`, `Writable<T>`, `writable<T>`,
-        // `readable<T>`, typed `derived`, or module-level `{ subscribe }` object).
-        if let Some(payload) = self
-            .svelte_store_bindings
-            .get(&(file.to_string(), None, name.to_string()))
-            .and_then(Option::as_deref)
-        {
-            return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
-        }
-
-        // Explicit store type annotation (e.g., `export const featureStore: FeatureStore = ...`).
-        if let Some(declared) = self
-            .receiver_types
-            .get(&format!("{file}:{name}"))
-            .or_else(|| self.declared_types.get(&format!("{file}:{name}@type")))
-        {
-            if let Some(payload) = self.svelte_store_type_payload(file, declared) {
-                return Some(payload);
-            }
-        }
-
-        // Module-level factory initializer (e.g., `export const repoStore = createRepoStore()`).
-        if let Some((family, shape)) = self
-            .module_value_factories
-            .get(&(file.to_string(), name.to_string()))
-        {
-            if *family == LangFamily::JsTs {
-                if let Some((callee_file, callee_qn)) =
-                    self.resolve_factory_callee(LangFamily::JsTs, file, None, shape)
-                {
-                    let bare_callee = callee_qn.rsplit("::").next().unwrap_or(&callee_qn);
-                    if let Some(payload) = self
-                        .svelte_store_factories
-                        .get(&(callee_file.clone(), bare_callee.to_string()))
-                        .and_then(Option::as_deref)
-                    {
-                        return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
-                    }
-                    if let Some(ret) = self.return_types.get(&(callee_file.clone(), callee_qn)) {
-                        if let Some(payload) = self.svelte_store_type_payload(&callee_file, ret) {
-                            return Some(payload);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Module-level alias (`const setupWizard = onboardingStore.wizard`,
-        // `const diagnosticHealth = diagnostics.health`, or `const alias = store`).
-        if let Some(alias) = self
-            .js_objects
-            .get(file)
-            .and_then(|objects| objects.alias_target(name))
-        {
-            if let Some((obj, prop)) = Self::one_hop_field(alias) {
-                if let jsobjects::ObjectMember::Bound(target_file, target_qn) =
-                    self.object_member_target(file, obj, prop, None)
-                {
-                    let target_name = target_qn.rsplit("::").next().unwrap_or(&target_qn);
-                    return self.svelte_store_payload_in_module(
-                        &target_file,
-                        target_name,
-                        depth + 1,
-                    );
-                }
-                // Typed object property whose interface declares `prop: Readable<T>`
-                // (e.g., `const diagnosticHealth = diagnostics.health`).
-                let owner_ty = self.receiver_type_for(file, None, obj, None).or_else(|| {
-                    let (decl_file, decl_name) = self
-                        .value_imports
-                        .get(&(file.to_string(), obj.to_string()))?;
-                    self.receiver_types
-                        .get(&format!("{decl_file}:{decl_name}"))
-                        .or_else(|| {
-                            self.declared_types
-                                .get(&format!("{decl_file}:{decl_name}@type"))
-                        })
-                        .cloned()
-                });
-                if let Some(owner_ty) = owner_ty {
-                    if let Some(owner_bare) =
-                        Self::admissible_nominal_type_for(Some(LangFamily::JsTs), &owner_ty)
-                    {
-                        if let Some(payload) = self
-                            .svelte_store_bindings
-                            .get(&(file.to_string(), Some(owner_bare.clone()), prop.to_string()))
-                            .and_then(Option::as_deref)
-                        {
-                            return Self::admissible_nominal_type_for(
-                                Some(LangFamily::JsTs),
-                                payload,
-                            );
-                        }
-                        if let Some((owner_file, owner_name)) =
-                            self.jsts_type_elsewhere(file, &owner_bare)
-                        {
-                            if let Some(payload) = self
-                                .svelte_store_bindings
-                                .get(&(owner_file, Some(owner_name), prop.to_string()))
-                                .and_then(Option::as_deref)
-                            {
-                                return Self::admissible_nominal_type_for(
-                                    Some(LangFamily::JsTs),
-                                    payload,
-                                );
-                            }
-                        }
-                    }
-                }
-            } else if Self::is_plain_ident(alias) {
-                return self.svelte_store_payload_for(file, None, alias, depth + 1);
-            }
-        }
-
-        None
-    }
-
-    /// Unwrap a store interface/type-alias name (such as `FeatureStore extends Readable<FeatureState>`)
-    /// to its nominal payload type `T`.
-    fn svelte_store_type_payload(&self, file: &str, raw_type: &str) -> Option<String> {
-        let type_name = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), raw_type)?;
-        let payload = self
-            .svelte_store_types
-            .get(&(file.to_string(), type_name.clone()))
-            .and_then(Option::as_deref)
-            .or_else(|| {
-                self.svelte_store_types_by_name
-                    .get(&type_name)
-                    .and_then(Option::as_deref)
-            })?;
-        Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload)
     }
 
     /// The method `method` of `class_type`, or — in Rust, when the type
@@ -1120,74 +379,13 @@ impl Resolver {
         binding: Option<&LocalBinding>,
         class_type: &str,
         method: &str,
-        site_pos: usize,
     ) -> Option<(&(String, String), String)> {
-        self.receiver_member_through_deref(
-            &self.type_methods,
-            ext,
-            family,
-            scope,
-            receiver,
-            binding,
-            class_type,
-            method,
-            site_pos,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn receiver_field_through_deref(
-        &self,
-        ext: &Extraction,
-        family: LangFamily,
-        scope: Option<&str>,
-        receiver: &str,
-        binding: Option<&LocalBinding>,
-        class_type: &str,
-        field: &str,
-        site_pos: usize,
-    ) -> Option<(&(String, String), String)> {
-        self.receiver_member_through_deref(
-            &self.type_fields,
-            ext,
-            family,
-            scope,
-            receiver,
-            binding,
-            class_type,
-            field,
-            site_pos,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn receiver_member_through_deref<'a>(
-        &'a self,
-        table: &'a TypeMemberIndex,
-        ext: &Extraction,
-        family: LangFamily,
-        scope: Option<&str>,
-        receiver: &str,
-        binding: Option<&LocalBinding>,
-        class_type: &str,
-        member: &str,
-        site_pos: usize,
-    ) -> Option<(&'a (String, String), String)> {
         let mut class_type = class_type.to_string();
         for _ in 0..=Self::RUST_DEREF_HOPS {
-            let key = (family, class_type.clone(), member.to_string());
-            if let Some(hits) = table.get(&key) {
+            let key = (family, class_type.clone(), method.to_string());
+            if let Some(hits) = self.type_methods.get(&key) {
                 return self
-                    .receiver_type_method(
-                        ext,
-                        scope,
-                        receiver,
-                        binding,
-                        &class_type,
-                        member,
-                        site_pos,
-                        hits,
-                    )
+                    .receiver_type_method(ext, scope, receiver, binding, &class_type, hits)
                     .map(|hit| (hit, class_type));
             }
             if family != LangFamily::Rust {
@@ -1228,13 +426,10 @@ impl Resolver {
             chain,
             "borrow"
                 | "borrow_mut"
-                | "lock?"
                 | "lock.unwrap"
                 | "lock.expect"
-                | "read?"
                 | "read.unwrap"
                 | "read.expect"
-                | "write?"
                 | "write.unwrap"
                 | "write.expect"
         )
@@ -1249,20 +444,13 @@ impl Resolver {
     /// path before `upgrade`. An upgrade nothing unwraps is an `Option`, which
     /// has no `T` methods, and answers `None`.
     pub(super) fn rust_weak_upgrade_chain(receiver: &str) -> Option<&str> {
-        // `w.upgrade()?.m()` emits `w.upgrade?` (or legacy `w.upgrade()?`),
-        // and `w.upgrade().ok_or(..)?` emits `w.upgrade.ok_or?`.
-        if let Some(body) = receiver
+        // `w.upgrade()?.m()` keeps the `?` form's text as the receiver.
+        if let Some(chain) = receiver
             .strip_suffix("()?")
-            .or_else(|| receiver.strip_suffix('?'))
+            .and_then(|call| call.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE))
         {
-            let upgraded = body
-                .strip_suffix(".ok_or")
-                .or_else(|| body.strip_suffix(".ok_or_else"))
-                .unwrap_or(body);
-            if let Some(chain) = upgraded.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE) {
-                return (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
-                    .then_some(chain);
-            }
+            return (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
+                .then_some(chain);
         }
         let unwrapped = receiver
             .strip_suffix(".unwrap")
@@ -1368,8 +556,8 @@ impl Resolver {
     }
 
     /// `(callee path, unwrapped)` for a receiver that can only be a call's
-    /// value: `f`, `m.f`, `a::b.f`, or their `?`-unwrapped normalized forms
-    /// (`f?`, `m.f?`, `a::b.f?`), as well as legacy `f(..)?` / `m::f(..)?`.
+    /// value: `f`, `m.f` or `a::b.f` (the extractor's callee identity, with the
+    /// module joined by `.`), or `f(..)?` / `m::f(..)?` (raw text under a `?`).
     /// The callee comes back as a `::` path.
     pub(super) fn rust_call_receiver_shape(receiver: &str) -> Option<(String, bool)> {
         let (body, unwrapped) = match receiver.strip_suffix('?') {
@@ -1393,6 +581,9 @@ impl Resolver {
                 }
             }
             &body[..open?]
+        } else if unwrapped {
+            // `x?.m()` on a value: nothing here says it is a call.
+            return None;
         } else {
             body
         };
@@ -1445,19 +636,7 @@ impl Resolver {
         }
         let owner = module.rsplit("::").next()?;
         if owner.starts_with(|ch: char| ch.is_ascii_uppercase()) {
-            if let Some(found) = self.unique_type_method(LangFamily::Rust, owner, name) {
-                return Some(found);
-            }
-            if let Some(hits) =
-                self.type_methods
-                    .get(&(LangFamily::Rust, owner.to_string(), name.to_string()))
-            {
-                if let Some(picked) =
-                    self.rust_pick_method_for_type_path(file, scope, module, name, hits)
-                {
-                    return Some(picked);
-                }
-            }
+            return self.unique_type_method(LangFamily::Rust, owner, name);
         }
         None
     }
@@ -1474,13 +653,8 @@ impl Resolver {
         let written = self
             .return_types
             .get(&(callee_file.to_string(), callee.to_string()))?;
-        let value = if unwrapped {
-            devmap_extract::rustsig::peel_result_or_option(written)
-                .or_else(|| devmap_extract::rustsig::value_type(written, true))?
-        } else {
-            devmap_extract::rustsig::value_type(written, false)?
-        };
-        let mut nominal = Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)?;
+        let value = devmap_extract::rustsig::value_type(written, unwrapped)?;
+        let mut nominal = Self::admissible_nominal_type(value)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(callee_file, callee)?.to_string();
         }
@@ -1488,325 +662,6 @@ impl Resolver {
             || self.unique_indexed_trait(&nominal)
             || self.names_one_type_in_both(file, callee_file, &nominal))
         .then_some(nominal)
-    }
-
-    /// Raw written return type of a resolved Rust function or associated
-    /// function `(callee_file, callee)`, with standalone `Self` substituted by
-    /// its declaring type. Preserves `Result`, `Option`, and `RUST_PRELUDE_TYPES`.
-    fn rust_fn_raw_return_type(&self, callee_file: &str, callee: &str) -> Option<String> {
-        let written = self
-            .return_types
-            .get(&(callee_file.to_string(), callee.to_string()))?
-            .trim();
-        if written.is_empty() {
-            return None;
-        }
-        let substituted = match self.declaring_type_of(callee_file, callee) {
-            Some(owner) => devmap_extract::rustsig::substitute_self(written, owner),
-            None => written.to_string(),
-        };
-        Some(substituted)
-    }
-
-    /// Raw written return type of calling `method` on Rust type `base_type`,
-    /// following `Deref` targets, trait default methods, and unique blanket
-    /// impls, with standalone `Self` substituted by the declaring type.
-    pub(super) fn rust_method_raw_return_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        base_type: &str,
-        method: &str,
-    ) -> Option<String> {
-        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
-        let mut current_type = bare_base.to_string();
-        let mut callee_hit = None;
-        for hop in 0..=Self::RUST_DEREF_HOPS {
-            let key = (LangFamily::Rust, current_type.clone(), method.to_string());
-            if let Some(hits) = self.type_methods.get(&key) {
-                callee_hit = match hits.as_slice() {
-                    [(target_file, target_sym)] => Some((
-                        target_file.clone(),
-                        target_sym.clone(),
-                        current_type.clone(),
-                    )),
-                    _ => self
-                        .rust_pick_method_for_type_path(
-                            file,
-                            scope,
-                            if hop == 0 { base_type } else { &current_type },
-                            method,
-                            hits,
-                        )
-                        .map(|(f, s)| (f, s, current_type.clone())),
-                };
-                break;
-            }
-            if let Some((found_file, found, _)) =
-                self.inherited_method(LangFamily::Rust, &current_type, method)
-            {
-                callee_hit = Some((found_file, found, current_type.clone()));
-                break;
-            }
-            match self
-                .rust_deref_targets
-                .get(&current_type)
-                .and_then(|target| target.as_ref())
-            {
-                Some(next) => current_type = next.clone(),
-                None => break,
-            }
-        }
-        let (callee_file, callee, owner_name) = callee_hit.or_else(|| {
-            let (target_file, target_sym) = self.rust_blanket_method(method)?;
-            Some((
-                target_file.clone(),
-                target_sym.clone(),
-                bare_base.to_string(),
-            ))
-        })?;
-        let written = self.return_types.get(&(callee_file, callee))?.trim();
-        if written.is_empty() {
-            return None;
-        }
-        Some(devmap_extract::rustsig::substitute_self(
-            written,
-            &owner_name,
-        ))
-    }
-
-    /// Raw written declared type of `field` on Rust type `owner` (following
-    /// `Deref` targets), preserving container wrappers like `Result`, `Option`,
-    /// and `Vec`.
-    fn rust_field_raw_type_through(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let mut current = owner.to_string();
-        for _ in 0..=Self::RUST_DEREF_HOPS {
-            if let Some(raw) = self.declared_slot(file, &current, field).or_else(|| {
-                let (owner_file, owner_name) = self.rust_struct_elsewhere(file, &current)?;
-                self.declared_slot(&owner_file, &owner_name, field)
-            }) {
-                return Some(raw);
-            }
-            if let Some(ty) = self.field_type_through(file, None, &current, field) {
-                return Some(ty);
-            }
-            current = self.rust_deref_targets.get(&current)?.clone()?;
-        }
-        None
-    }
-
-    /// Raw written type of a plain Rust identifier used as the base of a chain
-    /// or `?` expression (local binding, parameter, `self`, implicit `self`
-    /// field, or resolved repo-local free function call).
-    fn rust_base_ident_raw_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        ident: &str,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
-        if Self::receiver_is_self(ident) {
-            return scope
-                .and_then(|s| self.declaring_type_of(file, s))
-                .map(str::to_string);
-        }
-        if let Some(b) = binding.filter(|b| b.name == ident) {
-            if let Some(declared) = b.declared_type.as_deref() {
-                let trimmed = declared.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-            if let Some(from_facts) = Self::type_from_binding_facts_for(Some(LangFamily::Rust), b) {
-                return Some(from_facts);
-            }
-            if let Some(from_header) = self.type_from_rust_header(file, scope, b) {
-                return Some(from_header);
-            }
-            if let Some(scoped) = b.scope.as_deref().and_then(|declaring_scope| {
-                self.scoped_receiver_types
-                    .get(&format!("{file}:{declaring_scope}:{ident}"))
-                    .cloned()
-            }) {
-                return Some(scoped);
-            }
-            return None;
-        }
-        if let Some(scope) = scope {
-            if let Some(typed) = self
-                .scoped_receiver_types
-                .get(&format!("{file}:{scope}:{ident}"))
-            {
-                return Some(typed.clone());
-            }
-            if let Some(typed) = self
-                .declared_types
-                .get(&format!("{file}:{scope}:{ident}@type"))
-            {
-                return Some(typed.clone());
-            }
-            if self.scope_declares_local(file, scope, ident) {
-                return None;
-            }
-            if let Some(member) = self.member_declared_type(file, Some(scope), ident) {
-                return Some(member);
-            }
-            if let Some(owner) = self.declaring_type_of(file, scope) {
-                if let Some(raw) = self.rust_field_raw_type_through(file, owner, ident) {
-                    return Some(raw);
-                }
-            }
-        }
-        if let Some(typed) = self.receiver_types.get(&format!("{file}:{ident}")) {
-            return Some(typed.clone());
-        }
-        if let Some(typed) = self.declared_types.get(&format!("{file}:{ident}@type")) {
-            return Some(typed.clone());
-        }
-        if let Some(imported) = self.imported_receiver_type(file, ident) {
-            return Some(imported);
-        }
-        // Not a value binding: check if it is a repo-local free function call.
-        if Self::is_plain_ident(ident) {
-            let (callee_file, callee) = self.rust_called_function(file, scope, ident)?;
-            return self.rust_fn_raw_return_type(&callee_file, &callee);
-        }
-        None
-    }
-
-    /// Recursively evaluate the raw written Rust type of a call-result, member
-    /// access, `.unwrap()`/`.expect()`/`.unwrap_or*()`, or `?` chain.
-    ///
-    /// Preserves `Result<T, E>`, `Option<T>`, and `RUST_PRELUDE_TYPES` so
-    /// subsequent unwrap/`?` steps can peel one layer at a time and
-    /// `classify_unresolved` can identify verified prelude call-results.
-    /// Returns `None` for any unverified or external (`std::`, `core::`,
-    /// `alloc::`) prefix so extension-trait calls stay fail-open.
-    pub(super) fn rust_eval_expr_raw_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        expr: &str,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-        depth: usize,
-    ) -> Option<String> {
-        if depth > 16 || expr.is_empty() || self.family_of_file(file) != Some(LangFamily::Rust) {
-            return None;
-        }
-        // Trailing `?` try-operator step: peel one Result/Option layer.
-        if let Some(inner) = expr.strip_suffix('?') {
-            if inner.is_empty() {
-                return None;
-            }
-            // Legacy raw form `f(..)?` / `m::f(..)?`.
-            if inner.ends_with(')') {
-                let (callee, _) = Self::rust_call_receiver_shape(expr)?;
-                if !callee.contains("::")
-                    && scope.is_some_and(|s| self.scope_declares_local(file, s, &callee))
-                {
-                    return None;
-                }
-                let (callee_file, callee_id) = self.rust_called_function(file, scope, &callee)?;
-                let raw = self.rust_fn_raw_return_type(&callee_file, &callee_id)?;
-                return devmap_extract::rustsig::peel_result_or_option(&raw).map(str::to_string);
-            }
-            let raw = self.rust_eval_expr_raw_type(file, scope, inner, binding, depth + 1)?;
-            return devmap_extract::rustsig::peel_result_or_option(&raw).map(str::to_string);
-        }
-
-        // Dotted chain `prefix.member`.
-        if let Some((prefix, member)) = expr.rsplit_once('.') {
-            if !Self::is_plain_ident(member) || prefix.is_empty() {
-                return None;
-            }
-            // Explicit Result/Option unwrapping methods peel one layer.
-            if matches!(
-                member,
-                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-            ) {
-                if let Some(prefix_raw) =
-                    self.rust_eval_expr_raw_type(file, scope, prefix, binding, depth + 1)
-                {
-                    if let Some(peeled) =
-                        devmap_extract::rustsig::peel_result_or_option(&prefix_raw)
-                    {
-                        return Some(peeled.to_string());
-                    }
-                }
-            }
-
-            // Evaluate `prefix` as a value expression (variable, call, or chain).
-            if let Some(prefix_raw) =
-                self.rust_eval_expr_raw_type(file, scope, prefix, binding, depth + 1)
-            {
-                // Keep `strip_outer_generic_args` strict: container wrappers
-                // like `Result`, `Option`, `Vec` never implicitly unwrap to `T`.
-                let base_type =
-                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), &prefix_raw)?;
-                if let Some(field_raw) = self.rust_field_raw_type_through(file, &base_type, member)
-                {
-                    return Some(field_raw);
-                }
-                return self.rust_method_raw_return_type(file, scope, &base_type, member);
-            }
-
-            // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
-            // or module-qualified free function (`mod::f`).
-            if !prefix.contains('.') && !prefix.ends_with('?') {
-                let valid_path = prefix.split("::").all(Self::is_plain_ident);
-                if valid_path {
-                    if prefix == "Self" {
-                        let owner = self.declaring_type_of(file, scope?)?.to_string();
-                        return self.rust_method_raw_return_type(file, scope, &owner, member);
-                    }
-                    let is_type_path = prefix
-                        .rsplit("::")
-                        .next()
-                        .is_some_and(|tail| tail.starts_with(|ch: char| ch.is_ascii_uppercase()));
-                    if is_type_path {
-                        return self.rust_method_raw_return_type(file, scope, prefix, member);
-                    }
-                    let path = format!("{prefix}::{member}");
-                    let (callee_file, callee_id) = self.rust_called_function(file, scope, &path)?;
-                    return self.rust_fn_raw_return_type(&callee_file, &callee_id);
-                }
-            }
-            return None;
-        }
-
-        // Base identifier (variable, parameter, `self`, or bare free function).
-        self.rust_base_ident_raw_type(file, scope, expr, binding)
-    }
-
-    /// Nominal user type for a Rust call-result or chain after any explicit
-    /// `.unwrap()`/`.expect()`/`.unwrap_or*()`/`?` peeling, keeping
-    /// `strip_outer_generic_args` strict for container wrappers.
-    pub(super) fn rust_call_or_chain_nominal_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        expr: &str,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
-        let raw = self.rust_eval_expr_raw_type(file, scope, expr, binding, 0)?;
-        Self::admissible_nominal_type_for(Some(LangFamily::Rust), &raw)
-    }
-
-    /// Verified `RUST_PRELUDE_TYPES` outer type name (such as `Result`,
-    /// `Option`, `String`, `Vec`) for a Rust call-result or chained receiver.
-    ///
-    /// Strictly excludes direct typed value bindings (`receiver == root` where
-    /// `root` is a local/value binding), keeping PR #564 separate.
-    pub(super) fn rust_call_or_chain_prelude_type(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        receiver: &str,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
-        let raw = self.rust_eval_expr_raw_type(file, scope, receiver, binding, 0)?;
-        let outer = devmap_extract::rustsig::outer_type_name(&raw)?;
-        crate::builtins::is_prelude_type(LangFamily::Rust, outer).then(|| outer.to_string())
     }
 
     /// A Rust receiver typed `T`, where `T` is a generic parameter of the
@@ -1904,10 +759,7 @@ impl Resolver {
                 })?;
             let header = self.rust_signatures.get(&(callee_file, callee_identity))?;
             let header = rustsig::parse_header(header)?;
-            return Self::admissible_nominal_type_for(
-                Some(LangFamily::Rust),
-                rustsig::closure_parameter(&header, arg, param)?,
-            );
+            return Self::admissible_nominal_type(rustsig::closure_parameter(&header, arg, param)?);
         }
         // `{chain}.upgrade()?`: a `Weak<T>` field or binding upgraded and
         // unwrapped. Not a function's value, so not a header question.
@@ -1974,166 +826,8 @@ impl Resolver {
         (!hits.is_empty() && every_hit_returns_it).then_some(type_name)
     }
 
-    /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
-    /// `this.engine.clock`, `new ServiceBuilder().client.getStore()`) through
-    /// typed steps: [`Self::field_type_through`] for fields,
-    /// [`Self::method_return_nominal_type`] for method calls, and direct
-    /// nominal typing for constructors. Falls back to `segments` field walking
-    /// for legacy chains whose `steps` are empty. Returns `None` for
-    /// `TypeQualifier` chains so package/namespace-qualified static calls
-    /// resolve directly against their target type.
-    pub(super) fn resolve_structured_receiver_chain(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        chain: &devmap_extract::model::ReceiverChain,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
-        use devmap_extract::model::{ReceiverChainKind, ReceiverChainStepKind};
-
-        if chain.kind != ReceiverChainKind::ValueChain {
-            return None;
-        }
-        if !chain.steps.is_empty() {
-            let family = self.family_of_file(file)?;
-            let (first, rest) = chain.steps.split_first()?;
-            let mut current = match first.kind {
-                ReceiverChainStepKind::Constructor => {
-                    Self::admissible_nominal_type_for(Some(family), &first.name)?
-                }
-                ReceiverChainStepKind::Root => {
-                    if Self::receiver_is_self(&first.name)
-                        || (family == LangFamily::Php && first.name == "static")
-                    {
-                        scope
-                            .and_then(|s| self.declaring_type_of(file, s))?
-                            .to_string()
-                    } else if let Some(ty) = self.receiver_type_for(
-                        file,
-                        scope,
-                        &first.name,
-                        binding.filter(|b| b.name == first.name),
-                    ) {
-                        ty
-                    } else if !rest.is_empty()
-                        && first.name.starts_with(|c: char| c.is_ascii_uppercase())
-                    {
-                        // Static type root for chains like `ServiceBuilder.create().save()`
-                        // or `ServiceBuilder::create()->save()`.
-                        Self::admissible_nominal_type_for(Some(family), &first.name)?
-                    } else {
-                        return None;
-                    }
-                }
-                ReceiverChainStepKind::MethodCall => {
-                    let from_owner = scope
-                        .and_then(|s| self.declaring_type_of(file, s))
-                        .and_then(|owner| {
-                            self.method_return_nominal_type(family, file, scope, owner, &first.name)
-                        });
-                    if let Some(ty) = from_owner {
-                        ty
-                    } else {
-                        let (callee_file, callee) =
-                            self.resolve_factory_callee(family, file, scope, &first.name)?;
-                        let written = self.return_types.get(&(callee_file, callee))?.trim();
-                        Self::admissible_nominal_type_for(Some(family), written)?
-                    }
-                }
-                ReceiverChainStepKind::Field => return None,
-            };
-
-            for step in rest {
-                current = match step.kind {
-                    ReceiverChainStepKind::Field => {
-                        let field_ty = self.field_type_through(file, scope, &current, &step.name);
-                        if field_ty.is_some() {
-                            field_ty?
-                        } else if family == LangFamily::Ruby {
-                            // Ruby zero-arg method calls share syntax with property
-                            // accesses (`obj.get_store.save`). When both a field and a
-                            // method share a name, `field_type_through` above wins for
-                            // `Field` hops while `MethodCall` hops only consult methods.
-                            self.method_return_nominal_type(
-                                family, file, scope, &current, &step.name,
-                            )?
-                        } else {
-                            return None;
-                        }
-                    }
-                    ReceiverChainStepKind::MethodCall => {
-                        self.method_return_nominal_type(family, file, scope, &current, &step.name)?
-                    }
-                    ReceiverChainStepKind::Constructor => {
-                        Self::admissible_nominal_type_for(Some(family), &step.name)?
-                    }
-                    ReceiverChainStepKind::Root => return None,
-                };
-            }
-            return Some(current);
-        }
-
-        if chain.segments.len() < 2 {
-            return None;
-        }
-        let (root, fields) = chain.segments.split_first()?;
-        let mut current = if Self::receiver_is_self(root) {
-            scope
-                .and_then(|s| self.declaring_type_of(file, s))?
-                .to_string()
-        } else {
-            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
-        };
-        for field in fields {
-            current = self.field_type_through(file, scope, &current, field)?;
-        }
-        Some(current)
-    }
-
-    /// Walks C++ (`ctx->engine`) and PHP (`$ctx->engine`, `$this?->engine`)
-    /// arrow-separated field chains through [`Self::field_type_through`].
-    fn resolve_arrow_receiver_chain(
-        &self,
-        file: &str,
-        scope: Option<&str>,
-        chain: &str,
-        binding: Option<&devmap_extract::model::LocalBinding>,
-    ) -> Option<String> {
-        let mut segments = Vec::new();
-        for part in chain.split("?->") {
-            for sub in part.split("->") {
-                let seg = sub.trim();
-                if seg.is_empty() {
-                    return None;
-                }
-                segments.push(seg);
-            }
-        }
-        if segments.len() < 2 {
-            return None;
-        }
-        let (root, fields) = segments.split_first()?;
-        let mut current = if Self::receiver_is_self(root) {
-            scope
-                .and_then(|s| self.declaring_type_of(file, s))?
-                .to_string()
-        } else {
-            self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == *root))?
-        };
-        for field in fields {
-            let member = field.trim_start_matches('$');
-            if !Self::is_plain_ident(member) {
-                return None;
-            }
-            current = self.field_type_through(file, scope, &current, field)?;
-        }
-        Some(current)
-    }
-
     /// Evaluates the nominal receiver type of a dotted member access or method
-    /// chain: `root.step1.step2`, `Builder.new.with_x`, or Rust constructor
-    /// chains like `Client::new().send()` (`Client.new`) and
-    /// `crate_a::Client::new().send()` (`crate_a::Client.new`).
+    /// chain: `root.step1.step2` or `Builder.new.with_x`.
     pub(super) fn resolve_chained_receiver_type(
         &self,
         file: &str,
@@ -2141,80 +835,22 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        let family = self.family_of_file(file)?;
-        if family == LangFamily::Rust {
-            if let Some(ty) = self.rust_call_or_chain_nominal_type(file, scope, chain, binding) {
-                return Some(ty);
-            }
-        }
-        let (prefix, raw_member) = Self::split_last_member(chain)?;
-        let (member, is_call) = if family == LangFamily::JsTs {
-            match Self::called_receiver(raw_member) {
-                Some(callee) => (callee, true),
-                None => (raw_member, false),
-            }
-        } else {
-            (raw_member, false)
-        };
+        let (prefix, member) = chain.rsplit_once('.')?;
         if !Self::is_plain_ident(member) {
             return None;
         }
         let root = Self::path_root(prefix);
-        if let Some(base_type) =
-            self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))
-        {
-            // 1. Check if member is a declared field on base_type (skipped when
-            //    `()` marks an explicit call so a field cannot shadow a method).
-            if !is_call {
-                if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
-                    return Some(field_type);
-                }
-            }
+        let base_type =
+            self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))?;
 
-            // 2. Check if member is a method on base_type
-            return self.method_return_nominal_type(family, file, scope, &base_type, member);
+        // 1. Check if member is a declared field on base_type
+        if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
+            return Some(field_type);
         }
 
-        // Rust constructor / associated function prefix: `Client::new().send()`
-        // (`Client.new`) or `crate_a::Client::new().send()` (`crate_a::Client.new`).
-        // Arbitrary path chains without a known constructor or method return
-        // type abstain because `method_return_nominal_type` requires an indexed
-        // method with a written return type.
-        if family == LangFamily::Rust && !prefix.contains('.') {
-            let valid_type_path = prefix.split("::").all(Self::is_plain_ident)
-                && prefix
-                    .rsplit("::")
-                    .next()
-                    .is_some_and(|tail| tail.starts_with(|ch: char| ch.is_ascii_uppercase()));
-            if valid_type_path {
-                let base_type = if prefix == "Self" {
-                    self.declaring_type_of(file, scope?)?.to_string()
-                } else {
-                    prefix.to_string()
-                };
-                return self.method_return_nominal_type(family, file, scope, &base_type, member);
-            }
-        }
-        None
-    }
-
-    /// Split the rightmost `.`, `->`, or `?->` member access off a receiver
-    /// chain (`a.b.c` -> `("a.b", "c")`, `$this->a->b` -> `("$this->a", "b")`).
-    fn split_last_member(chain: &str) -> Option<(&str, &str)> {
-        let dot = chain.rfind('.');
-        let arrow = chain.rfind("->");
-        match (dot, arrow) {
-            (Some(d), Some(a)) if a > d => {
-                let prefix = chain[..a].strip_suffix('?').unwrap_or(&chain[..a]);
-                Some((prefix, &chain[a + 2..]))
-            }
-            (Some(d), _) => Some((&chain[..d], &chain[d + 1..])),
-            (None, Some(a)) => {
-                let prefix = chain[..a].strip_suffix('?').unwrap_or(&chain[..a]);
-                Some((prefix, &chain[a + 2..]))
-            }
-            (None, None) => None,
-        }
+        // 2. Check if member is a method on base_type
+        let family = self.family_of_file(file)?;
+        self.method_return_nominal_type(family, file, scope, &base_type, member)
     }
 
     /// Evaluates the nominal return type of calling `method` on `base_type`.
@@ -2223,29 +859,19 @@ impl Resolver {
     pub(super) fn method_return_nominal_type(
         &self,
         family: LangFamily,
-        file: &str,
-        scope: Option<&str>,
+        _file: &str,
+        _scope: Option<&str>,
         base_type: &str,
         method: &str,
     ) -> Option<String> {
-        if family == LangFamily::Kotlin
-            && base_type == "String"
-            && Self::kotlin_stdlib_string_method(method)
-        {
-            return Some("String".to_string());
-        }
-        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
-        let key = (family, bare_base.to_string(), method.to_string());
+        let key = (family, base_type.to_string(), method.to_string());
         let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
             match hits.as_slice() {
                 [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
-                _ if family == LangFamily::Rust => {
-                    self.rust_pick_method_for_type_path(file, scope, base_type, method, hits)?
-                }
                 _ => return None, // ambiguous methods abstain
             }
         } else if let Some((found_file, found, _)) =
-            self.inherited_method(family, bare_base, method)
+            self.inherited_method(family, base_type, method)
         {
             (found_file, found)
         } else if family == LangFamily::Rust {
@@ -2268,60 +894,48 @@ impl Resolver {
             || written == "this"
             || written.starts_with("Self<")
         {
-            return Some(bare_base.to_string());
+            return Some(base_type.to_string());
         }
 
         // Rust signature value unwrapping
         if family == LangFamily::Rust {
             if let Some(val) = devmap_extract::rustsig::value_type(written, false) {
                 if val == "Self" {
-                    return Some(bare_base.to_string());
+                    return Some(base_type.to_string());
                 }
-                if let Some(nominal) =
-                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), val)
-                {
+                if let Some(nominal) = Self::admissible_nominal_type(val) {
                     if nominal == "Self" {
-                        return Some(bare_base.to_string());
+                        return Some(base_type.to_string());
                     }
                     return Some(nominal);
                 }
             }
         }
 
-        let mut nominal = Self::admissible_nominal_type_for(Some(family), written)?;
+        let mut nominal = Self::admissible_nominal_type(written)?;
         if nominal == "Self" {
-            nominal = bare_base.to_string();
+            nominal = base_type.to_string();
         }
         Some(nominal)
     }
 
-    /// `root.field` or `root->field` with exactly one hop of plain identifiers
-    /// — the shape `w.Priority.valid()`, `h.engine.tick()`, and
-    /// `$this->engine->tick()` need. Deeper chains and `::` paths are refused:
-    /// those need inference this resolver does not do (or are peeled by
-    /// [`Self::resolve_chained_receiver_type`]).
+    /// `root.field` with exactly one hop of plain identifiers — the shape
+    /// `w.Priority.valid()` and `h.engine.tick()` need. Deeper chains and
+    /// `::` paths are refused: those need inference this resolver does not do.
     pub(super) fn one_hop_field(receiver: &str) -> Option<(&str, &str)> {
         if receiver.contains("::") {
             return None;
         }
-        let (root, field) = receiver
-            .split_once('.')
-            .or_else(|| receiver.split_once("?->"))
-            .or_else(|| receiver.split_once("->"))?;
+        let (root, field) = receiver.split_once('.')?;
         if root.is_empty()
             || field.is_empty()
             || field.contains('.')
-            || field.contains("->")
-            || !Self::is_receiver_ident(root)
+            || !Self::is_plain_ident(root)
             || !Self::is_plain_ident(field)
         {
             return None;
         }
         Some((root, field))
-    }
-
-    fn is_receiver_ident(name: &str) -> bool {
-        Self::is_plain_ident(name.strip_prefix('$').unwrap_or(name))
     }
 
     pub(super) fn is_plain_ident(name: &str) -> bool {
@@ -2332,193 +946,55 @@ impl Resolver {
     ///
     /// Refuses generics, trait objects, and anything that is not a single
     /// path-ending identifier — those need real inference.
-    pub(super) fn type_from_binding_facts_for(
-        family: Option<LangFamily>,
+    pub(super) fn type_from_binding_facts(
         binding: &devmap_extract::model::LocalBinding,
     ) -> Option<String> {
         if let Some(declared) = binding.declared_type.as_deref() {
-            if let Some(ty) = Self::admissible_nominal_type_for(family, declared) {
+            if let Some(ty) = Self::admissible_nominal_type(declared) {
                 return Some(ty);
             }
         }
         binding
             .initializer
             .as_deref()
-            .and_then(|init| Self::type_from_initializer_shape_for(family, init))
+            .and_then(Self::type_from_initializer_shape)
     }
 
-    pub(super) fn type_from_initializer_shape_for(
-        family: Option<LangFamily>,
-        init: &str,
-    ) -> Option<String> {
+    pub(super) fn type_from_initializer_shape(init: &str) -> Option<String> {
         let init = init.trim();
         if let Some(ty) = init.strip_suffix("::new") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         if let Some(ty) = init.strip_suffix("{..}") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         if let Some(ty) = init.strip_suffix("::default") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         if let Some(ty) = init.strip_suffix(".default") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         if let Some(ty) = init.strip_suffix("::builder") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         if let Some(ty) = init.strip_suffix(".builder") {
-            return Self::admissible_nominal_type_for(family, ty);
+            return Self::admissible_nominal_type(ty);
         }
         None
     }
 
-    /// Strip outer balanced generic arguments (`Store<Postgres>` -> `Store`,
-    /// `crate_a::Store::<Db>` -> `crate_a::Store`, `Client<'a>` -> `Client`).
-    /// Returns `None` if `<` is unbalanced, followed by trailing tokens such as
-    /// `?` or `!`, contains a Kotlin star projection `*`, or names a standard
-    /// container wrapper that must never be conflated with a nominal user type.
-    fn strip_outer_generic_args(s: &str) -> Option<&str> {
-        let lt = s.find('<')?;
-        if !s.ends_with('>') {
-            return None;
-        }
-        let mut depth = 0usize;
-        for (offset, ch) in s[lt..].char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 && lt + offset + 1 != s.len() {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if depth != 0 {
-            return None;
-        }
-        let inner = s[lt + 1..s.len() - 1].trim();
-        if inner == "*" {
-            return None;
-        }
-        let head = s[..lt].trim().trim_end_matches("::").trim();
-        if head.is_empty() || head.contains(['<', '>', ',']) {
-            return None;
-        }
-        let bare = head.rsplit("::").next()?.rsplit('.').next()?.trim();
-        // Container wrappers own their own methods and must never unwrap to T
-        // (see `devmap_extract::deref`) nor resolve parameterized stdlib
-        // collections as nominal user types.
-        const CONTAINER_WRAPPERS: &[&str] = &[
-            "Vec",
-            "Option",
-            "Result",
-            "Mutex",
-            "RwLock",
-            "RefCell",
-            "Cell",
-            "Weak",
-            "weak_ptr",
-            "List",
-            "MutableList",
-            "Map",
-            "MutableMap",
-            "Set",
-            "MutableSet",
-        ];
-        if CONTAINER_WRAPPERS.contains(&bare) {
-            return None;
-        }
-        Some(head)
-    }
-
-    /// Extract the normalized nominal type path (preserving `::` module
-    /// qualifiers) from a written Rust type like `&'a mut Arc<crate_a::Store<Db>>`.
-    pub(super) fn rust_nominal_type_path(raw: &str) -> Option<String> {
+    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
         let mut s = raw.trim();
         loop {
             let next = s
                 .strip_prefix('&')
                 .or_else(|| s.strip_prefix('*'))
-                .or_else(|| s.strip_prefix("mut "))
-                .or_else(|| {
-                    s.strip_prefix('\'').and_then(|rest| {
-                        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-                        (end > 0 && rest[end..].starts_with(char::is_whitespace))
-                            .then(|| rest[end..].trim_start())
-                    })
-                });
+                .or_else(|| s.strip_prefix("mut "));
             match next {
                 Some(rest) => s = rest.trim_start(),
                 None => break,
             }
         }
-        s = devmap_extract::deref::strip_deref_transparent(s);
-        let s = match s.strip_prefix("dyn ").or_else(|| s.strip_prefix("impl ")) {
-            Some(bounds) => devmap_extract::rustsig::single_trait_bound(bounds)?,
-            None => s,
-        };
-        let s = if s.contains('<') {
-            Self::strip_outer_generic_args(s)?
-        } else {
-            s
-        };
-        if s.is_empty()
-            || s.contains('<')
-            || s.contains('>')
-            || s.contains(',')
-            || s.starts_with("dyn ")
-            || s.starts_with("impl ")
-        {
-            return None;
-        }
-        let s = s.trim();
-        (!s.is_empty() && s.split("::").all(Self::is_plain_ident)).then(|| s.to_string())
-    }
-
-    /// Strip leading references, pointers, Rust `mut` and lifetimes, and the C
-    /// elaborated-type keywords and qualifiers (`const`, `struct`, `class`,
-    /// `union`, `enum`), plus trailing C/C++ `*` and `&` declarator marks.
-    fn strip_type_prefixes(mut s: &str) -> &str {
-        loop {
-            s = s.trim();
-            let next = s
-                .strip_prefix('&')
-                .or_else(|| s.strip_prefix('*'))
-                .or_else(|| {
-                    ["mut", "const", "struct", "class", "union", "enum"]
-                        .into_iter()
-                        .find_map(|kw| {
-                            s.strip_prefix(kw)
-                                .filter(|rest| rest.starts_with(char::is_whitespace))
-                        })
-                })
-                .or_else(|| {
-                    s.strip_prefix('\'').and_then(|rest| {
-                        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
-                        (end > 0 && rest[end..].starts_with(char::is_whitespace))
-                            .then(|| rest[end..].trim_start())
-                    })
-                });
-            match next {
-                Some(rest) => s = rest.trim_start(),
-                None => break,
-            }
-        }
-        s.trim_end_matches(['*', '&']).trim_end()
-    }
-
-    pub(super) fn admissible_nominal_type(raw: &str) -> Option<String> {
-        Self::admissible_nominal_type_for(None, raw)
-    }
-
-    pub(super) fn admissible_nominal_type_for(
-        family: Option<LangFamily>,
-        raw: &str,
-    ) -> Option<String> {
-        let mut s = Self::strip_type_prefixes(raw);
         // A deref-transparent wrapper is not a generic this needs to refuse:
         // `shared_ptr<Service>` *is* a `Service` as far as member access goes.
         //
@@ -2536,20 +1012,6 @@ impl Resolver {
         // are transparent. `Vec<Service>` is still refused here, exactly as
         // before, because `Vec` is not in that list.
         s = devmap_extract::deref::strip_deref_transparent(s);
-        s = Self::strip_type_prefixes(s);
-        // TypeScript/JS normalization: unwrap balanced outer parentheses,
-        // single-nominal nullable unions (`T | null`, `T | undefined`), and
-        // `Readonly<T>`. Multi-type unions (`A | B`) and container generics
-        // (`Array<T>`, `Map<K, V>`, unawaited `Promise<T>`) are refused.
-        s = Self::normalize_ts_nominal_wrappers(s)?;
-        // C# awaitable wrappers (`Task<T>` and `ValueTask<T>`, including
-        // `System.Threading.Tasks.`-qualified spellings and nullable `T?`):
-        // an awaited call returning `Task<Order>` or `ValueTask<Order>` yields
-        // `Order`. Collection generics (`List<Order>`, `IEnumerable<Order>`)
-        // and multi-argument generics are NOT unwrapped and stay refused below.
-        if let Some(awaited) = Self::unwrap_csharp_awaitable(s) {
-            s = awaited;
-        }
         // A Rust trait object or opaque type, `dyn Render` / `impl Render`: the
         // value is "some Render", so the trait is the type a method on it is
         // looked up in — which reaches the trait's declaration of the method,
@@ -2560,232 +1022,17 @@ impl Resolver {
             Some(bounds) => devmap_extract::rustsig::single_trait_bound(bounds)?,
             None => s,
         };
-        // Outside Rust (whose generics `strip_outer_generic_args` handles,
-        // refusing container wrappers) and JS/TS (whose container generics
-        // stay refused): parameterized generic nominal types like `List<String>` or
-        // `Map<String, List<Int>>` yield their outer nominal constructor when
-        // unqualified, balanced, and non-nullable/non-wildcard (`kg.Z3`).
-        // Qualified generic names (`Map.Entry<K, V>`, `ext.Repo<T>`), trailing
-        // `?` / `!`, and star projections (`*`) remain refused.
-        let s = if family == Some(LangFamily::Rust) && s.contains('<') {
-            Self::strip_outer_generic_args(s)?
-        } else if family != Some(LangFamily::JsTs) && s.contains('<') {
-            let open = s.find('<')?;
-            if !s.ends_with('>') || s.contains('*') {
-                return None;
-            }
-            let mut depth = 0usize;
-            for (idx, ch) in s[open..].char_indices() {
-                match ch {
-                    '<' => depth += 1,
-                    '>' => {
-                        depth = depth.checked_sub(1)?;
-                        if depth == 0 && open + idx + 1 != s.len() {
-                            return None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if depth != 0 {
-                return None;
-            }
-            let base = s[..open].trim();
-            if !Self::is_plain_ident(base) {
-                return None;
-            }
-            base
-        } else {
-            s
-        };
         if s.is_empty()
             || s.contains('<')
             || s.contains('>')
             || s.contains(',')
-            || s.contains('|')
             || s.starts_with("dyn ")
             || s.starts_with("impl ")
         {
             return None;
         }
-        if s.contains('\\') {
-            let stripped = s.strip_prefix('\\').unwrap_or(s);
-            let valid = !stripped.is_empty() && stripped.split('\\').all(Self::is_plain_ident);
-            return valid.then(|| s.to_string());
-        }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
-    }
-
-    /// Normalize TypeScript/JS transparent wrappers around a single nominal
-    /// type: outer parentheses, single-nominal nullable unions (`T | null`,
-    /// `T | undefined`), and `Readonly<T>`. Refuses multi-type unions (`A | B`)
-    /// and multi-argument or container generics (`Array<T>`, `Map<K, V>`,
-    /// `Promise<T>`).
-    fn normalize_ts_nominal_wrappers(mut s: &str) -> Option<&str> {
-        for _ in 0..16 {
-            let trimmed = s.trim();
-            if trimmed != s {
-                s = trimmed;
-                continue;
-            }
-            if let Some(inner) = Self::strip_balanced_parens(s) {
-                s = inner;
-                continue;
-            }
-            if let Some(single) = Self::unwrap_nullable_union(s)? {
-                s = single;
-                continue;
-            }
-            if let Some(inner) = Self::unwrap_single_generic(s, "Readonly") {
-                s = inner;
-                continue;
-            }
-            break;
-        }
-        Some(s)
-    }
-
-    /// Unwrap an awaited `Promise<T>` return type before applying
-    /// [`Self::admissible_nominal_type_for`] with the caller's language
-    /// family. Unawaited `Promise<T>` never reaches here and remains refused
-    /// by `admissible_nominal_type_for`.
-    pub(super) fn admissible_awaited_nominal_type_for(
-        family: Option<LangFamily>,
-        raw: &str,
-    ) -> Option<String> {
-        let mut s = raw.trim();
-        for _ in 0..8 {
-            if let Some(inner) = Self::strip_balanced_parens(s) {
-                s = inner;
-                continue;
-            }
-            if let Some(single) = Self::unwrap_nullable_union(s)? {
-                s = single;
-                continue;
-            }
-            if let Some(inner) = Self::unwrap_single_generic(s, "Promise") {
-                return Self::admissible_nominal_type_for(family, inner);
-            }
-            break;
-        }
-        Self::admissible_nominal_type_for(family, s)
-    }
-
-    fn strip_balanced_parens(s: &str) -> Option<&str> {
-        let inner = s.strip_prefix('(')?.strip_suffix(')')?;
-        let mut depth = 0i32;
-        for ch in inner.chars() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        return None;
-                    }
-                }
-                _ => {}
-            }
-        }
-        (depth == 0).then_some(inner.trim())
-    }
-
-    /// If `s` contains a top-level `|`, returns `Some(Some(branch))` when
-    /// exactly one branch is non-nullish (`null`/`undefined`), or `None` when
-    /// the union is multi-type (`A | B`) or empty. Returns `Some(None)` when
-    /// `s` has no top-level `|`.
-    fn unwrap_nullable_union(s: &str) -> Option<Option<&str>> {
-        let mut parts: Vec<&str> = Vec::new();
-        let mut angle = 0i32;
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        let mut brace = 0i32;
-        let mut start = 0usize;
-        for (idx, ch) in s.char_indices() {
-            match ch {
-                '<' => angle += 1,
-                '>' => angle -= 1,
-                '(' => paren += 1,
-                ')' => paren -= 1,
-                '[' => bracket += 1,
-                ']' => bracket -= 1,
-                '{' => brace += 1,
-                '}' => brace -= 1,
-                '|' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
-                    parts.push(s[start..idx].trim());
-                    start = idx + 1;
-                }
-                _ => {}
-            }
-        }
-        if parts.is_empty() {
-            return Some(None);
-        }
-        parts.push(s[start..].trim());
-        let mut non_nullish = parts
-            .into_iter()
-            .filter(|part| !part.is_empty() && *part != "null" && *part != "undefined");
-        let only = non_nullish.next()?;
-        if non_nullish.next().is_some() {
-            return None;
-        }
-        Some(Some(only))
-    }
-
-    /// Unwrap `Wrapper<T>` when the outer name equals `wrapper` and there is
-    /// exactly one type argument (no top-level comma inside `<...>`).
-    fn unwrap_single_generic<'a>(s: &'a str, wrapper: &str) -> Option<&'a str> {
-        let open = s.find('<')?;
-        let inner = s.strip_suffix('>')?.get(open + 1..)?;
-        let head = s.get(..open)?.trim();
-        if head != wrapper {
-            return None;
-        }
-        let mut depth = 0i32;
-        for ch in inner.chars() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                ',' if depth == 0 => return None,
-                _ => {}
-            }
-        }
-        (depth == 0).then_some(inner.trim())
-    }
-
-    /// Unwrap a single-argument C# `Task<T>` or `ValueTask<T>` wrapper (with
-    /// optional `System.Threading.Tasks.` / `global::` prefix and optional
-    /// nullable `?` suffix on the wrapper or inner type). Returns `None` for
-    /// any other generic (including `List<T>`, `IEnumerable<T>`, or multi-arg
-    /// generics).
-    fn unwrap_csharp_awaitable(raw: &str) -> Option<&str> {
-        let text = raw.trim().trim_end_matches('?').trim();
-        let open = text.find('<')?;
-        let inner = text.strip_suffix('>')?.get(open + 1..)?;
-        let outer = text
-            .get(..open)?
-            .trim()
-            .strip_prefix("global::")
-            .unwrap_or_else(|| text.get(..open).unwrap_or("").trim());
-        let bare_outer = outer.rsplit('.').next()?.rsplit("::").next()?.trim();
-        if !matches!(bare_outer, "Task" | "ValueTask") {
-            return None;
-        }
-        // Reject multi-argument generics (`Task<A, B>`).
-        let mut depth = 0i32;
-        for ch in inner.chars() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                ',' if depth == 0 => return None,
-                _ => {}
-            }
-        }
-        if depth != 0 {
-            return None;
-        }
-        let inner = inner.trim().trim_end_matches('?').trim();
-        (!inner.is_empty()).then_some(inner)
     }
 
     pub(super) fn lookup_declared_type_name(
@@ -2794,18 +1041,17 @@ impl Resolver {
         scope: Option<&str>,
         name: &str,
     ) -> Option<String> {
-        let family = self.family_of_file(file);
         if let Some(scope) = scope {
             if let Some(typed) = self
                 .declared_types
                 .get(&format!("{file}:{scope}:{name}@type"))
             {
-                return Self::admissible_nominal_type_for(family, typed);
+                return Self::admissible_nominal_type(typed);
             }
         }
         self.declared_types
             .get(&format!("{file}:{name}@type"))
-            .and_then(|typed| Self::admissible_nominal_type_for(family, typed))
+            .and_then(|typed| Self::admissible_nominal_type(typed))
     }
 
     /// The declared type of a member named `name` on the type `scope` sits in.
@@ -2892,23 +1138,7 @@ impl Resolver {
         {
             return Some(shape.clone());
         }
-        if family == LangFamily::JsTs {
-            if let Some(ty) = Self::type_from_initializer_shape_for(Some(family), shape) {
-                return Some(ty);
-            }
-        }
-        let owner_scope = (family == LangFamily::Kotlin).then(|| format!("{file}::{owner}"));
-        let cta = (family == LangFamily::Kotlin)
-            .then(|| {
-                self.kotlin_binding_type_args.get(&(
-                    file.to_string(),
-                    format!("{file}::{owner}"),
-                    field.to_string(),
-                ))
-            })
-            .flatten()
-            .map(value_types::CallTypeArgs::Kotlin);
-        self.factory_return_type_with_args(family, file, owner_scope.as_deref(), shape, cta)
+        self.factory_return_type(family, file, None, shape)
     }
 
     /// Record `self.<field> = callee(..)` as `field`'s initializer on the class
@@ -2970,125 +1200,6 @@ impl Resolver {
         }
     }
 
-    /// Record `this.<field> = new Foo()` / `this.<field> = makeFoo()` as
-    /// `field`'s initializer on the JS/TS class that owns the constructor or
-    /// method it is written in.
-    ///
-    /// Reuses the exact conflict-poisoning and shadowing rules of
-    /// [`Self::record_python_field_initializer`]: two distinct shapes or a
-    /// shadowed callee name poison the key permanently, and an assignment with
-    /// no enclosing class poisons the field name for the file.
-    pub(super) fn record_jsts_field_initializer(
-        &mut self,
-        ext: &Extraction,
-        reference: &ExtractedReference,
-        field: &str,
-    ) {
-        if !matches!(
-            reference.kind,
-            ReferenceKind::Call | ReferenceKind::Constructor
-        ) {
-            return;
-        }
-        let file = ext.file_path.as_str();
-        let (Some(scope), Some(shape)) = (
-            reference.enclosing_symbol.as_deref(),
-            reference.initializer_shape(&ext.calls),
-        ) else {
-            return;
-        };
-        let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
-            self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
-            return;
-        };
-        let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
-        if self.poisoned_receiver_keys.contains(&poison) {
-            return;
-        }
-        let callee_expr = shape.strip_prefix("await ").unwrap_or(&shape);
-        let callee_root = callee_expr
-            .strip_suffix("{..}")
-            .unwrap_or(callee_expr)
-            .split('.')
-            .next()
-            .unwrap_or(callee_expr);
-        let shadowed = self.scope_declares_local(file, scope, callee_root);
-        match self.field_initializers.get(&key) {
-            _ if shadowed => {
-                self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
-            }
-            Some(existing) if *existing != shape => {
-                self.field_initializers.remove(&key);
-                self.poisoned_receiver_keys.insert(poison);
-            }
-            Some(_) => {}
-            None => {
-                self.field_initializers.insert(key, shape);
-            }
-        }
-    }
-
-    /// Whether two JS/TS declared type names represent compatible readonly and
-    /// mutable views of the same standard collection (`ReadonlyMap`/`Map`,
-    /// `ReadonlySet`/`Set`, `ReadonlyArray`/`Array`), so pairing an annotation
-    /// like `ReadonlyMap<K, V>` with `new Map()` does not self-poison.
-    pub(super) fn jsts_compatible_declared_type(existing: &str, incoming: &str) -> bool {
-        matches!(
-            (existing, incoming),
-            ("ReadonlyArray", "Array")
-                | ("Array", "ReadonlyArray")
-                | ("ReadonlyMap", "Map")
-                | ("Map", "ReadonlyMap")
-                | ("ReadonlySet", "Set")
-                | ("Set", "ReadonlySet")
-        )
-    }
-
-    /// The JS/TS class a symbol is written inside, or the class itself when
-    /// `symbol` is the class declaration (e.g. a class field definition).
-    pub(super) fn jsts_enclosing_or_self_class(&self, file: &str, symbol: &str) -> Option<String> {
-        self.jsts_class_scope(file, symbol)
-            .or_else(|| self.jsts_owning_class(file, symbol))
-    }
-
-    /// The JS/TS class a symbol is written inside, walking out through
-    /// enclosing callables (`constructor`, methods, nested arrow functions).
-    fn jsts_owning_class(&self, file: &str, symbol: &str) -> Option<String> {
-        let mut current = symbol.to_string();
-        for _ in 0..64 {
-            let parent = self
-                .symbol_parents
-                .get(&(file.to_string(), current.clone()))
-                .filter(|parent| *parent != file)?
-                .clone();
-            if let Some(class) = self.jsts_class_scope(file, &parent) {
-                return Some(class);
-            }
-            current = parent;
-        }
-        None
-    }
-
-    fn jsts_class_scope(&self, file: &str, scope: &str) -> Option<String> {
-        let tail = scope.rsplit("::").next().filter(|tail| !tail.is_empty())?;
-        let bare = tail.rsplit('.').next().unwrap_or(tail);
-        self.symbol_index
-            .get(bare)
-            .into_iter()
-            .flatten()
-            .any(|(path, kind, family, identity)| {
-                let declared = identity.rsplit("::").next().unwrap_or(identity);
-                path == file
-                    && *kind == SymbolKind::Class
-                    && LangFamily::JsTs.admits(*family)
-                    && (declared == tail || declared.ends_with(&format!(".{tail}")))
-            })
-            .then(|| tail.to_string())
-    }
-
     /// The class a Python symbol is written inside, walking out through the
     /// functions and lambdas between: a closure in `C.__init__` writes `C`'s
     /// `self`. `None` when no enclosing class is found.
@@ -3128,26 +1239,12 @@ impl Resolver {
         owner: &str,
         field: &str,
     ) -> Option<String> {
-        let family = self.family_of_file(file);
-        if let Some(
-            family @ (LangFamily::Rust
-            | LangFamily::Java
-            | LangFamily::CSharp
-            | LangFamily::CStyle
-            | LangFamily::Php
-            | LangFamily::Ruby),
-        ) = family
-        {
+        if self.family_of_file(file) == Some(LangFamily::Rust) {
             return self
                 .field_type_on(file, owner, field)
-                .or_else(|| self.field_type_elsewhere(family, file, owner, field));
+                .or_else(|| self.rust_field_type_elsewhere(file, owner, field));
         }
-        if family == Some(LangFamily::JsTs) {
-            return self
-                .field_type_on(file, owner, field)
-                .or_else(|| self.jsts_field_type_elsewhere(file, owner, field));
-        }
-        if family != Some(LangFamily::Python) {
+        if self.family_of_file(file) != Some(LangFamily::Python) {
             return self.field_type_on(file, owner, field);
         }
         let owner = Self::admissible_nominal_type(owner)?;
@@ -3172,157 +1269,58 @@ impl Resolver {
         .then_some(nominal)
     }
 
-    /// Whether `name` uniquely indexes as an `Interface` or `Trait` (or
-    /// `Module` in Ruby) in `family`, allowing cross-file fields typed by an
-    /// interface or mixin to pass type-identity validation.
-    fn unique_indexed_interface_or_mixin(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
-            let mut files: BTreeSet<&str> = BTreeSet::new();
-            for (path, kind, candidate_family, _) in candidates {
-                if !family.admits(*candidate_family) {
-                    continue;
-                }
-                let ok = matches!(kind, SymbolKind::Interface | SymbolKind::Trait)
-                    || (family == LangFamily::Ruby && *kind == SymbolKind::Module);
-                if ok {
-                    files.insert(path.as_str());
-                } else if matches!(kind, SymbolKind::Class | SymbolKind::Struct) {
-                    return false;
-                }
-            }
-            files.len() == 1
-        })
-    }
-
-    /// A field of a type declared in *another* file: e.g. `self.inner.rt`
+    /// A Rust field of a type declared in *another* file: `self.inner.rt`
     /// written in `buffer.rs` with `struct Inner { rt: Arc<Runtime> }` in
-    /// `inner.rs`, or `$this->engine->tick()` in PHP / `self.engine.tick()` in
-    /// Ruby / fields on imported types in Java, C#, and C++.
+    /// `inner.rs`.
     ///
     /// The field slots are keyed by the declaring file, so the reading file's
-    /// own lookup cannot see them. The owner is the file this one binds the
-    /// name to via an import, else the unique same-family class/struct of that
-    /// name in the corpus; the field's written type, a name in the owner's
-    /// file, is handed on only when it names one type from the reader's side as
-    /// well — the rule [`Self::field_type_through`] applies to Python.
-    fn field_type_elsewhere(
-        &self,
-        family: LangFamily,
-        file: &str,
-        owner: &str,
-        field: &str,
-    ) -> Option<String> {
-        let (owner_file, owner) = self.type_elsewhere(family, file, owner)?;
+    /// own lookup cannot see them, and every chain through a struct from
+    /// another module stopped at its first field — measured 2026-12-01 on a
+    /// three-file fixture, `self.inner.rt.run()` and the `Weak` upgrade of
+    /// `self.inner.runtime` both stayed untyped. The owner is the file this one
+    /// binds the name to with a `use`, else the one Rust struct of that name in
+    /// the corpus; the field's written type, a name in the owner's file, is
+    /// handed on only when it names one type from the reader's side as well —
+    /// the rule [`Self::field_type_through`] applies to Python.
+    fn rust_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let (owner_file, owner) = self.rust_struct_elsewhere(file, owner)?;
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
-        (self.unique_indexed_type(family, &nominal)
-            || self.names_one_type_in_both(file, &owner_file, &nominal)
-            || (family != LangFamily::Rust
-                && self.unique_indexed_interface_or_mixin(family, &nominal)))
+        (self.unique_indexed_type(LangFamily::Rust, &nominal)
+            || self.names_one_type_in_both(file, &owner_file, &nominal))
         .then_some(nominal)
     }
 
     /// The file declaring the Rust struct `owner` when it is not `file`: the
     /// file this one imports it from, else the one Rust struct of that name.
     fn rust_struct_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
-        self.type_elsewhere(LangFamily::Rust, file, owner)
-    }
-
-    /// The file declaring a `family` class/struct `owner` when it is not
-    /// `file`: the file this one imports it from, else the unique same-family
-    /// class/struct of that name.
-    fn type_elsewhere(
-        &self,
-        family: LangFamily,
-        file: &str,
-        owner: &str,
-    ) -> Option<(String, String)> {
         let owner = Self::admissible_nominal_type(owner)?;
         let imported = self
             .import_bindings
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
-        let owner_file =
-            imported.or_else(|| {
-                // A file that imports the name from outside the index, or from a
-                // local module the index does not hold, has said which `owner` it
-                // means, and the in-repo type of that name is not it. A glob
-                // import from either counts too: a name a file neither declares
-                // nor imports by name is in scope only through a glob, and that one
-                // may be where it comes from.
-                if self.names_a_non_local_import(file, &owner) {
-                    return None;
-                }
-                // Outside Rust an interface, trait or (Ruby) module can own
-                // the field too: Java/C# interface constants, PHP traits, and
-                // Ruby mixin `@ivar`s.
-                let mut types = self.symbol_index.get(&owner)?.iter().filter(
-                    |(_, kind, candidate_family, _)| {
-                        family.admits(*candidate_family)
-                            && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
-                                || (family != LangFamily::Rust
-                                    && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
-                                || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
-                    },
-                );
-                let (path, ..) = types.next()?;
-                types.next().is_none().then(|| path.clone())
-            })?;
-        (owner_file != file).then_some((owner_file, owner))
-    }
-
-    /// Cross-file field lookup for `LangFamily::JsTs`, mirroring
-    /// [`Self::field_type_elsewhere`]: follows `import_bindings` or the
-    /// unique indexed `Class`/`Struct`/`Interface` declaration in `JsTs`, then
-    /// hands back the field's nominal type only when it denotes one type from
-    /// the reader's side as well.
-    fn jsts_field_type_elsewhere(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let (owner_file, owner_name) = self.jsts_type_elsewhere(file, owner)?;
-        let nominal = self.field_type_on(&owner_file, &owner_name, field)?;
-        (self.unique_indexed_type(LangFamily::JsTs, &nominal)
-            || self.unique_js_ts_interface(&nominal)
-            || self.names_one_type_in_both(file, &owner_file, &nominal))
-        .then_some(nominal)
-    }
-
-    /// The file and declared name of the JS/TS class or interface `owner` when
-    /// it is declared outside `file`.
-    fn jsts_type_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
-        let owner = Self::admissible_nominal_type(owner)?;
-        let imported = self
-            .import_bindings
-            .get(file)
-            .and_then(|bindings| bindings.get(&owner))
-            .map(|(target_file, original)| {
-                let name = if !original.is_empty() && original != "*" && original != "default" {
-                    original.clone()
-                } else {
-                    owner.clone()
-                };
-                (target_file.clone(), name)
-            });
-        let (owner_file, owner_name) = imported.or_else(|| {
+        let owner_file = imported.or_else(|| {
+            // A file that imports the name from outside the index, or from a
+            // local module the index does not hold, has said which `owner` it
+            // means, and the in-repo struct of that name is not it. A glob
+            // import from either counts too: a name a Rust file neither declares
+            // nor imports by name is in scope only through a glob, and that one
+            // may be where it comes from.
             if self.names_a_non_local_import(file, &owner) {
                 return None;
             }
-            let mut decls = self
-                .symbol_index
-                .get(&owner)?
-                .iter()
-                .filter(|(_, kind, family, _)| {
-                    LangFamily::JsTs.admits(*family)
-                        && matches!(
-                            kind,
-                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                        )
-                });
-            let (path, ..) = decls.next()?;
-            decls
-                .next()
-                .is_none()
-                .then(|| (path.clone(), owner.clone()))
+            let mut structs =
+                self.symbol_index
+                    .get(&owner)?
+                    .iter()
+                    .filter(|(_, kind, family, _)| {
+                        LangFamily::Rust.admits(*family)
+                            && matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                    });
+            let (path, ..) = structs.next()?;
+            structs.next().is_none().then(|| path.clone())
         })?;
-        (owner_file != file).then_some((owner_file, owner_name))
+        (owner_file != file).then_some((owner_file, owner))
     }
 
     /// The deref-transparent wrappers a Rust receiver holds its value
@@ -3457,37 +1455,8 @@ impl Resolver {
     }
 
     /// Type of `field` on `owner`, from the field Type ref indexed at build.
-    ///
-    /// PHP property declarations record the `$` sigil (`public Engine $engine;`)
-    /// while member access spells the name without it (`$this->engine`); Ruby
-    /// `@ivar` slots are tried with and without the sigil.
     pub(super) fn field_type_on(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        self.field_type_on_exact(file, owner, field)
-            .or_else(|| match self.family_of_file(file) {
-                Some(LangFamily::Php) if !field.starts_with('$') => {
-                    self.field_type_on_exact(file, owner, &format!("${field}"))
-                }
-                Some(LangFamily::Ruby) => {
-                    if let Some(stripped) = field.strip_prefix('@') {
-                        self.field_type_on_exact(file, owner, stripped)
-                    } else {
-                        self.field_type_on_exact(file, owner, &format!("@{field}"))
-                    }
-                }
-                _ => None,
-            })
-    }
-
-    fn field_type_on_exact(&self, file: &str, owner: &str, field: &str) -> Option<String> {
-        let family = self.family_of_file(file);
-        let owner = Self::admissible_nominal_type_for(family, owner)?;
-        // A namespace-qualified PHP owner (`Acme\Core\Engine`, admitted whole
-        // by `admissible_nominal_type_for`) keys its field slots by the bare
-        // class name, like every other declaration in its file.
-        let owner = match owner.rsplit_once('\\') {
-            Some((_, last)) => last.to_string(),
-            None => owner,
-        };
+        let owner = Self::admissible_nominal_type(owner)?;
         let keys = [
             format!("{file}:{file}::{owner}:{field}@type"),
             format!("{file}:{owner}:{field}@type"),
@@ -3496,7 +1465,7 @@ impl Resolver {
             if let Some(typed) = self
                 .declared_types
                 .get(key)
-                .and_then(|t| Self::admissible_nominal_type_for(family, t))
+                .and_then(|t| Self::admissible_nominal_type(t))
             {
                 return Some(typed);
             }
@@ -3511,7 +1480,7 @@ impl Resolver {
         ]
         .iter()
         .find_map(|key| self.scoped_receiver_types.get(key))
-        .and_then(|t| Self::admissible_nominal_type_for(family, t))
+        .and_then(|t| Self::admissible_nominal_type(t))
         // No annotation and no field Type ref: the initializer is the file's
         // only statement of the type, the same fallback the implicit-`self`
         // rung takes. A declaration always outranks it.
@@ -3520,15 +1489,6 @@ impl Resolver {
 
     /// Whether `owner` declares `field` as a typed or initialized member.
     fn has_type_field(&self, file: &str, owner: &str, field: &str) -> bool {
-        if self.has_type_field_exact(file, owner, field) {
-            return true;
-        }
-        !field.starts_with('$')
-            && self.family_of_file(file) == Some(LangFamily::Php)
-            && self.has_type_field_exact(file, owner, &format!("${field}"))
-    }
-
-    fn has_type_field_exact(&self, file: &str, owner: &str, field: &str) -> bool {
         [
             format!("{file}:{file}::{owner}:{field}"),
             format!("{file}:{owner}:{field}"),

@@ -8015,7 +8015,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         requests.push(req);
     }
 
-    let mut merge_queue_plan: Option<devmap_query::MergeQueuePlanReport> = None;
+    let mut merge_queue_plan: Option<crate::insights::merge_queue::MergeQueuePlanReport> = None;
     if !requests.is_empty() {
         let planned = crate::engine::land_queue::global_land_queue()
             .submit_batch_static_with_mode(requests, ordering_mode);

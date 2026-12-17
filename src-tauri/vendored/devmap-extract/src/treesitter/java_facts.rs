@@ -86,34 +86,6 @@ pub(super) fn collect_java_facts(
                     }
                 }
             }
-            "method_reference" => {
-                if let Some(target) = node.named_child(0) {
-                    let is_ctor_ref = node
-                        .child_count()
-                        .checked_sub(1)
-                        .and_then(|idx| u32::try_from(idx).ok())
-                        .and_then(|idx| node.child(idx))
-                        .is_some_and(|last| last.kind() == "new");
-                    if is_ctor_ref {
-                        if target.kind() != "array_type" {
-                            let mut segments = Vec::new();
-                            type_segments(target, source, &mut segments);
-                            let (type_start, type_end) = segments
-                                .last()
-                                .map(|&(start, end, _)| (start, end))
-                                .unwrap_or((target.start_byte(), target.end_byte()));
-                            facts.constructor_type_spans.push(JavaCtorTypeSpan {
-                                call_start: node.start_byte(),
-                                call_end: node.end_byte(),
-                                type_start,
-                                type_end,
-                            });
-                        }
-                    } else if target.kind() == "identifier" {
-                        facts.static_receiver_sites.push(target.start_byte());
-                    }
-                }
-            }
             _ => {}
         }
 

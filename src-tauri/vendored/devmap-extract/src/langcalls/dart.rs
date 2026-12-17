@@ -24,12 +24,8 @@
 //! own parse tree and become live the moment declarations land.
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
-use super::scope::{finish_value_chain, receiver_from, MAX_CHAIN_SEGMENTS};
-use crate::model::{
-    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
-    ReferenceKind,
-};
-use crate::treesitter::get_node_text;
+use super::scope::receiver_from;
+use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
 use tree_sitter::Node;
 
 pub(crate) fn extract_dart_call(
@@ -47,13 +43,11 @@ pub(crate) fn extract_dart_call(
 fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> {
     match node.kind() {
         "call_expression" => {
-            let (name, receiver, receiver_chain) =
-                callee_target(node.child_by_field_name("function")?, source)?;
+            let (name, receiver) = callee_target(node.child_by_field_name("function")?, source)?;
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
-                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -69,7 +63,6 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: scope,
-                receiver_chain: None,
                 kind: ReferenceKind::Constructor,
             })
         }
@@ -82,7 +75,6 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: cascade_receiver(node, source),
-                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -93,9 +85,9 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
 fn callee_target<'tree>(
     function: Node<'tree>,
     source: &str,
-) -> Option<(Node<'tree>, Option<String>, Option<ReceiverChain>)> {
+) -> Option<(Node<'tree>, Option<String>)> {
     match function.kind() {
-        "identifier" => Some((function, None, None)),
+        "identifier" => Some((function, None)),
         // `o.m()`, `a?.b()`, `C.named(…)` — a named constructor is a member of
         // its class, so it splits the same way and lands with `C` as receiver.
         "member_expression" | "null_aware_member_expression" => {
@@ -107,130 +99,12 @@ fn callee_target<'tree>(
                 return None;
             }
             let name = function.child_by_field_name("property")?;
-            let (receiver, receiver_chain) = dart_receiver(object, source);
-            Some((name, receiver, receiver_chain))
+            let receiver = receiver_of(object, source, "this");
+            Some((name, receiver))
         }
         // An inline `(x) => …` has no callee identity.
         _ => None,
     }
-}
-
-/// The receiver of a Dart member call, paired with structured chain metadata
-/// when the object is a chained member access, method call, or constructor.
-fn dart_receiver(object: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
-    let chain = collect_dart_receiver_chain(object, source).and_then(finish_value_chain);
-    (receiver_of(object, source, "this"), chain)
-}
-
-/// Collects typed steps of a Dart receiver chain (`member_expression`,
-/// `null_aware_member_expression`, `call_expression`, `new_expression`,
-/// `const_object_expression`, leading `this` or `identifier`) in leaf-to-root
-/// order, bounded to [`MAX_CHAIN_SEGMENTS`].
-fn collect_dart_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
-    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
-    let mut reversed = Vec::new();
-    for _ in 0..MAX_WALK_ITERATIONS {
-        if reversed.len() >= MAX_CHAIN_SEGMENTS {
-            return None;
-        }
-        match node.kind() {
-            "parenthesized_expression" => {
-                if node.named_child_count() != 1 {
-                    return None;
-                }
-                node = node.named_child(0)?;
-            }
-            "member_expression" | "null_aware_member_expression" => {
-                let object = node.child_by_field_name("object")?;
-                if object.kind() == "super" {
-                    return None;
-                }
-                let prop = node.child_by_field_name("property")?;
-                if prop.kind() != "identifier" {
-                    return None;
-                }
-                let name = get_node_text(prop, source);
-                if name.is_empty() {
-                    return None;
-                }
-                reversed.push(ReceiverChainStep {
-                    kind: ReceiverChainStepKind::Field,
-                    name,
-                });
-                node = object;
-            }
-            "call_expression" => {
-                let function = node.child_by_field_name("function")?;
-                match function.kind() {
-                    "member_expression" | "null_aware_member_expression" => {
-                        let object = function.child_by_field_name("object")?;
-                        if object.kind() == "super" {
-                            return None;
-                        }
-                        let prop = function.child_by_field_name("property")?;
-                        if prop.kind() != "identifier" {
-                            return None;
-                        }
-                        let name = get_node_text(prop, source);
-                        if name.is_empty() {
-                            return None;
-                        }
-                        reversed.push(ReceiverChainStep {
-                            kind: ReceiverChainStepKind::MethodCall,
-                            name,
-                        });
-                        node = object;
-                    }
-                    "identifier" => {
-                        let name = get_node_text(function, source);
-                        if name.is_empty() {
-                            return None;
-                        }
-                        let kind = if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            ReceiverChainStepKind::Constructor
-                        } else {
-                            ReceiverChainStepKind::MethodCall
-                        };
-                        reversed.push(ReceiverChainStep { kind, name });
-                        return Some(reversed);
-                    }
-                    _ => return None,
-                }
-            }
-            "new_expression" | "const_object_expression" => {
-                let (name_node, _) = type_target(node.child_by_field_name("type")?, source)?;
-                let name = get_node_text(name_node, source);
-                if name.is_empty() {
-                    return None;
-                }
-                reversed.push(ReceiverChainStep {
-                    kind: ReceiverChainStepKind::Constructor,
-                    name,
-                });
-                return Some(reversed);
-            }
-            "identifier" => {
-                let name = get_node_text(node, source);
-                if name.is_empty() {
-                    return None;
-                }
-                reversed.push(ReceiverChainStep {
-                    kind: ReceiverChainStepKind::Root,
-                    name,
-                });
-                return Some(reversed);
-            }
-            "this" => {
-                reversed.push(ReceiverChainStep {
-                    kind: ReceiverChainStepKind::Root,
-                    name: "this".to_string(),
-                });
-                return Some(reversed);
-            }
-            _ => return None,
-        }
-    }
-    None
 }
 
 /// `(name node, qualifier)` for a `new`/`const` expression's type.
@@ -241,7 +115,7 @@ fn type_target<'tree>(
     if type_node.kind() != "type" {
         return None;
     }
-    let count = u32::try_from(type_node.named_child_count()).ok()?;
+    let count = type_node.named_child_count();
     let name = type_node
         .named_child(count.checked_sub(1)?)
         .filter(|last| last.kind() == "type_identifier")?;

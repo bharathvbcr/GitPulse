@@ -233,8 +233,6 @@ impl<'a> Collector<'a> {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
-            php_namespace: None,
-            is_test_scoped: false,
         });
     }
 
@@ -255,7 +253,6 @@ impl<'a> Collector<'a> {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
-            access_mode: None,
         });
     }
 
@@ -271,7 +268,6 @@ impl<'a> Collector<'a> {
             caller_symbol: Some(self.file_path.to_string()),
             callee_name: callee.to_string(),
             receiver_expr: None,
-            receiver_chain: None,
             span,
         });
     }
@@ -1155,7 +1151,6 @@ pub fn selector_references(
                     enclosing_symbol: None,
                     assigned_to: None,
                     receiver_expr: None,
-                    access_mode: None,
                 });
             }
         }

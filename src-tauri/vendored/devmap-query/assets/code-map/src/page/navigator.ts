@@ -12,7 +12,7 @@
 import { buildAreaTree, summaryWithoutArea, type AreaTreeRow } from "../areaTree";
 import { NO_KEYS, neighborRowKey, subsystemNodeId, treeKeyOutcome, visibleAreaRows } from "../areaTreeNav";
 import { button, fmt, h, replaceChildren, type Child } from "./dom";
-import { testsSampleText, type BoundarySurface, type LanguageStyle, type PreviewModel, type PreviewSubsystem } from "./previewModel";
+import { testsSampleText, type LanguageStyle, type PreviewModel, type PreviewSubsystem } from "./previewModel";
 
 export interface NavigatorOptions {
   model: PreviewModel;
@@ -136,17 +136,7 @@ export function createNavigator(options: NavigatorOptions): NavigatorHandle {
         h(
           "span",
           { class: "nav-row-copy" },
-          h(
-            "span",
-            { class: "nav-row-line" },
-            h("span", { class: "nav-row-label", text: row.label }),
-            sub && sub.entryPoints.length > 0
-              ? h("span", { class: "nav-badge is-entry", title: "Executable entry subsystem", text: "entry" })
-              : sub && sub.boundaryHub
-                ? h("span", { class: "nav-badge is-boundary", title: "Library boundary hub", text: "boundary" })
-                : null,
-            row.duplicateCount > 1 ? h("span", { class: "nav-badge", title: `${row.duplicateCount} subsystems share this area`, text: `×${row.duplicateCount}` }) : null,
-          ),
+          h("span", { class: "nav-row-line" }, h("span", { class: "nav-row-label", text: row.label }), row.duplicateCount > 1 ? h("span", { class: "nav-badge", title: `${row.duplicateCount} subsystems share this area`, text: `×${row.duplicateCount}` }) : null),
           sub && sub.summary ? h("span", { class: "nav-row-summary", text: summaryWithoutArea(sub), title: sub.summary }) : null,
         ),
       );
@@ -159,24 +149,6 @@ export function createNavigator(options: NavigatorOptions): NavigatorHandle {
 
   function pathList(paths: readonly string[]): HTMLElement {
     return h("ul", { class: "nav-list" }, ...paths.map((path) => h("li", {}, button(path, () => options.onCopyPath(path), { class: "nav-path", title: `Copy ${path}` }))));
-  }
-
-  function boundaryList(surfaces: readonly BoundarySurface[]): HTMLElement {
-    return h(
-      "ul",
-      { class: "nav-list" },
-      ...surfaces.map((surface) =>
-        h(
-          "li",
-          { class: "nav-surface-row" },
-          button(surface.path, () => options.onCopyPath(surface.path), { class: "nav-path", title: `Copy ${surface.path}` }),
-          h("span", {
-            class: "nav-surface-meta",
-            text: `${fmt(surface.crossAreaCallers)} caller${surface.crossAreaCallers === 1 ? "" : "s"} · ${fmt(surface.publicSymbols)} public`,
-          }),
-        ),
-      ),
-    );
   }
 
   function section(title: string, ...body: Child[]): HTMLElement {
@@ -201,34 +173,13 @@ export function createNavigator(options: NavigatorOptions): NavigatorHandle {
       h(
         "header",
         { class: "nav-detail-head" },
-        h(
-          "div",
-          { class: "nav-detail-title" },
-          h(
-            "div",
-            { class: "nav-row-line" },
-            h("h2", { text: sub.area }),
-            sub.entryPoints.length > 0
-              ? h("span", { class: "nav-badge is-entry", title: "Executable entry subsystem", text: "entry" })
-              : sub.boundaryHub
-                ? h("span", { class: "nav-badge is-boundary", title: "Library boundary hub", text: "boundary" })
-                : null,
-          ),
-          summary ? h("p", { class: "cm-muted", text: summary }) : null,
-          row.duplicateCount > 1 ? h("p", { class: "cm-muted", text: `${row.duplicateCount} subsystems share this area; showing the first.` }) : null,
-        ),
+        h("div", { class: "nav-detail-title" }, h("h2", { text: sub.area }), summary ? h("p", { class: "cm-muted", text: summary }) : null, row.duplicateCount > 1 ? h("p", { class: "cm-muted", text: `${row.duplicateCount} subsystems share this area; showing the first.` }) : null),
         placed ? button("Show on map", () => options.onShowOnMap(subsystemNodeId(sub.area)), { class: "cm-btn", title: "Select this subsystem on the map" }) : null,
       ),
       sub.fileCount > 0
         ? h("div", {}, languageStrip(model, options.styleFor, sub.languages, sub.fileCount), h("p", { class: "cm-muted", text: `${sub.languages.slice(0, 6).map(([lang, n]) => `${options.styleFor(lang).label} ${pct(n, sub.fileCount)}`).join(" · ")} · ${fmt(sub.fileCount)} file${sub.fileCount === 1 ? "" : "s"}` }))
         : h("p", { class: "cm-muted", text: "No indexed files attributed to this subsystem." }),
       section("Entry points", sub.entryPoints.length ? pathList(sub.entryPoints) : h("p", { class: "cm-muted", text: "None listed." })),
-      section(
-        "Boundary surfaces",
-        sub.boundarySurfaces.length
-          ? boundaryList(sub.boundarySurfaces)
-          : h("p", { class: "cm-muted", text: model.boundarySurfacesComputed ? "None listed." : "Not computed for this map." }),
-      ),
       section("Critical files", sub.criticalFiles.length ? pathList(sub.criticalFiles) : h("p", { class: "cm-muted", text: "None listed." })),
       section(
         "Tests",

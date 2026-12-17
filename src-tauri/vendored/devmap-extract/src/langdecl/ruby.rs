@@ -195,8 +195,6 @@ pub(crate) fn attribute_symbols(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
-                        php_namespace: None,
-                        is_test_scoped: false,
                     });
                 }
             }

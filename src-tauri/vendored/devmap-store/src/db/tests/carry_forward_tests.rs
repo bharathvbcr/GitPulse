@@ -44,21 +44,11 @@ fn read_row(store: &Store, generation: u32, path: &str) -> FileRow {
     .unwrap_or_else(|error| panic!("no row for {path} in generation {generation}: {error}"))
 }
 
-fn commit(store: &Store, exts: &[Extraction], mut opts: GenerationWriteOpts) -> Result<u32> {
+fn commit(store: &Store, exts: &[Extraction], opts: GenerationWriteOpts) -> Result<u32> {
     let mut resolver = Resolver::new();
     resolver.index_extractions(exts);
     let resolution = resolver.resolve_all(exts).unwrap();
     let analysis = analyze(exts, &resolution);
-    if opts.architecture.is_none()
-        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
-    {
-        opts.architecture = Some(crate::architecture::derive_generation_architecture(
-            0,
-            exts,
-            &resolution,
-            &analysis,
-        ));
-    }
     store.save_generation_with_opts(exts, &resolution, &analysis, opts)
 }
 

@@ -1401,102 +1401,13 @@ fn z3_a_same_package_class_beats_the_default_import() {
 }
 
 #[test]
-fn the_stem_rung_is_allowed_for_c_family_and_erlang_only() {
+fn the_stem_rung_is_removed_for_java_only() {
     use crate::importpath::stem_rung_allowed;
-    for allowed in ["c", "cpp", "objc", "cuda", "erlang"] {
-        assert!(stem_rung_allowed(allowed), "{allowed} should be allowed");
-    }
-    for disallowed in [
-        "java", "kotlin", "scala", "dart", "php", "ruby", "lua", "luau", "r", "nix", "pascal",
-        "solidity", "cfml", "go", "python", "rust", "swift",
+    // Kotlin and Scala stay with ft-2c800986 and keep the rung.
+    assert!(!stem_rung_allowed("java"));
+    for other in [
+        "kotlin", "scala", "c", "cpp", "php", "ruby", "dart", "erlang", "go",
     ] {
-        assert!(
-            !stem_rung_allowed(disallowed),
-            "{disallowed} should not allow basename fallback"
-        );
+        assert!(stem_rung_allowed(other), "{other}");
     }
-}
-
-#[test]
-fn basename_fallback_and_disallowed_external_imports_never_populate_file_bindings() {
-    use crate::resolver::Resolver;
-    use devmap_extract::extract_file;
-
-    // 1. External Kotlin and PHP imports must not populate import_bindings.
-    let ext_files = [
-        (
-            "src/main/kotlin/app/App.kt",
-            "package app\n\nimport ext.Repo\n\nfun run() {}\n",
-        ),
-        ("unrelated/Repo.kt", "package other\n\nclass Repo\n"),
-        (
-            "src/App.php",
-            "<?php\nnamespace App;\n\nuse Ext\\Repo;\nclass App {}\n",
-        ),
-        (
-            "unrelated/Repo.php",
-            "<?php\nnamespace Other;\nclass Repo {}\n",
-        ),
-    ];
-    let extractions: Vec<_> = ext_files
-        .iter()
-        .map(|(path, src)| extract_file(path, src))
-        .collect();
-    let mut resolver = Resolver::new();
-    resolver.index_extractions(&extractions);
-    assert!(
-        resolver
-            .import_bindings
-            .get("src/main/kotlin/app/App.kt")
-            .is_none_or(|b| b.is_empty()),
-        "Kotlin external import must not populate import_bindings: {:?}",
-        resolver.import_bindings.get("src/main/kotlin/app/App.kt")
-    );
-    assert!(
-        resolver
-            .import_bindings
-            .get("src/App.php")
-            .is_none_or(|b| b.is_empty()),
-        "PHP external import must not populate import_bindings: {:?}",
-        resolver.import_bindings.get("src/App.php")
-    );
-
-    // 2. C++ and Erlang basename-fallback includes must not populate
-    // deterministic import_bindings or cstyle_included_files.
-    let fallback_files = [
-        ("app/main.cpp", "#include \"widget.hpp\"\nvoid run() {}\n"),
-        ("vendor/unconfigured/widget.hpp", "class Widget {};\n"),
-        (
-            "src/app.erl",
-            "-module(app).\n-include_lib(\"mydep/include/records.hrl\").\nrun() -> ok.\n",
-        ),
-        ("deps/mydep/priv_headers/records.hrl", "-record(r, {a}).\n"),
-    ];
-    let extractions: Vec<_> = fallback_files
-        .iter()
-        .map(|(path, src)| extract_file(path, src))
-        .collect();
-    let mut resolver = Resolver::new();
-    resolver.index_extractions(&extractions);
-    assert!(
-        resolver
-            .import_bindings
-            .get("app/main.cpp")
-            .is_none_or(|b| b.is_empty()),
-        "C++ basename fallback must not populate deterministic import_bindings"
-    );
-    assert!(
-        resolver
-            .cstyle_included_files
-            .get("app/main.cpp")
-            .is_none_or(|s| s.is_empty()),
-        "C++ basename fallback must not populate deterministic cstyle_included_files"
-    );
-    assert!(
-        resolver
-            .import_bindings
-            .get("src/app.erl")
-            .is_none_or(|b| b.is_empty()),
-        "Erlang basename fallback must not populate deterministic import_bindings"
-    );
 }

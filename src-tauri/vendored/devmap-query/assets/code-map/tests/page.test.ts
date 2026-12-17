@@ -12,15 +12,8 @@ const sample = {
   subsystems: [
     {
       id: "src/cli", area: "src/cli", summary: "src/cli: CLI", entry_points: ["src/cli/main.rs"], critical_files: [],
-      boundary_surfaces: [], boundary_hub: false,
       neighbors: ["crates/core"], handoff_paths: [], role_files: { tests: ["t1.rs", "t2.rs"], entry: ["m.rs"] },
       languages: [["rust", 3], ["shell", 1]], file_count: 4, documentation: false,
-    },
-    {
-      id: "crates/core", area: "crates/core", summary: "crates/core: Core", entry_points: [], critical_files: ["crates/core/src/lib.rs"],
-      boundary_surfaces: [{ path: "crates/core/src/lib.rs", cross_area_callers: 5, public_symbols: 12 }], boundary_hub: true,
-      neighbors: ["src/cli"], handoff_paths: [], role_files: {},
-      languages: [["rust", 5]], file_count: 5, documentation: false,
     },
     { not: "a subsystem" },
     { id: "x", area: "" },
@@ -36,7 +29,7 @@ const sample = {
   meta: {
     language_totals: [["rust", 3], ["shell", 1]], palette: { rust: { color: "#dea584", label: "Rust", official: true } },
     neutral_color: "#6e7681", linguist_version: "v9.7.0", coverage: { indexed_total: 10, in_subsystems: 4 },
-    generated_head: "abc1234", graph_html: "graph/graph.html", handoff_paths_computed: true, role_files_computed: false, boundary_surfaces_computed: true,
+    generated_head: "abc1234", graph_html: "graph/graph.html", handoff_paths_computed: true, role_files_computed: false,
   },
 };
 
@@ -44,24 +37,9 @@ describe("readPreview", () => {
   const model = readPreview(sample);
 
   it("keeps only well-formed subsystems", () => {
-    expect(model.subsystems.map((s) => s.area)).toEqual(["src/cli", "crates/core"]);
+    expect(model.subsystems.map((s) => s.area)).toEqual(["src/cli"]);
     expect(model.subsystems[0].roleFiles.tests).toEqual(["t1.rs", "t2.rs"]);
     expect(model.subsystems[0].languages).toEqual([["rust", 3], ["shell", 1]]);
-  });
-
-  it("distinguishes executable entry subsystems from library boundary hubs", () => {
-    const cli = model.subsystems.find((s) => s.area === "src/cli")!;
-    const core = model.subsystems.find((s) => s.area === "crates/core")!;
-    expect(model.boundarySurfacesComputed).toBe(true);
-    expect(cli.entryPoints).toEqual(["src/cli/main.rs"]);
-    expect(cli.boundaryHub).toBe(false);
-    expect(cli.boundarySurfaces).toEqual([]);
-
-    expect(core.entryPoints).toEqual([]);
-    expect(core.boundaryHub).toBe(true);
-    expect(core.boundarySurfaces).toEqual([
-      { path: "crates/core/src/lib.rs", crossAreaCallers: 5, publicSymbols: 12 },
-    ]);
   });
 
   it("carries both coverage numbers and the unplaced total", () => {

@@ -538,12 +538,6 @@ pub fn host_global_object(family: LangFamily, name: &str) -> Option<&'static str
     if family != LangFamily::JsTs {
         return None;
     }
-    if name
-        .strip_prefix('$')
-        .is_some_and(devmap_extract::languages::is_svelte_rune)
-    {
-        return Some("svelte");
-    }
     HOST_GLOBAL_OBJECTS
         .binary_search_by_key(&name, |(global, _)| *global)
         .ok()
@@ -589,9 +583,6 @@ pub fn is_builtin(family: LangFamily, name: &str) -> bool {
         | LangFamily::Pascal
         | LangFamily::Solidity
         | LangFamily::Sql
-        | LangFamily::Hcl
-        | LangFamily::Protobuf
-        | LangFamily::Powershell
         | LangFamily::Generic => return false,
     };
     table.binary_search(&name).is_ok()
@@ -1004,159 +995,18 @@ pub fn is_python_stdlib_module(root: &str) -> bool {
     PYTHON_STDLIB_MODULES.binary_search(&root).is_ok()
 }
 
-/// JavaScript and TypeScript builtin value types (ECMA-262 standard library,
-/// TypeScript readonly/utility container types, primitive type names, and
-/// standard Web/Node value types).
-///
-/// Consulted by [`is_prelude_type`] for `LangFamily::JsTs` and always gated by
-/// the `family_declares` corpus veto so any repository declaring its own
-/// namesake (`Event`, `Location`, `Node`, `Range`, `Request`, `Selection`,
-/// etc.) keeps that type out of `UnresolvedClass::Builtin`.
-///
-/// Sorted for `binary_search`.
-pub const JS_PRELUDE_VALUE_TYPES: &[&str] = &[
-    "AbortController",
-    "AbortSignal",
-    "AggregateError",
-    "Array",
-    "ArrayBuffer",
-    "BigInt",
-    "BigInt64Array",
-    "BigUint64Array",
-    "Blob",
-    "Boolean",
-    "BroadcastChannel",
-    "Buffer",
-    "CanvasRenderingContext2D",
-    "CompressionStream",
-    "CustomEvent",
-    "DOMException",
-    "DOMParser",
-    "DOMRect",
-    "DataView",
-    "Date",
-    "DecompressionStream",
-    "Document",
-    "DocumentFragment",
-    "Element",
-    "Error",
-    "EvalError",
-    "Event",
-    "EventSource",
-    "EventTarget",
-    "File",
-    "FileList",
-    "FileReader",
-    "FinalizationRegistry",
-    "Float16Array",
-    "Float32Array",
-    "Float64Array",
-    "FormData",
-    "Function",
-    "HTMLAnchorElement",
-    "HTMLButtonElement",
-    "HTMLCanvasElement",
-    "HTMLDialogElement",
-    "HTMLDivElement",
-    "HTMLElement",
-    "HTMLFormElement",
-    "HTMLIFrameElement",
-    "HTMLImageElement",
-    "HTMLInputElement",
-    "HTMLLIElement",
-    "HTMLLabelElement",
-    "HTMLMediaElement",
-    "HTMLOptionElement",
-    "HTMLSelectElement",
-    "HTMLSpanElement",
-    "HTMLTableElement",
-    "HTMLTextAreaElement",
-    "HTMLVideoElement",
-    "Headers",
-    "History",
-    "Int16Array",
-    "Int32Array",
-    "Int8Array",
-    "IntersectionObserver",
-    "KeyboardEvent",
-    "Location",
-    "Map",
-    "MediaQueryList",
-    "MessageChannel",
-    "MessageEvent",
-    "MessagePort",
-    "MouseEvent",
-    "MutationObserver",
-    "Navigator",
-    "Node",
-    "NodeList",
-    "NodeListOf",
-    "Number",
-    "Object",
-    "Performance",
-    "PerformanceObserver",
-    "PointerEvent",
-    "Promise",
-    "Proxy",
-    "Range",
-    "RangeError",
-    "ReadableStream",
-    "ReadonlyArray",
-    "ReadonlyMap",
-    "ReadonlySet",
-    "Record",
-    "ReferenceError",
-    "RegExp",
-    "Request",
-    "ResizeObserver",
-    "Response",
-    "SVGElement",
-    "SVGSVGElement",
-    "Selection",
-    "Set",
-    "ShadowRoot",
-    "SharedArrayBuffer",
-    "Storage",
-    "String",
-    "Symbol",
-    "SyntaxError",
-    "TextDecoder",
-    "TextEncoder",
-    "TouchEvent",
-    "TransformStream",
-    "TypeError",
-    "URIError",
-    "URL",
-    "URLSearchParams",
-    "Uint16Array",
-    "Uint32Array",
-    "Uint8Array",
-    "Uint8ClampedArray",
-    "WeakMap",
-    "WeakRef",
-    "WeakSet",
-    "WebGLRenderingContext",
-    "WebSocket",
-    "WheelEvent",
-    "Window",
-    "Worker",
-    "WritableStream",
-    "XMLHttpRequest",
-    "XMLSerializer",
-    "bigint",
-    "boolean",
-    "number",
-    "string",
-    "symbol",
-];
-
 /// Whether `name`, written in **type position**, is one the language itself
 /// puts in scope with no import.
+///
+/// Rust only. Every other family either has its type names in [`is_builtin`]
+/// already (Go's predeclared types, JavaScript's constructors, Python's
+/// `str`/`int`/`list`) or has no prelude to speak of, and inventing a table for
+/// one that does not exist would classify a real defect as expected — the one
+/// direction this module refuses to fail in.
 pub fn is_prelude_type(family: LangFamily, name: &str) -> bool {
     match family {
         LangFamily::Rust => RUST_PRELUDE_TYPES.binary_search(&name).is_ok(),
         LangFamily::Swift => SWIFT_PRELUDE_TYPES.binary_search(&name).is_ok(),
-        LangFamily::JsTs => JS_PRELUDE_VALUE_TYPES.binary_search(&name).is_ok(),
         _ => false,
     }
 }
@@ -2058,7 +1908,6 @@ mod tests {
             ("python", PYTHON_BUILTINS),
             ("rust", RUST_BUILTINS),
             ("js", JS_BUILTINS),
-            ("js prelude value types", JS_PRELUDE_VALUE_TYPES),
             ("swift", SWIFT_BUILTINS),
             ("swift prelude types", SWIFT_PRELUDE_TYPES),
             ("swift xctest types", SWIFT_XCTEST_TYPES),

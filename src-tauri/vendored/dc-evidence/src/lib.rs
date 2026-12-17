@@ -4,15 +4,9 @@
 //! Digests establish byte identity, not authenticity of an observation producer.
 //! Callers own that trust boundary; replay proves recorded consistency only.
 
-pub mod diagnostics;
 pub mod lean_tcb;
 mod strict_json;
 mod types;
-
-pub use diagnostics::{
-    StructuralDiagnosticsSummary, extract_structural_diagnostics,
-    parse_structural_diagnostics_from_json, structural_diagnostics_facts,
-};
 
 pub use types::{
     Action, Artifact, Bundle, Contract, Criterion, CriterionResult, Disposition, EpochTransition,
@@ -68,7 +62,6 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
     if contract.criteria.is_empty() || contract.criteria.len() > MAX_CRITERIA {
         return Err(Error("contract must contain 1..256 criteria".into()));
     }
-    validate_subsystem_ids(&contract.subsystem_ids)?;
     if !contract.criteria.iter().any(|c| c.required) {
         return Err(Error("contract must contain a required criterion".into()));
     }
@@ -76,7 +69,6 @@ pub fn parse_contract(bytes: &[u8]) -> Result<Contract, Error> {
     for criterion in &contract.criteria {
         identifier(&criterion.id)?;
         identifier(&criterion.fact)?;
-        validate_subsystem_ids(&criterion.subsystem_ids)?;
         if !ids.insert(&criterion.id) {
             return Err(Error("duplicate criterion id".into()));
         }
@@ -133,7 +125,6 @@ pub fn parse_bundle(bytes: &[u8]) -> Result<Bundle, Error> {
             "interventions, human_actions, recoveries, or locator_hits exceed 256".into(),
         ));
     }
-    validate_subsystem_ids(&bundle.subsystem_ids)?;
     validate_side_records(&bundle)?;
     let mut ids = BTreeSet::new();
     let mut paths = BTreeSet::new();
@@ -252,16 +243,6 @@ pub fn validate_artifact_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_subsystem_ids(subsystem_ids: &[String]) -> Result<(), Error> {
-    if subsystem_ids.len() > MAX_CRITERIA {
-        return Err(Error("subsystem_ids count exceeds 256".into()));
-    }
-    for subsystem_id in subsystem_ids {
-        identifier(subsystem_id)?;
-    }
-    Ok(())
-}
-
 fn identifier(value: &str) -> Result<(), Error> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err(Error(
@@ -358,12 +339,6 @@ pub fn verify(
     // `human_control_returned` are resolved from the evidence record itself so
     // contracts can accept declared business outcomes (e.g. not_found → passed).
     let latest = bundle.observations.last();
-    if let Some(obs) = latest
-        && let Some(summary) = diagnostics::extract_structural_diagnostics(obs)
-        && (summary.incomplete || !summary.degraded_reasons.is_empty())
-    {
-        report.issue("structural_diagnostics_incomplete", Verdict::Incomplete);
-    }
     let journal_valid = report.issues.is_empty();
     for criterion in &contract.criteria {
         let (verdict, reason) = if !journal_valid {

@@ -1,13 +1,12 @@
 use super::{
     blast_layer_tokens, budget_take, edge_kind_name, stored_edge_to_resolved, BYTES_PER_TOKEN,
 };
-use crate::access::AccessAccounting;
 use crate::cancel::Cancel;
 use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes};
 use devmap_analyze::traversal::TraversalStop;
-use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
+use devmap_resolve::model::{LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Every node a walk reached, with the file it was reached in: its starts and
@@ -135,9 +134,8 @@ pub(super) fn indexed_traversed_edges(
     index: &GenerationEdges,
     traversal: &devmap_analyze::traversal::TraversalResult,
     min_confidence: f32,
-    access_modes: Option<&[AccessMode]>,
     cancel: &Cancel,
-) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>)> {
+) -> anyhow::Result<Vec<ResolvedEdge>> {
     let traversed: std::collections::BTreeSet<(&str, &str, &str)> = traversal
         .traversed_edges
         .iter()
@@ -176,7 +174,7 @@ pub(super) fn indexed_traversed_edges(
         cancel.check_every(checked)?;
         edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
     }
-    Ok(crate::access::narrow(edges, access_modes))
+    Ok(edges)
 }
 
 /// Traversal starts, found through the index rather than by scanning.
@@ -234,41 +232,6 @@ pub(super) fn indexed_traversal_starts(
     min_confidence: f32,
     cancel: &Cancel,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let (starts, check_ambiguity) =
-        indexed_traversal_starts_inner(index, target, reverse, min_confidence, cancel)?;
-    if check_ambiguity {
-        refuse_ambiguous(target, &starts)?;
-    }
-    Ok(starts)
-}
-
-/// Validate one `trace_between` endpoint across both outbound and inbound edge
-/// tables using the exact same bare-name disambiguation rule as `impact`,
-/// single-target `trace`, `neighbors`, and `affected_tests`.
-pub(super) fn refuse_ambiguous_endpoint(
-    index: &GenerationEdges,
-    target: &str,
-    min_confidence: f32,
-    cancel: &Cancel,
-) -> anyhow::Result<()> {
-    let (mut starts, check_out) =
-        indexed_traversal_starts_inner(index, target, false, min_confidence, cancel)?;
-    let (in_starts, check_in) =
-        indexed_traversal_starts_inner(index, target, true, min_confidence, cancel)?;
-    if check_out || check_in {
-        starts.extend(in_starts);
-        refuse_ambiguous(target, &starts)?;
-    }
-    Ok(())
-}
-
-fn indexed_traversal_starts_inner(
-    index: &GenerationEdges,
-    target: &str,
-    reverse: bool,
-    min_confidence: f32,
-    cancel: &Cancel,
-) -> anyhow::Result<(Vec<(String, String)>, bool)> {
     let query = crate::query_match::classify(target);
     let mut ids: Vec<u32> = Vec::new();
     let mut symbol_fallback = false;
@@ -366,155 +329,10 @@ fn indexed_traversal_starts_inner(
         .collect();
     // Bare names only. A file seed expanding to every member, or a qualified
     // `file::symbol`, is a deliberate scope — unioning those is correct.
-    let check_ambiguity =
-        symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
-    Ok((starts, check_ambiguity))
-}
-
-/// Resolves traversal starts for a batch of targets against `index` in a single
-/// pass over `index.symbols(reverse)` for all `StartQuery::Qualified` targets,
-/// falling back to [`indexed_traversal_starts`] for any non-qualified target.
-///
-/// Mathematically identical to calling [`indexed_traversal_starts`] for each
-/// target in order, while avoiding `O(targets * |symbols|)` linear scans when
-/// `explore` fans out across up to 20 definitions or `blast_walk` seeds from
-/// many targets.
-pub(super) fn indexed_traversal_starts_batch(
-    index: &GenerationEdges,
-    targets: &[&str],
-    reverse: bool,
-    min_confidence: f32,
-    cancel: &Cancel,
-) -> anyhow::Result<Vec<Vec<(String, String)>>> {
-    if targets.is_empty() {
-        return Ok(Vec::new());
+    if symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_)) {
+        refuse_ambiguous(target, &starts)?;
     }
-    if targets.len() == 1 {
-        return Ok(vec![indexed_traversal_starts(
-            index,
-            targets[0],
-            reverse,
-            min_confidence,
-            cancel,
-        )?]);
-    }
-
-    struct QualifiedTarget<'a> {
-        index: usize,
-        trimmed: &'a str,
-        symbol: &'a str,
-    }
-
-    let mut qualified: Vec<QualifiedTarget<'_>> = Vec::new();
-    let mut qualified_by_leaf: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut non_qualified: Vec<usize> = Vec::new();
-
-    for (ti, target) in targets.iter().enumerate() {
-        match crate::query_match::classify(target) {
-            crate::query_match::StartQuery::Qualified { symbol, .. } => {
-                let qi = qualified.len();
-                let leaf = symbol.rsplit('.').next().unwrap_or(symbol);
-                qualified.push(QualifiedTarget {
-                    index: ti,
-                    trimmed: target.trim(),
-                    symbol,
-                });
-                qualified_by_leaf.entry(leaf).or_default().push(qi);
-            }
-            _ => non_qualified.push(ti),
-        }
-    }
-
-    let mut results: Vec<Option<Vec<(String, String)>>> = vec![None; targets.len()];
-
-    if !qualified.is_empty() {
-        let mut per_q_ids: Vec<Vec<u32>> = vec![Vec::new(); qualified.len()];
-        let mut per_q_matched_file_or_mod: Vec<bool> = vec![false; qualified.len()];
-
-        for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
-            cancel.check_every(checked)?;
-            let tail = candidate.rsplit("::").next().unwrap_or(candidate);
-            let leaf = tail.rsplit('.').next().unwrap_or(tail);
-            let bare = leaf.trim_start_matches(['-', '+']);
-
-            let check_bucket =
-                |bucket: &[usize],
-                 per_q_ids: &mut [Vec<u32>],
-                 per_q_matched_file_or_mod: &mut [bool]| {
-                    for &qi in bucket {
-                        let qt = &qualified[qi];
-                        if !crate::query_match::symbol_matches(candidate, qt.symbol) {
-                            continue;
-                        }
-                        for &id in group {
-                            let path = if reverse {
-                                index.target_file(id)
-                            } else {
-                                index.source_file(id)
-                            };
-                            if crate::query_match::qualified_file_or_module_matches(
-                                qt.trimmed, candidate, path,
-                            ) {
-                                per_q_matched_file_or_mod[qi] = true;
-                                per_q_ids[qi].push(id);
-                            } else if crate::query_match::scoped_symbol_matches(
-                                candidate, qt.trimmed,
-                            ) {
-                                per_q_ids[qi].push(id);
-                            }
-                        }
-                    }
-                };
-
-            if let Some(bucket) = qualified_by_leaf.get(leaf) {
-                check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
-            }
-            if bare != leaf {
-                if let Some(bucket) = qualified_by_leaf.get(bare) {
-                    check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
-                }
-            }
-        }
-
-        for (qi, qt) in qualified.iter().enumerate() {
-            let mut ids = std::mem::take(&mut per_q_ids[qi]);
-            let symbol_fallback = !ids.is_empty() && !per_q_matched_file_or_mod[qi];
-            ids.retain(|id| index.admits(*id, min_confidence));
-            ids.sort_unstable();
-            let starts: Vec<(String, String)> = ids
-                .into_iter()
-                .map(|id| {
-                    if reverse {
-                        (
-                            index.target_symbol(id).to_string(),
-                            index.target_file(id).to_string(),
-                        )
-                    } else {
-                        (
-                            index.source_symbol(id).to_string(),
-                            index.source_file(id).to_string(),
-                        )
-                    }
-                })
-                .collect();
-            if symbol_fallback {
-                refuse_ambiguous(targets[qt.index], &starts)?;
-            }
-            results[qt.index] = Some(starts);
-        }
-    }
-
-    for ti in non_qualified {
-        results[ti] = Some(indexed_traversal_starts(
-            index,
-            targets[ti],
-            reverse,
-            min_confidence,
-            cancel,
-        )?);
-    }
-
-    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
+    Ok(starts)
 }
 
 /// What an answer says about a component its bare name did not reach.
@@ -578,15 +396,10 @@ pub(super) fn refuse_ambiguous(target: &str, starts: &[(String, String)]) -> any
         .map(|(symbol, file)| node_id_of(file, symbol))
         .collect();
     if unique.len() > 1 {
-        let total = unique.len();
-        let cap = crate::params::MAX_LISTED_ALTERNATIVES;
-        let mut shown: Vec<String> = unique.into_iter().take(cap).collect();
-        if total > shown.len() {
-            shown.push(format!("… and {} more", total - cap));
-        }
+        let candidates: Vec<String> = unique.into_iter().collect();
         anyhow::bail!(
             "ambiguous symbol '{target}'; use an exact ID or file::symbol; candidates: {}",
-            shown.join(", ")
+            candidates.join(", ")
         );
     }
     Ok(())
@@ -624,53 +437,6 @@ pub fn traversal_starts(
         .collect()
 }
 
-pub(super) const MAX_NEAR_MATCH_CANDIDATES: usize = 3;
-
-/// Bounded Levenshtein edit distance between two short strings.
-///
-/// Returns `None` if the true edit distance exceeds `max_dist` or if either
-/// string is longer than 64 chars (keeping near-match scans strictly O(N)).
-pub(crate) fn bounded_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<usize> {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    if a_chars.len() > 64 || b_chars.len() > 64 {
-        return None;
-    }
-    if a_chars.len().abs_diff(b_chars.len()) > max_dist {
-        return None;
-    }
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0usize; b_chars.len() + 1];
-    for (i, &ca) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            curr[j + 1] = val;
-            row_min = row_min.min(val);
-        }
-        if row_min > max_dist {
-            return None;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    let dist = prev[b_chars.len()];
-    (dist <= max_dist).then_some(dist)
-}
-
-/// Plain-language miss reason for a symbol lookup on a built index.
-pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> String {
-    if candidates.is_empty() {
-        format!("{target} is not indexed. Try devmap_search to find matching symbols.")
-    } else {
-        format!(
-            "{target} is not indexed. Close matches: {}. Try devmap_search to find matching symbols.",
-            candidates.join(", ")
-        )
-    }
-}
-
 /// One distance band of a [`BlastWalk`], before sampling or budgeting.
 ///
 /// `members` pairs each reached symbol with the file the reaching edge named,
@@ -678,7 +444,6 @@ pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> 
 pub(super) struct BlastBand {
     pub(super) depth: usize,
     pub(super) members: BTreeSet<(String, String)>,
-    pub(super) node_confidences: BTreeMap<String, f32>,
     pub(super) lowest_confidence: Option<f32>,
     pub(super) node_count: u32,
 }
@@ -703,24 +468,11 @@ pub(super) struct BlastWalk {
     pub(super) coverage_gap: Option<String>,
 }
 
-/// Reason attached to `ResolutionAvailability::Unavailable` when no target
-/// resolved to an indexed traversal start.
-pub(super) const NO_TARGET_MATCHED_REASON: &str = "no target matched an indexed traversal start";
-
 impl BlastWalk {
     /// Why the walk is a lower bound, or `None` when it ran to completion.
     pub(super) fn incomplete_reason(&self) -> Option<String> {
-        let unmatched = (!self.unresolved_seeds && !self.unmatched.is_empty()).then(|| {
-            format!(
-                "{} target(s) matched no indexed traversal start and were skipped",
-                self.unmatched.len()
-            )
-        });
         devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(
-                self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
-                unmatched,
-            ),
+            self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
             self.coverage_gap.clone(),
         )
     }
@@ -741,15 +493,6 @@ impl BlastWalk {
                     .take(BLAST_LAYER_NODE_SAMPLE)
                     .map(|(symbol, _)| symbol.clone())
                     .collect();
-                let node_confidences: BTreeMap<String, f32> = nodes
-                    .iter()
-                    .filter_map(|sym| {
-                        band.node_confidences
-                            .get(sym)
-                            .copied()
-                            .map(|c| (sym.clone(), c))
-                    })
-                    .collect();
                 BlastLayer {
                     depth: band.depth,
                     nodes_omitted: band
@@ -758,7 +501,6 @@ impl BlastWalk {
                     nodes,
                     node_count: band.node_count,
                     lowest_confidence: band.lowest_confidence,
-                    node_confidences,
                     direct: Vec::new(),
                     dispatch: Vec::new(),
                 }
@@ -774,7 +516,7 @@ impl BlastWalk {
         );
         if self.unresolved_seeds {
             radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+                reason: "no target matched an indexed traversal start".to_string(),
             };
         }
         radius.layers.walk_incomplete = incomplete;
@@ -812,9 +554,7 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
     for layer in layers {
         let before = layer.nodes.len();
         while blast_layer_tokens(layer) > remaining && !layer.nodes.is_empty() {
-            if let Some(removed) = layer.nodes.pop() {
-                layer.node_confidences.remove(&removed);
-            }
+            layer.nodes.pop();
         }
         if blast_layer_tokens(layer) > remaining {
             return;
@@ -824,9 +564,6 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
             let kept: BTreeSet<&str> = layer.nodes.iter().map(String::as_str).collect();
             layer.direct.retain(|node| kept.contains(node.as_str()));
             layer.dispatch.retain(|node| kept.contains(node.as_str()));
-            layer
-                .node_confidences
-                .retain(|node, _| kept.contains(node.as_str()));
             layer.nodes_omitted = layer
                 .nodes_omitted
                 .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
@@ -1009,7 +746,6 @@ pub(super) fn blast_radius_from_edges(
                 nodes,
                 node_count,
                 lowest_confidence: lowest,
-                node_confidences: BTreeMap::new(),
                 direct,
                 dispatch,
             }
@@ -1136,96 +872,5 @@ mod tests {
             .expect_err("two distinct ids must be refused")
             .to_string();
         assert!(error.contains("a.rs::foo, b.rs::foo"), "{error}");
-    }
-
-    #[test]
-    fn refuse_ambiguous_caps_candidates_at_max_listed_alternatives() {
-        use super::refuse_ambiguous;
-        let starts: Vec<(String, String)> = (0..25)
-            .map(|i| ("run".to_string(), format!("src/f{i:02}.rs")))
-            .collect();
-        let error = refuse_ambiguous("run", &starts)
-            .expect_err("25 distinct ids must be refused")
-            .to_string();
-        assert!(error.contains("file::symbol"), "{error}");
-        assert!(error.contains("… and 5 more"), "{error}");
-        let listed = error.split("candidates: ").nth(1).expect("candidates list");
-        let entries: Vec<&str> = listed.split(", ").collect();
-        assert_eq!(
-            entries.len(),
-            crate::params::MAX_LISTED_ALTERNATIVES + 1,
-            "{error}"
-        );
-        assert!(error.contains("src/f00.rs::run"), "{error}");
-        assert!(error.contains("src/f19.rs::run"), "{error}");
-        assert!(!error.contains("src/f20.rs::run"), "{error}");
-    }
-
-    #[test]
-    fn fit_bands_prunes_node_confidences_and_charges_them_to_budget() {
-        use super::{blast_layer_tokens, fit_bands};
-        use crate::model::BlastLayer;
-        use std::collections::BTreeMap;
-
-        let long_a = format!("pkg/{}/alpha", "a".repeat(80));
-        let long_b = format!("pkg/{}/beta", "b".repeat(80));
-        let long_c = format!("pkg/{}/gamma", "c".repeat(80));
-
-        let mut confs = BTreeMap::new();
-        confs.insert(long_a.clone(), 0.9);
-        confs.insert(long_b.clone(), 0.8);
-        confs.insert(long_c.clone(), 0.7);
-
-        let without_conf = BlastLayer {
-            depth: 1,
-            nodes: vec![long_a.clone()],
-            node_count: 1,
-            nodes_omitted: 0,
-            lowest_confidence: Some(0.9),
-            node_confidences: BTreeMap::new(),
-            direct: Vec::new(),
-            dispatch: Vec::new(),
-        };
-        let mut with_one_conf = without_conf.clone();
-        with_one_conf.node_confidences.insert(long_a.clone(), 0.9);
-        assert!(
-            blast_layer_tokens(&with_one_conf) > blast_layer_tokens(&without_conf),
-            "retained node_confidences must increase blast_layer_tokens"
-        );
-
-        // A budget that fits exactly one node + its confidence entry trims the
-        // other two nodes and prunes their confidence entries.
-        let one_node_budget = blast_layer_tokens(&with_one_conf);
-        let mut layers = vec![BlastLayer {
-            depth: 1,
-            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
-            node_count: 3,
-            nodes_omitted: 0,
-            lowest_confidence: Some(0.7),
-            node_confidences: confs.clone(),
-            direct: Vec::new(),
-            dispatch: Vec::new(),
-        }];
-        fit_bands(&mut layers, one_node_budget);
-        assert_eq!(layers[0].nodes, vec![long_a.clone()]);
-        assert_eq!(layers[0].nodes_omitted, 2);
-        assert_eq!(layers[0].node_confidences.len(), 1);
-        assert_eq!(layers[0].node_confidences.get(&long_a), Some(&0.9));
-        assert!(blast_layer_tokens(&layers[0]) <= one_node_budget);
-
-        // When no trimming occurs, all confidence entries are preserved.
-        let mut untrimmed = vec![BlastLayer {
-            depth: 1,
-            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
-            node_count: 3,
-            nodes_omitted: 0,
-            lowest_confidence: Some(0.7),
-            node_confidences: confs.clone(),
-            direct: Vec::new(),
-            dispatch: Vec::new(),
-        }];
-        fit_bands(&mut untrimmed, 10_000);
-        assert_eq!(untrimmed[0].nodes.len(), 3);
-        assert_eq!(untrimmed[0].node_confidences, confs);
     }
 }

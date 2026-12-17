@@ -244,7 +244,6 @@ fn check_disk(targets: &[Target], need: u64, reserve: u64) -> Result<Headroom> {
                 "free space for {} could not be measured, so the vacuum was not started: {reason}",
                 target.label
             ),
-            cap: None,
         })?;
         let sharing = targets
             .iter()
@@ -271,7 +270,6 @@ fn check_disk(targets: &[Target], need: u64, reserve: u64) -> Result<Headroom> {
                     space.mount,
                     space.available
                 ),
-                cap: None,
             });
         }
         let margin = i128::from(space.available) - i128::from(required);
@@ -286,7 +284,6 @@ fn check_disk(targets: &[Target], need: u64, reserve: u64) -> Result<Headroom> {
     tightest.ok_or_else(|| Error {
         code: "disk_space_unknown",
         message: "no location to measure free space for".into(),
-        cap: None,
     })
 }
 
@@ -368,7 +365,6 @@ fn vacuum_error(error: rusqlite::Error) -> Error {
                 message: format!(
                     "another connection holds the profile, so the vacuum did not run and nothing was changed: {error}"
                 ),
-                cap: None,
             }
         }
         rusqlite::Error::SqliteFailure(failure, _) if failure.code == DiskFull => Error {
@@ -376,7 +372,6 @@ fn vacuum_error(error: rusqlite::Error) -> Error {
             message: format!(
                 "the disk filled during the vacuum; SQLite rolled it back and the profile is as it was: {error}"
             ),
-            cap: None,
         },
         _ => error.into(),
     }

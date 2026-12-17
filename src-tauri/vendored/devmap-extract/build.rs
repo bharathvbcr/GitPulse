@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rustc-check-cfg=cfg(devmap_has_vendored_grammars)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
 
     // The grammar versions are stamped only when the grammars are compiled in.
@@ -33,16 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Records the resolved version of every grammar, for the extraction cache key.
 fn stamp_grammar_versions(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let lock_path = manifest_dir
-        .ancestors()
-        .map(|dir| dir.join("Cargo.lock"))
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            format!(
-                "Cargo.lock not found in any ancestor of {}",
-                manifest_dir.display()
-            )
-        })?;
+    let lock_path = manifest_dir.join("..").join("Cargo.lock");
     println!("cargo:rerun-if-changed={}", lock_path.display());
 
     let lock = fs::read_to_string(&lock_path)?;
@@ -84,11 +74,6 @@ fn stamp_grammar_versions(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
         ("tree-sitter-nix", "DEVMAP_GRAMMAR_NIX_VERSION"),
         ("tree-sitter-bash", "DEVMAP_GRAMMAR_BASH_VERSION"),
         ("tree-sitter-sequel", "DEVMAP_GRAMMAR_SQL_VERSION"),
-        ("tree-sitter-proto", "DEVMAP_GRAMMAR_PROTO_VERSION"),
-        (
-            "tree-sitter-powershell",
-            "DEVMAP_GRAMMAR_POWERSHELL_VERSION",
-        ),
     ] {
         let Some(version) = versions.get(package) else {
             return Err(format!("{package} is absent from {}", lock_path.display()).into());
@@ -112,7 +97,6 @@ fn build_vendored_grammars(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
     if !vendor.is_dir() {
         return Ok(());
     }
-    println!("cargo:rustc-cfg=devmap_has_vendored_grammars");
     // Watch the *root*, not just the grammar directories found on this run:
     // registering only the latter means adding a new grammar never re-triggers
     // the build script, so its C is silently never compiled and the link fails

@@ -41,25 +41,24 @@ pub struct ImportPathRule {
     /// Repository-root prefixes to try, in order, after the importing file's
     /// own directory. `""` is the repository root itself.
     pub roots: &'static [&'static str],
-    /// Whether non-relative specifiers that miss exact candidate paths may fall
-    /// back to matching a unique basename across the indexed repository.
-    ///
-    /// Enabled only for C-family headers (`-I` include dirs not known to the
-    /// resolver) and Erlang (`-include_lib` application paths).
-    pub allow_basename_fallback: bool,
 }
 
 /// The languages whose imports may bind through the unique-basename stem rung
 /// (`import_path.rs`, the last rung of `resolve_import_path`): a candidate whose
 /// basename names exactly one indexed file.
 ///
-/// The rung is restricted via [`ImportPathRule::allow_basename_fallback`] to
-/// C-family (`c`, `cpp`, `objc`, `cuda`) includes and Erlang `-include_lib`,
-/// where build-system include paths are not parsed. All other languages abstain
-/// rather than binding external imports to unrelated local files with the same
-/// basename.
+/// The rung was written for C includes and Erlang `-include_lib`. For Java it
+/// turned `import lib.Repo` into a binding to a repo `p/Repo.java` although the
+/// package `lib` is a library's, at ImportScoped (1.0), so Java is the one
+/// language that does not take it: a Java import is answered by `(package,
+/// simple name)` (`resolve_jvm_import`), which names the declaring file from the
+/// `package` headers the corpus declares (design note
+/// `cstyle-import-using-lookup-rules.md`, defect 2, Fable ruling Q4).
+///
+/// Kotlin and Scala keep the rung: removing it is ft-2c800986's, and the paused
+/// lane that carried the removal for them is not part of this card.
 pub fn stem_rung_allowed(lang: &str) -> bool {
-    rule_for(lang).is_some_and(|rule| rule.allow_basename_fallback)
+    lang != "java"
 }
 
 /// The repository-level source roots a JVM import is probed under: the
@@ -92,7 +91,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &[""],
         index_files: &[],
         roots: &["", "include", "src", "inc", "lib", "headers"],
-        allow_basename_fallback: true,
     },
     // The JVM family. `com.foo.Bar` is `com/foo/Bar.<ext>` under a source root,
     // which is a rule the language specification fixes for Java and a strong
@@ -111,7 +109,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &[".java", ".kt"],
         index_files: &[],
         roots: JVM_SOURCE_ROOTS,
-        allow_basename_fallback: false,
     },
     ImportPathRule {
         langs: &["kotlin"],
@@ -119,7 +116,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &[".kt", ".kts", ".java"],
         index_files: &[],
         roots: JVM_SOURCE_ROOTS,
-        allow_basename_fallback: false,
     },
     ImportPathRule {
         langs: &["scala"],
@@ -127,7 +123,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &[".scala", ".sc"],
         index_files: &[],
         roots: &["", "src", "src/main/scala", "src/test/scala"],
-        allow_basename_fallback: false,
     },
     // Dart. `package:app/util.dart` is `lib/util.dart` by a rule the Dart
     // tooling fixes; the `package:<name>/` prefix is stripped by the caller
@@ -139,7 +134,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".dart"],
         index_files: &[],
         roots: &["", "lib", "lib/src", "bin", "test"],
-        allow_basename_fallback: false,
     },
     // PHP. Both syntaxes land here: `lib/util.php` from a `require` is already
     // a path, and `App\Foo\Bar` from a `use` becomes one under PSR-4 — a
@@ -151,7 +145,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".php"],
         index_files: &[],
         roots: &["", "src", "app", "lib", "classes", "includes"],
-        allow_basename_fallback: false,
     },
     // Ruby. `require_relative 'helper'` is resolved against the importing
     // file's directory first, which the generator always tries; `require
@@ -163,7 +156,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".rb"],
         index_files: &[],
         roots: &["", "lib", "app", "src", "test", "spec"],
-        allow_basename_fallback: false,
     },
     // Lua and Luau. `require("app.util")` is `app/util.lua` by the default
     // `package.path`, whose `?/init.lua` entry is the index file.
@@ -173,7 +165,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".lua", ".luau"],
         index_files: &["init.lua", "init.luau"],
         roots: &["", "src", "lua", "lib"],
-        allow_basename_fallback: false,
     },
     // R. `source("helpers.R")` is a path relative to the working directory,
     // which for a package is the project root and for a script is its own
@@ -184,7 +175,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".R", ".r"],
         index_files: &[],
         roots: &["", "R", "src", "scripts"],
-        allow_basename_fallback: false,
     },
     // Nix. `import ./lib` is `./lib.nix` or `./lib/default.nix`, and both are
     // rules of the language rather than conventions.
@@ -194,7 +184,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".nix"],
         index_files: &["default.nix"],
         roots: &["", "nix", "modules", "pkgs"],
-        allow_basename_fallback: false,
     },
     // Pascal. A unit is one file named for it, but Delphi allows both
     // `App.Helpers.pas` and `App/Helpers.pas` for a dotted unit name, so the
@@ -206,7 +195,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &[".pas", ".pp", ".dpr"],
         index_files: &[],
         roots: &["", "src", "units", "source"],
-        allow_basename_fallback: false,
     },
     ImportPathRule {
         langs: &["solidity"],
@@ -214,7 +202,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".sol"],
         index_files: &[],
         roots: &["", "contracts", "src", "lib", "node_modules"],
-        allow_basename_fallback: false,
     },
     // Erlang. `-include("records.hrl")` is resolved against the including
     // file's directory and the `include` directory of the application, which
@@ -225,7 +212,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".hrl", ".erl"],
         index_files: &[],
         roots: &["", "include", "src", "apps", "lib"],
-        allow_basename_fallback: true,
     },
     // CFML. `template="header.cfm"` is resolved against the web root, which
     // for a repository is the root or a views directory.
@@ -235,43 +221,6 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".cfm", ".cfc"],
         index_files: &[],
         roots: &["", "views", "src", "components", "includes"],
-        allow_basename_fallback: false,
-    },
-    // Protocol Buffers. `import "api/v1/user.proto";` is resolved against
-    // `-I` proto roots (`proto/`, `api/`, etc.) or relative to the importing
-    // `.proto` file. External well-known types like
-    // `google/protobuf/timestamp.proto` abstain (and are excluded from the
-    // unique-basename rung).
-    ImportPathRule {
-        langs: &["protobuf"],
-        separator: '/',
-        extensions: &["", ".proto"],
-        index_files: &[],
-        roots: &[
-            "",
-            "proto",
-            "protos",
-            "api",
-            "apis",
-            "idl",
-            "src",
-            "src/main/proto",
-            "include",
-        ],
-        allow_basename_fallback: false,
-    },
-    // PowerShell. Dot-sources (`. ./helper.ps1`, `. .\lib\util.ps1`) and
-    // `Import-Module` resolve against script/module roots; module-directory
-    // entry files (`<Name>/<Name>.psm1`, `<Name>/<Name>.psd1`) and ancestor
-    // directories for non-relative dot-sources are handled in
-    // `resolve_import_path`.
-    ImportPathRule {
-        langs: &["powershell"],
-        separator: '/',
-        extensions: &["", ".ps1", ".psm1", ".psd1"],
-        index_files: &[],
-        roots: &["", "scripts", "modules", "Modules", "src", "lib"],
-        allow_basename_fallback: false,
     },
 ];
 

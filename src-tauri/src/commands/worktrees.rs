@@ -522,7 +522,7 @@ pub struct WorktreeMergeBatchResult {
     #[serde(default)]
     pub ordering_mode: crate::engine::land_queue::OrderingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_queue_plan: Option<devmap_query::MergeQueuePlanReport>,
+    pub merge_queue_plan: Option<crate::insights::merge_queue::MergeQueuePlanReport>,
 }
 
 fn land_error_parts(
@@ -781,7 +781,7 @@ pub(crate) fn worktree_merge_batch_guarded_with_mode(
         requests.push(req);
     }
 
-    let mut merge_queue_plan: Option<devmap_query::MergeQueuePlanReport> = None;
+    let mut merge_queue_plan: Option<crate::insights::merge_queue::MergeQueuePlanReport> = None;
     if !requests.is_empty() {
         let planned = crate::engine::land_queue::global_land_queue()
             .submit_batch_static_with_mode(requests, mode);

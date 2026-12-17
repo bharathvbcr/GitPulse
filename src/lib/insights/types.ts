@@ -408,6 +408,76 @@ export interface PairVerdict {
   verdict: MergeCandidate;
 }
 
+/** Resolved symbol identity referenced in merge-queue conflict diagnostics. */
+export interface SemanticSymbolRef {
+  node_id: number;
+  name: string;
+  file_path: string;
+}
+
+/** Directed 1-hop caller -> callee link between two conflicting targets. */
+export interface SemanticSymbolLink {
+  caller: SemanticSymbolRef;
+  callee: SemanticSymbolRef;
+}
+
+/** One conflicting pair in the N-by-N merge-queue conflict matrix. */
+export interface MergeQueueConflictEdge {
+  target_a: string;
+  target_b: string;
+  relation: string;
+  direct_symbol_overlap: number;
+  path_add_add_collisions: number;
+  caller_callee_links: number;
+  git_merge_tree_conflict: boolean;
+  direct_symbols: SemanticSymbolRef[];
+  added_path_collisions: string[];
+  caller_callee_edges: SemanticSymbolLink[];
+  merge_tree_paths: string[];
+  direction?: string | null;
+}
+
+/** Deterministic merge risk summary for one target in the queue. */
+export interface MergeQueueTargetRisk {
+  target: string;
+  merge_base: string;
+  risk_score: number;
+  risk_tier: string;
+  blast_radius: number;
+  conflict_degree: number;
+  touched_symbols: number;
+  hot_file_overlap: number;
+  batch_index: number;
+  rank: number;
+}
+
+/** A zero-conflict compatible batch of targets that can land together. */
+export interface CompatibleBatch {
+  batch_index: number;
+  targets: string[];
+  max_risk_score: number;
+  total_risk_score: number;
+}
+
+/** Full N-by-N DevMap merge-queue planning report (`insights::merge_queue::MergeQueuePlanReport`). */
+export interface MergeQueuePlanReport {
+  status: string;
+  verified: boolean;
+  csr_graph_available: boolean;
+  csr_generation?: number | null;
+  base_head_sha?: string | null;
+  degraded_reason?: string | null;
+  diagnostic_note?: string | null;
+  has_conflicts: boolean | null;
+  targets_requested: number;
+  targets_analyzed: number;
+  truncated: boolean;
+  targets: MergeQueueTargetRisk[];
+  recommended_order: string[];
+  conflict_matrix: MergeQueueConflictEdge[];
+  compatible_batches: CompatibleBatch[];
+}
+
 /** `gitpulse_merge_conflicts`: wire shape of `insights::merge_conflicts::MergeConflicts`. */
 export interface MergeConflicts {
   /** False when the answer is incomplete (past the pair cap) or unavailable. */
@@ -423,4 +493,6 @@ export interface MergeConflicts {
   /** True when `pairs_checked < pairs_total`: the counts are a floor. */
   truncated: boolean;
   items: PairVerdict[];
+  /** Optional DevMap N-by-N merge-queue plan; degraded when unavailable. */
+  merge_queue_plan?: MergeQueuePlanReport;
 }

@@ -103,7 +103,7 @@ impl OrderingMode {
 pub struct PlannedBatchOutcome {
     pub outcomes: Vec<Result<LandOutcome, LandError>>,
     pub ordering_mode: OrderingMode,
-    pub plan: Option<devmap_query::MergeQueuePlanReport>,
+    pub plan: Option<crate::insights::merge_queue::MergeQueuePlanReport>,
 }
 
 /// Configuration knobs for [`LandQueueRegistry`].
@@ -3299,41 +3299,22 @@ fn submit_inner_with_spawner(
     }
 }
 
-fn degraded_land_queue_plan(
-    targets: &[String],
-    reason: impl Into<String>,
-) -> devmap_query::MergeQueuePlanReport {
-    devmap_query::MergeQueuePlanReport {
-        status: "degraded".to_string(),
-        verified: false,
-        csr_graph_available: false,
-        csr_generation: None,
-        base_head_sha: None,
-        degraded_reason: Some(reason.into()),
-        diagnostic_note: None,
-        has_conflicts: None,
-        targets_requested: targets.len(),
-        targets_analyzed: 0,
-        truncated: false,
-        targets: Vec::new(),
-        recommended_order: Vec::new(),
-        conflict_matrix: Vec::new(),
-        compatible_batches: Vec::new(),
-    }
-}
-
 fn plan_requests_for_merge_queue(
     requests: &[LandRequest],
 ) -> (
-    devmap_query::MergeQueuePlanReport,
+    crate::insights::merge_queue::MergeQueuePlanReport,
     HashMap<String, Vec<usize>>,
 ) {
+    use crate::insights::merge_queue::{
+        plan_merge_queue, ExternalConflictPair, MergeQueuePlanOptions, MergeQueuePlanReport,
+        MergeQueueTarget, MAX_MERGE_QUEUE_TARGETS,
+    };
+
     let repo = &requests[0].repo;
     let target_branch = &requests[0].target_branch;
 
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets: Vec<MergeQueueTarget> = Vec::new();
     let mut target_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut target_oids: Vec<String> = Vec::new();
     let mut hot_files: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
 
@@ -3344,8 +3325,10 @@ fn plan_requests_for_merge_queue(
             req.source_oid.clone()
         };
         if !target_to_indices.contains_key(&label) {
-            targets.push(label.clone());
-            target_oids.push(req.source_oid.clone());
+            targets.push(MergeQueueTarget {
+                label: label.clone(),
+                rev: req.source_oid.clone(),
+            });
         }
         target_to_indices
             .entry(label.clone())
@@ -3359,45 +3342,98 @@ fn plan_requests_for_merge_queue(
         }
     }
 
+    if targets.len() > MAX_MERGE_QUEUE_TARGETS {
+        let mut plan = MergeQueuePlanReport::degraded(
+            targets.len(),
+            format!(
+                "requested {} targets exceeds max_targets cap ({MAX_MERGE_QUEUE_TARGETS}); falling back to FIFO",
+                targets.len()
+            ),
+        );
+        plan.truncated = true;
+        return (plan, target_to_indices);
+    }
+
     let store = match crate::codeintel::open_indexed_store(repo) {
         Ok(store) => store,
         Err(reason) => {
             return (
-                degraded_land_queue_plan(&targets, format!("DevMap store unavailable: {reason}")),
+                MergeQueuePlanReport::degraded(
+                    targets.len(),
+                    format!("DevMap store unavailable: {reason}"),
+                ),
                 target_to_indices,
             );
         }
     };
 
-    // Collect quarantined git merge-tree conflict pairs across up to 32 targets.
+    // Collect quarantined git merge-tree conflict pairs across all targets.
+    // Fail closed if any pair cannot be checked (partial clone, stream error,
+    // deadline expiry, or Unknown verdict).
     let mut external_conflicts = Vec::new();
-    let capped_n = targets.len().min(devmap_query::MAX_MERGE_QUEUE_TARGETS);
-    if capped_n >= 2 && refuse_partial_clone(repo).is_ok() {
+    let n = targets.len();
+    if n >= 2 {
+        if let Err(err) = refuse_partial_clone(repo) {
+            return (
+                MergeQueuePlanReport::degraded(
+                    targets.len(),
+                    format!("git merge-tree pair check unavailable: {}", err.message()),
+                ),
+                target_to_indices,
+            );
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
-        if let Ok(mut stream) = ObjectQuarantine::open_stream(repo, deadline) {
-            for i in 0..capped_n {
-                for j in (i + 1)..capped_n {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    if target_oids[i] == target_oids[j] {
-                        continue;
-                    }
-                    let pair_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
-                    if let crate::engine::object_quarantine::MergeCandidate::Conflict {
-                        paths,
-                        ..
-                    } = stream.merge_candidate_until(
-                        &target_oids[i],
-                        &target_oids[j],
-                        pair_deadline,
-                    ) {
-                        external_conflicts.push(devmap_query::ExternalConflictPair {
-                            target_a: targets[i].clone(),
-                            target_b: targets[j].clone(),
+        let mut stream = match ObjectQuarantine::open_stream(repo, deadline) {
+            Ok(stream) => stream,
+            Err(err) => {
+                return (
+                    MergeQueuePlanReport::degraded(
+                        targets.len(),
+                        format!("git merge-tree quarantine unavailable: {err}"),
+                    ),
+                    target_to_indices,
+                );
+            }
+        };
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if Instant::now() >= deadline {
+                    return (
+                        MergeQueuePlanReport::degraded(
+                            targets.len(),
+                            "git merge-tree pair coverage timed out before all pairs were checked",
+                        ),
+                        target_to_indices,
+                    );
+                }
+                if targets[i].rev == targets[j].rev {
+                    continue;
+                }
+                let pair_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+                match stream.merge_candidate_until(&targets[i].rev, &targets[j].rev, pair_deadline)
+                {
+                    crate::engine::object_quarantine::MergeCandidate::Clean { .. } => {}
+                    crate::engine::object_quarantine::MergeCandidate::Conflict {
+                        paths, ..
+                    } => {
+                        external_conflicts.push(ExternalConflictPair {
+                            target_a: targets[i].label.clone(),
+                            target_b: targets[j].label.clone(),
                             source: "git_merge_tree".to_string(),
                             paths,
                         });
+                    }
+                    crate::engine::object_quarantine::MergeCandidate::Unknown { reason } => {
+                        return (
+                            MergeQueuePlanReport::degraded(
+                                targets.len(),
+                                format!(
+                                    "git merge-tree pair check returned unknown for {} vs {}: {reason}",
+                                    targets[i].label, targets[j].label
+                                ),
+                            ),
+                            target_to_indices,
+                        );
                     }
                 }
             }
@@ -3405,19 +3441,19 @@ fn plan_requests_for_merge_queue(
     }
 
     let base_ref = format!("refs/heads/{target_branch}");
-    let opts = devmap_query::MergeQueuePlanOptions {
+    let opts = MergeQueuePlanOptions {
         base_ref: Some(base_ref),
-        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        max_targets: MAX_MERGE_QUEUE_TARGETS,
         budget_ms: 10_000,
         external_conflicts,
         hot_files,
-        ..devmap_query::MergeQueuePlanOptions::default()
+        ..MergeQueuePlanOptions::default()
     };
 
-    let plan = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+    let plan = match plan_merge_queue(repo, &store, &targets, &opts) {
         Ok(report) => report,
-        Err(err) => degraded_land_queue_plan(
-            &targets,
+        Err(err) => MergeQueuePlanReport::degraded(
+            targets.len(),
             format!("DevMap merge-queue planner failed: {err}"),
         ),
     };

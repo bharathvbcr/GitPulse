@@ -83,7 +83,7 @@ pub struct MergeConflicts {
     /// Fail-closed: when the DevMap store or CSR sidecar is unavailable, reports
     /// `status = "degraded"`, `verified = false`, `has_conflicts = None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_queue_plan: Option<devmap_query::MergeQueuePlanReport>,
+    pub merge_queue_plan: Option<crate::insights::merge_queue::MergeQueuePlanReport>,
 }
 
 impl MergeConflicts {
@@ -267,44 +267,37 @@ pub fn merge_conflicts_from_lanes(
             )
         };
     }
-    out.merge_queue_plan = compute_merge_queue_plan(repo, &valid_lanes, &out.items, overall);
+    out.merge_queue_plan = compute_merge_queue_plan(
+        repo,
+        &valid_lanes,
+        &out.items,
+        out.ok,
+        out.truncated,
+        out.unknown,
+        overall,
+    );
     out
-}
-
-fn degraded_merge_queue_plan(
-    targets: &[String],
-    reason: impl Into<String>,
-) -> devmap_query::MergeQueuePlanReport {
-    devmap_query::MergeQueuePlanReport {
-        status: "degraded".to_string(),
-        verified: false,
-        csr_graph_available: false,
-        csr_generation: None,
-        base_head_sha: None,
-        degraded_reason: Some(reason.into()),
-        diagnostic_note: None,
-        has_conflicts: None,
-        targets_requested: targets.len(),
-        targets_analyzed: 0,
-        truncated: false,
-        targets: Vec::new(),
-        recommended_order: Vec::new(),
-        conflict_matrix: Vec::new(),
-        compatible_batches: Vec::new(),
-    }
 }
 
 fn compute_merge_queue_plan(
     repo: &Path,
     lanes: &[&WorktreeInfo],
     verdicts: &[PairVerdict],
+    git_ok: bool,
+    git_truncated: bool,
+    git_unknown: u32,
     overall: Instant,
-) -> Option<devmap_query::MergeQueuePlanReport> {
+) -> Option<crate::insights::merge_queue::MergeQueuePlanReport> {
+    use crate::insights::merge_queue::{
+        plan_merge_queue, ExternalConflictPair, MergeQueuePlanOptions, MergeQueuePlanReport,
+        MergeQueueTarget, MAX_MERGE_QUEUE_TARGETS,
+    };
+
     let base = default_base(repo).base;
     let base_oid = base.as_ref().map(|(_, oid)| oid.as_str());
     let base_name = base.as_ref().map(|(name, _)| name.as_str());
 
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets: Vec<MergeQueueTarget> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
     let mut path_to_target: HashMap<&str, String> = HashMap::new();
 
@@ -326,7 +319,10 @@ fn compute_merge_queue_plan(
             .unwrap_or_else(|| lane.head.clone());
         if seen_targets.insert(candidate.clone()) {
             path_to_target.insert(lane.path.as_str(), candidate.clone());
-            targets.push(candidate);
+            targets.push(MergeQueueTarget {
+                label: candidate,
+                rev: lane.head.clone(),
+            });
         }
     }
 
@@ -334,10 +330,19 @@ fn compute_merge_queue_plan(
         return None;
     }
 
+    if !git_ok || git_truncated || git_unknown > 0 {
+        return Some(MergeQueuePlanReport::degraded(
+            targets.len(),
+            format!(
+                "git merge-tree pair coverage incomplete (ok={git_ok}, truncated={git_truncated}, unknown={git_unknown})"
+            ),
+        ));
+    }
+
     let now = Instant::now();
     if now >= overall {
-        return Some(degraded_merge_queue_plan(
-            &targets,
+        return Some(MergeQueuePlanReport::degraded(
+            targets.len(),
             "wall-clock budget exhausted before DevMap merge-queue planning",
         ));
     }
@@ -345,8 +350,8 @@ fn compute_merge_queue_plan(
     let store = match crate::codeintel::open_indexed_store(repo) {
         Ok(store) => store,
         Err(reason) => {
-            return Some(degraded_merge_queue_plan(
-                &targets,
+            return Some(MergeQueuePlanReport::degraded(
+                targets.len(),
                 format!("DevMap store unavailable: {reason}"),
             ));
         }
@@ -359,7 +364,7 @@ fn compute_merge_queue_plan(
                 path_to_target.get(item.a_path.as_str()),
                 path_to_target.get(item.b_path.as_str()),
             ) {
-                external_conflicts.push(devmap_query::ExternalConflictPair {
+                external_conflicts.push(ExternalConflictPair {
                     target_a: ta.clone(),
                     target_b: tb.clone(),
                     source: "git_merge_tree".to_string(),
@@ -370,18 +375,18 @@ fn compute_merge_queue_plan(
     }
 
     let remaining_ms = overall.saturating_duration_since(now).as_millis() as u64;
-    let opts = devmap_query::MergeQueuePlanOptions {
+    let opts = MergeQueuePlanOptions {
         base_ref: base_oid.map(str::to_string),
-        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        max_targets: MAX_MERGE_QUEUE_TARGETS,
         budget_ms: remaining_ms.clamp(1_000, 10_000),
         external_conflicts,
-        ..devmap_query::MergeQueuePlanOptions::default()
+        ..MergeQueuePlanOptions::default()
     };
 
-    match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+    match plan_merge_queue(repo, &store, &targets, &opts) {
         Ok(report) => Some(report),
-        Err(err) => Some(degraded_merge_queue_plan(
-            &targets,
+        Err(err) => Some(MergeQueuePlanReport::degraded(
+            targets.len(),
             format!("DevMap merge-queue planner failed: {err}"),
         )),
     }

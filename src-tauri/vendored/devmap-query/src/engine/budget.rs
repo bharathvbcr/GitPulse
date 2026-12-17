@@ -1,7 +1,7 @@
 use super::EXPLORE_DEFINITION_OVERHEAD_TOKENS;
 use crate::model::{
-    AffectedTest, BlastLayer, ExploreBudget, ExploreDefinition, IndexState, RecoveryAction,
-    ResolutionAvailability, Response, SourceFreshness,
+    AffectedTest, BlastLayer, ExploreBudget, ExploreDefinition, ResolutionAvailability, Response,
+    SourceFreshness,
 };
 use devmap_extract::model::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,21 +50,10 @@ pub(super) fn explore_definition_tokens(definition: &ExploreDefinition) -> u32 {
         .saturating_add(EXPLORE_DEFINITION_OVERHEAD_TOKENS)
 }
 
-/// Token cost of one blast-radius band: its listed node ids, retained
-/// per-node confidence entries, plus a small header.
+/// Token cost of one blast-radius band: its listed node ids plus a small header.
 pub(super) fn blast_layer_tokens(layer: &BlastLayer) -> u32 {
-    let node_bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
-    let confidence_bytes: usize = if layer.node_confidences.is_empty() {
-        0
-    } else {
-        // `"node_confidences":{}` plus `"<id>":0.00,` per retained entry.
-        20 + layer
-            .node_confidences
-            .keys()
-            .map(|node| node.len() + 10)
-            .sum::<usize>()
-    };
-    u32::try_from((node_bytes + confidence_bytes) / BYTES_PER_TOKEN as usize)
+    let bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
+    u32::try_from(bytes / BYTES_PER_TOKEN as usize)
         .unwrap_or(u32::MAX)
         .saturating_add(10)
 }
@@ -128,8 +117,6 @@ pub(super) fn record_test_hit(
 /// is the one its answers already carry.
 pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Response<T> {
     Response {
-        index_state: IndexState::Ready,
-        recovery_action: None,
         source_freshness: SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -141,63 +128,14 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         tokens_used: 0,
         resolution,
         walk_incomplete: None,
-        honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
-        unreachable_files: None,
-        unwired_candidates: None,
-        unwired_candidates_detailed: None,
-        unwired_excluded: None,
-        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
-        recovery: None,
-        access_accounting: None,
-        delta_basis: None,
-    }
-}
-
-/// A refusal produced by the pre-query readiness gate when the store has 0
-/// persisted generations.
-pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
-    Response {
-        index_state: IndexState::Unbuilt,
-        recovery_action: Some(recovery),
-        source_freshness: SourceFreshness::unverified(
-            "no persisted generation is available to verify against the working tree",
-        ),
-        items: Vec::new(),
-        shown: 0,
-        hidden: 0,
-        total: 0,
-        truncated: false,
-        tokens_used: 0,
-        resolution: ResolutionAvailability::Unavailable {
-            reason: "no persisted generation is available; the code index has not been built yet"
-                .to_string(),
-        },
-        walk_incomplete: None,
-        honesty: Default::default(),
-        rungs: None,
-        dead_clusters: None,
-        dead_clusters_truncated: 0,
-        dead_clusters_incomplete: None,
-        unreachable_files: None,
-        unwired_candidates: None,
-        unwired_candidates_detailed: None,
-        unwired_excluded: None,
-        unwired_incomplete: None,
-        excluded: None,
-        unresolved_namesakes: None,
-        note: None,
-        scope: None,
-        recovery: None,
-        access_accounting: None,
-        delta_basis: None,
     }
 }
 
@@ -356,8 +294,6 @@ where
     }
 
     Response {
-        index_state: IndexState::Ready,
-        recovery_action: None,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -369,23 +305,14 @@ where
         items: out,
         resolution: ResolutionAvailability::Available,
         walk_incomplete: None,
-        honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
-        unreachable_files: None,
-        unwired_candidates: None,
-        unwired_candidates_detailed: None,
-        unwired_excluded: None,
-        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
-        recovery: None,
-        access_accounting: None,
-        delta_basis: None,
     }
 }
 
@@ -399,8 +326,6 @@ where
         .fold(0u32, |sum, item| sum.saturating_add(cost_of(item)));
     if required > token_budget {
         return Response {
-            index_state: IndexState::Ready,
-            recovery_action: None,
             source_freshness: crate::model::SourceFreshness::unverified(
                 "whole-tree source freshness was not checked for this answer",
             ),
@@ -412,28 +337,17 @@ where
             tokens_used: 0,
             resolution: ResolutionAvailability::Available,
             walk_incomplete: None,
-            honesty: crate::honesty::HonestySummary::default(),
             rungs: None,
             dead_clusters: None,
             dead_clusters_truncated: 0,
             dead_clusters_incomplete: None,
-            unreachable_files: None,
-            unwired_candidates: None,
-            unwired_candidates_detailed: None,
-            unwired_excluded: None,
-            unwired_incomplete: None,
             excluded: None,
             unresolved_namesakes: None,
             note: None,
             scope: None,
-            recovery: None,
-            access_accounting: None,
-            delta_basis: None,
         };
     }
     Response {
-        index_state: IndexState::Ready,
-        recovery_action: None,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -445,23 +359,14 @@ where
         items,
         resolution: ResolutionAvailability::Available,
         walk_incomplete: None,
-        honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
-        unreachable_files: None,
-        unwired_candidates: None,
-        unwired_candidates_detailed: None,
-        unwired_excluded: None,
-        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
-        recovery: None,
-        access_accounting: None,
-        delta_basis: None,
     }
 }
 

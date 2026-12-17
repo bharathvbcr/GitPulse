@@ -47,7 +47,6 @@ pub(super) fn get(input: &Input<'_>) -> Result<String> {
             message: format!(
                 "expected revision {expected}; current revision is {revision}; reload the task before exporting"
             ),
-            cap: None,
         });
     }
     if body.len() > MAX_PAGE_DOCUMENTS {
@@ -265,7 +264,6 @@ fn inconsistent() -> Error {
     Error {
         code: "store_error",
         message: "task and repository records are inconsistent; no brief was exported".into(),
-        cap: None,
     }
 }
 fn too_large() -> Error {
@@ -274,6 +272,5 @@ fn too_large() -> Error {
         message:
             "the complete brief exceeds the response byte budget; no partial brief was exported"
                 .into(),
-        cap: None,
     }
 }

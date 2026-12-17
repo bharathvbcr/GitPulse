@@ -132,7 +132,6 @@ pub(super) fn mutate(
             return Err(Error {
                 code: "not_eligible",
                 message: "notice is no longer eligible for native delivery".into(),
-                cap: None,
             });
         };
         let native = format!("gitpulse.{profile}.{id}");

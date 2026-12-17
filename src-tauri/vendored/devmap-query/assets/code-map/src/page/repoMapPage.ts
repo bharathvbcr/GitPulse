@@ -150,7 +150,7 @@ export function mountRepoMapPage(root: HTMLElement, DATA: Record<string, unknown
         { class: "about" },
         h("summary", { text: "How to read this map" }),
         h("p", { text: "Each dot is a subsystem: an area of the repository that DevMap picked out as a unit. The map shows a selected set, not every directory, so the coverage note under Languages says how much of the repository falls inside it." }),
-        h("p", { text: "Colour is the subsystem's dominant language. Size is roughly how much it connects to. A green ring marks executable entry subsystems; a violet ring marks library boundary hubs. Arrows run from the depending area to the one it uses; plain lines join neighbours. Capped lists are samples, and the page says so when it is showing one." }),
+        h("p", { text: "Colour is the subsystem's dominant language. Size is roughly how much it connects to. A green ring marks entry points. Arrows run from the depending area to the one it uses; plain lines join neighbours. Capped lists are samples, and the page says so when it is showing one." }),
       ),
     ),
     h("footer", { class: "side-foot" }, h("span", { text: "Select a dot or a row for detail" }), h("a", { attrs: { href: graphHref }, text: "Code graph →" })),

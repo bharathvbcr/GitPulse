@@ -117,18 +117,7 @@ fn scenario(modules: usize) -> Vec<Step> {
 
 fn write_step(store: &Store, step: &Step) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
-    let mut opts = step.opts.clone();
-    if opts.architecture.is_none()
-        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
-    {
-        opts.architecture = Some(crate::architecture::derive_generation_architecture(
-            0,
-            &step.extractions,
-            &resolution,
-            &analysis,
-        ));
-    }
-    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, opts)
+    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, step.opts.clone())
 }
 
 /// Every row of every table the write path fills, as one sorted list of
@@ -147,7 +136,6 @@ fn dump(store: &Store) -> Vec<(String, Vec<String>)> {
                 AND name NOT IN ('build_history', 'extraction_cache', 'extraction_retry',
                                  'extraction_cache_v4', 'pending_state', 'pending_paths')
                 AND name NOT LIKE 'nodes_fts\\_%' ESCAPE '\\'
-                AND name NOT LIKE 'ask_fts\\_%' ESCAPE '\\'
               ORDER BY name",
         )
         .unwrap()
@@ -365,23 +353,12 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 
 fn write_step_tuned(store: &Store, step: &Step, tuning: &PayloadTuning) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
-    let mut opts = step.opts.clone();
-    if opts.architecture.is_none()
-        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
-    {
-        opts.architecture = Some(crate::architecture::derive_generation_architecture(
-            0,
-            &step.extractions,
-            &resolution,
-            &analysis,
-        ));
-    }
     store
         .save_generation_tuned(
             &step.extractions,
             &resolution,
             &analysis,
-            opts,
+            step.opts.clone(),
             "unknown",
             tuning,
         )

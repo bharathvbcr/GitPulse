@@ -1890,7 +1890,7 @@ pub fn impact_at_rung(
             cancel,
             failure: "Impact computation failed",
         },
-        |engine, req, rung| engine.impact_at_rung(req, rung, None),
+        |engine, req, rung| engine.impact_at_rung(req, rung),
     )
 }
 
@@ -1930,7 +1930,7 @@ pub fn dependencies_at_rung(
             cancel,
             failure: "Dependencies lookup failed",
         },
-        |engine, req, rung| engine.dependencies_at_rung(req, rung, None),
+        |engine, req, rung| engine.dependencies_at_rung(req, rung),
     )
 }
 
@@ -2156,7 +2156,7 @@ pub fn neighbors(
     let mut out = Vec::new();
     for chunk in targets.chunks(MAX_NEIGHBOR_TARGETS) {
         let report = engine
-            .neighbors_at_rung(chunk, budget, min_confidence, max_depth, rung, None)
+            .neighbors_at_rung(chunk, budget, min_confidence, max_depth, rung)
             .map_err(|e| format!("neighbors failed: {e}"))?;
         for entry in report {
             out.push(CodeintelNeighbors {

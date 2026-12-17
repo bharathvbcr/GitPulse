@@ -760,7 +760,6 @@ fn parse_cpp_qualified_path(node: Node, source: &str) -> (bool, Vec<String>) {
 /// definitions (M2), and `namespace` block spans (M3) in one bounded walk.
 pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> CppUsingExtraction {
     let mut out = CppUsingExtraction::default();
-    let mut walk_cursor = root.walk();
     let mut stack = vec![root];
     let mut since_check = 0u32;
 
@@ -873,7 +872,7 @@ pub(super) fn collect_cpp_usings_and_namespaces(root: Node, source: &str) -> Cpp
                 _ => {}
             }
         }
-        push_children_reversed(node, &mut walk_cursor, &mut stack);
+        push_children_reversed(node, &mut stack);
     }
 
     out.usings.sort();
@@ -1480,7 +1479,6 @@ pub(super) fn collect_c_tu_private_statics(
         return Vec::new();
     }
     let mut found = Vec::new();
-    let mut cursor = root.walk();
     let mut stack = vec![root];
     let mut since_check = 0u32;
     while let Some(node) = stack.pop() {
@@ -1498,7 +1496,7 @@ pub(super) fn collect_c_tu_private_statics(
                 }
             }
         }
-        push_children_reversed(node, &mut cursor, &mut stack);
+        push_children_reversed(node, &mut stack);
     }
     found
 }
@@ -1793,10 +1791,6 @@ pub(super) fn extract_c_family_call(
         extract_c_macro_body_calls(lang, node, source, file_symbol_name, calls, references);
         return;
     }
-    if node.kind() == "declaration" {
-        extract_c_stack_constructors(node, source, file_symbol_name, calls, references);
-        return;
-    }
     let span = node_span(node);
     let (callee_name, receiver_expr, target, reference_kind) = match node.kind() {
         "call_expression" => {
@@ -1820,32 +1814,6 @@ pub(super) fn extract_c_family_call(
                 return;
             };
             if type_node.kind() == "primitive_type" {
-                return;
-            }
-            let Some((callee, receiver)) = split_call_target(type_node, source) else {
-                return;
-            };
-            (callee, receiver, type_node, ReferenceKind::Constructor)
-        }
-        // C++ brace temporary (`Service{1}`, `auto s = Service{1}`,
-        // `return Service{1}`) and C compound literal (`(struct S){1}`).
-        // Refuse primitives, `auto`, anonymous aggregates, arrays, and pointers.
-        "compound_literal_expression" => {
-            let Some(raw_type) = node.child_by_field_name("type") else {
-                return;
-            };
-            let type_node = if raw_type.kind() == "type_descriptor" {
-                if raw_type.child_by_field_name("declarator").is_some() {
-                    return;
-                }
-                let Some(inner) = raw_type.child_by_field_name("type") else {
-                    return;
-                };
-                inner
-            } else {
-                raw_type
-            };
-            if crate::langfields::c_type_is_refused(type_node, source) {
                 return;
             }
             let Some((callee, receiver)) = split_call_target(type_node, source) else {
@@ -1884,289 +1852,8 @@ pub(super) fn extract_c_family_call(
         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
         callee_name,
         receiver_expr,
-        receiver_chain: None,
         span,
     });
-}
-
-/// Emit `ReferenceKind::Constructor` and `ExtractedCall` for C++ stack direct
-/// and brace initializers (`Service s(1)`, `Service s{1}`, `ns::Service s{1}`).
-///
-/// Refuses primitive types, `auto`, anonymous aggregates (via
-/// `c_type_is_refused`), arrays (`array_declarator`), function prototypes
-/// (`function_declarator`), pointers/references, and copy-initializations from
-/// calls or brace temporaries (`Service s = Service{1}`, `Service s = make()`).
-fn extract_c_stack_constructors(
-    node: Node,
-    source: &str,
-    file_symbol_name: &str,
-    calls: &mut Vec<ExtractedCall>,
-    references: &mut Vec<ExtractedReference>,
-) {
-    let Some(type_node) = node.child_by_field_name("type") else {
-        return;
-    };
-    if crate::langfields::c_type_is_refused(type_node, source) {
-        return;
-    }
-    let Some((callee_name, receiver_expr)) = split_call_target(type_node, source) else {
-        return;
-    };
-    if callee_name.is_empty() || !is_user_ident(&callee_name.replace(':', "")) {
-        return;
-    }
-    let caller_symbol = enclosing_callable_qualified(node, source, file_symbol_name);
-    let mut cursor = node.walk();
-    for decl in node.children_by_field_name("declarator", &mut cursor) {
-        if decl.kind() != "init_declarator" {
-            continue;
-        }
-        let Some(inner_decl) = decl.child_by_field_name("declarator") else {
-            continue;
-        };
-        if inner_decl.kind() != "identifier" {
-            continue;
-        }
-        let Some(value) = decl.child_by_field_name("value") else {
-            continue;
-        };
-        if !matches!(value.kind(), "argument_list" | "initializer_list") {
-            continue;
-        }
-        let var_name = get_node_text(inner_decl, source);
-        let assigned = (!var_name.is_empty()).then_some(var_name);
-        let mut reference = extracted_reference(
-            type_node,
-            source,
-            file_symbol_name,
-            callee_name.clone(),
-            ReferenceKind::Constructor,
-            assigned,
-        );
-        if reference.receiver_expr.is_none() {
-            reference.receiver_expr = receiver_expr.clone();
-        }
-        references.push(reference);
-        calls.push(ExtractedCall {
-            caller_symbol: caller_symbol.clone(),
-            callee_name: callee_name.clone(),
-            receiver_expr: receiver_expr.clone(),
-            receiver_chain: None,
-            span: node_span(decl),
-        });
-    }
-}
-
-/// Collect template type-parameter lists for C++ template function and method
-/// definitions (`template <typename T, class U> ...`).
-///
-/// Abstains on explicit/partial specializations (`template <>` or a declarator
-/// carrying `template_function`), variadic parameter packs (`typename...`),
-/// non-type template parameters (`int N`), and template-template parameters.
-pub(super) fn collect_cpp_template_fn_facts(
-    symbols: &[ExtractedSymbol],
-    root: Node,
-    source: &str,
-) -> Vec<CppTemplateFnFact> {
-    let mut out = Vec::new();
-    for sym in symbols {
-        if walk_deadline_passed() {
-            break;
-        }
-        if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
-            continue;
-        }
-        let start = sym.span.start_byte;
-        let end = sym.span.end_byte;
-        if end <= start || end > source.len() {
-            continue;
-        }
-        let Some(node) = root.descendant_for_byte_range(start, end) else {
-            continue;
-        };
-        if node.kind() != "function_definition" || in_charged_region(node) {
-            continue;
-        }
-        let Some(parent) = bounded_parent(node) else {
-            continue;
-        };
-        if parent.kind() != "template_declaration" {
-            continue;
-        }
-        // Abstain on explicit/partial function specializations (`void f<int>()`).
-        if let Some(declarator) = node.child_by_field_name("declarator") {
-            if c_declarator_has_template_specialization(declarator) {
-                continue;
-            }
-        }
-        let Some(params) = parent.child_by_field_name("parameters") else {
-            continue;
-        };
-        if params.kind() != "template_parameter_list" {
-            continue;
-        }
-        let mut type_params = Vec::new();
-        let mut valid = true;
-        let mut cursor = params.walk();
-        for child in params.named_children(&mut cursor) {
-            match child.kind() {
-                "comment" => continue,
-                "type_parameter_declaration" => {
-                    let mut inner = child.walk();
-                    let name = child
-                        .named_children(&mut inner)
-                        .find(|n| n.kind() == "type_identifier")
-                        .map(|n| get_node_text(n, source))
-                        .filter(|s| !s.is_empty());
-                    if let Some(name) = name {
-                        type_params.push(name);
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                "optional_type_parameter_declaration" => {
-                    let name = child
-                        .child_by_field_name("name")
-                        .map(|n| get_node_text(n, source))
-                        .filter(|s| !s.is_empty());
-                    if let Some(name) = name {
-                        type_params.push(name);
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                // Variadic packs, non-type parameters, template-template
-                // parameters, or anything unrecognized: abstain.
-                _ => {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if valid && !type_params.is_empty() {
-            out.push(CppTemplateFnFact {
-                symbol: sym.qualified_name.clone(),
-                type_params,
-            });
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn c_declarator_has_template_specialization(mut node: Node) -> bool {
-    for _ in 0..8 {
-        match node.kind() {
-            "template_function" | "template_method" => return true,
-            "function_declarator"
-            | "pointer_declarator"
-            | "reference_declarator"
-            | "parenthesized_declarator" => {
-                let Some(inner) = node.child_by_field_name("declarator") else {
-                    return false;
-                };
-                node = inner;
-            }
-            "qualified_identifier" => {
-                let Some(inner) = node.child_by_field_name("name") else {
-                    return false;
-                };
-                node = inner;
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Collect explicit template type arguments at C++ call sites
-/// (`std::make_unique<Service>(1)`, `build<Service>()`, `obj.build<Service>()`).
-///
-/// Abstains on empty argument lists, non-type template arguments (anything
-/// other than `type_descriptor`), and variadic pack expansions (`...`).
-pub(super) fn collect_cpp_call_type_args(root: Node, source: &str) -> Vec<CppCallTypeArg> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    let mut cursor = root.walk();
-    let mut since_check = 0u32;
-    while let Some(node) = stack.pop() {
-        since_check += 1;
-        if since_check >= DEADLINE_CHECK_STRIDE {
-            since_check = 0;
-            if walk_deadline_passed() {
-                break;
-            }
-        }
-        if in_charged_region(node) {
-            continue;
-        }
-        if node.kind() == "call_expression" && !is_inside_c_attribute(node) {
-            if let Some(function) = node.child_by_field_name("function") {
-                if let Some(tmpl) = cpp_call_template_node(function) {
-                    if let Some(args) = tmpl.child_by_field_name("arguments") {
-                        if let Some(type_args) = cpp_template_type_args(args, source) {
-                            out.push(CppCallTypeArg {
-                                start_byte: node.start_byte(),
-                                type_args,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        push_children_reversed(node, &mut cursor, &mut stack);
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn cpp_call_template_node(mut node: Node) -> Option<Node> {
-    for _ in 0..8 {
-        match node.kind() {
-            "template_function" | "template_method" => return Some(node),
-            "qualified_identifier" => {
-                node = node.child_by_field_name("name")?;
-            }
-            "field_expression" => {
-                node = node.child_by_field_name("field")?;
-            }
-            "parenthesized_expression" => {
-                node = node.named_child(0)?;
-            }
-            "pointer_expression" => {
-                node = node.child_by_field_name("argument")?;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn cpp_template_type_args(args: Node, source: &str) -> Option<Vec<String>> {
-    if args.kind() != "template_argument_list" {
-        return None;
-    }
-    let mut type_args = Vec::new();
-    let mut cursor = args.walk();
-    for child in args.named_children(&mut cursor) {
-        if child.kind() == "comment" {
-            continue;
-        }
-        if child.kind() != "type_descriptor" {
-            return None;
-        }
-        let text = get_node_text(child, source);
-        let text = text.trim();
-        if text.is_empty() || text.contains("...") {
-            return None;
-        }
-        type_args.push(text.to_string());
-    }
-    (!type_args.is_empty()).then_some(type_args)
 }
 
 thread_local! {
@@ -2284,13 +1971,11 @@ pub(super) fn extract_c_macro_body_calls(
             enclosing_symbol: Some(caller.clone()),
             assigned_to: None,
             receiver_expr: receiver.clone(),
-            access_mode: None,
         });
         calls.push(ExtractedCall {
             caller_symbol: Some(caller.clone()),
             callee_name: callee,
             receiver_expr: receiver,
-            receiver_chain: None,
             span: span.clone(),
         });
     }
@@ -2305,7 +1990,6 @@ pub(super) fn collect_c_probe_calls(
     parameters: &BTreeSet<String>,
     found: &mut BTreeSet<(String, Option<String>)>,
 ) {
-    let mut walk_cursor = root.walk();
     let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(current) = stack.pop() {
@@ -2330,7 +2014,7 @@ pub(super) fn collect_c_probe_calls(
                 }
             }
         }
-        push_named_children(current, &mut walk_cursor, &mut stack);
+        push_named_children(current, &mut stack);
     }
 }
 
@@ -2443,7 +2127,6 @@ pub(super) fn recover_objcpp_cpp_fragments(
         return;
     }
     let mut fragments: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
@@ -2481,7 +2164,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
             }
         }
         if node.has_error() {
-            push_children_reversed(node, &mut cursor, &mut stack);
+            push_children_reversed(node, &mut stack);
         }
     }
     if fragments.is_empty() {
@@ -2572,7 +2255,6 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 &mut sub_exports,
                 &mut sub_references,
                 &mut sub_wiring,
-                None,
                 deadline,
             );
             if completed {

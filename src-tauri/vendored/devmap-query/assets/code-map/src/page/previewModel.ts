@@ -16,19 +16,11 @@ export interface LanguageStyle {
   official: boolean;
 }
 
-export interface BoundarySurface {
-  path: string;
-  crossAreaCallers: number;
-  publicSymbols: number;
-}
-
 export interface PreviewSubsystem {
   id: string;
   area: string;
   summary: string;
   entryPoints: string[];
-  boundarySurfaces: BoundarySurface[];
-  boundaryHub: boolean;
   criticalFiles: string[];
   neighbors: string[];
   handoffPaths: string[];
@@ -84,7 +76,6 @@ export interface PreviewModel {
   graphHtml: string;
   handoffPathsComputed: boolean;
   roleFilesComputed: boolean;
-  boundarySurfacesComputed: boolean;
   unresolved: Array<{ from: string; text: string }>;
   unresolvedTotal: number;
   unresolvedBySubsystem: Record<string, { total: number; listed: number }>;
@@ -117,21 +108,6 @@ function strings(value: unknown): string[] {
   return list(value).filter((item): item is string => typeof item === "string");
 }
 
-function readBoundarySurfaces(value: unknown): BoundarySurface[] {
-  const out: BoundarySurface[] = [];
-  for (const raw of list(value)) {
-    const row = asRecord(raw);
-    const path = row ? text(row.path).trim() : "";
-    if (!row || !path) continue;
-    out.push({
-      path,
-      crossAreaCallers: count(row.cross_area_callers),
-      publicSymbols: count(row.public_symbols),
-    });
-  }
-  return out;
-}
-
 function pairs(value: unknown): Array<[string, number]> {
   const out: Array<[string, number]> = [];
   for (const row of list(value)) {
@@ -162,16 +138,11 @@ export function readPreview(DATA: Record<string, unknown>): PreviewModel {
     if (!row || !area) continue;
     const roleFiles: Record<string, string[]> = {};
     for (const [role, paths] of Object.entries(asRecord(row.role_files) ?? {})) roleFiles[role] = strings(paths);
-    const entryPoints = strings(row.entry_points);
-    const boundarySurfaces = readBoundarySurfaces(row.boundary_surfaces);
-    const boundaryHub = row.boundary_hub === true || (entryPoints.length === 0 && boundarySurfaces.length > 0);
     subsystems.push({
       id: text(row.id) || area,
       area,
       summary: text(row.summary),
-      entryPoints,
-      boundarySurfaces,
-      boundaryHub,
+      entryPoints: strings(row.entry_points),
       criticalFiles: strings(row.critical_files),
       neighbors: strings(row.neighbors),
       handoffPaths: strings(row.handoff_paths),
@@ -201,7 +172,6 @@ export function readPreview(DATA: Record<string, unknown>): PreviewModel {
     graphHtml: text(META.graph_html),
     handoffPathsComputed: META.handoff_paths_computed === true,
     roleFilesComputed: META.role_files_computed === true,
-    boundarySurfacesComputed: META.boundary_surfaces_computed === true,
     unresolved,
     unresolvedTotal,
     unresolvedBySubsystem: bySubsystem,

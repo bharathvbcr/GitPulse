@@ -82,7 +82,6 @@ pub(super) fn refusal(code: &'static str, message: &str) -> Error {
     Error {
         code,
         message: message.into(),
-        cap: None,
     }
 }
 

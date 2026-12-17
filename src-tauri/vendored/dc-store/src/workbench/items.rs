@@ -326,7 +326,6 @@ pub(super) fn refuse_live_restore(conn: &rusqlite::Connection, id: &str) -> Resu
         return Err(Error {
             code: "invalid_state",
             message: "the task is not deleted".into(),
-            cap: None,
         });
     }
     Ok(())

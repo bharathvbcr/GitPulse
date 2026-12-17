@@ -15,13 +15,11 @@
 //! under shell-style globbing. Every DevCouncil path rule is written in the
 //! Python dialect.
 
-mod path_classifier;
 mod secret_paths;
+mod test_paths;
 
-pub use path_classifier::{
-    in_test_directory, is_test_file_name, is_test_path, parse_test_path_rows,
-};
 pub use secret_paths::{SECRET_PATH_PATTERNS, is_secret_path};
+pub use test_paths::{in_test_directory, is_test_file_name, is_test_path, parse_test_path_rows};
 
 /// Longest pattern or name, in Unicode scalar values, matched exactly.
 ///

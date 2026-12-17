@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -18,12 +18,10 @@ use std::time::{Duration, Instant};
 
 use devmap_extract::model::{EdgeKind, ExtractedSymbol, Extraction, SymbolKind};
 use devmap_extract::subprocess::{self, Session};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::{
-    Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedKind,
-    UnresolvedReference,
+    Resolution, ResolutionResult, ResolvedEdge, UnresolvedKind, UnresolvedReference,
 };
 
 /// Hard ceiling on how many unresolved *files* this pass will open against a
@@ -35,57 +33,9 @@ pub const LSP_FILE_BUDGET: usize = 256;
 /// counts unfinished files as did-not-run.
 pub const LSP_PASS_BUDGET: Duration = Duration::from_secs(90);
 
-/// Wall-clock budget for a language server (such as `rust-analyzer`) to load
-/// workspace metadata and reach quiescence before definition queries begin.
-pub const LSP_LOAD_BUDGET: Duration = Duration::from_secs(45);
-
 /// Per-request read deadline. A server that stops answering is killed and the
 /// files it had not finished are did-not-run.
 pub const LSP_REQUEST_BUDGET: Duration = Duration::from_secs(8);
-
-/// Default resident-memory cap for a child language-server process (2 GiB).
-pub const LSP_MEMORY_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
-/// Configurable budgets and options for the opt-in language-server enrichment pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LspEnrichmentConfig {
-    /// Wall-clock budget for the entire enrichment pass.
-    pub pass_budget: Duration,
-    /// Wall-clock budget for workspace loading (`experimental/serverStatus`
-    /// quiescence) on servers like `rust-analyzer`.
-    pub load_budget: Duration,
-    /// Per-request reply deadline.
-    pub request_budget: Duration,
-    /// Maximum number of unresolved files to query per server.
-    pub file_budget: usize,
-    /// Optional resident-memory ceiling (RSS in bytes) for each child server.
-    /// `None` disables memory monitoring.
-    pub memory_cap_bytes: Option<u64>,
-    /// Keep Cargo off the network (`CARGO_NET_OFFLINE=true`) when starting
-    /// `rust-analyzer`, so offline repositories do not stall on registry access.
-    pub rust_offline: bool,
-    /// Allow Cargo build scripts and proc-macros when starting `rust-analyzer`,
-    /// so generated items and attribute-macro imports resolve.
-    pub rust_build_scripts: bool,
-    /// Optional `PATH` override for server binary discovery; `None` reads the
-    /// process `PATH`.
-    pub path_override: Option<std::ffi::OsString>,
-}
-
-impl Default for LspEnrichmentConfig {
-    fn default() -> Self {
-        Self {
-            pass_budget: LSP_PASS_BUDGET,
-            load_budget: LSP_LOAD_BUDGET,
-            request_budget: LSP_REQUEST_BUDGET,
-            file_budget: LSP_FILE_BUDGET,
-            memory_cap_bytes: Some(LSP_MEMORY_CAP_BYTES),
-            rust_offline: true,
-            rust_build_scripts: true,
-            path_override: None,
-        }
-    }
-}
 
 /// Maximum JSON-RPC frame this pass will accept. Larger responses are refused
 /// rather than parsed into edges.
@@ -130,51 +80,7 @@ pub const LSP_SERVERS: &[LspServerSpec] = &[
         args: &["--stdio"],
         extensions: &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"],
     },
-    LspServerSpec {
-        binary: "clangd",
-        args: &[],
-        extensions: &[
-            ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm", ".metal", ".cu",
-            ".cuh",
-        ],
-    },
-    LspServerSpec {
-        binary: "jdtls",
-        args: &[],
-        extensions: &[".java"],
-    },
-    LspServerSpec {
-        binary: "kotlin-language-server",
-        args: &[],
-        extensions: &[".kt", ".kts"],
-    },
-    LspServerSpec {
-        binary: "csharp-ls",
-        args: &[],
-        extensions: &[".cs"],
-    },
-    LspServerSpec {
-        binary: "ruby-lsp",
-        args: &[],
-        extensions: &[".rb", ".rake"],
-    },
-    LspServerSpec {
-        binary: "sourcekit-lsp",
-        args: &[],
-        extensions: &[".swift"],
-    },
 ];
-
-/// Fallback `(binary, args)` candidates consulted only when the primary server
-/// binary is absent (`LspDidNotRun::MissingBinary`). A refused primary binary
-/// (e.g. inside the repository) always fails closed without falling back.
-pub fn fallback_servers_for(binary: &str) -> &'static [(&'static str, &'static [&'static str])] {
-    match binary {
-        "csharp-ls" => &[("omnisharp", &["-lsp"])],
-        "ruby-lsp" => &[("solargraph", &["stdio"])],
-        _ => &[],
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LspServerSpec {
@@ -219,11 +125,6 @@ pub enum LspDidNotRun {
     OversizedPayload {
         bytes: usize,
     },
-    MemoryLimitExceeded {
-        limit_bytes: u64,
-        observed_bytes: u64,
-    },
-    WorkspaceLoadFailed(String),
     Cancelled,
     Protocol(String),
 }
@@ -236,8 +137,6 @@ impl LspDidNotRun {
             LspDidNotRun::NonZeroExit { .. } => "non_zero_exit",
             LspDidNotRun::TimedOut => "timed_out",
             LspDidNotRun::OversizedPayload { .. } => "oversized_payload",
-            LspDidNotRun::MemoryLimitExceeded { .. } => "memory_limit_exceeded",
-            LspDidNotRun::WorkspaceLoadFailed(_) => "workspace_load_failed",
             LspDidNotRun::Cancelled => "cancelled",
             LspDidNotRun::Protocol(_) => "protocol",
         }
@@ -618,93 +517,9 @@ pub fn reconcile_server_answers(answers: &[LspSiteAnswer]) -> Option<&LspSiteAns
     }
 }
 
-/// Unresolved sites belonging to a modeled language that has no configured
-/// language server in `LSP_SERVERS`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LspSkippedLanguage {
-    pub language: String,
-    pub files: usize,
-    pub sites: usize,
-}
-
-/// Stable identity of an unresolved site within its source file, independent
-/// of `UnresolvedReference::site` (which is omitted from `ReusedFileResolution`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LspSiteKey {
-    pub source_symbol: String,
-    pub callee_name: String,
-    pub kind: UnresolvedKind,
-    pub class: UnresolvedClass,
-    pub receiver: Option<String>,
-    /// Zero-based occurrence index among identical `(source_symbol, callee_name,
-    /// kind, class, receiver)` rows within the same source file.
-    pub ordinal: usize,
-}
-
-/// Per-file outcome of a clean live LSP pass, suitable for persisting in the
-/// incremental LSP reuse cache.
-#[derive(Debug, Clone)]
-pub struct LspFileEnrichment {
-    pub server_binary: String,
-    pub server_version: String,
-    pub binary_path: PathBuf,
-    pub edges: Vec<ResolvedEdge>,
-    pub resolved_site_keys: Vec<LspSiteKey>,
-}
-
-/// Full output of a reuse-aware LSP pass: the report plus per-file enrichment
-/// records for files that finished cleanly.
-#[derive(Debug, Clone, Default)]
-pub struct LspEnrichmentOutcome {
-    pub report: LspPassReport,
-    pub file_enrichments: BTreeMap<String, LspFileEnrichment>,
-}
-
-/// Compute per-file [`LspSiteKey`] identities for each entry in `unresolved`
-/// in slice order.
-pub fn compute_file_site_keys(unresolved: &[UnresolvedReference]) -> Vec<LspSiteKey> {
-    type SiteCountKey<'a> = (
-        &'a str,
-        &'a str,
-        &'a str,
-        UnresolvedKind,
-        &'a UnresolvedClass,
-        Option<&'a str>,
-    );
-    let mut counts: BTreeMap<SiteCountKey<'_>, usize> = BTreeMap::new();
-    let mut keys = Vec::with_capacity(unresolved.len());
-    for site in unresolved {
-        let count_key = (
-            site.source_file.as_str(),
-            site.source_symbol.as_str(),
-            site.callee_name.as_str(),
-            site.kind,
-            &site.class,
-            site.receiver.as_deref(),
-        );
-        let ordinal = {
-            let entry = counts.entry(count_key).or_insert(0);
-            let current = *entry;
-            *entry += 1;
-            current
-        };
-        keys.push(LspSiteKey {
-            source_symbol: site.source_symbol.clone(),
-            callee_name: site.callee_name.clone(),
-            kind: site.kind,
-            class: site.class.clone(),
-            receiver: site.receiver.clone(),
-            ordinal,
-        });
-    }
-    keys
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct LspPassReport {
     pub servers: Vec<LspServerStatus>,
-    pub skipped_languages: Vec<LspSkippedLanguage>,
     pub edges_added: usize,
     pub sites_resolved: usize,
     pub sites_left_unresolved: usize,
@@ -734,22 +549,6 @@ impl LspPassReport {
                 // pipe, or a root it could not be told about.
                 if let LspDidNotRun::Protocol(detail) = reason {
                     lines.push(format!("lsp: {} protocol: {detail}", server.binary));
-                }
-                if let LspDidNotRun::WorkspaceLoadFailed(detail) = reason {
-                    lines.push(format!(
-                        "lsp: {} workspace load failed: {detail}",
-                        server.binary
-                    ));
-                }
-                if let LspDidNotRun::MemoryLimitExceeded {
-                    limit_bytes,
-                    observed_bytes,
-                } = reason
-                {
-                    lines.push(format!(
-                        "lsp: {} exceeded memory cap ({observed_bytes} bytes > {limit_bytes} bytes)",
-                        server.binary
-                    ));
                 }
                 // A server that started and exited said why on stderr.
                 if let LspDidNotRun::NonZeroExit {
@@ -815,13 +614,7 @@ impl LspPassReport {
                 ));
             }
         }
-        for skipped in &self.skipped_languages {
-            lines.push(format!(
-                "lsp: {} skipped (no configured server) — {} file(s), {} unresolved site(s)",
-                skipped.language, skipped.files, skipped.sites
-            ));
-        }
-        if self.servers.is_empty() && self.skipped_languages.is_empty() {
+        if self.servers.is_empty() {
             lines.push("lsp: pass requested but no covering server was asked".into());
         }
         lines.push(format!(
@@ -918,191 +711,9 @@ fn emit_language_server_edges(
     }
 }
 
-/// Owned temporary directory removed on drop (used for rust-analyzer's
-/// isolated `cargo.targetDir` so enrichment never pollutes the repository).
-struct OwnedTempDir(PathBuf);
-
-impl OwnedTempDir {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for OwnedTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Discover `Cargo.toml` workspace roots under `repo_root`.
-///
-/// If `repo_root/Cargo.toml` exists, returns it directly (no `linkedProjects`
-/// override is needed because `rootUri` is already the workspace root).
-/// Otherwise searches up to depth 3 (skipping VCS, build, vendored, and test
-/// fixture trees) so polyglot repositories with a nested Rust workspace (e.g.
-/// `rust/Cargo.toml`) still load cleanly in `rust-analyzer`.
-pub fn discover_cargo_workspaces(repo_root: &Path) -> Vec<PathBuf> {
-    let root_manifest = repo_root.join("Cargo.toml");
-    if root_manifest.is_file() {
-        return vec![root_manifest];
-    }
-    let mut found = Vec::new();
-    collect_nested_cargo_manifests(repo_root, 0, 3, &mut found);
-    found.sort();
-    found
-}
-
-fn collect_nested_cargo_manifests(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<PathBuf>,
-) {
-    if depth >= max_depth {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || matches!(
-                name,
-                "target" | "node_modules" | "vendor" | "testdata" | "dist" | "build"
-            )
-        {
-            continue;
-        }
-        let manifest = path.join("Cargo.toml");
-        if manifest.is_file() {
-            out.push(manifest);
-            // Do not descend into workspace members once a Cargo root is found.
-            continue;
-        }
-        subdirs.push(path);
-    }
-    subdirs.sort();
-    for subdir in subdirs {
-        collect_nested_cargo_manifests(&subdir, depth + 1, max_depth, out);
-    }
-}
-
-fn rust_analyzer_init_options(
-    config: &LspEnrichmentConfig,
-    target_dir: &Path,
-    repo_root: &Path,
-) -> Value {
-    let mut cargo = json!({
-        "targetDir": target_dir,
-        "buildScripts": { "enable": config.rust_build_scripts },
-    });
-    if config.rust_offline {
-        cargo["extraEnv"] = json!({ "CARGO_NET_OFFLINE": "true" });
-    }
-    let mut opts = json!({
-        "cargo": cargo,
-        "procMacro": { "enable": true },
-        "checkOnSave": false,
-        "diagnostics": { "enable": false },
-        "cachePriming": { "enable": false },
-    });
-    let canonical_root = repo_root
-        .canonicalize()
-        .unwrap_or_else(|_| repo_root.to_path_buf());
-    let workspaces = discover_cargo_workspaces(&canonical_root);
-    let root_manifest = canonical_root.join("Cargo.toml");
-    if !workspaces.is_empty() && !workspaces.iter().any(|p| p == &root_manifest) {
-        let linked: Vec<String> = workspaces
-            .into_iter()
-            .filter_map(|p| p.to_str().map(str::to_string))
-            .collect();
-        if !linked.is_empty() {
-            opts["linkedProjects"] = json!(linked);
-        }
-    }
-    opts
-}
-
-/// Priority bucket for an unresolved site in the LSP enrichment pass.
-///
-/// Lower numbers are queried first so finite file and wall-clock budgets are
-/// spent on unattributed receiver/path calls before lower-probability rows.
-fn site_priority(site: &UnresolvedReference) -> Option<u8> {
-    match &site.class {
-        // Affirmative evidence that the call cannot target an indexed repo symbol.
-        UnresolvedClass::Builtin
-        | UnresolvedClass::HostGlobal { .. }
-        | UnresolvedClass::LocalBinding => None,
-        // Primary semantic enrichment targets: untyped receivers, unresolved
-        // members, and bare unresolved calls with corpus namesakes.
-        UnresolvedClass::UninferredReceiver
-        | UnresolvedClass::Unresolved
-        | UnresolvedClass::UnresolvedMember => Some(0),
-        // Module-path calls and type/heritage references keep priority 0 so
-        // finite `file_budget` truncation queries real unattributed calls and
-        // types ahead of terminal `Name` module paths.
-        UnresolvedClass::ModulePath => match site.kind {
-            UnresolvedKind::Call => Some(0),
-            UnresolvedKind::Reference
-                if matches!(
-                    site.resolution.as_ref(),
-                    Resolution::Unresolved { reason }
-                        if reason.contains("Type reference")
-                            || reason.contains("Heritage reference")
-                            || reason.contains("HeritageInterface reference")
-                ) =>
-            {
-                Some(0)
-            }
-            _ => Some(1),
-        },
-        // External imports may still be renamed workspace dependencies in Cargo.
-        UnresolvedClass::External { .. } => Some(1),
-        // Lowest priority: retained for small fixtures and macro-generated names.
-        UnresolvedClass::NoNamesake => Some(2),
-    }
-}
-
-/// Read the current resident set size (RSS) in bytes for `pid`, if supported.
-#[cfg(target_os = "linux")]
-fn process_rss_bytes(pid: u32) -> Option<u64> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return kb.checked_mul(1024);
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_rss_bytes(_pid: u32) -> Option<u64> {
-    None
-}
-
-/// Run the opt-in pass with default budgets and the source text needed to
-/// convert spans into LSP positions. Missing servers are recorded as
-/// did-not-run; the unresolved ledger is never hidden.
+/// Run the opt-in pass with the source text needed to convert spans into LSP
+/// positions. Missing servers are recorded as did-not-run; the unresolved
+/// ledger is never hidden.
 pub fn enrich_with_language_servers_with_sources(
     repo_root: &Path,
     extractions: &[Extraction],
@@ -1110,131 +721,21 @@ pub fn enrich_with_language_servers_with_sources(
     resolution: &mut ResolutionResult,
     cancel: &AtomicBool,
 ) -> LspPassReport {
-    enrich_with_language_servers_configured(
-        repo_root,
-        extractions,
-        sources,
-        resolution,
-        &LspEnrichmentConfig::default(),
-        cancel,
-    )
-}
-
-/// Whether an unresolved site is eligible for LSP enrichment queries.
-pub fn site_is_lsp_eligible(site: &UnresolvedReference) -> bool {
-    matches!(site.kind, UnresolvedKind::Call | UnresolvedKind::Reference)
-        && site_priority(site).is_some()
-}
-
-/// Result of resolving an [`LspServerSpec`] binary on `PATH` outside the
-/// repository root, with fallback support on missing primary binaries.
-pub type ResolvedServer =
-    Result<(LspServerSpec, subprocess::Resolved), (&'static str, LspDidNotRun)>;
-
-/// Resolve `spec.binary` on `path_var` outside `repo_root`, consulting
-/// [`fallback_servers_for`] only when the primary binary is missing.
-///
-/// A refused candidate (inside the repository or through a relative PATH entry)
-/// fails closed immediately without trying fallbacks.
-pub fn resolve_server_binary(
-    spec: LspServerSpec,
-    path_var: Option<&std::ffi::OsStr>,
-    repo_root: &Path,
-) -> ResolvedServer {
-    match which_binary(spec.binary, path_var, repo_root) {
-        Ok(resolved) => Ok((spec, resolved)),
-        Err(LspDidNotRun::MissingBinary) => {
-            for &(fallback_binary, fallback_args) in fallback_servers_for(spec.binary) {
-                match which_binary(fallback_binary, path_var, repo_root) {
-                    Ok(resolved) => {
-                        let effective = LspServerSpec {
-                            binary: fallback_binary,
-                            args: fallback_args,
-                            extensions: spec.extensions,
-                        };
-                        return Ok((effective, resolved));
-                    }
-                    Err(LspDidNotRun::MissingBinary) => continue,
-                    Err(reason) => return Err((fallback_binary, reason)),
-                }
-            }
-            Err((spec.binary, LspDidNotRun::MissingBinary))
-        }
-        Err(reason) => Err((spec.binary, reason)),
-    }
-}
-
-/// Resolve the covering server binary for `file_path` against `LSP_SERVERS`,
-/// returning `None` if no server in `LSP_SERVERS` covers `file_path`.
-pub fn resolve_server_for_path(
-    file_path: &str,
-    path_var: Option<&std::ffi::OsStr>,
-    repo_root: &Path,
-) -> Option<ResolvedServer> {
-    let spec = LSP_SERVERS
-        .iter()
-        .copied()
-        .find(|spec| spec.covers_path(file_path))?;
-    Some(resolve_server_binary(spec, path_var, repo_root))
-}
-
-/// Run the opt-in language-server enrichment pass with explicit timeout,
-/// file-budget, memory-cap, and Cargo configuration.
-pub fn enrich_with_language_servers_configured(
-    repo_root: &Path,
-    extractions: &[Extraction],
-    sources: &BTreeMap<String, String>,
-    resolution: &mut ResolutionResult,
-    config: &LspEnrichmentConfig,
-    cancel: &AtomicBool,
-) -> LspPassReport {
-    enrich_with_language_servers_with_reuse(
-        repo_root,
-        extractions,
-        sources,
-        resolution,
-        config,
-        &BTreeSet::new(),
-        cancel,
-    )
-    .report
-}
-
-/// Run the opt-in language-server enrichment pass, skipping files whose LSP
-/// results were already satisfied from the incremental reuse cache, and
-/// returning per-file enrichment records for files that finished cleanly.
-pub fn enrich_with_language_servers_with_reuse(
-    repo_root: &Path,
-    extractions: &[Extraction],
-    sources: &BTreeMap<String, String>,
-    resolution: &mut ResolutionResult,
-    config: &LspEnrichmentConfig,
-    skip_files: &BTreeSet<String>,
-    cancel: &AtomicBool,
-) -> LspEnrichmentOutcome {
     // Read once: every server is resolved against the same PATH.
-    let env_path = config
-        .path_override
-        .is_none()
-        .then(|| std::env::var_os("PATH"))
-        .flatten();
-    let path_var = config.path_override.as_deref().or(env_path.as_deref());
-    enrich_with_servers_configured_with_reuse(
+    let path_var = std::env::var_os("PATH");
+    enrich_with_servers(
         LSP_SERVERS,
-        path_var,
+        path_var.as_deref(),
         repo_root,
         extractions,
         sources,
         resolution,
-        config,
-        skip_files,
         cancel,
     )
 }
 
 /// The pass over an explicit server list and `PATH` value, which is what the
 /// public entry point fixes to [`LSP_SERVERS`] and the process environment.
-#[cfg(all(test, feature = "parse", unix))]
 fn enrich_with_servers(
     servers: &[LspServerSpec],
     path_var: Option<&std::ffi::OsStr>,
@@ -1244,57 +745,7 @@ fn enrich_with_servers(
     resolution: &mut ResolutionResult,
     cancel: &AtomicBool,
 ) -> LspPassReport {
-    enrich_with_servers_configured(
-        servers,
-        path_var,
-        repo_root,
-        extractions,
-        sources,
-        resolution,
-        &LspEnrichmentConfig::default(),
-        cancel,
-    )
-}
-
-#[cfg(all(test, feature = "parse", unix))]
-#[allow(clippy::too_many_arguments)]
-fn enrich_with_servers_configured(
-    servers: &[LspServerSpec],
-    path_var: Option<&std::ffi::OsStr>,
-    repo_root: &Path,
-    extractions: &[Extraction],
-    sources: &BTreeMap<String, String>,
-    resolution: &mut ResolutionResult,
-    config: &LspEnrichmentConfig,
-    cancel: &AtomicBool,
-) -> LspPassReport {
-    enrich_with_servers_configured_with_reuse(
-        servers,
-        path_var,
-        repo_root,
-        extractions,
-        sources,
-        resolution,
-        config,
-        &BTreeSet::new(),
-        cancel,
-    )
-    .report
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enrich_with_servers_configured_with_reuse(
-    servers: &[LspServerSpec],
-    path_var: Option<&std::ffi::OsStr>,
-    repo_root: &Path,
-    extractions: &[Extraction],
-    sources: &BTreeMap<String, String>,
-    resolution: &mut ResolutionResult,
-    config: &LspEnrichmentConfig,
-    skip_files: &BTreeSet<String>,
-    cancel: &AtomicBool,
-) -> LspEnrichmentOutcome {
-    let deadline = Instant::now() + config.pass_budget;
+    let deadline = Instant::now() + LSP_PASS_BUDGET;
     let mut report = LspPassReport {
         sites_left_unresolved: resolution.unresolved.len(),
         ..LspPassReport::default()
@@ -1309,62 +760,31 @@ fn enrich_with_servers_configured_with_reuse(
             )
         })
         .collect();
-    let lang_by_file: BTreeMap<&str, &str> = extractions
-        .iter()
-        .map(|extraction| (extraction.file_path.as_str(), extraction.language.as_str()))
-        .collect();
-    let site_keys = compute_file_site_keys(&resolution.unresolved);
 
-    let mut by_server: BTreeMap<&'static str, Vec<(u8, usize, UnresolvedReference)>> =
-        BTreeMap::new();
-    let mut skipped_by_lang: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
+    let mut by_server: BTreeMap<&'static str, Vec<(usize, UnresolvedReference)>> = BTreeMap::new();
     for (index, site) in resolution.unresolved.iter().enumerate() {
-        if skip_files.contains(&site.source_file) {
-            continue;
-        }
         if !matches!(site.kind, UnresolvedKind::Call | UnresolvedKind::Reference) {
             continue;
         }
-        let Some(priority) = site_priority(site) else {
-            continue;
-        };
         let Some(spec) = servers
             .iter()
             .find(|spec| spec.covers_path(&site.source_file))
         else {
-            let language = lang_by_file
-                .get(site.source_file.as_str())
-                .copied()
-                .unwrap_or_else(|| devmap_extract::detect_language(Path::new(&site.source_file)));
-            let entry = skipped_by_lang
-                .entry(language.to_string())
-                .or_insert_with(|| (BTreeSet::new(), 0));
-            entry.0.insert(site.source_file.clone());
-            entry.1 += 1;
             continue;
         };
         by_server
             .entry(spec.binary)
             .or_default()
-            .push((priority, index, site.clone()));
+            .push((index, site.clone()));
     }
-    report.skipped_languages = skipped_by_lang
-        .into_iter()
-        .map(|(language, (files, sites))| LspSkippedLanguage {
-            language,
-            files: files.len(),
-            sites,
-        })
-        .collect();
 
     let mut decisions: Vec<(usize, Resolution)> = Vec::new();
-    let mut file_enrichments: BTreeMap<String, LspFileEnrichment> = BTreeMap::new();
     // One per file, shared by every server: built on the first site asked
     // about in that file.
     let mut line_indexes: BTreeMap<&str, LineIndex> = BTreeMap::new();
 
     for spec in servers {
-        let mut sites = by_server.remove(spec.binary).unwrap_or_default();
+        let sites = by_server.remove(spec.binary).unwrap_or_default();
         if sites.is_empty() {
             continue;
         }
@@ -1384,38 +804,24 @@ fn enrich_with_servers_configured_with_reuse(
             continue;
         }
 
-        // Order sites so unattributed receiver/module_path calls come first,
-        // and select files up to `config.file_budget` by best site priority.
-        sites.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.2.source_file.cmp(&b.2.source_file))
-                .then_with(|| a.1.cmp(&b.1))
-        });
-
-        let mut file_best_priority: BTreeMap<String, u8> = BTreeMap::new();
-        for (priority, _, site) in &sites {
-            file_best_priority
-                .entry(site.source_file.clone())
-                .and_modify(|best| *best = (*best).min(*priority))
-                .or_insert(*priority);
+        let mut files: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (_, site) in &sites {
+            if seen.insert(site.source_file.clone()) {
+                files.push(site.source_file.clone());
+            }
         }
-        let mut ranked_files: Vec<(u8, String)> = file_best_priority
-            .into_iter()
-            .map(|(file, priority)| (priority, file))
-            .collect();
-        ranked_files.sort();
-        let considered = ranked_files.len();
-        if ranked_files.len() > config.file_budget {
-            ranked_files.truncate(config.file_budget);
+        let considered = files.len();
+        if files.len() > LSP_FILE_BUDGET {
+            files.truncate(LSP_FILE_BUDGET);
         }
-        let allowed: BTreeSet<String> = ranked_files.into_iter().map(|(_, file)| file).collect();
+        let allowed: BTreeSet<&str> = files.iter().map(String::as_str).collect();
 
-        let (effective_spec, binary_path) = match resolve_server_binary(*spec, path_var, repo_root)
-        {
-            Ok(resolved) => resolved,
-            Err((failed_binary, reason)) => {
+        let binary_path = match which_binary(spec.binary, path_var, repo_root) {
+            Ok(path) => path,
+            Err(reason) => {
                 report.servers.push(LspServerStatus {
-                    binary: failed_binary.to_string(),
+                    binary: spec.binary.to_string(),
                     did_not_run: Some(reason),
                     files_considered: considered,
                     ..LspServerStatus::default()
@@ -1424,37 +830,18 @@ fn enrich_with_servers_configured_with_reuse(
             }
         };
 
-        let is_rust_analyzer = effective_spec.binary == "rust-analyzer";
-        let _temp_target_dir = is_rust_analyzer.then(|| OwnedTempDir::new("ra-target"));
-        let session_options = if let Some(target_dir) = &_temp_target_dir {
-            LspSessionOptions {
-                request_budget: config.request_budget,
-                initialization_options: Some(rust_analyzer_init_options(
-                    config,
-                    target_dir.path(),
-                    repo_root,
-                )),
-                server_status: true,
-            }
-        } else {
-            LspSessionOptions {
-                request_budget: config.request_budget,
-                ..LspSessionOptions::default()
-            }
-        };
-
         let mut client = match LspClient::spawn_with(
-            &effective_spec,
+            spec,
             &binary_path,
             repo_root,
             deadline,
-            &session_options,
+            &LspSessionOptions::default(),
             Some(cancel),
         ) {
             Ok(client) => client,
             Err(reason) => {
                 report.servers.push(LspServerStatus {
-                    binary: effective_spec.binary.to_string(),
+                    binary: spec.binary.to_string(),
                     did_not_run: Some(reason),
                     files_considered: considered,
                     ..LspServerStatus::default()
@@ -1464,61 +851,20 @@ fn enrich_with_servers_configured_with_reuse(
         };
 
         let version = client.server_version.clone();
-
-        // Real rust-analyzer announces `serverInfo.name = "rust-analyzer"` and
-        // loads Cargo metadata asynchronously. Wait for `experimental/serverStatus`
-        // `quiescent: true` before issuing definition requests; fake test stubs
-        // without rust-analyzer serverInfo skip this wait.
-        if is_rust_analyzer
-            && version
-                .as_deref()
-                .is_some_and(|v| v.starts_with("rust-analyzer"))
-        {
-            let load_deadline = (Instant::now() + config.load_budget).min(deadline);
-            match client.wait_quiescent_checked(load_deadline, config.memory_cap_bytes) {
-                Ok(health) if health.health == "error" => {
-                    let detail = health
-                        .message
-                        .unwrap_or_else(|| "rust-analyzer reported error health".into());
-                    let _ = client.shutdown();
-                    report.servers.push(LspServerStatus {
-                        binary: effective_spec.binary.to_string(),
-                        version,
-                        did_not_run: Some(LspDidNotRun::WorkspaceLoadFailed(detail)),
-                        files_considered: considered,
-                        ..LspServerStatus::default()
-                    });
-                    continue;
-                }
-                Ok(_) => {}
-                Err(reason) => {
-                    let _ = client.shutdown();
-                    report.servers.push(LspServerStatus {
-                        binary: effective_spec.binary.to_string(),
-                        version,
-                        did_not_run: Some(reason),
-                        files_considered: considered,
-                        ..LspServerStatus::default()
-                    });
-                    continue;
-                }
-            }
-        }
-
         let mut finished_files = BTreeSet::new();
         // Files skipped for a stated reason rather than left unfinished: no
         // site in them had a position, or no in-repository URI names them.
         let mut skipped_files: BTreeSet<&str> = BTreeSet::new();
         let mut unaddressable_files: BTreeSet<&str> = BTreeSet::new();
         let mut status = LspServerStatus {
-            binary: effective_spec.binary.to_string(),
+            binary: spec.binary.to_string(),
             files_considered: considered,
             ..LspServerStatus::default()
         };
         let edges_before = decisions.len();
         let mut failed: Option<LspDidNotRun> = None;
 
-        for (_, index, site) in &sites {
+        for (index, site) in &sites {
             if !allowed.contains(site.source_file.as_str()) {
                 continue;
             }
@@ -1528,10 +874,6 @@ fn enrich_with_servers_configured_with_reuse(
             }
             if Instant::now() >= deadline {
                 failed = Some(LspDidNotRun::TimedOut);
-                break;
-            }
-            if let Err(reason) = client.check_memory_cap(config.memory_cap_bytes) {
-                failed = Some(reason);
                 break;
             }
             let file = site.source_file.as_str();
@@ -1555,13 +897,13 @@ fn enrich_with_servers_configured_with_reuse(
                 .entry(key)
                 .or_insert_with(|| LineIndex::new(source))
                 .position(source, byte);
-            match client.definition_with_retry(file, &uri, source, line, character) {
-                Ok(Some((locations, drops))) => {
+            match client.definition(file, &uri, source, line, character) {
+                Ok((locations, drops)) => {
                     status.locations_undecodable += drops.undecodable;
                     status.locations_outside_repo += drops.outside_repo;
                     finished_files.insert(site.source_file.clone());
                     let answer = LspSiteAnswer {
-                        server: effective_spec.binary.to_string(),
+                        server: spec.binary.to_string(),
                         server_version: version.clone().unwrap_or_else(|| "unknown".into()),
                         locations,
                     };
@@ -1572,11 +914,6 @@ fn enrich_with_servers_configured_with_reuse(
                         debug_assert!(!matches!(decided, Resolution::UniqueGlobal { .. }));
                         decisions.push((*index, decided));
                     }
-                }
-                Ok(None) => {
-                    // Per-site JSON-RPC error (e.g. ContentModified) while the
-                    // session remained healthy: abstain on this site and keep going.
-                    finished_files.insert(site.source_file.clone());
                 }
                 Err(reason) => {
                     failed = Some(reason);
@@ -1597,31 +934,12 @@ fn enrich_with_servers_configured_with_reuse(
             | Some(reason @ LspDidNotRun::NonZeroExit { .. })
             | Some(reason @ LspDidNotRun::MissingBinary)
             | Some(reason @ LspDidNotRun::RefusedBinary(_))
-            | Some(reason @ LspDidNotRun::MemoryLimitExceeded { .. })
-            | Some(reason @ LspDidNotRun::WorkspaceLoadFailed(_))
             | Some(reason @ LspDidNotRun::Protocol(_))
             | Some(reason @ LspDidNotRun::TimedOut)
             | Some(reason @ LspDidNotRun::Cancelled) => Some(reason),
             None if unfinished > 0 => Some(LspDidNotRun::TimedOut),
             None => None,
         };
-        if did_not_run.is_none() {
-            let server_version = version.clone().unwrap_or_else(|| "unknown".into());
-            for file in &finished_files {
-                if skipped_files.contains(file.as_str()) {
-                    continue;
-                }
-                file_enrichments
-                    .entry(file.clone())
-                    .or_insert_with(|| LspFileEnrichment {
-                        server_binary: effective_spec.binary.to_string(),
-                        server_version: server_version.clone(),
-                        binary_path: binary_path.path().to_path_buf(),
-                        edges: Vec::new(),
-                        resolved_site_keys: Vec::new(),
-                    });
-            }
-        }
         report.servers.push(LspServerStatus {
             version,
             ran: did_not_run.is_none(),
@@ -1633,72 +951,11 @@ fn enrich_with_servers_configured_with_reuse(
         let _ = client.shutdown();
     }
 
-    // Record per-file edges and resolved site keys before mutating `resolution`.
-    for (index, decided) in &decisions {
-        let Some(site) = resolution.unresolved.get(*index) else {
-            continue;
-        };
-        let Some(entry) = file_enrichments.get_mut(&site.source_file) else {
-            continue;
-        };
-        if let Some(site_key) = site_keys.get(*index) {
-            entry.resolved_site_keys.push(site_key.clone());
-        }
-        let decided_arc = Arc::new(decided.clone());
-        let details = match decided {
-            Resolution::LanguageServer {
-                server,
-                server_version,
-                ..
-            }
-            | Resolution::LanguageServerDispatch {
-                server,
-                server_version,
-                ..
-            } => Some(lsp_edge_details(server, server_version)),
-            _ => None,
-        };
-        match decided {
-            Resolution::LanguageServer {
-                target_symbol,
-                target_file,
-                ..
-            } => {
-                entry.edges.push(ResolvedEdge::resolved(
-                    site.source_file.clone(),
-                    target_file.clone(),
-                    site.source_symbol.clone(),
-                    target_symbol.clone(),
-                    EdgeKind::Calls,
-                    decided_arc,
-                    details,
-                ));
-            }
-            Resolution::LanguageServerDispatch { candidates, .. } => {
-                for (target_file, target_symbol) in candidates.iter() {
-                    entry.edges.push(ResolvedEdge::resolved(
-                        site.source_file.clone(),
-                        target_file.clone(),
-                        site.source_symbol.clone(),
-                        target_symbol.clone(),
-                        EdgeKind::Calls,
-                        Arc::clone(&decided_arc),
-                        details.clone(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-
     let edges_added = apply_language_server_resolutions(resolution, &decisions);
     report.edges_added = edges_added;
     report.sites_resolved = decisions.len();
     report.sites_left_unresolved = resolution.unresolved.len();
-    LspEnrichmentOutcome {
-        report,
-        file_enrichments,
-    }
+    report
 }
 
 /// The language server `name` names on `path_var` (the `PATH` value), through
@@ -2099,113 +1356,18 @@ impl<'cancel> LspClient<'cancel> {
         Ok(client)
     }
 
-    /// Ask where the symbol at `line`/`character` of `relative` is defined,
-    /// retrying up to twice on transient per-request JSON-RPC errors (such as
-    /// rust-analyzer's `ContentModified`) while the session remains healthy.
-    /// Returns `Ok(None)` if the site still returned a JSON-RPC error after
-    /// retries, or `Err` on a fatal session error.
-    fn definition_with_retry(
+    /// Ask where the symbol at `line`/`character` of `relative` is defined.
+    /// `uri` is `relative`'s [`uri_for_repo_file`], built by the caller so a
+    /// file no URI can name is skipped there rather than failing the session.
+    fn definition(
         &mut self,
         relative: &str,
         uri: &str,
         source: &str,
         line: u32,
         character: u32,
-    ) -> Result<Option<(Vec<LspLocation>, LocationDrops)>, LspDidNotRun> {
-        for attempt in 0..3 {
-            if attempt > 0 {
-                if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(LspDidNotRun::Cancelled);
-                }
-                if Instant::now() >= self.deadline {
-                    return Err(LspDidNotRun::TimedOut);
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            match self.locate(LspQuery::Definition, relative, uri, source, line, character) {
-                Ok(answer) => return Ok(Some(answer)),
-                Err(LspDidNotRun::Protocol(_)) if self.outgoing.is_some() => continue,
-                Err(reason) => return Err(reason),
-            }
-        }
-        Ok(None)
-    }
-
-    /// Block until the server reports `experimental/serverStatus` with
-    /// `quiescent: true`, checking cancellation and `memory_cap_bytes` on each
-    /// poll slice.
-    fn wait_quiescent_checked(
-        &mut self,
-        deadline: Instant,
-        memory_cap_bytes: Option<u64>,
-    ) -> Result<LspServerHealth, LspDidNotRun> {
-        let deadline = deadline.min(self.deadline);
-        loop {
-            if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                self.kill();
-                return Err(LspDidNotRun::Cancelled);
-            }
-            self.check_memory_cap(memory_cap_bytes)?;
-            let now = Instant::now();
-            if now >= deadline {
-                self.kill();
-                return Err(LspDidNotRun::TimedOut);
-            }
-            let slice_deadline = (now + Duration::from_millis(250)).min(deadline);
-            let message = match self
-                .incoming
-                .recv_timeout(slice_deadline.saturating_duration_since(Instant::now()))
-            {
-                Ok(Incoming::Message(value)) => value,
-                Ok(Incoming::Failed(reason)) => {
-                    self.kill();
-                    return Err(reason);
-                }
-                Ok(Incoming::Eof) | Err(RecvTimeoutError::Disconnected) => {
-                    return self.handle_eof();
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-            };
-            if message.get("method").and_then(Value::as_str) != Some("experimental/serverStatus") {
-                continue;
-            }
-            let params = message.get("params");
-            if params
-                .and_then(|p| p.get("quiescent"))
-                .and_then(Value::as_bool)
-                != Some(true)
-            {
-                continue;
-            }
-            let text = |key: &str| {
-                params
-                    .and_then(|p| p.get(key))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            };
-            return Ok(LspServerHealth {
-                health: text("health").unwrap_or_else(|| "unknown".into()),
-                message: text("message"),
-            });
-        }
-    }
-
-    /// Enforce `memory_cap_bytes` against the child process RSS, killing the
-    /// session if exceeded.
-    fn check_memory_cap(&mut self, memory_cap_bytes: Option<u64>) -> Result<(), LspDidNotRun> {
-        let Some(limit_bytes) = memory_cap_bytes else {
-            return Ok(());
-        };
-        if let Some(observed_bytes) = process_rss_bytes(self.session.id()) {
-            if observed_bytes > limit_bytes {
-                self.kill();
-                return Err(LspDidNotRun::MemoryLimitExceeded {
-                    limit_bytes,
-                    observed_bytes,
-                });
-            }
-        }
-        Ok(())
+    ) -> Result<(Vec<LspLocation>, LocationDrops), LspDidNotRun> {
+        self.locate(LspQuery::Definition, relative, uri, source, line, character)
     }
 
     fn locate(
@@ -2331,39 +1493,37 @@ impl<'cancel> LspClient<'cancel> {
                 self.kill();
                 Err(reason)
             }
-            Ok(Incoming::Eof) | Err(RecvTimeoutError::Disconnected) => self.handle_eof(),
+            Ok(Incoming::Eof) | Err(RecvTimeoutError::Disconnected) => {
+                let code = self.session.try_status().and_then(|status| status.code());
+                self.kill();
+                // After the kill, so the group is dead and the child reaped:
+                // nothing holds the pipe and EOF is certain, and the wait ends
+                // at it. The ceiling is generous, not a settle: it bounds only
+                // a descendant that left the group, and a short one is shorter
+                // than a drain thread can wait to be scheduled on a loaded host.
+                // But it is a ceiling inside the caller's own deadline, never
+                // time added to it, and the pass's cancel flag ends it. The
+                // tail is read once; the readout and the JSON report both come
+                // from this one value.
+                let wait_until =
+                    (Instant::now() + subprocess::SESSION_STDERR_EOF_DEADLINE).min(self.deadline);
+                let cancel = self.cancel;
+                let tail = self.session.stderr_tail_until(wait_until, || {
+                    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                });
+                let surfaced = surface_stderr_report(&tail);
+                Err(LspDidNotRun::NonZeroExit {
+                    code,
+                    stderr: surfaced.text,
+                    stderr_complete: tail.complete,
+                    stderr_not_shown: surfaced.bytes_not_shown,
+                })
+            }
             Err(RecvTimeoutError::Timeout) => {
                 self.kill();
                 Err(LspDidNotRun::TimedOut)
             }
         }
-    }
-
-    fn handle_eof<T>(&mut self) -> Result<T, LspDidNotRun> {
-        let code = self.session.try_status().and_then(|status| status.code());
-        self.kill();
-        // After the kill, so the group is dead and the child reaped:
-        // nothing holds the pipe and EOF is certain, and the wait ends
-        // at it. The ceiling is generous, not a settle: it bounds only
-        // a descendant that left the group, and a short one is shorter
-        // than a drain thread can wait to be scheduled on a loaded host.
-        // But it is a ceiling inside the caller's own deadline, never
-        // time added to it, and the pass's cancel flag ends it. The
-        // tail is read once; the readout and the JSON report both come
-        // from this one value.
-        let wait_until =
-            (Instant::now() + subprocess::SESSION_STDERR_EOF_DEADLINE).min(self.deadline);
-        let cancel = self.cancel;
-        let tail = self.session.stderr_tail_until(wait_until, || {
-            cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-        });
-        let surfaced = surface_stderr_report(&tail);
-        Err(LspDidNotRun::NonZeroExit {
-            code,
-            stderr: surfaced.text,
-            stderr_complete: tail.complete,
-            stderr_not_shown: surfaced.bytes_not_shown,
-        })
     }
 
     fn kill(&mut self) {
@@ -2374,17 +1534,7 @@ impl<'cancel> LspClient<'cancel> {
     }
 }
 
-impl Drop for LspClient<'_> {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-/// Standard LSP `languageId` string for a source path.
-pub fn language_id_for(path: &str) -> &'static str {
-    if path.ends_with(".C") {
-        return "cpp";
-    }
+fn language_id_for(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
         "rust"
@@ -2398,33 +1548,6 @@ pub fn language_id_for(path: &str) -> &'static str {
         "javascriptreact"
     } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
         "typescript"
-    } else if lower.ends_with(".c") || lower.ends_with(".h") {
-        "c"
-    } else if lower.ends_with(".cc")
-        || lower.ends_with(".cpp")
-        || lower.ends_with(".cxx")
-        || lower.ends_with(".hh")
-        || lower.ends_with(".hpp")
-        || lower.ends_with(".hxx")
-        || lower.ends_with(".metal")
-    {
-        "cpp"
-    } else if lower.ends_with(".m") {
-        "objective-c"
-    } else if lower.ends_with(".mm") {
-        "objective-cpp"
-    } else if lower.ends_with(".cu") || lower.ends_with(".cuh") {
-        "cuda-cpp"
-    } else if lower.ends_with(".java") {
-        "java"
-    } else if lower.ends_with(".kt") || lower.ends_with(".kts") {
-        "kotlin"
-    } else if lower.ends_with(".cs") {
-        "csharp"
-    } else if lower.ends_with(".rb") || lower.ends_with(".rake") {
-        "ruby"
-    } else if lower.ends_with(".swift") {
-        "swift"
     } else {
         "javascript"
     }
@@ -2750,9 +1873,9 @@ mod uris_and_positions {
             source_symbol: "main".into(),
             callee_name: callee.into(),
             kind: UnresolvedKind::Call,
-            resolution: std::sync::Arc::new(Resolution::Unresolved {
+            resolution: Resolution::Unresolved {
                 reason: String::new(),
-            }),
+            },
             class: crate::model::UnresolvedClass::Unresolved,
             receiver: receiver.map(str::to_string),
             site: Some(crate::model::SiteBytes { start, end }),
@@ -3944,596 +3067,5 @@ cat > /dev/null
             .unwrap();
         assert_eq!(declaration, LspAnswer::default());
         session.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod rust_enrichment {
-    use super::*;
-
-    #[test]
-    fn discover_cargo_workspaces_finds_root_or_nested_and_skips_ignored_dirs() {
-        let scratch = super::uris_and_positions::Scratch::new("cargo-ws");
-        let root = scratch.0.join("polyglot");
-        std::fs::create_dir_all(root.join("rust/crate_a")).unwrap();
-        std::fs::create_dir_all(root.join("vendor/third_party")).unwrap();
-        std::fs::create_dir_all(root.join("testdata/fixture")).unwrap();
-        std::fs::create_dir_all(root.join("target/debug")).unwrap();
-        std::fs::write(root.join("rust/Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(root.join("rust/crate_a/Cargo.toml"), "[package]\n").unwrap();
-        std::fs::write(root.join("vendor/third_party/Cargo.toml"), "[package]\n").unwrap();
-        std::fs::write(root.join("testdata/fixture/Cargo.toml"), "[package]\n").unwrap();
-        std::fs::write(root.join("target/debug/Cargo.toml"), "[package]\n").unwrap();
-
-        let nested = discover_cargo_workspaces(&root);
-        assert_eq!(nested, vec![root.join("rust/Cargo.toml")]);
-
-        // Once a root Cargo.toml exists, it takes precedence.
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        let top = discover_cargo_workspaces(&root);
-        assert_eq!(top, vec![root.join("Cargo.toml")]);
-    }
-
-    #[test]
-    fn site_priority_ranks_unattributed_and_module_path_first_and_skips_builtins() {
-        let make = |class: UnresolvedClass| UnresolvedReference {
-            source_file: "src/lib.rs".into(),
-            source_symbol: "src/lib.rs::f".into(),
-            callee_name: "call".into(),
-            kind: UnresolvedKind::Call,
-            resolution: std::sync::Arc::new(Resolution::Unresolved {
-                reason: String::new(),
-            }),
-            class,
-            receiver: None,
-            site: None,
-        };
-        assert_eq!(site_priority(&make(UnresolvedClass::Builtin)), None);
-        assert_eq!(
-            site_priority(&make(UnresolvedClass::HostGlobal {
-                environment: "web".into()
-            })),
-            None
-        );
-        assert_eq!(site_priority(&make(UnresolvedClass::LocalBinding)), None);
-        assert_eq!(
-            site_priority(&make(UnresolvedClass::UninferredReceiver)),
-            Some(0)
-        );
-        assert_eq!(site_priority(&make(UnresolvedClass::ModulePath)), Some(0));
-        assert_eq!(site_priority(&make(UnresolvedClass::Unresolved)), Some(0));
-        assert_eq!(
-            site_priority(&make(UnresolvedClass::UnresolvedMember)),
-            Some(0)
-        );
-        assert_eq!(
-            site_priority(&make(UnresolvedClass::External {
-                module: "dep".into()
-            })),
-            Some(1)
-        );
-        assert_eq!(site_priority(&make(UnresolvedClass::NoNamesake)), Some(2));
-    }
-
-    #[test]
-    fn site_priority_ranks_module_path_call_and_type_above_name() {
-        let make = |kind: UnresolvedKind, reason: &str| UnresolvedReference {
-            source_file: "src/lib.rs".into(),
-            source_symbol: "src/lib.rs::f".into(),
-            callee_name: "target".into(),
-            kind,
-            resolution: std::sync::Arc::new(Resolution::Unresolved {
-                reason: reason.into(),
-            }),
-            class: UnresolvedClass::ModulePath,
-            receiver: Some("crate::mod_a".into()),
-            site: None,
-        };
-        let call_prio = site_priority(&make(UnresolvedKind::Call, ""));
-        let type_prio = site_priority(&make(
-            UnresolvedKind::Reference,
-            "no resolution rung matched Type reference \"Foo\" in src/lib.rs family Rust",
-        ));
-        let name_prio = site_priority(&make(
-            UnresolvedKind::Reference,
-            "no resolution rung matched Name reference \"BAR\" in src/lib.rs family Rust",
-        ));
-        assert_eq!(call_prio, Some(0));
-        assert_eq!(type_prio, Some(0));
-        assert!(
-            name_prio > call_prio,
-            "ModulePath Call ({call_prio:?}) must outrank ModulePath Name ({name_prio:?})"
-        );
-        assert!(
-            name_prio > type_prio,
-            "ModulePath Type ({type_prio:?}) must outrank ModulePath Name ({name_prio:?})"
-        );
-    }
-
-    #[cfg(all(feature = "parse", unix))]
-    #[test]
-    fn workspace_load_error_skips_enrichment_and_preserves_static_graph() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = super::uris_and_positions::Scratch::new("ra-load-err");
-        let root = scratch.0.join("repo");
-        let bin = scratch.0.join("bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let script = r#"#!/bin/sh
-init='{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"rust-analyzer","version":"test-1"}}}'
-err='{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{"health":"error","quiescent":true,"message":"cargo metadata failed"}}'
-for body in "$init" "$err"; do
-  printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
-done
-cat > /dev/null
-"#;
-        let server = bin.join("rust-analyzer");
-        std::fs::write(&server, script).unwrap();
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let source = "fn local_ok() {}\nfn main() { local_ok(); a.run(); }\n";
-        std::fs::write(root.join("main.rs"), source).unwrap();
-        let extractions = [devmap_extract::extract_file("main.rs", source)];
-        let mut resolver = crate::resolver::Resolver::new();
-        resolver.index_extractions(&extractions);
-        let mut resolution = resolver.resolve_all(&extractions).unwrap();
-        let static_edge_keys: Vec<(String, String)> = resolution
-            .edges
-            .iter()
-            .map(|e| (e.source_symbol.clone(), e.target_symbol.clone()))
-            .collect();
-        let static_unresolved = resolution.unresolved.len();
-
-        let sources = BTreeMap::from([("main.rs".to_string(), source.to_string())]);
-        let report = enrich_with_servers_configured(
-            &[LSP_SERVERS[0]],
-            Some(bin.as_os_str()),
-            &root,
-            &extractions,
-            &sources,
-            &mut resolution,
-            &LspEnrichmentConfig::default(),
-            &AtomicBool::new(false),
-        );
-
-        assert_eq!(report.edges_added, 0);
-        let after_edge_keys: Vec<(String, String)> = resolution
-            .edges
-            .iter()
-            .map(|e| (e.source_symbol.clone(), e.target_symbol.clone()))
-            .collect();
-        assert_eq!(after_edge_keys, static_edge_keys);
-        assert_eq!(resolution.unresolved.len(), static_unresolved);
-        let status = &report.servers[0];
-        assert!(!status.ran);
-        assert!(
-            matches!(
-                &status.did_not_run,
-                Some(LspDidNotRun::WorkspaceLoadFailed(msg)) if msg.contains("cargo metadata failed")
-            ),
-            "{status:?}"
-        );
-        let lines = report.status_lines().join("\n");
-        assert!(lines.contains("workspace_load_failed"), "{lines}");
-        assert!(lines.contains("cargo metadata failed"), "{lines}");
-    }
-
-    #[cfg(all(feature = "parse", target_os = "linux"))]
-    #[test]
-    fn memory_cap_kills_server_and_reports_memory_limit_exceeded() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = super::uris_and_positions::Scratch::new("ra-mem-cap");
-        let root = scratch.0.join("repo");
-        let bin = scratch.0.join("bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let server = bin.join("fake-lsp");
-        std::fs::write(&server, super::session_bounds::FAKE_SERVER).unwrap();
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let source = "fn main() { a.run(); }\n";
-        std::fs::write(root.join("main.rs"), source).unwrap();
-        let extractions = [devmap_extract::extract_file("main.rs", source)];
-        let mut resolver = crate::resolver::Resolver::new();
-        resolver.index_extractions(&extractions);
-        let mut resolution = resolver.resolve_all(&extractions).unwrap();
-
-        let log = scratch.0.join("positions.log");
-        let answer = file_uri(&root.canonicalize().unwrap().join("main.rs")).unwrap();
-        let args: &'static [&'static str] = Box::leak(
-            vec![
-                Box::leak(log.display().to_string().into_boxed_str()) as &str,
-                Box::leak(answer.into_boxed_str()) as &str,
-            ]
-            .into_boxed_slice(),
-        );
-        let spec = LspServerSpec {
-            binary: "fake-lsp",
-            args,
-            extensions: &[".rs"],
-        };
-        let config = LspEnrichmentConfig {
-            memory_cap_bytes: Some(1),
-            ..LspEnrichmentConfig::default()
-        };
-        let sources = BTreeMap::from([("main.rs".to_string(), source.to_string())]);
-        let report = enrich_with_servers_configured(
-            &[spec],
-            Some(bin.as_os_str()),
-            &root,
-            &extractions,
-            &sources,
-            &mut resolution,
-            &config,
-            &AtomicBool::new(false),
-        );
-
-        let status = &report.servers[0];
-        assert!(!status.ran);
-        assert!(
-            matches!(
-                status.did_not_run,
-                Some(LspDidNotRun::MemoryLimitExceeded {
-                    limit_bytes: 1,
-                    observed_bytes
-                }) if observed_bytes > 1
-            ),
-            "{status:?}"
-        );
-        let lines = report.status_lines().join("\n");
-        assert!(lines.contains("memory_limit_exceeded"), "{lines}");
-    }
-
-    #[cfg(all(feature = "parse", unix))]
-    #[test]
-    fn transient_json_rpc_error_retries_and_recovers_without_aborting() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = super::uris_and_positions::Scratch::new("ra-retry");
-        let root = scratch.0.join("repo");
-        let bin = scratch.0.join("bin");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-
-        let source = "fn target() {}\nfn main() { a.run(); }\n";
-        std::fs::write(root.join("main.rs"), source).unwrap();
-        let answer = file_uri(&root.canonicalize().unwrap().join("main.rs")).unwrap();
-
-        // Fails the first definition request with ContentModified (-32801),
-        // succeeds on the retry.
-        let script = format!(
-            r#"#!/bin/sh
-answer='{answer}'
-count=0
-while :; do
-  len=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    [ -z "$line" ] && break
-    case "$line" in
-      Content-Length:*) len=$(printf '%s' "${{line#Content-Length:}}" | tr -d ' ') ;;
-    esac
-  done
-  [ -z "$len" ] && exit 0
-  body=$(dd bs=1 count="$len" 2>/dev/null)
-  case "$body" in
-    *'"method":"exit"'*) exit 0 ;;
-  esac
-  id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  [ -z "$id" ] && continue
-  case "$body" in
-    *'"method":"textDocument/definition"'*)
-      count=$((count + 1))
-      if [ "$count" -eq 1 ]; then
-        resp='{{"jsonrpc":"2.0","id":'"$id"',"error":{{"code":-32801,"message":"content modified"}}}}'
-      else
-        resp='{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"uri":"'"$answer"'","range":{{"start":{{"line":0,"character":3}},"end":{{"line":0,"character":9}}}}}}]}}'
-      fi ;;
-    *) resp='{{"jsonrpc":"2.0","id":'"$id"',"result":null}}' ;;
-  esac
-  printf 'Content-Length: %s\r\n\r\n%s' "$(printf '%s' "$resp" | wc -c | tr -d ' ')" "$resp"
-done
-"#
-        );
-        let server = bin.join("retry-lsp");
-        std::fs::write(&server, script).unwrap();
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let extractions = [devmap_extract::extract_file("main.rs", source)];
-        let mut resolver = crate::resolver::Resolver::new();
-        resolver.index_extractions(&extractions);
-        let mut resolution = resolver.resolve_all(&extractions).unwrap();
-
-        let spec = LspServerSpec {
-            binary: "retry-lsp",
-            args: &[],
-            extensions: &[".rs"],
-        };
-        let sources = BTreeMap::from([("main.rs".to_string(), source.to_string())]);
-        let report = enrich_with_servers_configured(
-            &[spec],
-            Some(bin.as_os_str()),
-            &root,
-            &extractions,
-            &sources,
-            &mut resolution,
-            &LspEnrichmentConfig::default(),
-            &AtomicBool::new(false),
-        );
-
-        assert!(report.servers[0].ran, "{:?}", report.status_lines());
-        assert_eq!(report.edges_added, 1);
-    }
-}
-
-#[cfg(test)]
-mod polyglot_coverage_tests {
-    use super::*;
-
-    #[test]
-    fn lsp_servers_covers_all_ten_major_ecosystems() {
-        let binaries: Vec<&str> = LSP_SERVERS.iter().map(|s| s.binary).collect();
-        assert_eq!(
-            binaries,
-            vec![
-                "rust-analyzer",
-                "gopls",
-                "pyright",
-                "typescript-language-server",
-                "clangd",
-                "jdtls",
-                "kotlin-language-server",
-                "csharp-ls",
-                "ruby-lsp",
-                "sourcekit-lsp",
-            ]
-        );
-
-        let sample_paths = [
-            ("src/lib.rs", "rust-analyzer"),
-            ("pkg/main.go", "gopls"),
-            ("app/mod.py", "pyright"),
-            ("app/types.pyi", "pyright"),
-            ("web/index.ts", "typescript-language-server"),
-            ("web/App.tsx", "typescript-language-server"),
-            ("web/util.mjs", "typescript-language-server"),
-            ("native/core.c", "clangd"),
-            ("native/core.h", "clangd"),
-            ("native/engine.cpp", "clangd"),
-            ("native/engine.cc", "clangd"),
-            ("native/engine.cxx", "clangd"),
-            ("native/engine.C", "clangd"),
-            ("native/engine.hpp", "clangd"),
-            ("native/bridge.m", "clangd"),
-            ("native/bridge.mm", "clangd"),
-            ("native/shader.metal", "clangd"),
-            ("native/kernel.cu", "clangd"),
-            ("native/kernel.cuh", "clangd"),
-            ("jvm/App.java", "jdtls"),
-            ("jvm/App.kt", "kotlin-language-server"),
-            ("jvm/build.kts", "kotlin-language-server"),
-            ("dotnet/Program.cs", "csharp-ls"),
-            ("ruby/app.rb", "ruby-lsp"),
-            ("ruby/Rakefile.rake", "ruby-lsp"),
-            ("ios/App.swift", "sourcekit-lsp"),
-        ];
-        for (path, expected_binary) in sample_paths {
-            let matched = LSP_SERVERS
-                .iter()
-                .find(|spec| spec.covers_path(path))
-                .map(|spec| spec.binary);
-            assert_eq!(
-                matched,
-                Some(expected_binary),
-                "expected {path} to match {expected_binary}"
-            );
-        }
-    }
-
-    #[test]
-    fn language_id_for_maps_all_ten_ecosystems_accurately() {
-        let cases = [
-            ("src/lib.rs", "rust"),
-            ("cmd/main.go", "go"),
-            ("app/run.py", "python"),
-            ("app/stub.pyi", "python"),
-            ("web/App.tsx", "typescriptreact"),
-            ("web/App.jsx", "javascriptreact"),
-            ("web/index.ts", "typescript"),
-            ("web/index.mts", "typescript"),
-            ("web/index.cts", "typescript"),
-            ("web/index.js", "javascript"),
-            ("web/index.mjs", "javascript"),
-            ("web/index.cjs", "javascript"),
-            ("native/a.c", "c"),
-            ("native/a.h", "c"),
-            ("native/a.C", "cpp"),
-            ("native/a.cc", "cpp"),
-            ("native/a.cpp", "cpp"),
-            ("native/a.cxx", "cpp"),
-            ("native/a.hh", "cpp"),
-            ("native/a.hpp", "cpp"),
-            ("native/a.hxx", "cpp"),
-            ("native/a.metal", "cpp"),
-            ("native/a.m", "objective-c"),
-            ("native/a.mm", "objective-cpp"),
-            ("native/a.cu", "cuda-cpp"),
-            ("native/a.cuh", "cuda-cpp"),
-            ("jvm/Main.java", "java"),
-            ("jvm/Main.kt", "kotlin"),
-            ("jvm/Build.kts", "kotlin"),
-            ("dotnet/App.cs", "csharp"),
-            ("ruby/app.rb", "ruby"),
-            ("ruby/tasks.rake", "ruby"),
-            ("ios/App.swift", "swift"),
-        ];
-        for (path, expected) in cases {
-            assert_eq!(language_id_for(path), expected, "for {path}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_server_binary_uses_fallback_on_missing_and_refuses_in_repo() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = super::uris_and_positions::Scratch::new("lsp-fallback");
-        let repo = scratch.0.join("repo");
-        let external_bin = scratch.0.join("external-bin");
-        let empty_bin = scratch.0.join("empty-bin");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&external_bin).unwrap();
-        std::fs::create_dir_all(&empty_bin).unwrap();
-
-        let write_exec = |path: &Path| {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-
-        let csharp_spec = LSP_SERVERS
-            .iter()
-            .copied()
-            .find(|s| s.binary == "csharp-ls")
-            .unwrap();
-        let ruby_spec = LSP_SERVERS
-            .iter()
-            .copied()
-            .find(|s| s.binary == "ruby-lsp")
-            .unwrap();
-
-        // Missing primary + missing fallback -> MissingBinary on primary.
-        let err =
-            resolve_server_binary(csharp_spec, Some(empty_bin.as_os_str()), &repo).unwrap_err();
-        assert_eq!(err, ("csharp-ls", LspDidNotRun::MissingBinary));
-
-        // Missing primary + present fallback -> selects fallback with its args.
-        write_exec(&external_bin.join("omnisharp"));
-        write_exec(&external_bin.join("solargraph"));
-        let (eff_cs, _) =
-            resolve_server_binary(csharp_spec, Some(external_bin.as_os_str()), &repo).unwrap();
-        assert_eq!(eff_cs.binary, "omnisharp");
-        assert_eq!(eff_cs.args, &["-lsp"]);
-
-        let (eff_rb, _) =
-            resolve_server_binary(ruby_spec, Some(external_bin.as_os_str()), &repo).unwrap();
-        assert_eq!(eff_rb.binary, "solargraph");
-        assert_eq!(eff_rb.args, &["stdio"]);
-
-        // Refused primary inside repo must fail closed and NOT fall back to omnisharp.
-        write_exec(&repo.join("csharp-ls"));
-        let combined_path = std::env::join_paths([repo.as_path(), external_bin.as_path()]).unwrap();
-        let refused =
-            resolve_server_binary(csharp_spec, Some(combined_path.as_os_str()), &repo).unwrap_err();
-        assert_eq!(refused.0, "csharp-ls");
-        assert!(
-            matches!(refused.1, LspDidNotRun::RefusedBinary(_)),
-            "in-repo primary must fail closed with RefusedBinary, got: {:?}",
-            refused.1
-        );
-    }
-
-    #[test]
-    fn enrich_reports_all_ten_ecosystems_and_explicit_skipped_languages() {
-        let scratch = super::uris_and_positions::Scratch::new("lsp-skipped-langs");
-        let repo = scratch.0.join("repo");
-        let empty_bin = scratch.0.join("empty-bin");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&empty_bin).unwrap();
-
-        let make_unresolved = |file: &str| UnresolvedReference {
-            source_file: file.to_string(),
-            source_symbol: format!("{file}::f"),
-            callee_name: "target".to_string(),
-            kind: UnresolvedKind::Call,
-            resolution: Arc::new(Resolution::Unresolved {
-                reason: "unresolved".into(),
-            }),
-            class: UnresolvedClass::UninferredReceiver,
-            receiver: Some("x".into()),
-            site: None,
-        };
-
-        let mut resolution = ResolutionResult {
-            edges: Vec::new(),
-            receiver_types: BTreeMap::new(),
-            reexport_chains: BTreeMap::new(),
-            unresolved: vec![
-                make_unresolved("a.rs"),
-                make_unresolved("a.go"),
-                make_unresolved("a.py"),
-                make_unresolved("a.ts"),
-                make_unresolved("a.cpp"),
-                make_unresolved("A.java"),
-                make_unresolved("A.kt"),
-                make_unresolved("A.cs"),
-                make_unresolved("a.rb"),
-                make_unresolved("A.swift"),
-                // Uncovered modeled languages: should appear in skipped_languages.
-                make_unresolved("a.php"),
-                make_unresolved("b.php"),
-                make_unresolved("a.lua"),
-            ],
-        };
-
-        let config = LspEnrichmentConfig {
-            path_override: Some(empty_bin.into_os_string()),
-            ..LspEnrichmentConfig::default()
-        };
-        let outcome = enrich_with_language_servers_with_reuse(
-            &repo,
-            &[],
-            &BTreeMap::new(),
-            &mut resolution,
-            &config,
-            &BTreeSet::new(),
-            &AtomicBool::new(false),
-        );
-        let report = outcome.report;
-
-        // All 10 covered ecosystems report missing_binary.
-        assert_eq!(report.servers.len(), 10);
-        for server in &report.servers {
-            assert_eq!(
-                server.did_not_run,
-                Some(LspDidNotRun::MissingBinary),
-                "expected missing_binary for {}",
-                server.binary
-            );
-            assert_eq!(server.files_considered, 1);
-        }
-
-        // Uncovered languages are explicitly reported instead of silently skipped.
-        assert_eq!(
-            report.skipped_languages,
-            vec![
-                LspSkippedLanguage {
-                    language: "lua".into(),
-                    files: 1,
-                    sites: 1,
-                },
-                LspSkippedLanguage {
-                    language: "php".into(),
-                    files: 2,
-                    sites: 2,
-                },
-            ]
-        );
-        let status = report.status_lines().join("\n");
-        assert!(
-            status.contains(
-                "lsp: php skipped (no configured server) — 2 file(s), 2 unresolved site(s)"
-            ),
-            "expected php skipped line in status:\n{status}"
-        );
-        assert!(
-            status.contains(
-                "lsp: lua skipped (no configured server) — 1 file(s), 1 unresolved site(s)"
-            ),
-            "expected lua skipped line in status:\n{status}"
-        );
     }
 }

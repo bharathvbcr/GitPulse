@@ -109,7 +109,7 @@ fn a_grammarless_file_still_gets_a_file_node() {
 /// real declaration recovery reports `Fallback`.
 #[test]
 fn the_file_node_alone_is_never_reported_as_a_recovery() {
-    let bare = crate::extract_file("scripts/empty.vb", "' comment only\n");
+    let bare = crate::extract_file("scripts/manifest.psd1", "@{ ModuleVersion = '1.0' }\n");
     assert!(
         matches!(bare.parse_outcome, ParseOutcome::Failed { .. }),
         "a File node is not a recovered declaration, got {:?}",
@@ -121,7 +121,7 @@ fn the_file_node_alone_is_never_reported_as_a_recovery() {
         bare.engine
     );
 
-    let recovered = crate::extract_file("scripts/user.vb", "Class User\nEnd Class\n");
+    let recovered = crate::extract_file("api/user.proto", "message User {\n  string id = 1;\n}\n");
     assert!(
         matches!(recovered.parse_outcome, ParseOutcome::Fallback { .. }),
         "a real declaration recovery still reports Fallback, got {:?}",
@@ -1253,7 +1253,6 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                     (SymbolKind::File, "f.py", true),
                     (SymbolKind::Variable, "f.py::CONST", false),
                     (SymbolKind::Class, "f.py::Widget", false),
-                    (SymbolKind::Field, "f.py::Widget.attr", false),
                     (SymbolKind::Method, "f.py::Widget.render", false),
                     (SymbolKind::Function, "f.py::helper", false),
                 ],
@@ -1268,10 +1267,8 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                     (SymbolKind::Method, "f.ts::Shape.area", true),
                     (SymbolKind::Interface, "f.ts::Alias", true),
                     (SymbolKind::Class, "f.ts::Box", true),
-                    (SymbolKind::Field, "f.ts::Box.size", false),
                     (SymbolKind::Method, "f.ts::Box.area", true),
                     (SymbolKind::Function, "f.ts::make", true),
-                    (SymbolKind::Variable, "f.ts::local", false),
                 ],
             ),
             (
@@ -1281,7 +1278,6 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                 &[
                     (SymbolKind::File, "f.rs", true),
                     (SymbolKind::Struct, "f.rs::Thing", true),
-                    (SymbolKind::Field, "f.rs::Thing.id", true),
                     (SymbolKind::Enum, "f.rs::Mode", true),
                     (SymbolKind::Trait, "f.rs::Doer", true),
                     (SymbolKind::Method, "f.rs::Doer.go", false),
@@ -1298,7 +1294,6 @@ fn each_grammar_extracts_its_exact_symbol_set() {
                 &[
                     (SymbolKind::File, "f.go", true),
                     (SymbolKind::Struct, "f.go::Client", true),
-                    (SymbolKind::Field, "f.go::Client.ID", true),
                     // An interface is an `Interface`, and each method it
                     // requires is a symbol a call through it can name.
                     (SymbolKind::Interface, "f.go::Runner", true),
@@ -2144,28 +2139,16 @@ fn a_go_file_without_a_real_constraint_reports_none() {
     assert!(!python.go_build_constrained, "the flag is Go-only");
 }
 
-fn parse_python_all_exports(source: &str) -> std::collections::BTreeSet<String> {
-    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language)
-        .expect("python grammar must load");
-    let tree = parser
-        .parse(source, None)
-        .expect("python source must parse");
-    python_all_exports(tree.root_node(), source)
-}
-
-/// `__all__` is read only where it is actually assigned at module scope.
+/// `__all__` is read only where it is actually assigned.
 ///
-/// `__all__` is a module's explicit public API, so a name in it can never be
-/// dead; reading the syntax tree rather than raw source text avoids losing
-/// type-annotated or commented lists and avoids reading docstrings or nested
-/// scopes as module exports.
+/// The slice offset past the `__all__` token was mutable from `+` to `-`
+/// and `*`. `__all__` is a module's explicit public API, so a name in it can
+/// never be dead; reading the wrong slice either loses the list (every
+/// exported name becomes deletable) or reads an arbitrary window of source
+/// as export names.
 #[test]
 fn python_all_is_read_only_where_it_is_assigned() {
-    let exports =
-        parse_python_all_exports("__all__ = [\"alpha\", 'beta']\n__all__ += [\"gamma\"]\n");
+    let exports = python_all_exports("__all__ = [\"alpha\", 'beta']\n__all__ += [\"gamma\"]\n");
     assert_eq!(
         exports.iter().map(String::as_str).collect::<Vec<_>>(),
         ["alpha", "beta", "gamma"],
@@ -2175,24 +2158,24 @@ fn python_all_is_read_only_where_it_is_assigned() {
 
     // A name that merely contains `__all__` is not an `__all__` assignment.
     assert!(
-        parse_python_all_exports("my__all__ = [\"nope\"]\n").is_empty(),
+        python_all_exports("my__all__ = [\"nope\"]\n").is_empty(),
         "a longer identifier must not be read as `__all__`"
     );
 
     // An `__all__` inside a comment is not a declaration.
     assert!(
-        parse_python_all_exports("# __all__ = [\"ignored\"]\n").is_empty(),
+        python_all_exports("# __all__ = [\"ignored\"]\n").is_empty(),
         "a commented-out `__all__` must not export"
     );
     assert!(
-        parse_python_all_exports("x = 1  # see __all__ = [\"ignored\"]\n").is_empty(),
+        python_all_exports("x = 1  # see __all__ = [\"ignored\"]\n").is_empty(),
         "a trailing comment must not export"
     );
 
     // A real declaration after a decoy on an earlier line is still found,
     // so skipping a decoy must not abandon the scan.
     assert_eq!(
-        parse_python_all_exports(
+        python_all_exports(
             "my__all__ = [\"nope\"]\n# __all__ = [\"ignored\"]\n__all__ = [\"real\"]\n"
         )
         .iter()
@@ -2202,21 +2185,22 @@ fn python_all_is_read_only_where_it_is_assigned() {
         "decoys are skipped without abandoning the scan"
     );
 
-    // An indented `__all__` inside a module-level conditional block is still a
-    // module-scope declaration.
+    // An indented `__all__` (a conditional or class-level export list) is
+    // still a declaration: the character before it is whitespace, which is
+    // neither an identifier character nor a comment.
     assert_eq!(
-        parse_python_all_exports("if TYPE_CHECKING:\n    __all__ = [\"scoped\"]\n")
+        python_all_exports("if TYPE_CHECKING:\n    __all__ = [\"scoped\"]\n")
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
         ["scoped"],
-        "an indented module-level `__all__` must still be read"
+        "an indented `__all__` must still be read"
     );
 
-    // A decoy and the real declaration on the *same* line: the AST keeps each
-    // statement distinct.
+    // A decoy and the real declaration on the *same* line: the scan must
+    // resume just past the decoy token, not overshoot it.
     assert_eq!(
-        parse_python_all_exports("mod__all__ = 1; __all__ = [\"real\"]\n")
+        python_all_exports("mod__all__ = 1; __all__ = [\"real\"]\n")
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
@@ -2225,97 +2209,11 @@ fn python_all_is_read_only_where_it_is_assigned() {
     );
 
     // No `__all__` at all yields nothing.
-    assert!(parse_python_all_exports("def f(): pass\n").is_empty());
+    assert!(python_all_exports("def f(): pass\n").is_empty());
 
     // A truncated list does not panic and does not invent names.
-    assert!(parse_python_all_exports("__all__ = [\n").is_empty());
-    assert!(parse_python_all_exports("__all__").is_empty());
-}
-
-#[test]
-fn python_all_handles_typed_comments_docstrings_scopes_and_string_forms() {
-    // Type-annotated assignments (list and tuple) must be recognized.
-    assert_eq!(
-        parse_python_all_exports(concat!(
-            "__all__: list[str] = [\"typed_a\", \"typed_b\"]\n",
-            "__all__: tuple[str, ...] = (\"typed_c\",)\n",
-            "__all__: list[str]\n",
-        ))
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>(),
-        ["typed_a", "typed_b", "typed_c"],
-        "type-annotated `__all__` declarations must be extracted"
-    );
-
-    // Comments with brackets, parens, quotes, or apostrophes must not truncate
-    // or corrupt the list.
-    assert_eq!(
-        parse_python_all_exports(concat!(
-            "__all__ = [\n",
-            "    \"first\",  # don't break on ] or ) or 'quote'\n",
-            "    # [ignored_in_comment]\n",
-            "    \"second\",\n",
-            "]\n",
-        ))
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>(),
-        ["first", "second"],
-        "comments inside `__all__` must not truncate subsequent entries"
-    );
-
-    // `__all__` inside docstrings, function bodies, or class bodies is not a
-    // module-scope declaration.
-    assert!(
-        parse_python_all_exports(concat!(
-            "\"\"\"\n",
-            "Example:\n",
-            "    __all__ = [\"from_docstring\"]\n",
-            "\"\"\"\n",
-            "def f():\n",
-            "    __all__ = [\"from_func\"]\n",
-            "class C:\n",
-            "    __all__ = [\"from_class\"]\n",
-            "    def m(self):\n",
-            "        __all__ = [\"from_method\"]\n",
-        ))
-        .is_empty(),
-        "docstrings and nested scopes must not publish module exports"
-    );
-
-    // Concatenated strings, parenthesized containers, f-strings with
-    // interpolation, bytes, and dynamic expressions.
-    assert_eq!(
-        parse_python_all_exports(concat!(
-            "__all__ = [\n",
-            "    \"con\" \"cat\",\n",
-            "    (\"paren_\"\n",
-            "     \"concat\"),\n",
-            "    f\"{dynamic}\",\n",
-            "    b\"bytes_ignored\",\n",
-            "    DYNAMIC_VAR,\n",
-            "    get_name(),\n",
-            "    *OTHER_ALL,\n",
-            "    \"kept\",\n",
-            "]\n",
-            "__all__ += ([\"extra_list\"])\n",
-            "__all__ -= [\"removed\"]\n",
-        ))
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>(),
-        ["concat", "extra_list", "kept", "paren_concat"],
-        "concatenated literals and parenthesized lists are collected while dynamic, interpolated, bytes, and non-`+=` forms are ignored"
-    );
-
-    // Truncated list with partial valid entries must not panic and may return
-    // empty or partial literals.
-    let partial = parse_python_all_exports("__all__ = [\"alpha\", \"unterminated\n");
-    assert!(
-        partial.is_empty() || partial.iter().all(|name| name == "alpha"),
-        "truncated `__all__` must never panic or invent garbage: {partial:?}"
-    );
+    assert!(python_all_exports("__all__ = [\n").is_empty());
+    assert!(python_all_exports("__all__").is_empty());
 }
 
 /// A function nested inside a method belongs to the method, not the class.
@@ -3355,8 +3253,13 @@ fn a_named_go_receiver_binds_its_type_and_an_anonymous_one_does_not() {
     );
 }
 
-/// Type-only and value default imports both extract their bound identifier
-/// from the `import_clause` AST node rather than slicing raw text before `from`.
+/// Only a bare identifier before `from` is a default binding.
+///
+/// The guard sits on the *brace-less* import path, so the discriminating
+/// shape is a modified default import: `import type Foo from 'm'` has no
+/// braces, and its pre-`from` text is two words. Collapsed to `||`, that
+/// whole string becomes the module's alias and every reference resolved
+/// through it looks for a binding named `type Foo` that no symbol has.
 #[test]
 fn a_multi_word_import_clause_is_not_an_alias() {
     let extraction = extract_treesitter(
@@ -3374,9 +3277,9 @@ fn a_multi_word_import_clause_is_not_an_alias() {
             .clone()
     };
     assert_eq!(
-        alias_of("m").as_deref(),
-        Some("Foo"),
-        "`import type Foo from 'm'` binds the default identifier `Foo` via its AST clause"
+        alias_of("m"),
+        None,
+        "`type Foo` is not a single default binding and must not become an alias"
     );
     assert_eq!(
         alias_of("pkg").as_deref(),
@@ -3841,16 +3744,16 @@ fn exported_module_level_bindings_are_symbols() {
             "rust",
             "pub const LIMIT: u32 = 10;\nstatic PRIV: u32 = 1;\npub static G: u32 = 2;\n             fn f() { const INNER: u32 = 3; }\n",
         );
-    let rust_vars: Vec<(&str, bool)> = rust
+    let rust_names: Vec<&str> = rust
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
+        .map(|symbol| symbol.name.as_str())
         .collect();
     assert_eq!(
-        rust_vars,
-        [("LIMIT", true), ("PRIV", false), ("G", true)],
-        "module-level bindings (with visibility preserved); not function-local"
+        rust_names,
+        ["LIMIT", "G"],
+        "only `pub` module-level bindings; not private, not function-local"
     );
 
     let go = extract_treesitter(
@@ -3858,16 +3761,16 @@ fn exported_module_level_bindings_are_symbols() {
             "go",
             "package p\nconst Limit = 10\nvar Global = 1\nconst lower = 2\n             func f() { const Inner = 4 }\n",
         );
-    let go_vars: Vec<(&str, bool)> = go
+    let go_names: Vec<&str> = go
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
+        .map(|symbol| symbol.name.as_str())
         .collect();
     assert_eq!(
-        go_vars,
-        [("Limit", true), ("Global", true), ("lower", false)],
-        "Go package-level bindings preserve export bit; function-local stays out"
+        go_names,
+        ["Limit", "Global"],
+        "Go exports by capitalisation; `lower` and the function-local are out"
     );
 
     let typescript = extract_treesitter(
@@ -3875,16 +3778,16 @@ fn exported_module_level_bindings_are_symbols() {
         "typescript",
         "export const VALUE = 42;\nconst local = 1;\nexport const fn = () => {};\n",
     );
-    let ts_variables: Vec<(&str, bool)> = typescript
+    let ts_variables: Vec<&str> = typescript
         .symbols
         .iter()
         .filter(|symbol| symbol.kind == SymbolKind::Variable)
-        .map(|symbol| (symbol.name.as_str(), symbol.is_exported))
+        .map(|symbol| symbol.name.as_str())
         .collect();
     assert_eq!(
         ts_variables,
-        [("VALUE", true), ("local", false)],
-        "module-level non-function consts with visibility preserved"
+        ["VALUE"],
+        "only the exported non-function const"
     );
     assert!(
         typescript
@@ -4308,9 +4211,6 @@ fn go_composite_literals_reference_the_named_type_they_construct() {
 #[test]
 fn linked_grammar_keys_cover_every_grammar_for_arm() {
     for lang in GRAMMAR_LANGUAGE_KEYS {
-        if !cfg!(devmap_has_vendored_grammars) && matches!(*lang, "vue" | "liquid") {
-            continue;
-        }
         assert!(
             grammar_for(lang).is_some()
                 || UNSAFE_GRAMMARS
@@ -4440,96 +4340,5 @@ fn the_walk_deadline_is_armed_again_after_a_kotlin_recovery() {
         seen.last(),
         Some(&true),
         "the deadline must be armed when the outer file finishes"
-    );
-}
-
-#[test]
-fn rust_pattern_constructors_are_not_recorded_as_local_bindings() {
-    let source = r#"
-use std::cmp::Reverse;
-
-enum Event {
-    UserEvent(u32),
-    Other,
-}
-
-struct Wrap(u32);
-struct Pair {
-    first: u32,
-    second: u32,
-}
-
-fn handle(opt: Option<Result<Wrap, u32>>, rev: Reverse<u32>, ev: Event, p: Pair) {
-    if let Some(Ok(Wrap(inner))) = opt {
-        let _ = Some(Ok::<_, u32>(Wrap(inner)));
-    }
-    match opt {
-        Some(Err(err_val)) => {
-            let _ = Err::<u32, _>(err_val);
-        }
-        _ => {}
-    }
-    let Reverse(rev_val) = rev;
-    let _ = Reverse(rev_val);
-    if let Event::UserEvent(code) = ev {
-        let _ = code;
-    }
-    use Event::UserEvent;
-    if let UserEvent(bare_code) = ev {
-        let _ = UserEvent(bare_code);
-    }
-    let Pair { first, second: renamed } = p;
-    let _ = (first, renamed);
-}
-"#;
-    let ext = crate::extract_file("patterns.rs", source);
-    let local_names: Vec<&str> = ext.local_bindings.iter().map(|b| b.name.as_str()).collect();
-    let scope_local_names: Vec<&str> = ext
-        .scope_locals
-        .iter()
-        .map(|(_, name)| name.as_str())
-        .collect();
-
-    for forbidden in ["Some", "Ok", "Err", "Reverse", "UserEvent", "Wrap", "Pair"] {
-        assert!(
-            !local_names.contains(&forbidden),
-            "pattern constructor {forbidden:?} must not be emitted in local_bindings: {local_names:?}"
-        );
-        assert!(
-            !scope_local_names.contains(&forbidden),
-            "pattern constructor {forbidden:?} must not be emitted in scope_locals: {scope_local_names:?}"
-        );
-    }
-    for expected in [
-        "inner",
-        "err_val",
-        "rev_val",
-        "code",
-        "bare_code",
-        "renamed",
-    ] {
-        assert!(
-            scope_local_names.contains(&expected),
-            "bound pattern variable {expected:?} must still be recorded in scope_locals: {scope_local_names:?}"
-        );
-    }
-
-    // A genuinely bound variable in a tuple_struct_pattern that is called
-    // must still be recorded in `local_bindings`, while `Some` must not.
-    let called_src =
-        "fn run(opt: Option<fn()>) { if let Some(cb) = opt { cb(); let _ = Some(cb); } }\n";
-    let called_ext = crate::extract_file("called_pat.rs", called_src);
-    let called_locals: Vec<&str> = called_ext
-        .local_bindings
-        .iter()
-        .map(|b| b.name.as_str())
-        .collect();
-    assert!(
-        called_locals.contains(&"cb"),
-        "called pattern variable `cb` must be in local_bindings: {called_locals:?}"
-    );
-    assert!(
-        !called_locals.contains(&"Some"),
-        "constructor `Some` must not be in local_bindings: {called_locals:?}"
     );
 }

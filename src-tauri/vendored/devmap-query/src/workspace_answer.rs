@@ -23,7 +23,7 @@
 //!   repository the bound stopped is named in `unavailable` with the reason;
 //!   it is never silently left out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -32,10 +32,8 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_clones_in_with_options, federate_dead_in_filtered, federate_impact_in,
-    link_candidates, parse_clone_granularity, parse_clone_kind, workspace_search, Cancel,
-    FederateOptions, FederatedCloneOptions, FederatedDeadFilter, Freshness, HonestyCategory,
-    HonestyCaveat, HonestySummary, OpenedWorkspace, WorkspaceBound,
+    federate_impact_in, link_candidates, workspace_search, Cancel, FederateOptions, Freshness,
+    OpenedWorkspace, WorkspaceBound,
 };
 
 /// One workspace question.
@@ -50,25 +48,6 @@ pub enum WorkspaceQuestion {
         symbol: String,
         source_repo: Option<String>,
         limit: u32,
-    },
-    /// `devmap_workspace_clones`.
-    Clones {
-        kind: Option<String>,
-        min_nodes: u32,
-        cross_repo_only: bool,
-        granularity: Option<String>,
-        min_similarity: Option<f32>,
-        include_tests: bool,
-        limit: u32,
-    },
-    /// `devmap_workspace_dead`.
-    Dead {
-        source_repo: Option<String>,
-        limit: u32,
-        paths: Vec<String>,
-        languages: Vec<String>,
-        kinds: Vec<String>,
-        min_confidence: f32,
     },
 }
 
@@ -143,12 +122,7 @@ pub fn answer_within(
         .map(|(name, root)| (name.to_string(), root.display().to_string()))
         .collect();
 
-    let WorkspaceAnswerParts {
-        mut body,
-        unavailable,
-        truncated,
-        honesty,
-    } = match question {
+    let (mut body, unavailable) = match question {
         WorkspaceQuestion::Search { query, budget } => search(&workspace, &query, budget, &roots)?,
         WorkspaceQuestion::Links { limit } => links(&workspace, limit, &roots)?,
         WorkspaceQuestion::Impact {
@@ -156,44 +130,8 @@ pub fn answer_within(
             source_repo,
             limit,
         } => impact(&workspace, &symbol, source_repo.as_deref(), limit, &roots)?,
-        WorkspaceQuestion::Clones {
-            kind,
-            min_nodes,
-            cross_repo_only,
-            granularity,
-            min_similarity,
-            include_tests,
-            limit,
-        } => clones(
-            &workspace,
-            kind.as_deref(),
-            min_nodes,
-            cross_repo_only,
-            granularity.as_deref(),
-            min_similarity,
-            include_tests,
-            limit,
-            &roots,
-        )?,
-        WorkspaceQuestion::Dead {
-            source_repo,
-            limit,
-            paths,
-            languages,
-            kinds,
-            min_confidence,
-        } => {
-            let filter = FederatedDeadFilter {
-                paths,
-                languages,
-                kinds,
-                min_confidence,
-            };
-            dead(&workspace, source_repo.as_deref(), limit, &filter, &roots)?
-        }
     };
-    let all_repos_examined = unavailable.is_empty();
-    let complete = all_repos_examined && !truncated && !honesty.has_warnings();
+    let complete = unavailable.is_empty();
     body.insert("registry_root".into(), json!(owner.display().to_string()));
     body.insert("registry".into(), json!(registry.display().to_string()));
     body.insert(
@@ -202,13 +140,7 @@ pub fn answer_within(
     );
     body.insert("repos_total".into(), json!(workspace.repos_total()));
     body.insert("unavailable".into(), Value::Array(unavailable));
-    body.insert("all_repos_examined".into(), json!(all_repos_examined));
     body.insert("complete".into(), json!(complete));
-    if honesty.is_empty() {
-        body.remove("honesty");
-    } else {
-        body.insert("honesty".into(), serde_json::to_value(&honesty)?);
-    }
     body.insert("queued_ms".into(), json!(queued_ms));
     // What `stale` rests on, said as `devmap_search` says it: each store's
     // generation and pending queue, not a walk of the working tree. A tree
@@ -257,12 +189,7 @@ fn unavailable_row(repo: &str, reason: &str, roots: &BTreeMap<String, String>) -
     json!({"repo": repo, "root": roots.get(repo).cloned().unwrap_or_default(), "reason": reason})
 }
 
-struct WorkspaceAnswerParts {
-    body: Map<String, Value>,
-    unavailable: Vec<Value>,
-    truncated: bool,
-    honesty: HonestySummary,
-}
+type Answer = (Map<String, Value>, Vec<Value>);
 
 fn object(value: Value) -> anyhow::Result<Map<String, Value>> {
     match value {
@@ -276,45 +203,13 @@ fn search(
     query: &str,
     budget: u32,
     roots: &BTreeMap<String, String>,
-) -> anyhow::Result<WorkspaceAnswerParts> {
+) -> anyhow::Result<Answer> {
     let found = workspace_search(workspace, query, budget, false)?;
     let unavailable = found
         .unavailable
         .iter()
         .map(|row| unavailable_row(&row.repo, &row.reason, roots))
         .collect();
-    let mut honesty = HonestySummary::default();
-    if !found.unavailable.is_empty() {
-        honesty.push_coverage_gap(
-            HonestyCategory::UnexaminedRepo,
-            Some(found.unavailable.len()),
-            format!(
-                "{} declared repository store(s) were not examined",
-                found.unavailable.len()
-            ),
-        );
-    }
-    if !found.stale.is_empty() {
-        honesty.push_coverage_gap(
-            HonestyCategory::StaleStore,
-            Some(found.stale.len()),
-            format!(
-                "{} examined repository store(s) had pending unindexed changes",
-                found.stale.len()
-            ),
-        );
-    }
-    if found.truncated {
-        honesty.push(HonestyCaveat::WalkCap {
-            category: HonestyCategory::NodeLimit,
-            count: Some(found.shown as usize),
-            message: format!(
-                "result set truncated to {} of {} hits",
-                found.shown, found.total
-            ),
-        });
-    }
-    let truncated = found.truncated;
     let mut body = object(serde_json::to_value(&found)?)?;
     body.remove("unavailable");
     if let Some(Value::Array(items)) = body.get_mut("items") {
@@ -323,19 +218,14 @@ fn search(
             item["repository"] = repository(&name, roots);
         }
     }
-    Ok(WorkspaceAnswerParts {
-        body,
-        unavailable,
-        truncated,
-        honesty,
-    })
+    Ok((body, unavailable))
 }
 
 fn links(
     workspace: &OpenedWorkspace,
     limit: u32,
     roots: &BTreeMap<String, String>,
-) -> anyhow::Result<WorkspaceAnswerParts> {
+) -> anyhow::Result<Answer> {
     let found = link_candidates(workspace)?;
     let unavailable = found
         .coverage_gaps
@@ -351,40 +241,11 @@ fn links(
         rows.push(row);
     }
     let shown = rows.len();
-    let truncated = shown < total;
-    let mut honesty = HonestySummary::default();
-    if !found.coverage_gaps.is_empty() {
-        honesty.push_coverage_gap(
-            HonestyCategory::UnexaminedRepo,
-            Some(found.coverage_gaps.len()),
-            format!(
-                "{} workspace coverage gap(s) prevented full link discovery",
-                found.coverage_gaps.len()
-            ),
-        );
-    }
-    if !found.stale.is_empty() {
-        honesty.push_coverage_gap(
-            HonestyCategory::StaleStore,
-            Some(found.stale.len()),
-            format!(
-                "{} examined repository store(s) had pending unindexed changes",
-                found.stale.len()
-            ),
-        );
-    }
-    if truncated {
-        honesty.push(HonestyCaveat::WalkCap {
-            category: HonestyCategory::NodeLimit,
-            count: Some(limit as usize),
-            message: format!("result set truncated to {shown} of {total} links (limit={limit})"),
-        });
-    }
     let mut body = Map::new();
     body.insert("links".into(), Value::Array(rows));
     body.insert("shown".into(), json!(shown));
     body.insert("total".into(), json!(total));
-    body.insert("truncated".into(), json!(truncated));
+    body.insert("truncated".into(), json!(shown < total));
     body.insert("stale".into(), serde_json::to_value(&found.stale)?);
     body.insert(
         "evidence_tiers".into(),
@@ -395,12 +256,7 @@ fn links(
             "entry_name": "a string naming another registered repository's Metal entry point."
         }),
     );
-    Ok(WorkspaceAnswerParts {
-        body,
-        unavailable,
-        truncated,
-        honesty,
-    })
+    Ok((body, unavailable))
 }
 
 fn impact(
@@ -409,7 +265,7 @@ fn impact(
     source_repo: Option<&str>,
     limit: u32,
     roots: &BTreeMap<String, String>,
-) -> anyhow::Result<WorkspaceAnswerParts> {
+) -> anyhow::Result<Answer> {
     let report = federate_impact_in(workspace, symbol, source_repo, limit as usize)?;
     let unavailable = report
         .repos_degraded
@@ -417,23 +273,7 @@ fn impact(
         .filter(|row| report.repos_unexamined.contains(&row.repo))
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
-    let truncated = report.truncated;
-    let honesty = report.honesty.clone();
     let mut body = object(serde_json::to_value(&report)?)?;
-    // Normalize `walk_incomplete` to `string | null` (omitted when null),
-    // derived from `HonestySummary` to match `Response<T>` across all tools.
-    if let Some(reason) = honesty.legacy_walk_incomplete() {
-        body.insert("walk_incomplete".into(), json!(reason));
-    } else if report.walk_incomplete {
-        let reason = if report.walk_incomplete_reasons.is_empty() {
-            "federated walk incomplete".to_string()
-        } else {
-            report.walk_incomplete_reasons.join("; ")
-        };
-        body.insert("walk_incomplete".into(), json!(reason));
-    } else {
-        body.remove("walk_incomplete");
-    }
     if let Some(Value::Array(hits)) = body.get_mut("hits") {
         for hit in hits.iter_mut() {
             let name = hit["repo"].as_str().unwrap_or_default().to_string();
@@ -458,144 +298,7 @@ fn impact(
             "namesake_reference": "0.45-0.5: the same, for a non-call reference."
         }),
     );
-    Ok(WorkspaceAnswerParts {
-        body,
-        unavailable,
-        truncated,
-        honesty,
-    })
-}
-
-/// The honesty a federated report's own `walk_incomplete_reasons` already
-/// names, so `complete` stays false for every question whose walk stopped
-/// short, not only the three that build a typed summary of their own.
-fn honesty_of_reasons(reasons: &[String]) -> HonestySummary {
-    let mut honesty = HonestySummary::default();
-    for reason in reasons {
-        honesty.push_coverage_gap(HonestyCategory::CoverageGap, None, reason.clone());
-    }
-    honesty
-}
-
-#[allow(clippy::too_many_arguments)]
-fn clones(
-    workspace: &OpenedWorkspace,
-    kind: Option<&str>,
-    min_nodes: u32,
-    cross_repo_only: bool,
-    granularity: Option<&str>,
-    min_similarity: Option<f32>,
-    include_tests: bool,
-    limit: u32,
-    roots: &BTreeMap<String, String>,
-) -> anyhow::Result<WorkspaceAnswerParts> {
-    let parsed_kind = match kind {
-        Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
-            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact`, `structural`, or `near`")
-        })?),
-        None => None,
-    };
-    let parsed_granularity = match granularity {
-        Some(raw) => parse_clone_granularity(raw).ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown clone granularity {raw:?}: expected `symbols`, `blocks`, or `all`"
-            )
-        })?,
-        None => devmap_analyze::CloneGranularity::Symbols,
-    };
-    let report = federate_clones_in_with_options(
-        workspace,
-        FederatedCloneOptions {
-            kind: parsed_kind,
-            min_nodes,
-            cross_repo_only,
-            granularity: parsed_granularity,
-            min_similarity: min_similarity.unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
-            include_tests,
-            limit: limit as usize,
-        },
-    )?;
-    let unavailable = report
-        .repos_degraded
-        .iter()
-        .filter(|row| report.repos_unexamined.contains(&row.repo))
-        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
-        .collect();
-    let mut body = object(serde_json::to_value(&report)?)?;
-    if let Some(Value::Array(groups)) = body.get_mut("groups") {
-        for group in groups.iter_mut() {
-            if let Some(Value::Array(members)) = group.get_mut("members") {
-                for member in members.iter_mut() {
-                    let name = member["repo"].as_str().unwrap_or_default().to_string();
-                    member["repository"] = repository(&name, roots);
-                }
-            }
-        }
-    }
-    Ok(WorkspaceAnswerParts {
-        body,
-        unavailable,
-        truncated: report.truncated,
-        honesty: honesty_of_reasons(&report.walk_incomplete_reasons),
-    })
-}
-
-fn dead(
-    workspace: &OpenedWorkspace,
-    source_repo: Option<&str>,
-    limit: u32,
-    filter: &FederatedDeadFilter,
-    roots: &BTreeMap<String, String>,
-) -> anyhow::Result<WorkspaceAnswerParts> {
-    let active_filter = (!filter.is_empty()).then_some(filter);
-    let report = federate_dead_in_filtered(workspace, source_repo, limit as usize, active_filter)?;
-    let unavailable = report
-        .repos_degraded
-        .iter()
-        .filter(|row| report.repos_unexamined.contains(&row.repo))
-        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
-        .collect();
-    let mut body = object(serde_json::to_value(&report)?)?;
-    for key in ["unused_exports", "active_exports", "internal_dead_symbols"] {
-        if let Some(Value::Array(items)) = body.get_mut(key) {
-            for item in items.iter_mut() {
-                let name = item["repo"].as_str().unwrap_or_default().to_string();
-                item["repository"] = repository(&name, roots);
-                if let Some(Value::Array(consumers)) = item.get_mut("consumers") {
-                    for consumer in consumers.iter_mut() {
-                        let cname = consumer["repo"].as_str().unwrap_or_default().to_string();
-                        consumer["repository"] = repository(&cname, roots);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(Value::Array(clusters)) = body.get_mut("dead_clusters") {
-        for cluster in clusters.iter_mut() {
-            let mut repos = BTreeSet::new();
-            if let Some(members) = cluster["members"].as_array() {
-                for member in members {
-                    if let Some((repo, _)) = member.as_str().and_then(|s| s.split_once("::")) {
-                        if !repo.is_empty() {
-                            repos.insert(repo.to_string());
-                        }
-                    }
-                }
-            }
-            cluster["repositories"] = Value::Array(
-                repos
-                    .into_iter()
-                    .map(|name| repository(&name, roots))
-                    .collect(),
-            );
-        }
-    }
-    Ok(WorkspaceAnswerParts {
-        body,
-        unavailable,
-        truncated: report.truncated,
-        honesty: honesty_of_reasons(&report.walk_incomplete_reasons),
-    })
+    Ok((body, unavailable))
 }
 
 #[cfg(test)]

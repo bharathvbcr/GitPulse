@@ -1,46 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Classification of a finding when baseline delta mode (`--delta`) compares
-/// the current generation against a persisted `--since` base generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaStatus {
-    /// Finding did not exist in the base generation.
-    New,
-    /// Existing clone group gained at least one new member since the base generation.
-    Expanded,
-}
-
-/// Whether a production-unreachable symbol or dead cluster is still reached by
-/// test-scoped code (test files, Rust `#[cfg(test)]` blocks, or test-harness
-/// functions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TestReachability {
-    /// Neither production code nor test-scoped code reaches this symbol/cluster.
-    Unreferenced,
-    /// Production code does not reach this symbol/cluster, but test-scoped code
-    /// still reaches it.
-    TestedOnly,
-}
-
-impl TestReachability {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unreferenced => "unreferenced",
-            Self::TestedOnly => "tested_only",
-        }
-    }
-
-    pub fn from_str_opt(value: &str) -> Option<Self> {
-        match value {
-            "unreferenced" => Some(Self::Unreferenced),
-            "tested_only" => Some(Self::TestedOnly),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadSymbolReport {
     pub symbol_name: String,
@@ -56,21 +15,6 @@ pub struct DeadSymbolReport {
     /// name, which is the work the row was supposed to save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<DeadEvidence>,
-    /// Present only in baseline delta mode (`--delta`), classifying newly
-    /// introduced dead symbols.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delta_status: Option<DeltaStatus>,
-    /// Test-graph classification for non-exempt production dead symbols:
-    /// `Unreferenced` when neither production nor tests reach it, or
-    /// `TestedOnly` when only test-scoped code reaches it. `None` for exempt
-    /// rows or legacy rows written before dual-graph reachability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_reachability: Option<TestReachability>,
-    /// Exact count of distinct test-scoped entry callers reaching this symbol
-    /// in the test graph (`Some(0)` for `Unreferenced`, `Some(n)` with `n >= 1`
-    /// for `TestedOnly`, `None` for exempt or legacy rows).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub test_caller_count: Option<u32>,
 }
 
 impl DeadEvidence {
@@ -189,54 +133,12 @@ pub struct OverLimitFile {
     pub limit: u64,
 }
 
-/// Per-member centrality inside a detected community.
-///
-/// Ranked deterministically by cross-community inbound degree descending,
-/// internal degree descending, and lexicographical path ascending so downstream
-/// consumers never have to infer hub importance from alphabetical member order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommunityMemberCentrality {
-    pub path: String,
-    pub internal_degree: u32,
-    pub cross_community_inbound_degree: u32,
-}
-
-/// One bounded internal Louvain sub-cluster within a large declared package.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubClusterReport {
-    pub name: String,
-    pub area: String,
-    pub members: Vec<String>,
-    pub cohesion_score: f32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommunityReport {
     pub community_id: u32,
     pub name: String,
     pub members: Vec<String>,
     pub cohesion_score: f32, // R6: every community reports cohesion
-    /// Dominant directory area derived from production members (falling back
-    /// to all members when a community contains only tests), ignoring root-level
-    /// files when non-root directories exist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dominant_area: Option<String>,
-    /// Members ordered by architectural centrality: cross-community inbound
-    /// degree descending, then internal degree descending, then path ascending.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub member_centrality: Vec<CommunityMemberCentrality>,
-    /// Declared package root directory when anchored to a non-root manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_root: Option<String>,
-    /// Stable package identifier when anchored to a non-root manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_id: Option<String>,
-    /// Ecosystem of the owning package manifest (`rust`, `go`, `ts_workspace`, …).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ecosystem: Option<String>,
-    /// Bounded internal Louvain sub-clusters for large packages.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sub_clusters: Vec<SubClusterReport>,
 }
 
 /// The scalar half of [`AnalysisSummary`]: what a coverage disclosure needs.
@@ -406,14 +308,6 @@ pub struct AnalysisSummary {
     /// this existed, which reads as "not computed" and is the truth about them.
     #[serde(default)]
     pub dead_clusters: crate::dead_clusters::DeadClusterScan,
-    /// Unwired source files and exclusion coverage counts for this generation.
-    ///
-    /// `None` means not recorded (a generation written before this field
-    /// existed) and must never be treated as an empty scan. `serde(default)`
-    /// preserves readability of older `generations.analysis_json` rows without
-    /// a schema migration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unwired: Option<crate::unwired::UnwiredScan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,9 +383,6 @@ mod disclosure_tests {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
-                    delta_status: None,
-                    test_reachability: None,
-                    test_caller_count: None,
                 })
                 .collect(),
             communities: Vec::new(),

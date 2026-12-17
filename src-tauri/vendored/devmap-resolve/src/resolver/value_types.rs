@@ -1,11 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum CallTypeArgs<'a> {
-    Kotlin(&'a devmap_extract::model::KotlinCallTypeArg),
-    Cpp(&'a devmap_extract::model::CppCallTypeArg),
-}
-
 impl Resolver {
     /// The one indexed `Class`/`Struct` called `name` in a family `family`
     /// admits, or `None` when there is no such type or more than one.
@@ -19,23 +13,10 @@ impl Resolver {
                 .iter()
                 .filter(|(_, kind, candidate_family, _)| {
                     family.admits(*candidate_family)
-                        && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-                            || (family == LangFamily::Kotlin && *kind == SymbolKind::Interface))
+                        && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
                 })
                 .count()
                 == 1
-        })
-    }
-
-    pub(super) fn has_any_indexed_type(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|candidates| {
-            candidates.iter().any(|(_, kind, candidate_family, _)| {
-                family.admits(*candidate_family)
-                    && matches!(
-                        kind,
-                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
-                    )
-            })
         })
     }
 
@@ -329,11 +310,12 @@ impl Resolver {
             self.unique_type_method(family, owner, function)
         } else if let Some((receiver, function)) = shape.rsplit_once('.') {
             let root = Self::path_root(receiver);
-            let shadowed = scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root));
-            if !Self::is_plain_ident(function) || (shadowed && family != LangFamily::CSharp) {
+            if !Self::is_plain_ident(function)
+                || scope.is_some_and(|scope| self.scope_shadows(family, file, scope, root))
+            {
                 return None;
             }
-            if Self::is_plain_ident(receiver) && !shadowed {
+            if Self::is_plain_ident(receiver) {
                 let module = self
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));
@@ -345,13 +327,6 @@ impl Resolver {
                         self.unique_type_method(family, receiver, function)
                     }
                     None => {
-                        if family == LangFamily::CStyle {
-                            let ns = receiver.replace('.', "::");
-                            let hits = self.cpp_ns_call_targets(file, &ns, function);
-                            if hits.len() == 1 {
-                                return hits.into_iter().next();
-                            }
-                        }
                         let base_type = self.receiver_type_for(file, scope, receiver, None)?;
                         let key = (family, base_type, function.to_string());
                         self.type_methods.get(&key)?.first().cloned()
@@ -368,49 +343,9 @@ impl Resolver {
             {
                 return None;
             }
-            if family == LangFamily::Kotlin {
-                if let Some(owner) = scope
-                    .and_then(|s| self.self_type_at(file, LangFamily::Kotlin, s))
-                    .or_else(|| {
-                        scope
-                            .and_then(|s| s.strip_prefix(&format!("{file}::")))
-                            .filter(|rest| !rest.is_empty() && !rest.contains('.'))
-                            .map(str::to_string)
-                    })
-                {
-                    if let Some(hits) =
-                        self.type_methods
-                            .get(&(LangFamily::Kotlin, owner, shape.to_string()))
-                    {
-                        let same_file: Vec<_> =
-                            hits.iter().filter(|(path, _)| path == file).collect();
-                        if same_file.len() == 1 {
-                            return Some(same_file[0].clone());
-                        }
-                        if same_file.len() > 1 {
-                            return None;
-                        }
-                    }
-                }
-            }
             match self.lookup_in_package(file, shape) {
                 Some(found) => Some(found),
                 None => {
-                    if family == LangFamily::CStyle {
-                        let hits = self.cpp_ns_call_targets(file, "", shape);
-                        if hits.len() == 1 {
-                            return hits.into_iter().next();
-                        }
-                    }
-                    if family == LangFamily::Swift {
-                        if let Some((target_file, target_sym, _)) =
-                            self.same_swift_module_target(file, shape, |kind| {
-                                matches!(kind, SymbolKind::Function | SymbolKind::Method)
-                            })
-                        {
-                            return Some((target_file, target_sym));
-                        }
-                    }
                     if family == LangFamily::Python
                         && !self.python_bare_name_has_one_provider(file, shape)
                     {
@@ -502,50 +437,7 @@ impl Resolver {
         scope: Option<&str>,
         shape: &str,
     ) -> Option<String> {
-        self.factory_return_type_with_args(family, file, scope, shape, None)
-    }
-
-    pub(super) fn factory_return_type_with_args(
-        &self,
-        family: LangFamily,
-        file: &str,
-        scope: Option<&str>,
-        shape: &str,
-        call_type_args: Option<CallTypeArgs<'_>>,
-    ) -> Option<String> {
-        let (awaited, shape) = match shape.strip_prefix("await ") {
-            Some(rest) => (true, rest),
-            None => (false, shape),
-        };
-        if family == LangFamily::Kotlin {
-            if let Some((recv, method)) = shape.trim().rsplit_once('.') {
-                if Self::kotlin_stdlib_string_method(method)
-                    && self.receiver_type_for(file, scope, recv, None).as_deref() == Some("String")
-                {
-                    return Some("String".to_string());
-                }
-            }
-        }
-        let cpp_cta = match call_type_args {
-            Some(CallTypeArgs::Cpp(cta)) => Some(cta),
-            _ => None,
-        };
-        if family == LangFamily::CStyle
-            && matches!(
-                shape.trim(),
-                "std.make_unique" | "std.make_shared" | "::std.make_unique" | "::std.make_shared"
-            )
-        {
-            return self.cpp_stdlib_smart_ptr_type(file, cpp_cta?);
-        }
-        let Some((callee_file, callee)) = self.resolve_factory_callee(family, file, scope, shape)
-        else {
-            if family == LangFamily::CStyle && matches!(shape.trim(), "make_unique" | "make_shared")
-            {
-                return self.cpp_stdlib_smart_ptr_type(file, cpp_cta?);
-            }
-            return None;
-        };
+        let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
         // A Python callable a decorator may wrap returns whatever the decorator
         // makes of it, not what its own annotation says.
         if family == LangFamily::Python
@@ -558,277 +450,19 @@ impl Resolver {
         let written = self
             .return_types
             .get(&(callee_file.clone(), callee.clone()))?;
-        let mut from_call_site = false;
-        let instantiated_cpp: Option<String> = if family == LangFamily::CStyle {
-            if let Some(fact) = self
-                .cpp_template_fn_facts
-                .get(&(callee_file.clone(), callee.clone()))
-            {
-                let (substituted, did_sub) =
-                    Self::cpp_instantiate_template_return(written, &fact.type_params, cpp_cta)?;
-                from_call_site = did_sub;
-                Some(substituted)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let effective_written = instantiated_cpp.as_deref().unwrap_or(written.as_str());
-        let mut nominal = if awaited {
-            Self::admissible_awaited_nominal_type_for(Some(family), effective_written)?
-        } else {
-            Self::admissible_nominal_type_for(Some(family), effective_written)?
-        };
+        let mut nominal = Self::admissible_nominal_type(written)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
-        }
-        if family == LangFamily::Kotlin {
-            if let Some(fact) = self
-                .kotlin_fn_facts
-                .get(&(callee_file.clone(), callee.clone()))
-            {
-                if let Some(tp_idx) = fact.type_params.iter().position(|tp| tp == &nominal) {
-                    let Some(CallTypeArgs::Kotlin(cta)) = call_type_args else {
-                        return None;
-                    };
-                    let instantiated = cta.type_args.get(tp_idx).or_else(|| {
-                        fact.class_type_params.iter().find_map(|(arg_idx, tp)| {
-                            (tp == &nominal).then(|| {
-                                cta.class_arg_types
-                                    .iter()
-                                    .find_map(|(idx, ty)| (idx == arg_idx).then_some(ty))
-                            })?
-                        })
-                    })?;
-                    nominal = Self::admissible_nominal_type(instantiated)?;
-                    from_call_site = true;
-                }
-            }
-            // Validate Kotlin return types against the lexical/package/import
-            // scope where the type name was written so external imports,
-            // aliases, nested classes, and other packages' namesakes never
-            // hijack the receiver type.
-            let type_site_file = if from_call_site {
-                file
-            } else {
-                callee_file.as_str()
-            };
-            let site = names::NameSite {
-                file: type_site_file,
-                language: "kotlin",
-                enclosing: None,
-                byte_offset: 0,
-                call: false,
-            };
-            match self.resolve_name(&site, &nominal, names::Namespace::Type) {
-                names::NameVerdict::Decl(id) => {
-                    // Only accept top-level Kotlin classes/interfaces (never a
-                    // Java class, a nested type reached bare, or a `typealias`
-                    // which the Kotlin extractor records as `SymbolKind::Struct`).
-                    let is_kotlin_top_level = id.file.ends_with(".kt")
-                        && self.jvm_row_of(&id).is_some_and(|idx| {
-                            let row = &self.jvm_decl_rows[idx];
-                            row.top_level
-                                && matches!(row.kind, SymbolKind::Class | SymbolKind::Interface)
-                        });
-                    if !is_kotlin_top_level {
-                        return None;
-                    }
-                    // Must still be unique or resolve to the same type in both files.
-                    if self.unique_indexed_type(LangFamily::Kotlin, &nominal)
-                        || (id.file.as_ref() == file && id.file.as_ref() == callee_file.as_str())
-                    {
-                        return Some(nominal);
-                    }
-                    return None;
-                }
-                names::NameVerdict::External(fqn) if fqn.starts_with("kotlin.") => {
-                    // Default-imported Kotlin stdlib receiver type (e.g.
-                    // `List<String>`, `Map<String, List<Int>>`, `String`).
-                    if !self.has_any_indexed_type(LangFamily::Kotlin, &nominal) {
-                        return Some(nominal);
-                    }
-                    return None;
-                }
-                names::NameVerdict::Unbound | names::NameVerdict::MaybeExternal => {
-                    // Unindexed receiver type in the same file when no repo
-                    // Kotlin type or external import shares the name.
-                    if !from_call_site
-                        && callee_file == file
-                        && !self.has_any_indexed_type(LangFamily::Kotlin, &nominal)
-                        && !self
-                            .external_imports
-                            .get(type_site_file)
-                            .is_some_and(|m| m.contains_key(&nominal))
-                        && !self
-                            .unindexed_local_imports
-                            .get(type_site_file)
-                            .is_some_and(|m| m.contains_key(&nominal))
-                    {
-                        return Some(nominal);
-                    }
-                    return None;
-                }
-                _ => return None,
-            }
         }
         // The annotation is a name in the callee's file, which the caller may
         // not share: read it there (an alias is the class it aliases).
         if family == LangFamily::Python && callee_file != file {
             nominal = self.python_annotation_class(&callee_file, &nominal)?;
         }
-        let type_check_file = if from_call_site {
-            file
-        } else {
-            callee_file.as_str()
-        };
         (self.unique_indexed_type(family, &nominal)
             || (family == LangFamily::JsTs && self.unique_js_ts_interface(&nominal))
-            || self.names_one_type_in_both(file, type_check_file, &nominal))
+            || self.names_one_type_in_both(file, &callee_file, &nominal))
         .then_some(nominal)
-    }
-
-    /// Resolve `std::make_unique<T>(...)` / `std::make_shared<T>(...)` directly
-    /// from the call-site template type argument when it names a single
-    /// unambiguous in-repo nominal type.
-    fn cpp_stdlib_smart_ptr_type(
-        &self,
-        file: &str,
-        cta: &devmap_extract::model::CppCallTypeArg,
-    ) -> Option<String> {
-        let [only] = cta.type_args.as_slice() else {
-            return None;
-        };
-        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::CStyle), only)?;
-        (self.unique_indexed_type(LangFamily::CStyle, &nominal)
-            || self.names_one_type_in_both(file, file, &nominal))
-        .then_some(nominal)
-    }
-
-    /// Resolve a C++ stdlib smart-pointer factory call (`std::make_unique<T>`,
-    /// `std::make_shared<T>`, or unqualified `make_unique<T>` / `make_shared<T>`)
-    /// to a constructor `Calls -> T` target when `T` is a single admissible
-    /// nominal type that resolves unambiguously in the repository.
-    pub(super) fn resolve_cpp_stdlib_smart_ptr_ctor(
-        &self,
-        ext: &Extraction,
-        call: &ExtractedCall,
-    ) -> Option<Resolution> {
-        if !matches!(call.callee_name.as_str(), "make_unique" | "make_shared") {
-            return None;
-        }
-        if !matches!(
-            call.receiver_expr.as_deref(),
-            None | Some("std") | Some("::std")
-        ) {
-            return None;
-        }
-        let cta = ext
-            .cpp_call_type_args
-            .iter()
-            .find(|cta| cta.start_byte == call.span.start_byte)?;
-        let [only] = cta.type_args.as_slice() else {
-            return None;
-        };
-        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::CStyle), only)?;
-        if let Some((target_file, target_symbol)) = self.lookup_in_package(&ext.file_path, &nominal)
-        {
-            let is_nominal = self.symbol_index.get(&nominal).is_some_and(|candidates| {
-                candidates
-                    .iter()
-                    .any(|(path, kind, candidate_family, identity)| {
-                        *path == target_file
-                            && **identity == *target_symbol
-                            && LangFamily::CStyle.admits(*candidate_family)
-                            && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-                    })
-            });
-            if is_nominal {
-                return Some(if target_file == ext.file_path {
-                    Resolution::SameFile {
-                        target_symbol,
-                        target_file,
-                    }
-                } else {
-                    Resolution::ImportScoped {
-                        target_symbol,
-                        target_file,
-                        imported_from: format!("std::{}", call.callee_name),
-                    }
-                });
-            }
-        }
-        let candidates = self.symbol_index.get(&nominal)?;
-        let mut hits = candidates.iter().filter(|(_, kind, candidate_family, _)| {
-            LangFamily::CStyle.admits(*candidate_family)
-                && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-        });
-        let (target_file, _, _, target_symbol) = hits.next()?;
-        if hits.next().is_some() {
-            return None;
-        }
-        Some(if target_file == &ext.file_path {
-            Resolution::SameFile {
-                target_symbol: target_symbol.to_string(),
-                target_file: target_file.clone(),
-            }
-        } else {
-            Resolution::ImportScoped {
-                target_symbol: target_symbol.to_string(),
-                target_file: target_file.clone(),
-                imported_from: format!("std::{}", call.callee_name),
-            }
-        })
-    }
-
-    /// Substitute C++ template type parameters in a written return type string
-    /// (e.g. `std::unique_ptr<T>` with `T = Service` -> `std::unique_ptr<Service>`)
-    /// before `CPP_DEREF_TRANSPARENT` unwrapping.
-    ///
-    /// Returns `Some((instantiated, did_substitute))` on success, or `None` to
-    /// abstain when a referenced type parameter is missing a call-site argument
-    /// or participates in a dependent member type (`T::type`).
-    fn cpp_instantiate_template_return(
-        written: &str,
-        type_params: &[String],
-        cta: Option<&devmap_extract::model::CppCallTypeArg>,
-    ) -> Option<(String, bool)> {
-        let mut out = String::with_capacity(written.len());
-        let mut did_sub = false;
-        let bytes = written.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let ident = &written[start..i];
-                let prev_is_qualifier = written[..start].trim_end().ends_with("::")
-                    || written[..start].trim_end().ends_with('.');
-                let next_is_qualifier = written[i..].trim_start().starts_with("::");
-                if !prev_is_qualifier {
-                    if let Some(tp_idx) = type_params.iter().position(|tp| tp == ident) {
-                        if next_is_qualifier {
-                            return None;
-                        }
-                        let arg = cta?.type_args.get(tp_idx)?;
-                        out.push_str(arg);
-                        did_sub = true;
-                        continue;
-                    }
-                }
-                out.push_str(ident);
-            } else {
-                let ch = written[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-        Some((out, did_sub))
     }
 
     pub(super) fn unique_js_ts_interface(&self, name: &str) -> bool {
@@ -897,15 +531,11 @@ impl Resolver {
             return false;
         }
         self.symbol_index.get(nominal).is_some_and(|candidates| {
-            candidates
-                .iter()
-                .any(|(path, kind, candidate_family, identity)| {
-                    *path == here.0
-                        && **identity == *here.1
-                        && (matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-                            || (*kind == SymbolKind::Interface
-                                && LangFamily::JsTs.admits(*candidate_family)))
-                })
+            candidates.iter().any(|(path, kind, _, identity)| {
+                *path == here.0
+                    && **identity == *here.1
+                    && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+            })
         })
     }
 
@@ -1042,8 +672,8 @@ impl Resolver {
     /// than a missing one: the loser of the race still got resolved, at
     /// DETERMINISTIC confidence, to the wrong type.
     pub(super) fn bind_receiver(
-        map: &mut deps::TrackedMap<String, String>,
-        poisoned: &mut deps::TrackedSet<String>,
+        map: &mut BTreeMap<String, String>,
+        poisoned: &mut BTreeSet<String>,
         key: String,
         type_name: &str,
     ) {

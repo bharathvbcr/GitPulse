@@ -87,13 +87,11 @@ pub fn extract_sql_call(
         assigned_to: None,
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
-        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,
         callee_name,
         receiver_expr,
-        receiver_chain: None,
         span: node_span(span),
     });
 }
@@ -130,7 +128,7 @@ fn invoked_object_reference<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, No
 fn trigger_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let mut previous_kind = "";
     for index in 0..node.child_count() {
-        let child = node.child(u32::try_from(index).ok()?)?;
+        let child = node.child(index)?;
         if child.kind() == "object_reference" && TRIGGER_ROUTINE_KEYWORDS.contains(&previous_kind) {
             return Some(child);
         }

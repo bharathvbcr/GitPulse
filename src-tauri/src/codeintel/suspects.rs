@@ -317,7 +317,6 @@ mod tests {
                 vec![Unavailable::ConeIncomplete {
                     depth: 3,
                     reached: 7,
-                    reason: None,
                 }],
             ),
             "head",

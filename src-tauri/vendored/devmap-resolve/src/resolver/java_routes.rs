@@ -39,45 +39,6 @@ fn abstain(reason: String) -> Resolution {
 }
 
 impl Resolver {
-    /// Resolve a Java `super.m()`, `super::m`, or qualified `Interface.super.m()`
-    /// call via package-aware `jvm_heritage` lookup.
-    ///
-    /// Returns `None` on abstention so `resolve_all.rs`'s fail-closed super guard
-    /// records `superclass dispatch requires a proven base declaration` with zero
-    /// self-edges.
-    pub(super) fn java_super_call_resolution(
-        &self,
-        ext: &Extraction,
-        call: &ExtractedCall,
-    ) -> Option<Resolution> {
-        let qualifier = call
-            .receiver_chain
-            .as_ref()
-            .filter(|chain| {
-                chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
-                    && !chain.segments.is_empty()
-            })
-            .map(|chain| chain.segments.join("."));
-        let site = NameSite {
-            file: ext.file_path.as_str(),
-            language: "java",
-            enclosing: call.caller_symbol.as_deref(),
-            byte_offset: call.span.start_byte,
-            call: true,
-        };
-        let id = self.java_super_method_target(&site, &call.callee_name, qualifier.as_deref())?;
-        let row = self.jvm_decl(&id)?;
-        let receiver_type = row
-            .container_segments()
-            .last()
-            .map_or_else(String::new, |segment| (*segment).to_string());
-        Some(Resolution::ReceiverType {
-            target_symbol: row.symbol.clone(),
-            target_file: id.file.to_string(),
-            receiver_type,
-        })
-    }
-
     /// The resolution of a bare Java call (`receiver_expr` is `None`) that no earlier
     /// rung bound. Always `Some`: the global-namesake rung is never asked.
     pub(super) fn java_bare_call_resolution(
@@ -85,7 +46,6 @@ impl Resolver {
         ext: &Extraction,
         call: &ExtractedCall,
     ) -> Resolution {
-        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         let file = ext.file_path.as_str();
         let name = call.callee_name.as_str();
         let site = NameSite {

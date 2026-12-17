@@ -22,7 +22,7 @@ use crate::budget::Budget;
 use crate::history::{commit_window_with_program, HistoryRefusal};
 use crate::join::{attribute, Attribution};
 use crate::rank::{rank, RankInputs, TouchedSymbol};
-use crate::{CodeGraph, SuspectReport, Unavailable, WalkCompleteness, WalkReasonCollector};
+use crate::{CodeGraph, SuspectReport, Unavailable};
 
 /// How deep the dependency walk goes by default.
 ///
@@ -122,9 +122,7 @@ pub fn suspects_bounded<G: CodeGraph>(
     let mut unavailable: Vec<Unavailable> = Vec::new();
 
     // 1. What does the symptom name?
-    let mut targets = graph.resolve_symptom(symptom);
-    targets.sort();
-    targets.dedup();
+    let targets = graph.resolve_symptom(symptom);
     if targets.is_empty() {
         return SuspectReport::refused(
             symptom.to_string(),
@@ -133,31 +131,15 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if targets.len() > 1 {
-        let total = targets.len();
-        let candidates: Vec<String> = targets
-            .into_iter()
-            .take(crate::MAX_LISTED_ALTERNATIVES)
-            .collect();
-        let omitted = total.saturating_sub(candidates.len());
-        return SuspectReport::refused(
-            symptom.to_string(),
-            vec![Unavailable::SymptomAmbiguous {
-                symptom: symptom.to_string(),
-                candidates,
-                omitted,
-            }],
-        );
-    }
 
     // 2. What does it depend on? Cones from several targets are unioned by
     //    qualified name, keeping the *shortest* distance — a symbol reachable
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    let mut cone_completeness = WalkReasonCollector::default();
+    let mut cone_incomplete = false;
     for target in &targets {
-        let (entries, completeness) = graph.cone(target, depth);
-        cone_completeness.merge(completeness);
+        let (entries, incomplete) = graph.cone(target, depth);
+        cone_incomplete |= incomplete;
         for entry in entries {
             cone.entry(entry.qualified_name)
                 .and_modify(|held| {
@@ -181,11 +163,10 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if let WalkCompleteness::Incomplete { reason } = cone_completeness.finish() {
+    if cone_incomplete {
         unavailable.push(Unavailable::ConeIncomplete {
             depth,
             reached: cone.len(),
-            reason,
         });
     }
     let cone_size = cone.len();
@@ -373,7 +354,6 @@ pub fn suspects_bounded<G: CodeGraph>(
         blamed_symbols,
         unavailable,
     )
-    .with_resolved_targets(targets)
 }
 
 #[cfg(test)]
