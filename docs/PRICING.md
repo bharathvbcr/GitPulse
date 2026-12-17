@@ -42,5 +42,5 @@ Published installers are distributed on [GitHub Releases](https://github.com/bha
 
 - **Waylode Primary** (`bharathvbcr/GitPulse`): Dual-licensed under the [MIT License](../LICENSE-MIT) or the [Apache License, Version 2.0](../LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option.
 - **Waylode Relay (`gitpulse-relay`)**: Separate server repository licensed under **`FCL-1.0-MIT`**.
-- **Trademarks**: The Waylode and historical GitPulse names and logos are covered by [TRADEMARKS.md](../TRADEMARKS.md).
+- **Trademarks**: The Waylode (formerly `GitPulse`) names and logos are covered by [TRADEMARKS.md](../TRADEMARKS.md).
 - **Legal & Privacy Posture**: See [docs/LEGAL_CHECKLIST.md](LEGAL_CHECKLIST.md), [PRIVACY.md](../PRIVACY.md), and [TELEMETRY.md](../TELEMETRY.md).

@@ -142,10 +142,10 @@ describe("release version gate", () => {
       "plugins/waylode/plugin.json",
       "plugins/waylode/.claude-plugin/plugin.json",
       "plugins/waylode/.codex-plugin/plugin.json",
-      PACKAGING_MANIFESTS.homebrew,
-      PACKAGING_MANIFESTS.winget,
-      PACKAGING_MANIFESTS.installSh,
-      PACKAGING_MANIFESTS.installPs1,
+      "packaging/homebrew/waylode.rb",
+      "packaging/winget/vbcr.Waylode.installer.yaml",
+      "distribution/install.sh",
+      "distribution/install.ps1",
     ]) {
       expect(stdout).toContain(label);
     }
