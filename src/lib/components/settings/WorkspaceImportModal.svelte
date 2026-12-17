@@ -653,10 +653,13 @@
                     Unchanged (skipped): {diffSummary.unchangedRepos} repositories · {diffSummary.unchangedProfiles} profiles · {diffSummary.unchangedMcps} MCP servers
                   </div>
                   <div class="text-micro text-textMuted font-mono">
-                    Tier-A targets: {plan.tier_a_targets.join(", ")}
+                    Tier-A staging targets: {plan.tier_a_targets.join(", ")}
                   </div>
                   <div class="text-micro text-textMuted font-mono">
-                    Tier-B target: {plan.tier_b_targets.join(", ")}
+                    Tier-B staging target: {plan.tier_b_targets.join(", ")}
+                  </div>
+                  <div class="text-micro text-textMuted">
+                    Staging contract: Apply saves your selection into Waylode-owned Tier-A/Tier-B files without editing external configs or running MCP commands automatically. Open repositories from Step 2 or copy MCP JSON above to activate them in your client.
                   </div>
                 </div>
               {/if}
@@ -668,10 +671,13 @@
                     <span>Migration Receipt</span>
                   </div>
                   <div class="text-micro text-textSecondary">
-                    Applied: {receipt.applied_repos.length} repositories · {receipt.applied_profiles.length} profiles · {receipt.applied_mcps.length} MCP servers
+                    Staged: {receipt.applied_repos.length} repositories · {receipt.applied_profiles.length} profiles · {receipt.applied_mcps.length} MCP servers
                   </div>
                   <div class="text-micro text-textMuted">
                     Skipped (unchanged): {receipt.skipped_repos.length} repositories · {receipt.skipped_profiles.length} profiles · {receipt.skipped_mcps.length} MCP servers
+                  </div>
+                  <div class="text-micro text-textMuted">
+                    Entries are staged in Waylode config files and inactive until opened (Step 2) or copied into your active MCP client configuration.
                   </div>
                   {#if receipt.conflicts.length > 0}
                     <div class="text-micro text-textSecondary">

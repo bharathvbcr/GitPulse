@@ -587,3 +587,242 @@ fn bounded_parsers_and_conflict_safe_name_helpers_work() {
         "waylode-cursor-2"
     );
 }
+
+#[test]
+fn review_hardening_regressions_importers_and_fail_closed_apply() {
+    let home = tempfile::tempdir().unwrap();
+    let repos = tempfile::tempdir().unwrap();
+    let waylode_cfg = tempfile::tempdir().unwrap();
+
+    // 1. Distinct GitKraken profiles with colliding slugs ("QA West" vs "QA-West")
+    //    and different SSH keys must both appear with distinct selection IDs.
+    let gk_p1 = home.path().join(".gitkraken/profiles/p1");
+    let gk_p2 = home.path().join(".gitkraken/profiles/p2");
+    std::fs::create_dir_all(&gk_p1).unwrap();
+    std::fs::create_dir_all(&gk_p2).unwrap();
+    let shared_repo = repos.path().join("shared-gk");
+    std::fs::create_dir_all(&shared_repo).unwrap();
+    std::fs::write(
+        gk_p1.join("config"),
+        format!(
+            r#"{{
+                "profileName": "QA West",
+                "userName": "QA Bot",
+                "userEmail": "qa@example.com",
+                "ssh": {{ "privateKeyPath": "/tmp/id_qa_1" }},
+                "recentRepos": [{}],
+                "workspaces": [{{ "name": "Platform Core", "repos": [{}] }}]
+            }}"#,
+            quoted(&shared_repo),
+            quoted(&shared_repo)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        gk_p2.join("config"),
+        r#"{
+            "profileName": "QA-West",
+            "userName": "QA Bot",
+            "userEmail": "qa@example.com",
+            "ssh": { "privateKeyPath": "/tmp/id_qa_2" }
+        }"#,
+    )
+    .unwrap();
+
+    // 2. Sublime Merge repo present in both recent_repositories and window tabs
+    //    must keep its workspace group and kind.
+    let sm_repo = repos.path().join("smerge-priority");
+    std::fs::create_dir_all(&sm_repo).unwrap();
+    let sm_dir = home.path().join(".config/sublime-merge/Local");
+    std::fs::create_dir_all(&sm_dir).unwrap();
+    std::fs::write(
+        sm_dir.join("Session.sublime_session"),
+        format!(
+            r#"{{
+                "recent_repositories": [{}],
+                "windows": [{{ "workspace_name": "Release", "tabs": [{{ "repository_path": {} }}] }}]
+            }}"#,
+            quoted(&sm_repo),
+            quoted(&sm_repo)
+        ),
+    )
+    .unwrap();
+
+    // 3. Binary plist with non-UTF-8 bytes must emit the XML-only warning rather
+    //    than failing with a UTF-8 error.
+    let tower_dir = home
+        .path()
+        .join("Library/Application Support/com.fournova.Tower3");
+    std::fs::create_dir_all(&tower_dir).unwrap();
+    std::fs::write(
+        tower_dir.join("bookmarks-v2.plist"),
+        b"bplist00\xff\xfe\x80\x81binary-data",
+    )
+    .unwrap();
+
+    let preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::All,
+        None,
+    )
+    .unwrap();
+
+    // Colliding slugs both retained with distinct IDs.
+    let gk_profiles: Vec<_> = preview
+        .git_profiles
+        .iter()
+        .filter(|p| p.source == "gitkraken")
+        .collect();
+    assert_eq!(gk_profiles.len(), 2, "expected both colliding profiles");
+    assert_ne!(gk_profiles[0].id, gk_profiles[1].id);
+
+    // GitKraken workspace metadata beats recentRepos for same path.
+    let gk_entry = preview
+        .repositories
+        .iter()
+        .find(|r| r.source == "gitkraken" && r.path == shared_repo.to_string_lossy())
+        .expect("gitkraken repo present");
+    assert_eq!(gk_entry.group.as_deref(), Some("Platform Core"));
+    assert_eq!(gk_entry.kind.as_deref(), Some("workspace"));
+
+    // Sublime Merge workspace tab beats recent_repositories for same path.
+    let sm_entry = preview
+        .repositories
+        .iter()
+        .find(|r| r.source == "sublime_merge" && r.path == sm_repo.to_string_lossy())
+        .expect("sublime_merge repo present");
+    assert_eq!(sm_entry.group.as_deref(), Some("Release"));
+    assert_eq!(sm_entry.kind.as_deref(), Some("workspace"));
+
+    // Binary plist warning emitted before UTF-8 decode.
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("Skipping binary plist")),
+        "expected binary plist warning, got: {:?}",
+        preview.warnings
+    );
+
+    // 4. Custom JSON path under a "github-project" ancestor dir must still route
+    //    to the MCP parser rather than GitHub Desktop.
+    let custom_mcp_dir = repos.path().join("github-project/.cursor");
+    std::fs::create_dir_all(&custom_mcp_dir).unwrap();
+    let custom_mcp = custom_mcp_dir.join("mcp.json");
+    std::fs::write(
+        &custom_mcp,
+        r#"{ "mcpServers": { "custom-srv": { "command": "npx", "args": ["-y", "srv"] } } }"#,
+    )
+    .unwrap();
+    let mcp_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::All,
+        Some(&custom_mcp),
+    )
+    .unwrap();
+    assert!(
+        mcp_preview
+            .mcp_servers
+            .iter()
+            .any(|m| m.name == "custom-srv" && m.source == "cursor"),
+        "expected custom MCP server to be parsed: {:?}",
+        mcp_preview.mcp_servers
+    );
+
+    // 5. `.code-workspace` custom path preserves `kind: Some("workspace")`.
+    let ws_file = repos.path().join("demo.code-workspace");
+    std::fs::write(
+        &ws_file,
+        format!(
+            r#"{{ "folders": [{{ "path": {} }}] }}"#,
+            quoted(&shared_repo)
+        ),
+    )
+    .unwrap();
+    let ws_preview = preview_workspace_imports_with_roots(
+        Some(home.path()),
+        None,
+        ImportSourceFilter::All,
+        Some(&ws_file),
+    )
+    .unwrap();
+    assert_eq!(ws_preview.repositories.len(), 1);
+    assert_eq!(
+        ws_preview.repositories[0].kind.as_deref(),
+        Some("workspace")
+    );
+
+    // 6. Retrying a conflict-safe MCP apply must be idempotent (no devmap-codex-2).
+    let first = apply_workspace_migration_in_dir(
+        waylode_cfg.path(),
+        MigrationApplyRequest {
+            repositories: vec![],
+            git_profiles: vec![],
+            mcp_servers: vec![
+                ImportedMcpEntry {
+                    name: "devmap".to_owned(),
+                    command: "devmap".to_owned(),
+                    args: vec!["mcp".to_owned()],
+                    source: "cursor".to_owned(),
+                },
+                ImportedMcpEntry {
+                    name: "devmap".to_owned(),
+                    command: "/custom/devmap".to_owned(),
+                    args: vec!["--strict".to_owned()],
+                    source: "codex".to_owned(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(first.applied_mcps, vec!["devmap", "devmap-codex"]);
+
+    let retry = apply_workspace_migration_in_dir(
+        waylode_cfg.path(),
+        MigrationApplyRequest {
+            repositories: vec![],
+            git_profiles: vec![],
+            mcp_servers: vec![ImportedMcpEntry {
+                name: "devmap".to_owned(),
+                command: "/custom/devmap".to_owned(),
+                args: vec!["--strict".to_owned()],
+                source: "codex".to_owned(),
+            }],
+        },
+    )
+    .unwrap();
+    assert!(retry.applied_mcps.is_empty());
+    assert_eq!(retry.skipped_mcps, vec!["devmap-codex"]);
+
+    // 7. Corrupt existing store must cause apply to fail closed without
+    //    overwriting the file.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    let migration_dir = corrupt_dir.path().join("migration");
+    std::fs::create_dir_all(&migration_dir).unwrap();
+    let corrupt_file = migration_dir.join("workspace-groups.json");
+    std::fs::write(&corrupt_file, "{ not valid json").unwrap();
+
+    let err = apply_workspace_migration_in_dir(
+        corrupt_dir.path(),
+        MigrationApplyRequest {
+            repositories: vec![ImportedRepoEntry {
+                path: shared_repo.to_string_lossy().into_owned(),
+                name: "shared-gk".to_owned(),
+                source: "gitkraken".to_owned(),
+                group: None,
+                exists: true,
+                kind: None,
+            }],
+            git_profiles: vec![],
+            mcp_servers: vec![],
+        },
+    )
+    .expect_err("apply must fail closed on corrupt existing store");
+    assert!(err.message().contains("Could not parse"));
+    assert_eq!(
+        std::fs::read_to_string(&corrupt_file).unwrap(),
+        "{ not valid json"
+    );
+}

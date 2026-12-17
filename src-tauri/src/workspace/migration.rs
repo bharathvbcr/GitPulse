@@ -19,11 +19,14 @@ use crate::ipc_error::{CommandError, IpcError};
 use crate::workspace::importers::{
     preview_workspace_imports_with_roots, read_bounded, validate_ssh_key_path_ref,
     DetectedClientSummary, ImportSourceFilter, ImportedGitProfile, ImportedMcpEntry,
-    ImportedRepoEntry,
+    ImportedRepoEntry, MAX_IMPORT_FILE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static MIGRATION_APPLY_LOCK: Mutex<()> = Mutex::new(());
 
 const TIER_A_DIR: &str = "migration";
 const TIER_A_REPOS_FILE: &str = "workspace-groups.json";
@@ -210,11 +213,10 @@ pub fn plan_workspace_migration_with_roots(
     let mcps_path = tier_b_mcps_path(config_dir);
 
     let existing_repos: PersistedWorkspaceGroups =
-        load_optional_json(&repos_path, &mut warnings).unwrap_or_default();
+        load_store_json_or_warn(&repos_path, &mut warnings);
     let existing_profiles: PersistedGitProfiles =
-        load_optional_json(&profiles_path, &mut warnings).unwrap_or_default();
-    let existing_mcps: PersistedMcpServers =
-        load_optional_json(&mcps_path, &mut warnings).unwrap_or_default();
+        load_store_json_or_warn(&profiles_path, &mut warnings);
+    let existing_mcps: PersistedMcpServers = load_store_json_or_warn(&mcps_path, &mut warnings);
 
     let existing_repo_paths: BTreeSet<String> = existing_repos
         .repositories
@@ -326,25 +328,23 @@ pub fn plan_workspace_migration_with_roots(
     let mut mcp_servers = Vec::with_capacity(preview.mcp_servers.len());
     for mcp in preview.mcp_servers {
         let (status, already_imported, conflict_safe_name, conflict_reason) = if let Some(
-            existing,
+            matched_key,
         ) =
-            existing_mcps.mcp_servers.get(&mcp.name)
+            find_matching_persisted_mcp(&existing_mcps, &mcp.name, &mcp.command, &mcp.args)
         {
-            if existing.command == mcp.command && existing.args == mcp.args {
-                (MigrationItemStatus::Unchanged, true, mcp.name.clone(), None)
-            } else {
-                let safe = conflict_safe_mcp_name(&mcp.name, &mcp.source, &used_mcp_names);
-                used_mcp_names.insert(safe.clone());
-                (
-                        MigrationItemStatus::Conflict,
-                        false,
-                        safe.clone(),
-                        Some(format!(
-                            "MCP server '{}' already exists with a different command; will be imported as '{}'",
-                            mcp.name, safe
-                        )),
-                    )
-            }
+            (MigrationItemStatus::Unchanged, true, matched_key, None)
+        } else if existing_mcps.mcp_servers.contains_key(&mcp.name) {
+            let safe = conflict_safe_mcp_name(&mcp.name, &mcp.source, &used_mcp_names);
+            used_mcp_names.insert(safe.clone());
+            (
+                MigrationItemStatus::Conflict,
+                false,
+                safe.clone(),
+                Some(format!(
+                    "MCP server '{}' already exists with a different command; will be imported as '{}'",
+                    mcp.name, safe
+                )),
+            )
         } else if used_mcp_names.contains(&mcp.name) {
             let safe = conflict_safe_mcp_name(&mcp.name, &mcp.source, &used_mcp_names);
             used_mcp_names.insert(safe.clone());
@@ -387,12 +387,18 @@ pub fn plan_workspace_migration_with_roots(
 }
 
 /// Applies selected migration items transactionally into Waylode-owned Tier-A
-/// and Tier-B files. Refuses symlinks on any target file or parent directory
-/// and rolls back all writes if any step fails.
+/// and Tier-B staging files. Serializes concurrent applies, refuses symlinks
+/// on any target file or parent directory, fails closed if an existing store
+/// cannot be decoded, enforces the same 4 MiB size cap as the reader, and
+/// surfaces any rollback errors if a write fails.
 pub fn apply_workspace_migration_in_dir(
     config_dir: &Path,
     request: MigrationApplyRequest,
 ) -> Result<MigrationApplyReceipt, CommandError> {
+    let _apply_guard = MIGRATION_APPLY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let repos_path = tier_a_repos_path(config_dir);
     let profiles_path = tier_a_profiles_path(config_dir);
     let mcps_path = tier_b_mcps_path(config_dir);
@@ -404,23 +410,26 @@ pub fn apply_workspace_migration_in_dir(
 
     let mut receipt = MigrationApplyReceipt::default();
 
-    let mut repos_store: PersistedWorkspaceGroups =
-        load_optional_json(&repos_path, &mut receipt.warnings).unwrap_or(
-            PersistedWorkspaceGroups {
-                version: STORE_SCHEMA_VERSION,
-                repositories: Vec::new(),
-            },
-        );
+    // Fail closed when an existing store is unreadable, oversized, or contains
+    // invalid JSON so we never overwrite preserved user data with an empty store.
+    let mut repos_store: PersistedWorkspaceGroups = load_store_json(&repos_path)
+        .map_err(CommandError::plain)?
+        .unwrap_or(PersistedWorkspaceGroups {
+            version: STORE_SCHEMA_VERSION,
+            repositories: Vec::new(),
+        });
     repos_store.version = STORE_SCHEMA_VERSION;
 
-    let mut profiles_store: PersistedGitProfiles =
-        load_optional_json(&profiles_path, &mut receipt.warnings).unwrap_or(PersistedGitProfiles {
+    let mut profiles_store: PersistedGitProfiles = load_store_json(&profiles_path)
+        .map_err(CommandError::plain)?
+        .unwrap_or(PersistedGitProfiles {
             version: STORE_SCHEMA_VERSION,
             profiles: Vec::new(),
         });
     profiles_store.version = STORE_SCHEMA_VERSION;
 
-    let mut mcps_store: PersistedMcpServers = load_optional_json(&mcps_path, &mut receipt.warnings)
+    let mut mcps_store: PersistedMcpServers = load_store_json(&mcps_path)
+        .map_err(CommandError::plain)?
         .unwrap_or(PersistedMcpServers {
             version: STORE_SCHEMA_VERSION,
             mcp_servers: BTreeMap::new(),
@@ -486,11 +495,12 @@ pub fn apply_workspace_migration_in_dir(
         if name.is_empty() || command.is_empty() {
             continue;
         }
-        if let Some(existing) = mcps_store.mcp_servers.get(&name) {
-            if existing.command == command && existing.args == args {
-                receipt.skipped_mcps.push(name);
-                continue;
-            }
+        if let Some(existing_key) = find_matching_persisted_mcp(&mcps_store, &name, &command, &args)
+        {
+            receipt.skipped_mcps.push(existing_key);
+            continue;
+        }
+        if mcps_store.mcp_servers.contains_key(&name) {
             let safe_name = conflict_safe_mcp_name(&name, &mcp.source, &used_mcp_names);
             used_mcp_names.insert(safe_name.clone());
             receipt.conflicts.push(format!("{name} -> {safe_name}"));
@@ -537,6 +547,19 @@ pub fn apply_workspace_migration_in_dir(
         planned_writes.push((mcps_path.clone(), bytes, true));
     }
 
+    // Enforce the same size bound as `read_bounded` so a written store can
+    // never exceed what subsequent plans and applies are allowed to read.
+    for (path, bytes, _) in &planned_writes {
+        if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+            return Err(CommandError::plain(format!(
+                "Refusing to write {}: serialized size ({} bytes) exceeds {} byte limit",
+                path.display(),
+                bytes.len(),
+                MAX_IMPORT_FILE_BYTES
+            )));
+        }
+    }
+
     // Snapshot existing bytes for rollback if any write fails.
     let mut snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(planned_writes.len());
     for (path, _, _) in &planned_writes {
@@ -554,17 +577,33 @@ pub fn apply_workspace_migration_in_dir(
     let mut written_indices: Vec<usize> = Vec::new();
     for (idx, (path, bytes, is_tier_b)) in planned_writes.iter().enumerate() {
         if let Err(err) = write_tier_file(config_dir, path, bytes, *is_tier_b) {
-            // Roll back any files already written in this transaction.
+            // Roll back any files already written in this transaction and report
+            // any restoration failures instead of discarding them.
+            let mut rollback_errors: Vec<String> = Vec::new();
             for done_idx in written_indices.into_iter().rev() {
                 let (rb_path, prev) = &snapshots[done_idx];
                 match prev.as_deref() {
                     Some(old_bytes) => {
-                        let _ = devmap_query::write_atomic(rb_path.as_path(), old_bytes);
+                        if let Err(rb_err) =
+                            devmap_query::write_atomic(rb_path.as_path(), old_bytes)
+                        {
+                            rollback_errors
+                                .push(format!("restore {}: {rb_err}", rb_path.display()));
+                        }
                     }
                     None => {
-                        let _ = std::fs::remove_file(rb_path.as_path());
+                        if let Err(rb_err) = std::fs::remove_file(rb_path.as_path()) {
+                            rollback_errors.push(format!("remove {}: {rb_err}", rb_path.display()));
+                        }
                     }
                 }
+            }
+            if !rollback_errors.is_empty() {
+                return Err(CommandError::plain(format!(
+                    "{} (rollback incomplete: {})",
+                    err.message(),
+                    rollback_errors.join("; ")
+                )));
             }
             return Err(err);
         }
@@ -671,19 +710,48 @@ fn sanitize_profile_for_apply(
     }
 }
 
-fn load_optional_json<T: serde::de::DeserializeOwned>(
+fn find_matching_persisted_mcp(
+    store: &PersistedMcpServers,
+    name: &str,
+    command: &str,
+    args: &[String],
+) -> Option<String> {
+    if let Some(existing) = store.mcp_servers.get(name) {
+        if existing.command == command && existing.args == args {
+            return Some(name.to_owned());
+        }
+    }
+    let prefix = format!("{name}-");
+    for (key, existing) in &store.mcp_servers {
+        if key.starts_with(&prefix) && existing.command == command && existing.args == args {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+fn load_store_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Could not stat {}: {err}", path.display())),
+    }
+    let text = read_bounded(path)?;
+    serde_json::from_str::<T>(&text)
+        .map(Some)
+        .map_err(|e| format!("Could not parse {}: {e}", path.display()))
+}
+
+fn load_store_json_or_warn<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
     warnings: &mut Vec<String>,
-) -> Option<T> {
-    if std::fs::symlink_metadata(path).is_err() {
-        return None;
-    }
-    match read_bounded(path).and_then(|t| serde_json::from_str::<T>(&t).map_err(|e| e.to_string()))
-    {
-        Ok(val) => Some(val),
+) -> T {
+    match load_store_json(path) {
+        Ok(Some(val)) => val,
+        Ok(None) => T::default(),
         Err(err) => {
-            warnings.push(format!("Could not read {}: {err}", path.display()));
-            None
+            warnings.push(err);
+            T::default()
         }
     }
 }

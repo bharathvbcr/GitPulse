@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_XML_NODES: usize = 32_768;
 const MAX_XML_DEPTH: usize = 64;
 
@@ -256,13 +256,24 @@ const KNOWN_CLIENTS: &[(&str, &str, &str)] = &[
     ("codex", "Codex", "ai_editor"),
 ];
 
+type ProfileIdentityKey = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+);
+
 #[derive(Default)]
 struct Accumulator {
     scanned_sources: BTreeSet<String>,
     client_sources: BTreeMap<String, BTreeSet<String>>,
-    seen_repos: BTreeSet<(String, String)>,
+    seen_repos: BTreeMap<(String, String), usize>,
     repositories: Vec<ImportedRepoEntry>,
-    seen_profiles: BTreeSet<(String, String)>,
+    seen_profiles: BTreeSet<ProfileIdentityKey>,
+    used_profile_ids: BTreeSet<String>,
     git_profiles: Vec<ImportedGitProfile>,
     seen_mcps: BTreeSet<(String, String, String)>,
     mcp_servers: Vec<ImportedMcpEntry>,
@@ -301,16 +312,6 @@ impl Accumulator {
         self.push_resolved_repo_with_kind(&resolved, name, source, group, kind);
     }
 
-    fn push_resolved_repo(
-        &mut self,
-        path: &Path,
-        name: Option<&str>,
-        source: &str,
-        group: Option<&str>,
-    ) {
-        self.push_resolved_repo_with_kind(path, name, source, group, None);
-    }
-
     fn push_resolved_repo_with_kind(
         &mut self,
         path: &Path,
@@ -323,22 +324,43 @@ impl Accumulator {
         if path_str.trim().is_empty() {
             return;
         }
-        if !self
-            .seen_repos
-            .insert((source.to_owned(), path_str.clone()))
-        {
-            return;
-        }
-        let derived_name = name
+        let explicit_name = name
             .map(str::trim)
             .filter(|n| !n.is_empty())
-            .map(redact_text)
+            .map(redact_text);
+        let derived_name = explicit_name
+            .clone()
             .or_else(|| path.file_name().and_then(|n| n.to_str()).map(redact_text))
             .unwrap_or_else(|| redact_text(&path_str));
         let clean_group = group
             .map(str::trim)
             .filter(|g| !g.is_empty())
             .map(redact_text);
+
+        let key = (source.to_owned(), path_str.clone());
+        if let Some(&existing_idx) = self.seen_repos.get(&key) {
+            let existing = &mut self.repositories[existing_idx];
+            let incoming_prio = repo_kind_priority(kind);
+            let existing_prio = repo_kind_priority(existing.kind.as_deref());
+            if incoming_prio > existing_prio {
+                existing.kind = kind.map(str::to_owned);
+                if clean_group.is_some() {
+                    existing.group = clean_group;
+                }
+                if let Some(n) = explicit_name {
+                    existing.name = n;
+                }
+            } else if incoming_prio == existing_prio
+                && existing.group.is_none()
+                && clean_group.is_some()
+            {
+                existing.group = clean_group;
+            }
+            return;
+        }
+
+        let idx = self.repositories.len();
+        self.seen_repos.insert(key, idx);
         self.repositories.push(ImportedRepoEntry {
             exists: path.is_dir(),
             path: path_str,
@@ -400,12 +422,33 @@ impl Accumulator {
         } else {
             clean_name
         };
-        let slug = profile_slug(source, &display_name, clean_email.as_deref());
-        if !self.seen_profiles.insert((source.to_owned(), slug.clone())) {
+        let identity_key: ProfileIdentityKey = (
+            source.to_owned(),
+            display_name.clone(),
+            clean_author.clone(),
+            clean_email.clone(),
+            clean_signing.clone(),
+            ssh_key_path.clone(),
+            use_ssh_agent,
+        );
+        if !self.seen_profiles.insert(identity_key) {
             return;
         }
+        let base_slug = profile_slug(source, &display_name, clean_email.as_deref());
+        let unique_id = if self.used_profile_ids.insert(base_slug.clone()) {
+            base_slug
+        } else {
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{base_slug}-{suffix}");
+                if self.used_profile_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
         self.git_profiles.push(ImportedGitProfile {
-            id: slug,
+            id: unique_id,
             name: display_name,
             author_name: clean_author,
             author_email: clean_email,
@@ -493,6 +536,15 @@ fn redact_text(value: &str) -> String {
     crate::ledger::redact::text(value)
 }
 
+fn repo_kind_priority(kind: Option<&str>) -> u8 {
+    match kind {
+        Some("workspace") => 3,
+        Some("bookmark") => 2,
+        Some("recent") => 1,
+        _ => 0,
+    }
+}
+
 fn profile_slug(source: &str, name: &str, email: Option<&str>) -> String {
     let raw = match email {
         Some(em) if !em.is_empty() => format!("{source}-{name}-{em}"),
@@ -561,8 +613,8 @@ pub(crate) fn validate_ssh_key_path_ref(
     Some((redacted, exists))
 }
 
-/// Symlink-refusing, size-bounded read-only file reader for external configs.
-pub(crate) fn read_bounded(path: &Path) -> Result<String, String> {
+/// Symlink-refusing, size-bounded read-only byte reader for external configs.
+pub(crate) fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let sym_meta =
         std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     if sym_meta.file_type().is_symlink() {
@@ -585,18 +637,24 @@ pub(crate) fn read_bounded(path: &Path) -> Result<String, String> {
         ));
     }
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_IMPORT_FILE_BYTES + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if text.len() as u64 > MAX_IMPORT_FILE_BYTES {
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
         return Err(format!(
             "{} exceeds {} bytes import cap",
             path.display(),
             MAX_IMPORT_FILE_BYTES
         ));
     }
-    Ok(text)
+    Ok(bytes)
+}
+
+/// Symlink-refusing, size-bounded read-only UTF-8 file reader for external configs.
+pub(crate) fn read_bounded(path: &Path) -> Result<String, String> {
+    let bytes = read_bounded_bytes(path)?;
+    String::from_utf8(bytes).map_err(|e| format!("read {}: invalid UTF-8 ({e})", path.display()))
 }
 
 fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
@@ -648,21 +706,32 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
     } else if name.ends_with(".sublime_session") || name.ends_with(".sublime-settings") {
         scan_sublime_merge_file(path, acc);
     } else if name.ends_with(".json") {
-        // Could be mcp.json, storage.json, Fork/GitHub Desktop repositories.json, or GitKraken config.
+        // Prefer recognized MCP filenames or JSON structure (`mcpServers`) so an
+        // unrelated ancestor directory containing "github", "fork", or "gitkraken"
+        // cannot hijack a valid MCP config import.
         let lower = path.to_string_lossy().to_ascii_lowercase();
-        if lower.contains("fork") {
+        let mcp_source = if lower.contains("cursor") {
+            "cursor"
+        } else {
+            "claude_code"
+        };
+        let is_mcp_file = name == "mcp.json"
+            || name == ".mcp.json"
+            || read_bounded(path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&strip_jsonc(&t)).ok())
+                .and_then(|v| v.get("mcpServers").and_then(Value::as_object).map(|_| ()))
+                .is_some();
+        if is_mcp_file {
+            scan_mcp_json_file(path, mcp_source, acc);
+        } else if lower.contains("fork") {
             scan_fork_json(path, acc);
         } else if lower.contains("github") {
             scan_github_desktop_json(path, acc);
         } else if lower.contains("gitkraken") {
             scan_gitkraken_config(path, None, acc);
         } else {
-            let source = if lower.contains("cursor") {
-                "cursor"
-            } else {
-                "claude_code"
-            };
-            scan_mcp_json_file(path, source, acc);
+            scan_mcp_json_file(path, mcp_source, acc);
         }
     } else {
         scan_gitkraken_config(path, None, acc);
@@ -789,11 +858,12 @@ fn scan_code_workspace_file(path: &Path, source: &str, acc: &mut Accumulator) {
     match parse_code_workspace_jsonc(&text, path, source) {
         Ok(repos) => {
             for repo in repos {
-                acc.push_resolved_repo(
+                acc.push_resolved_repo_with_kind(
                     Path::new(&repo.path),
                     Some(&repo.name),
                     &repo.source,
                     repo.group.as_deref(),
+                    repo.kind.as_deref(),
                 );
             }
         }
@@ -1239,20 +1309,30 @@ fn scan_tower(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
 
 fn scan_tower_plist(path: &Path, acc: &mut Accumulator) {
     acc.record_client_source("tower", path);
-    let text = match read_bounded(path) {
-        Ok(t) => t,
+    let bytes = match read_bounded_bytes(path) {
+        Ok(b) => b,
         Err(e) => {
             acc.warnings.push(e);
             return;
         }
     };
-    if text.starts_with("bplist") {
+    if bytes.starts_with(b"bplist") {
         acc.warnings.push(format!(
             "Skipping binary plist {} (only XML plists are supported read-only)",
             path.display()
         ));
         return;
     }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(format!(
+                "Could not decode Tower plist {} as UTF-8: {e}",
+                path.display()
+            ));
+            return;
+        }
+    };
     let val = match parse_xml_plist(&text) {
         Ok(v) => v,
         Err(e) => {
@@ -1402,20 +1482,30 @@ fn scan_fork_json(path: &Path, acc: &mut Accumulator) {
 
 fn scan_fork_plist(path: &Path, acc: &mut Accumulator) {
     acc.record_client_source("fork", path);
-    let text = match read_bounded(path) {
-        Ok(t) => t,
+    let bytes = match read_bounded_bytes(path) {
+        Ok(b) => b,
         Err(e) => {
             acc.warnings.push(e);
             return;
         }
     };
-    if text.starts_with("bplist") {
+    if bytes.starts_with(b"bplist") {
         acc.warnings.push(format!(
             "Skipping binary plist {} (only XML plists are supported read-only)",
             path.display()
         ));
         return;
     }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(format!(
+                "Could not decode Fork plist {} as UTF-8: {e}",
+                path.display()
+            ));
+            return;
+        }
+    };
     let val = match parse_xml_plist(&text) {
         Ok(v) => v,
         Err(e) => {
