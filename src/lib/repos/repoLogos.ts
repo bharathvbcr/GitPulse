@@ -9,8 +9,9 @@
  */
 
 import { invoke } from "../ipc/invoke";
-import { listRepoFiles } from "../files/repoListing";
+import { listRepoDir } from "../files/repoListing";
 import type { FileBlob } from "../files/types";
+import { ART_DIRS } from "./repoLogo";
 import { familyName } from "./repoFamily";
 import { displayName, identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "./paths";
 import { createRepoLogoStore, type LogoTarget, type StorageLike } from "./repoLogoStore";
@@ -25,8 +26,51 @@ function browserStorage(): StorageLike | null {
   }
 }
 
+const MAX_LOGO_SCAN_DIRS = 12;
+const LOGO_DIR_PAGE_LIMIT = 200;
+
+/**
+ * Inspects the repository root and any existing conventional artwork
+ * directories (up to depth 2) through `listRepoDir`, keeping every IPC payload
+ * bounded instead of pulling the full repository path array.
+ */
+async function listLogoCandidatePaths(repoPath: string): Promise<readonly string[]> {
+  const root = await listRepoDir(repoPath, "", { limit: LOGO_DIR_PAGE_LIMIT });
+  const paths: string[] = [];
+  const artSubdirs: string[] = [];
+
+  for (const entry of root.entries) {
+    if (entry.kind === "file") {
+      paths.push(entry.path);
+    } else if (ART_DIRS.has(entry.name.toLowerCase()) && artSubdirs.length < MAX_LOGO_SCAN_DIRS) {
+      artSubdirs.push(entry.path);
+    }
+  }
+
+  const nestedDirs: string[] = [];
+  for (const dir of artSubdirs) {
+    const listing = await listRepoDir(repoPath, dir, { limit: LOGO_DIR_PAGE_LIMIT });
+    for (const entry of listing.entries) {
+      if (entry.kind === "file") {
+        paths.push(entry.path);
+      } else if (ART_DIRS.has(entry.name.toLowerCase()) && nestedDirs.length < MAX_LOGO_SCAN_DIRS) {
+        nestedDirs.push(entry.path);
+      }
+    }
+  }
+
+  for (const dir of nestedDirs) {
+    const listing = await listRepoDir(repoPath, dir, { limit: LOGO_DIR_PAGE_LIMIT });
+    for (const entry of listing.entries) {
+      if (entry.kind === "file") paths.push(entry.path);
+    }
+  }
+
+  return paths;
+}
+
 export const repoLogos = createRepoLogoStore({
-  list: (repoPath) => listRepoFiles(repoPath),
+  list: (repoPath) => listLogoCandidatePaths(repoPath),
   blob: (repoPath, filePath) =>
     invoke<FileBlob>("cmd_get_file_blob", { repoPath, filePath, commitId: null, withDigest: false }),
   storage: browserStorage(),

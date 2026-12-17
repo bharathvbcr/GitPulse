@@ -4,7 +4,13 @@
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
-  import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    listFolderFiles,
+    listRepoDir,
+    peekRepoDir,
+    searchRepoFiles,
+    type RepoDirListing,
+  } from "../../files/repoListing";
   import {
     AlertCircle,
     ArrowLeft,
@@ -169,9 +175,20 @@
   type StatusFilter = "all" | "modified" | "staged" | "untracked" | "conflicted";
   type SortOrder = "name-asc" | "name-desc" | "status" | "churn";
 
+  const DIR_PAGE_LIMIT = 200;
+  const FILE_SEARCH_LIMIT = 200;
+
   // Replaced wholesale by each listing, never edited in place — a deep proxy
   // over tens of thousands of paths would buy nothing.
   let files = $state.raw<readonly string[]>([]);
+  let dirPages = $state<Record<string, RepoDirListing>>({});
+  let expandedDirs = $state<Record<string, boolean>>({});
+  let loadingDirs = $state<Record<string, boolean>>({});
+  let catalogTruncated = $state(false);
+  let serverSearchFiles = $state.raw<readonly string[] | null>(null);
+  let serverSearchTruncated = $state(false);
+  let serverSearchError = $state<string | null>(null);
+  let searchRetryNonce = $state(0);
   let isLoading = $state(false);
   let errorMsg = $state<string | null>(null);
   /**
@@ -661,10 +678,11 @@
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
-    const held = force || folderMode ? null : peekRepoListing(repo);
-    if (held) {
+    const heldRoot = force || folderMode ? null : peekRepoDir(repo, "", { limit: DIR_PAGE_LIMIT });
+    if (heldRoot) {
       // Re-entering the view with nothing changed: no call, and no blank frame.
-      files = held;
+      dirPages = { "": heldRoot };
+      catalogTruncated = heldRoot.truncated;
       listedRepo = repo;
       hasLoaded = true;
       errorMsg = null;
@@ -673,6 +691,13 @@
     }
     if (repo !== listedRepo) {
       files = [];
+      dirPages = {};
+      expandedDirs = {};
+      loadingDirs = {};
+      catalogTruncated = false;
+      serverSearchFiles = null;
+      serverSearchTruncated = false;
+      serverSearchError = null;
       hasLoaded = false;
     }
     isLoading = true;
@@ -696,11 +721,17 @@
           });
         }
       } else {
-        const list = await listRepoFiles(repo, { force });
+        const rootListing = await listRepoDir(repo, "", { limit: DIR_PAGE_LIMIT, force });
         if (!guard.isLive()) return;
-        files = list;
+        dirPages = { "": rootListing };
+        catalogTruncated = rootListing.truncated;
         listedRepo = repo;
         hasLoaded = true;
+        // Refresh any already-expanded directories so forced reloads stay accurate.
+        const openDirs = Object.keys(expandedDirs).filter((dir) => expandedDirs[dir]);
+        for (const dir of openDirs) {
+          void loadDirChildren(repo, dir, 0, false);
+        }
       }
     } catch (err: unknown) {
       if (!guard.isLive()) return;
@@ -710,6 +741,32 @@
       errorMsg = formatError(err);
     } finally {
       if (guard.isLive()) isLoading = false;
+    }
+  }
+
+  async function loadDirChildren(repo: string, dirPath: string, cursor = 0, force = false) {
+    if (loadingDirs[dirPath]) return;
+    loadingDirs = { ...loadingDirs, [dirPath]: true };
+    try {
+      const page = await listRepoDir(repo, dirPath, { cursor, limit: DIR_PAGE_LIMIT, force });
+      if (effectiveRepoPath !== repo) return;
+      const prev = cursor > 0 ? dirPages[dirPath] : undefined;
+      const merged: RepoDirListing = prev
+        ? {
+            ...page,
+            entries: [...prev.entries, ...page.entries],
+          }
+        : page;
+      dirPages = { ...dirPages, [dirPath]: merged };
+      if (page.truncated) catalogTruncated = true;
+      errorMsg = null;
+    } catch (err: unknown) {
+      if (effectiveRepoPath !== repo) return;
+      errorMsg = formatError(err);
+    } finally {
+      const next = { ...loadingDirs };
+      delete next[dirPath];
+      loadingDirs = next;
     }
   }
 
@@ -745,6 +802,13 @@
       if (!repo) {
         inflight?.cancel();
         files = [];
+        dirPages = {};
+        expandedDirs = {};
+        loadingDirs = {};
+        catalogTruncated = false;
+        serverSearchFiles = null;
+        serverSearchTruncated = false;
+        serverSearchError = null;
         listedRepo = null;
         hasLoaded = false;
         errorMsg = null;
@@ -760,12 +824,59 @@
     });
   });
 
-  let listedPaths = $derived.by(() =>
-    mergeListedAndStatusPaths(
-      files,
-      effectiveStatuses.map((s) => s.path),
-    ),
-  );
+  // Delegate text/extension filtering in git repositories to server-side
+  // catalog search so File Explorer never pulls all 200k+ paths over IPC.
+  $effect(() => {
+    const repo = effectiveRepoPath;
+    const folderMode = isBrowseFolder;
+    const rawQ = debouncedQuery.trim();
+    const ext = selectedExt ?? parsedQuery.ext;
+    void searchRetryNonce;
+    if (!repo || folderMode || (!rawQ && !ext)) {
+      untrack(() => {
+        serverSearchFiles = null;
+        serverSearchTruncated = false;
+        serverSearchError = null;
+      });
+      return;
+    }
+    const guard = createAsyncGuard();
+    // Extract a clean substring seed for the backend when the user typed
+    // structured modifiers (e.g. `*.ts`, `is:staged foo`), falling back to ext.
+    const backendQuery =
+      parsedQuery.kind === "substring" || parsedQuery.kind === "fuzzy"
+        ? parsedQuery.needle
+        : ext ?? parsedQuery.needle.replace(/[*?]/g, "");
+    const priorityPaths = untrack(() => effectiveStatuses.map((s) => s.path));
+    void searchRepoFiles(repo, backendQuery, { limit: FILE_SEARCH_LIMIT, priorityPaths })
+      .then((res) => {
+        if (!guard.isLive()) return;
+        serverSearchFiles = res.files;
+        serverSearchTruncated = res.truncated;
+        if (res.catalog_truncated) catalogTruncated = true;
+        serverSearchError = null;
+      })
+      .catch((err: unknown) => {
+        if (!guard.isLive()) return;
+        serverSearchFiles = [];
+        serverSearchTruncated = false;
+        serverSearchError = formatError(err);
+      });
+    return () => guard.cancel();
+  });
+
+  let listedPaths = $derived.by(() => {
+    if (isBrowseFolder) {
+      return mergeListedAndStatusPaths(
+        files,
+        effectiveStatuses.map((s) => s.path),
+      );
+    }
+    if (serverSearchFiles !== null) {
+      return serverSearchFiles;
+    }
+    return effectiveStatuses.map((s) => s.path);
+  });
 
   /**
    * Filtering carries its own honesty flag: the path scan runs under a
@@ -794,7 +905,7 @@
       result = result.filter((p) => p.toLowerCase().endsWith(ext));
     }
 
-    return { paths: result, truncated: scanned.truncated };
+    return { paths: result, truncated: scanned.truncated || serverSearchTruncated };
   });
 
   let filteredPaths = $derived(filterResult.paths);
@@ -842,14 +953,48 @@
   let filtersOpen = $derived(filtersPinned || selectedExt !== null || sortOrder !== "name-asc");
 
 
+  let lazyMode = $derived(!isBrowseFolder && !isFiltering);
+
+  function flattenLazyDirTree(): FileRow[] {
+    const out: FileRow[] = [];
+    const walk = (prefix: string, depth: number) => {
+      const page = dirPages[prefix];
+      if (!page) return;
+      for (const entry of page.entries) {
+        if (entry.kind === "dir") {
+          out.push({
+            kind: "dir",
+            key: `dir:${entry.path}`,
+            path: entry.path,
+            name: entry.name,
+            depth,
+          });
+          if (expandedDirs[entry.path] === true) {
+            walk(entry.path, depth + 1);
+          }
+        } else {
+          out.push({
+            kind: "file",
+            key: `file:${entry.path}`,
+            path: entry.path,
+            name: entry.name,
+            depth,
+          });
+        }
+      }
+    };
+    walk("", 0);
+    return out;
+  }
+
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
-  let tree = $derived(buildFileTree(filteredPaths));
+  let tree = $derived(lazyMode ? { dirs: [], files: [] } : buildFileTree(filteredPaths));
   let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
-      isFiltering ? false : collapsed[dirPath] === true,
-    );
+    const flattened = lazyMode
+      ? flattenLazyDirTree()
+      : flattenFileTree(tree, (dirPath) => (isFiltering ? false : collapsed[dirPath] === true));
     if (sortOrder === "name-asc") return flattened;
     // Non-name sorts are flat file lists. Reset hierarchy metadata along with
     // removing directory rows so ARIA level and ArrowLeft remain truthful.
@@ -879,22 +1024,48 @@
   /** Drives the header's one fold control, which flips to Expand when true. */
   let allCollapsed = $derived.by(() => {
     const dirs = rows.filter((row) => row.kind === "dir");
-    return dirs.length > 0 && dirs.every((row) => collapsed[row.path] === true);
+    return dirs.length > 0 && dirs.every((row) => isCollapsed(row.path));
   });
 
   function isCollapsed(dirPath: string): boolean {
+    if (lazyMode) return expandedDirs[dirPath] !== true;
     return collapsed[dirPath] === true;
   }
 
   function toggle(dirPath: string) {
+    if (lazyMode) {
+      const nextExpanded = expandedDirs[dirPath] !== true;
+      expandedDirs = { ...expandedDirs, [dirPath]: nextExpanded };
+      if (nextExpanded && !dirPages[dirPath] && effectiveRepoPath) {
+        void loadDirChildren(effectiveRepoPath, dirPath);
+      }
+      return;
+    }
     collapsed = { ...collapsed, [dirPath]: !isCollapsed(dirPath) };
   }
 
   function expandAll() {
+    if (lazyMode) {
+      const next: Record<string, boolean> = { ...expandedDirs };
+      for (const row of rows) {
+        if (row.kind === "dir") {
+          next[row.path] = true;
+          if (!dirPages[row.path] && effectiveRepoPath) {
+            void loadDirChildren(effectiveRepoPath, row.path);
+          }
+        }
+      }
+      expandedDirs = next;
+      return;
+    }
     collapsed = {};
   }
 
   function collapseAll() {
+    if (lazyMode) {
+      expandedDirs = {};
+      return;
+    }
     const next: Record<string, boolean> = {};
     for (const row of rows) {
       if (row.kind === "dir") next[row.path] = true;
@@ -1824,6 +1995,30 @@
        field. The tree is hidden, not unmounted, so its folds, filter and
        scroll position survive a search. -->
   <div class="flex-1 min-h-0 flex flex-col" class:hidden={contentMode}>
+  {#if serverSearchError && isFiltering}
+    <div
+      role="alert"
+      data-testid="file-tree-search-error"
+      class="gp-notice shrink-0 text-meta"
+      data-tone="danger"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span>{describeFailure({ verb: "search", object: "the files" }, serverSearchError).headline}</span>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { searchRetryNonce += 1; }}>Try again</button>
+      </div>
+      <div class="text-textMuted truncate" title={serverSearchError}>{serverSearchError}</div>
+    </div>
+  {/if}
+  {#if catalogTruncated && !isBrowseFolder}
+    <div
+      role="status"
+      data-testid="file-tree-truncated"
+      class="gp-notice shrink-0 text-meta"
+      data-tone="warn"
+    >
+      File catalog reached its safety ceiling; directory listing and search results may be partial.
+    </div>
+  {/if}
   {#if errorMsg && hasLoaded}
     <div
       role="status"

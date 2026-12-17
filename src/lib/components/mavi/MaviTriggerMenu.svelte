@@ -30,6 +30,10 @@
     commands,
     files,
     filesLoading = false,
+    filesError = null,
+    filesTruncated = false,
+    catalogTruncated = false,
+    onRetryFiles,
     agentModels,
     modelsLoading = false,
     selectedIndex,
@@ -44,6 +48,10 @@
     commands: readonly SlashCommandItem[];
     files: readonly string[];
     filesLoading?: boolean;
+    filesError?: string | null;
+    filesTruncated?: boolean;
+    catalogTruncated?: boolean;
+    onRetryFiles?: () => void;
     agentModels: readonly AgentModelOption[];
     modelsLoading?: boolean;
     selectedIndex: number;
@@ -158,11 +166,45 @@
           {/each}
         {/if}
       {:else if trigger.kind === "@"}
-        {#if filesLoading && files.length === 0}
-          <div class="px-2.5 py-2 text-meta text-textMuted">Listing files…</div>
+        {#if filesError}
+          <div
+            class="flex items-center justify-between gap-2 rounded-lg bg-danger/10 px-2.5 py-2 text-meta text-danger"
+            role="alert"
+            data-testid="mavi-trigger-files-error"
+          >
+            <span class="min-w-0 flex-1 break-words">Couldn't search files: {filesError}</span>
+            {#if onRetryFiles}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={onRetryFiles}
+              >
+                Try again
+              </button>
+            {/if}
+          </div>
+        {:else if filesLoading && files.length === 0}
+          <div class="px-2.5 py-2 text-meta text-textMuted">Searching files…</div>
         {:else if files.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching files</div>
         {:else}
+          {#if catalogTruncated}
+            <div
+              class="rounded-lg bg-warn/10 px-2.5 py-1.5 text-micro text-warn"
+              data-testid="mavi-trigger-files-truncated"
+            >
+              File index reached its safety ceiling; results may be partial.
+            </div>
+          {:else if filesTruncated}
+            <div
+              class="px-2.5 py-1 text-micro text-textMuted"
+              data-testid="mavi-trigger-files-truncated"
+            >
+              Showing top matches. Keep typing to narrow results.
+            </div>
+          {/if}
           {#each files as path, i (path)}
             {@const parts = splitPath(path)}
             <button

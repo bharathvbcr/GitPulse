@@ -345,6 +345,44 @@ pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcEr
 }
 
 #[tauri::command(async)]
+pub async fn cmd_list_repo_dir(
+    repo_path: String,
+    prefix: Option<String>,
+    cursor: Option<usize>,
+    limit: Option<usize>,
+    force: Option<bool>,
+) -> Result<crate::engine::file_catalog::RepoDirListing, IpcError> {
+    off_thread(move || {
+        crate::engine::file_catalog::list_repo_dir(
+            &repo_path,
+            prefix.as_deref().unwrap_or(""),
+            cursor,
+            limit,
+            force.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_search_repo_files(
+    repo_path: String,
+    query: String,
+    limit: Option<usize>,
+    priority_paths: Option<Vec<String>>,
+) -> Result<crate::engine::file_catalog::RepoFileSearchResult, IpcError> {
+    off_thread(move || {
+        crate::engine::file_catalog::search_repo_files(
+            &repo_path,
+            &query,
+            limit,
+            priority_paths.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_resolve_path_target(
     path: String,
     base_dir: Option<String>,

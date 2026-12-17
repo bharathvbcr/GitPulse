@@ -15,7 +15,12 @@ const workspace: WorkspaceSearchResult = { items: [], repos_queried: 1, unavaila
 function dependencies() {
   return {
     symbols: vi.fn<typeof searchDependencies.symbols>().mockResolvedValue(symbols("test")),
-    files: vi.fn<typeof searchDependencies.files>().mockResolvedValue(["README.md"]),
+    files: vi.fn<typeof searchDependencies.files>().mockResolvedValue({
+      files: ["README.md"],
+      total_matches: 1,
+      truncated: false,
+      catalog_truncated: false,
+    }),
     workspace: vi.fn<typeof searchDependencies.workspace>().mockResolvedValue(workspace),
     repos: vi.fn<typeof searchDependencies.repos>().mockResolvedValue({ version: 1, registry_root: "/repo", registry_path: "/repo/workspace.json", repos: [], skipped_untrusted: [], skipped_unavailable: [] }),
   };
@@ -72,14 +77,27 @@ describe("palette search lifecycle", () => {
     scheduleSearch(request, publish, deps); await vi.runAllTimersAsync();
     expect(publish.mock.lastCall?.[0]).toEqual(emptySearch());
   });
-  it("loads files through their existing bounded IPC owner and reports errors", async () => {
+  it("delegates files mode to server-side search, surfaces truncation notes, and reports errors loudly", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
-    scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
-    expect(deps.files).toHaveBeenCalledWith("/repo");
-    expect(publish.mock.lastCall?.[0].files).toEqual(["README.md"]);
-    deps.files.mockRejectedValueOnce(Error("File count limit"));
-    scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
-    expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: true, files: [], note: "Couldn't search: File count limit" });
+    scheduleSearch({ ...request, mode: "files", text: "readme" }, publish, deps); await vi.runAllTimersAsync();
+    expect(deps.files).toHaveBeenCalledWith("/repo", "readme", 200);
+    expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: false, files: ["README.md"], note: null });
+    deps.files.mockResolvedValueOnce({
+      files: ["a.ts", "b.ts"],
+      total_matches: 1500,
+      truncated: true,
+      catalog_truncated: true,
+    });
+    scheduleSearch({ ...request, mode: "files", text: "ts" }, publish, deps); await vi.runAllTimersAsync();
+    expect(publish.mock.lastCall?.[0]).toMatchObject({
+      failed: false,
+      files: ["a.ts", "b.ts"],
+    });
+    expect(publish.mock.lastCall?.[0].note).toContain("safety ceiling");
+    expect(publish.mock.lastCall?.[0].note).toContain("2 of 1500 file matches returned");
+    deps.files.mockRejectedValueOnce(Error("Catalog build failed"));
+    scheduleSearch({ ...request, mode: "files", text: "ts" }, publish, deps); await vi.runAllTimersAsync();
+    expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: true, files: [], note: "Couldn't search: Catalog build failed" });
   });
   it("retains workspace partial coverage and TF-IDF semantics even with no hits", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();

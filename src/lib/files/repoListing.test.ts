@@ -131,13 +131,86 @@ describe("listings of closed tabs", () => {
   });
 });
 
-describe("one owner for cmd_list_repo_files", () => {
-  it("no other source file asks the backend for the listing", () => {
-    const src = join(dirname(fileURLToPath(import.meta.url)), "..");
-    const askers = filesUnder(src, (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"))
-      .filter((file) => readFileSync(file, "utf8").includes("cmd_list_repo_files"))
-      .map((file) => relative(src, file));
-    expect(askers).toEqual([join("files", "repoListing.ts")]);
+describe("one owner for repository file catalog IPC commands", () => {
+  it.each(["cmd_list_repo_files", "cmd_list_repo_dir", "cmd_search_repo_files"])(
+    "no other source file invokes %s directly",
+    (command) => {
+      const src = join(dirname(fileURLToPath(import.meta.url)), "..");
+      const askers = filesUnder(
+        src,
+        (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"),
+      )
+        .filter((file) => readFileSync(file, "utf8").includes(command))
+        .map((file) => relative(src, file));
+      expect(askers).toEqual([join("files", "repoListing.ts")]);
+    },
+  );
+});
+
+describe("directory-slice listing and server-side search", () => {
+  it("caches per-directory pages, clamps limit to 500, and drops them on invalidate or tab close", async () => {
+    const dirCalls: Array<{ repoPath: string; prefix: string; cursor: number; limit: number; force: boolean }> = [];
+    const searchCalls: Array<{ repoPath: string; query: string; limit: number; priorityPaths?: readonly string[] }> = [];
+    let key: string | null = "k1";
+    let failDir = false;
+    let failSearch = false;
+
+    const listing = createRepoListing({
+      fetch: async () => [],
+      fetchDir: async (repoPath, prefix, cursor, limit, force) => {
+        dirCalls.push({ repoPath, prefix, cursor, limit, force });
+        if (failDir) throw new Error("catalog build failed");
+        return {
+          prefix,
+          entries: [{ name: "src", path: prefix ? `${prefix}/src` : "src", kind: "dir", entry_count: 42 }],
+          total_entries: 1,
+          next_cursor: null,
+          total_files: 250_000,
+          truncated: false,
+        };
+      },
+      search: async (repoPath, query, limit, priorityPaths) => {
+        searchCalls.push({ repoPath, query, limit, priorityPaths });
+        if (failSearch) throw new Error("search failed");
+        return {
+          files: ["src/needle.ts"],
+          total_matches: 1,
+          truncated: false,
+          catalog_truncated: false,
+        };
+      },
+      keyFor: () => key,
+    });
+
+    const page = await listing.listDir("/r/mono", "", { limit: 9999 });
+    expect(page.total_files).toBe(250_000);
+    expect(dirCalls).toHaveLength(1);
+    expect(dirCalls[0].limit).toBe(500);
+    expect(listing.peekDir("/r/mono", "", { limit: 500 })).toEqual(page);
+
+    // Second read hits cache.
+    await listing.listDir("/r/mono", "", { limit: 500 });
+    expect(dirCalls).toHaveLength(1);
+
+    // Tab close evicts directory cache.
+    listing.retainOnly(new Set(["/r/other"]));
+    expect(listing.peekDir("/r/mono", "", { limit: 500 })).toBeNull();
+
+    // Failed directory reads are never cached and propagate loudly.
+    failDir = true;
+    await expect(listing.listDir("/r/mono", "src")).rejects.toThrow("catalog build failed");
+    expect(listing.peekDir("/r/mono", "src")).toBeNull();
+
+    // Server-side search clamps limit and propagates errors loudly.
+    const hits = await listing.searchFiles("/r/mono", "needle", { limit: 9999, priorityPaths: ["src/needle.ts"] });
+    expect(hits.files).toEqual(["src/needle.ts"]);
+    expect(searchCalls[0].limit).toBe(500);
+    expect(searchCalls[0].priorityPaths).toEqual(["src/needle.ts"]);
+
+    failSearch = true;
+    await expect(listing.searchFiles("/r/mono", "needle")).rejects.toThrow("search failed");
+    key = "k2";
+    expect(listing.peekDir("/r/mono", "")).toBeNull();
   });
 });
 

@@ -10,12 +10,16 @@
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    emptyComposerFileSearch,
+    scheduleComposerFileSearch,
+    type ComposerFileSearchState,
+  } from "../../mavi/composerFileSearch";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -26,7 +30,6 @@
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
     type SlashCommandItem,
@@ -117,9 +120,9 @@
   let dragDepth = 0;
   let localDragOver = $state(false);
 
-  let repoFiles = $state<readonly string[]>([]);
-  let filesLoading = $state(false);
-  let loadedRepoPath = "";
+  let fileSearchState = $state<ComposerFileSearchState>(emptyComposerFileSearch());
+  let filesRetryNonce = $state(0);
+  let lastFileSearchRepo = "";
   let modelsRequested = false;
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
@@ -161,8 +164,12 @@
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
+    activeTrigger?.kind === "@" ? fileSearchState.files : [],
   );
+  let filesLoading = $derived(fileSearchState.filesLoading);
+  let filesError = $derived(fileSearchState.filesError);
+  let filesTruncated = $derived(fileSearchState.filesTruncated);
+  let catalogTruncated = $derived(fileSearchState.catalogTruncated);
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
   );
@@ -194,24 +201,28 @@
 
   $effect(() => {
     const path = repoPath;
-    if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
-    }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch(() => {
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path) filesLoading = false;
+    const trigger = activeTrigger;
+    const priority = touchedFiles;
+    void filesRetryNonce;
+    if (!path || trigger?.kind !== "@") {
+      if (path !== lastFileSearchRepo) {
+        lastFileSearchRepo = path ?? "";
+        untrack(() => {
+          fileSearchState = emptyComposerFileSearch();
         });
+      }
+      return;
     }
+    const previousFiles =
+      path === lastFileSearchRepo ? untrack(() => fileSearchState.files) : [];
+    lastFileSearchRepo = path;
+    return scheduleComposerFileSearch(
+      { repoPath: path, query: trigger.query, priorityPaths: priority },
+      (next) => {
+        fileSearchState = next;
+      },
+      { previousFiles },
+    );
   });
 
   $effect(() => {
@@ -577,6 +588,12 @@
         commands={slashCommands}
         files={matchedFiles}
         {filesLoading}
+        {filesError}
+        {filesTruncated}
+        {catalogTruncated}
+        onRetryFiles={() => {
+          filesRetryNonce += 1;
+        }}
         agentModels={matchedModels}
         {modelsLoading}
         selectedIndex={effectiveSelectedIndex}

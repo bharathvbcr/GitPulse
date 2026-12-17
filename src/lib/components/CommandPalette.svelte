@@ -89,15 +89,15 @@
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);
 
-  // Query text does not reload the file list; filtering operates on the current
-  // snapshot. The opening epoch, repository generation and Retry refresh it.
+  // Query text reloads files mode through server-side catalog search so
+  // large repositories never ship their full path list to the webview.
   const repoGeneration = $derived($repoStore.generation);
   $effect(() => {
     const open = isOpen;
     const searchMode = mode;
     const path = repoPath;
     const generation = repoGeneration;
-    const searchText = searchMode === "files" ? "" : effectiveSearchText;
+    const searchText = effectiveSearchText;
     const semantic = searchMode === "workspace" ? parsed.semantic : false;
     void generation; void retrySignal;
     if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
@@ -145,9 +145,9 @@
     return commands;
   });
 
-  // Remote providers own relevance (including TF-IDF); do not refilter their
-  // results by the literal query or reorder them by local usage counts.
-  let matchedItems = $derived(mode === "symbols" || mode === "workspace"
+  // Remote providers own relevance (including server-side file ranking and TF-IDF);
+  // do not refilter their results by the literal query or reorder them by local usage counts.
+  let matchedItems = $derived(mode === "files" || mode === "symbols" || mode === "workspace"
     ? allAvailableItems.filter((item, index, items) => items.findIndex(other => other.id === item.id) === index)
     : rankItems(allAvailableItems, effectiveSearchText, history));
   let pageCount = $derived(Math.max(1, Math.ceil(matchedItems.length / PAGE_SIZE)));

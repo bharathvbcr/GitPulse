@@ -1,5 +1,5 @@
 import { createAsyncGuard } from "../async/guard";
-import { listRepoFiles } from "../files/repoListing";
+import { searchRepoFiles } from "../files/repoListing";
 import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/client";
 import type { CodeintelSymbolHit, WorkspaceFederatedHit, WorkspaceRepoEntry } from "../codeintel/types";
 import { boundText, boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
@@ -19,11 +19,14 @@ export const emptySearch = (): SearchResult => ({ files: [], symbols: [], worksp
 export interface SearchRequest { mode: PaletteMode; repoPath: string; text: string; semantic: boolean }
 export const SEARCH_DELAY_MS = 180;
 export const SEARCH_TIMEOUT_MS = 12_000;
+export const PALETTE_FILE_SEARCH_LIMIT = 200;
+
 export const searchDependencies = {
   symbols: searchSymbols,
   workspace: searchWorkspaceSymbols,
   repos: listWorkspaceRepos,
-  files: (repoPath: string) => listRepoFiles(repoPath),
+  files: (repoPath: string, query: string, limit = PALETTE_FILE_SEARCH_LIMIT) =>
+    searchRepoFiles(repoPath, query, { limit }),
 };
 
 /** One lifecycle for all remote providers: debounce, clear stale rows, deadline, cleanup.
@@ -44,8 +47,18 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
     deadline = setTimeout(() => finish({ ...emptySearch(), failed: true, note: "Search timed out. Try again when the repository is ready." }), SEARCH_TIMEOUT_MS);
     try {
       const result = emptySearch();
-      if (request.mode === "files") result.files = await deps.files(request.repoPath);
-      else if (request.mode === "symbols") {
+      if (request.mode === "files") {
+        const response = await deps.files(request.repoPath, request.text, PALETTE_FILE_SEARCH_LIMIT);
+        result.files = response.files;
+        const notes: string[] = [];
+        if (response.catalog_truncated) {
+          notes.push("File catalog reached its safety ceiling; results may be partial.");
+        }
+        if (response.truncated && response.total_matches > response.files.length) {
+          notes.push(`${response.files.length} of ${response.total_matches} file matches returned. Refine your search for more.`);
+        }
+        result.note = boundText(notes.join(" · ")) || null;
+      } else if (request.mode === "symbols") {
         const response = await deps.symbols(request.repoPath, request.text, 6000);
         if (!response.available) {
           result.failed = true;

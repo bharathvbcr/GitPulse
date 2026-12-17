@@ -74,7 +74,7 @@ const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
 ]);
 
 /** Directories conventionally holding a project's artwork. */
-const ART_DIRS: ReadonlySet<string> = new Set([
+export const ART_DIRS: ReadonlySet<string> = new Set([
   ".github",
   "assets",
   "asset",

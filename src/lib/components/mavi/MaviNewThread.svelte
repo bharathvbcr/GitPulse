@@ -52,7 +52,11 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import {
+    emptyComposerFileSearch,
+    scheduleComposerFileSearch,
+    type ComposerFileSearchState,
+  } from "../../mavi/composerFileSearch";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -194,27 +198,9 @@
   let selectedIndex = $state(0);
   let lastTriggerSignature = "";
 
-  let repoFiles = $state<readonly string[]>([]);
-  let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
-
-  function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
-      })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
-      })
-      .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
-      });
-  }
+  let fileSearchState = $state<ComposerFileSearchState>(emptyComposerFileSearch());
+  let filesRetryNonce = $state(0);
+  let lastFileSearchRepo = "";
 
   let requestedCatalogs = false;
   function ensureAgentCatalogs() {
@@ -258,16 +244,44 @@
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
     if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
-    else if (activeTrigger.kind === "&") ensureAgentCatalogs();
+    if (activeTrigger.kind === "&") ensureAgentCatalogs();
+  });
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const trigger = activeTrigger;
+    void filesRetryNonce;
+    if (!repo || trigger?.kind !== "@") {
+      if (repo !== lastFileSearchRepo) {
+        lastFileSearchRepo = repo ?? "";
+        untrack(() => {
+          fileSearchState = emptyComposerFileSearch();
+        });
+      }
+      return;
+    }
+    const previousFiles =
+      repo === lastFileSearchRepo ? untrack(() => fileSearchState.files) : [];
+    lastFileSearchRepo = repo;
+    return scheduleComposerFileSearch(
+      { repoPath: repo, query: trigger.query },
+      (next) => {
+        fileSearchState = next;
+      },
+      { previousFiles },
+    );
   });
 
   let slashCommands = $derived(
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
+    activeTrigger?.kind === "@" ? fileSearchState.files : [],
   );
+  let repoFilesLoading = $derived(fileSearchState.filesLoading);
+  let repoFilesError = $derived(fileSearchState.filesError);
+  let repoFilesTruncated = $derived(fileSearchState.filesTruncated);
+  let repoCatalogTruncated = $derived(fileSearchState.catalogTruncated);
   let allAgentModels = $derived(
     buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
   );
@@ -776,6 +790,12 @@
       commands={slashCommands}
       files={matchedFiles}
       filesLoading={repoFilesLoading}
+      filesError={repoFilesError}
+      filesTruncated={repoFilesTruncated}
+      catalogTruncated={repoCatalogTruncated}
+      onRetryFiles={() => {
+        filesRetryNonce += 1;
+      }}
       agentModels={matchedAgentModels}
       {modelsLoading}
       selectedIndex={activeMenuIndex}
