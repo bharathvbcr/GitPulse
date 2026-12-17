@@ -46,10 +46,57 @@ const REPORT_PATH = path.join(
   "005-large-history-graph-visualization.md",
 );
 
+/**
+ * @typedef {object} BenchResult
+ * @property {string} repo
+ * @property {"head" | "all"} scope
+ * @property {number} raw_rows
+ * @property {number} coarsened_rows
+ * @property {number} row_reduction_pct
+ * @property {number} csm_supernodes
+ * @property {number} linear_supernodes
+ * @property {boolean} ancestry_conserved_collapsed
+ * @property {boolean} ancestry_conserved_partial_expand
+ * @property {number} flat_peak_lanes
+ * @property {number} coarsened_peak_lanes
+ * @property {number} lane_reduction_pct
+ * @property {number} flat_width_spacious_px
+ * @property {boolean} flat_clips_4096_spacious
+ * @property {number} coarsened_width_spacious_px
+ * @property {boolean} coarsened_clips_4096_spacious
+ * @property {number} coarsened_width_compact_px
+ * @property {boolean} coarsened_clips_4096_compact
+ * @property {number} flat_median_ms
+ * @property {number} flat_iqr_ms
+ * @property {number} coarsen_only_median_ms
+ * @property {number} coarsen_only_iqr_ms
+ * @property {number} coarsened_total_median_ms
+ * @property {number} coarsened_total_iqr_ms
+ * @property {number} delta_median_ms
+ * @property {number} delta_iqr_ms
+ * @property {number} noise_floor_median_ms
+ * @property {number} noise_floor_iqr_ms
+ */
+
+/**
+ * @typedef {object} BenchMeta
+ * @property {string} date
+ * @property {number} trials
+ * @property {number} windowLimit
+ * @property {string} platform
+ * @property {string} rustcVersion
+ * @property {Record<string, string>} commits
+ */
+
+/**
+ * @param {string[]} argv
+ * @returns {{ trials: number, windowLimit: number, writeReport: boolean, repos: Array<[string, string]> }}
+ */
 function parseArgs(argv) {
   let trials = 15;
   let windowLimit = 5000;
   let writeReport = false;
+  /** @type {Array<[string, string]>} */
   const repos = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -82,6 +129,12 @@ function parseArgs(argv) {
   return { trials, windowLimit, writeReport, repos };
 }
 
+/**
+ * @param {string} crateDir
+ * @param {string} prefix
+ * @param {string} ext
+ * @returns {string | null}
+ */
 function findArtifact(crateDir, prefix, ext) {
   if (!existsSync(crateDir)) return null;
   for (const hash of readdirSync(crateDir)) {
@@ -96,7 +149,12 @@ function findArtifact(crateDir, prefix, ext) {
   return null;
 }
 
+/**
+ * @param {string} buildDir
+ * @returns {string[]}
+ */
 function collectOutDirs(buildDir) {
+  /** @type {string[]} */
   const dirs = [];
   if (!existsSync(buildDir)) return dirs;
   for (const crate of readdirSync(buildDir)) {
@@ -113,6 +171,10 @@ function collectOutDirs(buildDir) {
   return dirs;
 }
 
+/**
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {{ serdeRlib: string, serdeJsonRlib: string }}
+ */
 function ensureReleaseRlibs(env) {
   let serdeRlib = findArtifact(path.join(PROTOCOL_BUILD_DIR, "serde"), "libserde-", ".rlib");
   let serdeJsonRlib = findArtifact(
@@ -139,14 +201,28 @@ function ensureReleaseRlibs(env) {
   return { serdeRlib, serdeJsonRlib };
 }
 
+/**
+ * @param {number} n
+ * @param {number} [digits=2]
+ * @returns {string}
+ */
 function fmtNum(n, digits = 2) {
   return Number(n).toFixed(digits);
 }
 
+/**
+ * @param {number} n
+ * @param {number} [digits=2]
+ * @returns {string}
+ */
 function fmtSigned(n, digits = 2) {
   return `${n >= 0 ? "+" : ""}${Number(n).toFixed(digits)}`;
 }
 
+/**
+ * @param {string} repoPath
+ * @returns {string}
+ */
 function gitShortHead(repoPath) {
   try {
     return execFileSync("git", ["-C", repoPath, "rev-parse", "--short=10", "HEAD"], {
@@ -157,6 +233,11 @@ function gitShortHead(repoPath) {
   }
 }
 
+/**
+ * @param {BenchResult[]} results
+ * @param {BenchMeta} meta
+ * @returns {string}
+ */
 function buildMarkdownReport(results, meta) {
   const minHeadReduction = Math.min(
     ...results.filter((r) => r.scope === "head").map((r) => r.row_reduction_pct),
@@ -346,6 +427,7 @@ function main() {
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
   });
+  /** @type {BenchResult[]} */
   const results = JSON.parse(rawJson);
 
   const rustcVersion = execFileSync("rustc", ["--version"], {
@@ -353,6 +435,7 @@ function main() {
     encoding: "utf8",
   }).trim();
   const commits = Object.fromEntries(repos.map(([name, p]) => [name, gitShortHead(p)]));
+  /** @type {BenchMeta} */
   const meta = {
     date: new Date().toISOString().slice(0, 10),
     trials,
