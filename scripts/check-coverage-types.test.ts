@@ -62,7 +62,9 @@ function countIn(stdout: string, label: string): number {
   return Number(stdout.match(new RegExp(`${label}\\s*:\\s*(\\d+)`))?.[1]);
 }
 
-describe("check:types coverage contract", () => {
+// Same budget as check-ipc-contract.test.ts: spawning the real checker under
+// `--coverage` v8 instrumentation can exceed vitest's 5 s default on CI.
+describe("check:types coverage contract", { timeout: 30_000 }, () => {
   it("passes on the current tree and reports every contract", async () => {
     const { code, stdout } = await runScript([]);
     expect(code).toBe(0);

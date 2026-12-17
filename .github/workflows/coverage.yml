@@ -112,6 +112,13 @@ jobs:
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
 
+      # Materialize Cargo's locked git checkouts (DevCouncil & MarkDev crates)
+      # before Vitest runs so contract tests that inspect locked crate sources
+      # (including PATH="" tests like release-workflow.test.ts) read directly
+      # from $CARGO_HOME/git/checkouts instead of racing online cargo metadata.
+      - name: Fetch Locked Cargo Git Checkouts
+        run: cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
+
       - name: Frontend Coverage (Vitest + v8)
         run: bun run coverage
 
