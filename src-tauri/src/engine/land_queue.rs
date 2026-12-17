@@ -4827,66 +4827,75 @@ mod tests {
         let base = git(repo, &["rev-parse", "HEAD"]);
 
         // Seed DevMap store + CSR sidecar at base.
-        let devmap_dir = repo.join(".devmap").join("codeintel");
-        std::fs::create_dir_all(&devmap_dir).unwrap();
-        let db_path = devmap_dir.join("devmap.sqlite");
-        let mut store = devmap_store::Store::open(&db_path).unwrap();
-        let gen_id = store.begin_generation(&base, None).unwrap();
-        for (path, hash) in [("shared.rs", "h1"), ("solo.rs", "h2")] {
-            store
-                .upsert_file(
-                    gen_id,
-                    &devmap_store::FileRow {
-                        path: path.to_string(),
-                        content_hash: hash.to_string(),
-                        language: "rust".to_string(),
-                        byte_len: 30,
-                        line_count: 1,
-                        mtime_ns: 1,
-                    },
-                )
+        let canon_repo = repo.canonicalize().unwrap();
+        let db_path = devmap_query::paths::store_path(&canon_repo);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (id, path) in [(1i64, "shared.rs"), (2i64, "solo.rs")] {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
                 .unwrap();
         }
-        let sym_shared = devmap_store::SymbolRow {
-            symbol_id: "sym_shared".to_string(),
-            qualified_name: "shared::shared".to_string(),
-            name: "shared".to_string(),
-            kind: "function".to_string(),
-            file_path: "shared.rs".to_string(),
-            span_start_byte: 0,
-            span_end_byte: 28,
-            span_start_line: 1,
-            span_end_line: 1,
-            signature: Some("pub fn shared() -> i32".to_string()),
-            doc_summary: None,
-            visibility: Some("pub".to_string()),
-            body_hash: "b1".to_string(),
-        };
-        let sym_solo = devmap_store::SymbolRow {
-            symbol_id: "sym_solo".to_string(),
-            qualified_name: "solo::solo".to_string(),
-            name: "solo".to_string(),
-            kind: "function".to_string(),
-            file_path: "solo.rs".to_string(),
-            span_start_byte: 0,
-            span_end_byte: 24,
-            span_start_line: 1,
-            span_end_line: 1,
-            signature: Some("pub fn solo() -> i32".to_string()),
-            doc_summary: None,
-            visibility: Some("pub".to_string()),
-            body_hash: "b2".to_string(),
-        };
-        store
-            .insert_symbols(gen_id, &[sym_shared.clone(), sym_solo.clone()])
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &base,
+                r#"{"total_files":2,"total_symbols":2,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                canon_repo.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        for (id, name, qname, path, span_end) in [
+            (1i64, "shared", "shared::shared", "shared.rs", 28i64),
+            (2i64, "solo", "solo::solo", "solo.rs", 24i64),
+        ] {
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?1, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', 'v1', 'v1')",
+                [id],
+            )
             .unwrap();
-        store.commit_generation(gen_id).unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, name, qname, span_end),
+            )
+            .unwrap();
+            let fts_rowid = id << 24;
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (fts_rowid, name, qname, path),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, 2, 2, 0, 0, 0, 0, 1, NULL, 0)",
+            [&base],
+        )
+        .unwrap();
+        drop(conn);
 
-        let mut writer = devmap_store::CsrGraphWriter::new(gen_id as u64);
-        writer.add_symbol(&sym_shared.symbol_id, &sym_shared.file_path);
-        writer.add_symbol(&sym_solo.symbol_id, &sym_solo.file_path);
-        let csr_bytes = writer.build().unwrap();
-        std::fs::write(db_path.with_extension("sqlite.csr"), csr_bytes).unwrap();
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        store.write_latest_csr_sidecar_strict().unwrap();
         drop(store);
 
         let oid_a = make_branch_commit(

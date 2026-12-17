@@ -536,6 +536,7 @@ mod tests {
                 qualified_name: "src/api.rs::handle".into(),
                 file_path: "src/api.rs".into(),
                 distance: 1,
+                confidence: 1.0,
             }],
             vec![
                 ImpactedFile {
@@ -591,6 +592,7 @@ mod tests {
                 Unavailable::ImpactIncomplete {
                     depth: 3,
                     reached: 12,
+                    reason: None,
                 },
                 Unavailable::GraphEmpty {
                     reason: "unbuilt".into(),

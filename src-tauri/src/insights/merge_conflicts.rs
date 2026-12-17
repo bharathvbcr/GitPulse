@@ -727,83 +727,80 @@ mod stream_tests {
             .to_string();
 
         // Seed a valid DevMap SQLite store + CSR sidecar at base_oid.
-        let devmap_dir = root.join(".devmap").join("codeintel");
-        std::fs::create_dir_all(&devmap_dir).unwrap();
-        let db_path = devmap_dir.join("devmap.sqlite");
-        let mut store = devmap_store::Store::open(&db_path).unwrap();
-        let gen_id = store.begin_generation(&base_oid, None).unwrap();
-        store
-            .upsert_file(
-                gen_id,
-                &devmap_store::FileRow {
-                    path: "shared.rs".to_string(),
-                    content_hash: "h1".to_string(),
-                    language: "rust".to_string(),
-                    byte_len: 30,
-                    line_count: 1,
-                    mtime_ns: 1,
-                },
-            )
-            .unwrap();
-        store
-            .upsert_file(
-                gen_id,
-                &devmap_store::FileRow {
-                    path: "solo.rs".to_string(),
-                    content_hash: "h2".to_string(),
-                    language: "rust".to_string(),
-                    byte_len: 26,
-                    line_count: 1,
-                    mtime_ns: 1,
-                },
-            )
-            .unwrap();
-        let sym_shared = devmap_store::SymbolRow {
-            symbol_id: "sym_shared".to_string(),
-            qualified_name: "shared::shared".to_string(),
-            name: "shared".to_string(),
-            kind: "function".to_string(),
-            file_path: "shared.rs".to_string(),
-            span_start_byte: 0,
-            span_end_byte: 28,
-            span_start_line: 1,
-            span_end_line: 1,
-            signature: Some("pub fn shared() -> i32".to_string()),
-            doc_summary: None,
-            visibility: Some("pub".to_string()),
-            body_hash: "b1".to_string(),
-        };
-        let sym_solo = devmap_store::SymbolRow {
-            symbol_id: "sym_solo".to_string(),
-            qualified_name: "solo::solo".to_string(),
-            name: "solo".to_string(),
-            kind: "function".to_string(),
-            file_path: "solo.rs".to_string(),
-            span_start_byte: 0,
-            span_end_byte: 24,
-            span_start_line: 1,
-            span_end_line: 1,
-            signature: Some("pub fn solo() -> i32".to_string()),
-            doc_summary: None,
-            visibility: Some("pub".to_string()),
-            body_hash: "b2".to_string(),
-        };
-        store
-            .insert_symbols(gen_id, &[sym_shared.clone(), sym_solo.clone()])
-            .unwrap();
-        store.commit_generation(gen_id).unwrap();
+        let db_path = devmap_query::paths::store_path(&root);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        drop(store);
 
-        let mut writer = devmap_store::CsrGraphWriter::new(gen_id as u64);
-        writer.add_symbol(&sym_shared.symbol_id, &sym_shared.file_path);
-        writer.add_symbol(&sym_solo.symbol_id, &sym_solo.file_path);
-        let csr_bytes = writer.build().unwrap();
-        std::fs::write(db_path.with_extension("sqlite.csr"), csr_bytes).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (id, path) in [(1i64, "shared.rs"), (2i64, "solo.rs")] {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &base_oid,
+                r#"{"total_files":2,"total_symbols":2,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                root.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        for (id, name, qname, path, span_end) in [
+            (1i64, "shared", "shared::shared", "shared.rs", 28i64),
+            (2i64, "solo", "solo::solo", "solo.rs", 24i64),
+        ] {
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?1, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', 'v1', 'v1')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, name, qname, span_end),
+            )
+            .unwrap();
+            let fts_rowid = id << 24;
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (fts_rowid, name, qname, path),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, 2, 2, 0, 0, 0, 0, 1, NULL, 0)",
+            [&base_oid],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        store.write_latest_csr_sidecar_strict().unwrap();
         drop(store);
 
         let make_lane = |name: &str, file: &str, content: &str| {
             git_in(&root, &["checkout", "-q", "-b", name, &base_oid]);
             write(&root, file, content);
-            git_in(&root, &["add", "."]);
+            git_in(&root, &["add", file]);
             git_in(&root, &["commit", "-q", "-m", name]);
             let tip = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
                 .unwrap()
