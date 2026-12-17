@@ -81,6 +81,14 @@ const RUN_ID_MAX: usize = 256;
 /// so a name or a key's first line just before the window still marks what
 /// follows as secret.
 const REDACT_LOOKBACK: usize = 64 * 1024;
+/// Maximum incomplete-line bytes buffered per session by [`StreamRedactor`]
+/// before flushing the prefix and holding back [`STREAM_REDACT_OVERLAP`] bytes.
+const STREAM_REDACT_CAP: usize = 16 * 1024;
+/// Tail overlap held back when flushing an oversized line without a newline,
+/// so a secret straddling the flush cut is caught on the next chunk.
+const STREAM_REDACT_OVERLAP: usize = 512;
+/// Replacement emitted for a multi-line or truncated PEM private-key block.
+const PRIVATE_KEY_REDACTED: &str = "<private key redacted>";
 /// What a gap marker's text ends with; the count of these in a tail is
 /// [`TranscriptTail::gap_markers`].
 const GAP_TAIL: &[u8] = b" bytes of output were not recorded]";
@@ -251,6 +259,8 @@ struct Inner {
     settled: Condvar,
     /// Open logs. Only the writer takes this lock.
     files: Mutex<HashMap<String, Log>>,
+    /// Per-session streaming credential redactors. Only the writer takes this lock.
+    redactors: Mutex<HashMap<String, StreamRedactor>>,
     /// Why a session's recording stopped, for the sessions it has. The same
     /// reason is written to the session's `.log.err` for a later host.
     failures: Mutex<HashMap<String, String>>,
@@ -310,6 +320,7 @@ impl Transcripts {
             work: Condvar::new(),
             settled: Condvar::new(),
             files: Mutex::default(),
+            redactors: Mutex::default(),
             failures: Mutex::default(),
             written: Mutex::default(),
             #[cfg(test)]
@@ -604,6 +615,7 @@ impl Inner {
         match op {
             Op::Open(session, run_id) => {
                 lock(&self.failures).remove(&session);
+                lock(&self.redactors).remove(&session);
                 let kept = self.retire_previous(&session, run_id.as_deref());
                 lock(&self.written).insert(session.clone(), 0);
                 let log = self.create(&session);
@@ -621,7 +633,12 @@ impl Inner {
                     self.enforce();
                 }
             }
-            Op::Data(session, bytes) => self.append(&session, &bytes),
+            Op::Data(session, bytes) => {
+                let safe = self.redact_stream(&session, &bytes);
+                if !safe.is_empty() {
+                    self.append(&session, &safe);
+                }
+            }
             Op::Gap(session, dropped) => {
                 // Released only after the append: a read between the two
                 // names the bytes twice, never zero times.
@@ -630,9 +647,19 @@ impl Inner {
                     session: &session,
                     dropped,
                 };
+                let pending = self.flush_stream_redactor(&session);
+                if !pending.is_empty() {
+                    self.append(&session, &pending);
+                }
                 self.append(&session, gap_marker(dropped).as_bytes());
             }
             Op::Close(session) => {
+                if let Some(redactor) = lock(&self.redactors).remove(&session) {
+                    let pending = redactor.finish();
+                    if !pending.is_empty() {
+                        self.append(&session, &pending);
+                    }
+                }
                 let log = lock(&self.files).remove(&session);
                 if let Some(mut log) = log {
                     // A recording that failed already says why, in its note;
@@ -650,6 +677,7 @@ impl Inner {
             }
             Op::Discard(session) => {
                 if !lock(&self.files).contains_key(&session) {
+                    lock(&self.redactors).remove(&session);
                     self.remove_files(&session);
                     lock(&self.failures).remove(&session);
                 }
@@ -894,6 +922,20 @@ impl Inner {
         }
     }
 
+    fn redact_stream(&self, session: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut redactors = lock(&self.redactors);
+        let redactor = redactors.entry(session.to_owned()).or_default();
+        redactor.push(bytes)
+    }
+
+    fn flush_stream_redactor(&self, session: &str) -> Vec<u8> {
+        let mut redactors = lock(&self.redactors);
+        match redactors.get_mut(session) {
+            Some(redactor) => redactor.flush_pending(),
+            None => Vec::new(),
+        }
+    }
+
     fn append(&self, session: &str, mut bytes: &[u8]) {
         if self.failed(session) {
             return;
@@ -994,6 +1036,13 @@ impl Inner {
     }
 
     fn close_all(&self) {
+        let pending: Vec<(String, StreamRedactor)> = lock(&self.redactors).drain().collect();
+        for (session, redactor) in pending {
+            let tail = redactor.finish();
+            if !tail.is_empty() && lock(&self.files).contains_key(&session) {
+                self.append(&session, &tail);
+            }
+        }
         let logs: Vec<Log> = lock(&self.files).drain().map(|(_, log)| log).collect();
         for log in logs {
             if let Err(error) = log.file.sync_data() {
@@ -1592,6 +1641,184 @@ fn mask_leading_key_body(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(text);
     }
     std::borrow::Cow::Owned(format!("<private key redacted>{}", &text[end_to..]))
+}
+
+/// Chunk-aware streaming credential redactor owned by the transcript writer
+/// thread.
+///
+/// Buffers incomplete lines until `\n` so secrets split across arbitrary PTY
+/// chunks are reassembled before [`crate::ledger::redact::text`] runs. An
+/// oversized line without `\n` is bounded to [`STREAM_REDACT_CAP`] bytes by
+/// flushing the redacted prefix while holding back [`STREAM_REDACT_OVERLAP`]
+/// bytes on a valid UTF-8 boundary. Multi-line PEM private keys are tracked
+/// explicitly via `in_private_key_block` so raw key bodies never reach disk
+/// even when truncated at EOF.
+#[derive(Default)]
+struct StreamRedactor {
+    buf: Vec<u8>,
+    in_private_key_block: bool,
+}
+
+impl StreamRedactor {
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let (line_part, after) = rest.split_at(nl + 1);
+                if self.buf.is_empty() {
+                    self.process_line(line_part, &mut out);
+                } else {
+                    self.buf.extend_from_slice(line_part);
+                    let line = std::mem::take(&mut self.buf);
+                    self.process_line(&line, &mut out);
+                }
+                rest = after;
+            } else {
+                let space = STREAM_REDACT_CAP.saturating_sub(self.buf.len()).max(1);
+                let take = rest.len().min(space);
+                self.buf.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                if self.buf.len() >= STREAM_REDACT_CAP {
+                    self.flush_oversized(&mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Flushes any held incomplete line without terminating an open PEM
+    /// private-key block (used before appending a gap marker).
+    fn flush_pending(&mut self) -> Vec<u8> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut self.buf);
+        let lossy = String::from_utf8_lossy(&held);
+        let mut out = Vec::new();
+        self.process_fragment(&lossy, &mut out);
+        out
+    }
+
+    /// Flushes any held incomplete line at session end (`Op::Close`). If the
+    /// session ended inside an unclosed PEM private-key block, emits
+    /// [`PRIVATE_KEY_REDACTED`] instead of raw key bytes.
+    fn finish(mut self) -> Vec<u8> {
+        let mut out = self.flush_pending();
+        if self.in_private_key_block {
+            out.extend_from_slice(PRIVATE_KEY_REDACTED.as_bytes());
+            self.in_private_key_block = false;
+        }
+        out
+    }
+
+    fn flush_oversized(&mut self, out: &mut Vec<u8>) {
+        let raw = std::mem::take(&mut self.buf);
+        let (head, trailing_utf8) = split_trailing_incomplete_utf8(&raw);
+        let lossy = String::from_utf8_lossy(head);
+        let mut produced = Vec::new();
+        self.process_fragment(&lossy, &mut produced);
+
+        if self.in_private_key_block {
+            // Anything before `-----BEGIN` was redacted into `produced`; emit it
+            // and keep only a bounded tail of `raw` to catch a split `-----END`.
+            out.extend_from_slice(&produced);
+            let keep_from = raw.len().saturating_sub(STREAM_REDACT_OVERLAP);
+            self.buf.extend_from_slice(&raw[keep_from..]);
+            return;
+        }
+
+        let produced_str = String::from_utf8(produced)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if produced_str.len() <= STREAM_REDACT_OVERLAP {
+            self.buf.extend_from_slice(produced_str.as_bytes());
+            self.buf.extend_from_slice(trailing_utf8);
+            return;
+        }
+        let mut cut = produced_str.len() - STREAM_REDACT_OVERLAP;
+        while !produced_str.is_char_boundary(cut) {
+            cut += 1;
+        }
+        out.extend_from_slice(&produced_str.as_bytes()[..cut]);
+        self.buf.extend_from_slice(&produced_str.as_bytes()[cut..]);
+        self.buf.extend_from_slice(trailing_utf8);
+    }
+
+    /// Processes a single `\n`-terminated line. Strips the trailing `\r\n` or
+    /// `\n` before delegating to [`Self::process_fragment`] so end-of-line
+    /// contextual regexes (such as `Authorization: Bearer ...` and `Cookie:`)
+    /// match on CRLF PTY output, then restores the exact line ending unless
+    /// we are currently suppressing a PEM private-key block.
+    fn process_line(&mut self, line: &[u8], out: &mut Vec<u8>) {
+        let (body, eol): (&[u8], &[u8]) = if let Some(body) = line.strip_suffix(b"\r\n") {
+            (body, b"\r\n")
+        } else if let Some(body) = line.strip_suffix(b"\n") {
+            (body, b"\n")
+        } else {
+            (line, b"")
+        };
+        if !body.is_empty() {
+            let lossy = String::from_utf8_lossy(body);
+            self.process_fragment(&lossy, out);
+        }
+        if !self.in_private_key_block {
+            out.extend_from_slice(eol);
+        }
+    }
+
+    fn process_fragment(&mut self, text: &str, out: &mut Vec<u8>) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let lower = rest.to_ascii_lowercase();
+            if self.in_private_key_block {
+                if let Some((_, end_to)) = key_marker(&lower, "-----end") {
+                    out.extend_from_slice(PRIVATE_KEY_REDACTED.as_bytes());
+                    self.in_private_key_block = false;
+                    rest = &rest[end_to..];
+                } else {
+                    break;
+                }
+            } else if let Some((begin_start, begin_end)) = key_marker(&lower, "-----begin") {
+                if begin_start > 0 {
+                    out.extend_from_slice(
+                        crate::ledger::redact::text(&rest[..begin_start]).as_bytes(),
+                    );
+                }
+                self.in_private_key_block = true;
+                rest = &rest[begin_end..];
+            } else {
+                out.extend_from_slice(crate::ledger::redact::text(rest).as_bytes());
+                break;
+            }
+        }
+    }
+}
+
+/// Splits any trailing incomplete UTF-8 sequence (at most 3 bytes) from `bytes`
+/// so flushing an oversized line without `\n` does not turn a split multi-byte
+/// character into `U+FFFD`.
+fn split_trailing_incomplete_utf8(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let check_start = bytes.len().saturating_sub(4);
+    match std::str::from_utf8(&bytes[check_start..]) {
+        Ok(_) => (bytes, &[]),
+        Err(err) => {
+            if err.error_len().is_none() {
+                let split = check_start + err.valid_up_to();
+                (&bytes[..split], &bytes[split..])
+            } else {
+                let after = check_start + err.valid_up_to() + err.error_len().unwrap_or(0);
+                if after < bytes.len() {
+                    if let Err(err2) = std::str::from_utf8(&bytes[after..]) {
+                        if err2.error_len().is_none() {
+                            let split = after + err2.valid_up_to();
+                            return (&bytes[..split], &bytes[split..]);
+                        }
+                    }
+                }
+                (bytes, &[])
+            }
+        }
+    }
 }
 
 /// `bytes` with secrets masked by the ledger's redaction, clipped to its

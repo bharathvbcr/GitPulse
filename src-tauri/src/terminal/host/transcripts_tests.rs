@@ -63,7 +63,8 @@ fn names(dir: &Path) -> Vec<String> {
 fn output_is_appended_in_order_and_the_files_are_the_users_alone() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    let expected = stream(200);
+    let mut expected = stream(199);
+    expected.push(b'\n');
     let running = store.arm("term-1-1", None).unwrap();
     for piece in expected.chunks(37) {
         running.chunk(piece);
@@ -437,7 +438,9 @@ fn a_directory_over_its_total_drops_the_oldest_finished_session_and_never_a_runn
         },
     );
     let running = store.arm("term-1-9", None).unwrap();
-    running.chunk(&stream(200));
+    let mut live_bytes = stream(199);
+    live_bytes.push(b'\n');
+    running.chunk(&live_bytes);
     for session in ["term-1-1", "term-1-2"] {
         record(&store, session, &stream(200), 200);
     }
@@ -528,9 +531,9 @@ fn a_session_that_never_started_leaves_nothing_but_a_running_one_is_never_discar
     let dir = private_tempdir();
     let store = store(&dir, small());
     let tap = store.arm("term-1-1", None).unwrap();
-    tap.chunk(b"live");
+    tap.chunk(b"live\n");
     store.discard("term-1-1");
-    assert_eq!(tail(store.read("term-1-1", 100, false, None)).0, b"live");
+    assert_eq!(tail(store.read("term-1-1", 100, false, None)).0, b"live\n");
     drop(tap);
     store.discard("term-1-1");
     assert_eq!(
@@ -571,16 +574,23 @@ fn a_read_can_mask_secrets_before_they_leave_the_host() {
     let dir = private_tempdir();
     let store = store(&dir, small());
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
-    record(
-        &store,
-        "term-1-1",
-        format!("pushing with {secret} now\r\n").as_bytes(),
-        64,
-    );
-    let (raw, plain) = tail(store.read("term-1-1", 4096, false, None));
-    assert!(String::from_utf8(raw).unwrap().contains(secret));
+    let line = format!("pushing with {secret} now\r\n");
+    record(&store, "term-1-1", line.as_bytes(), 64);
+    // Newly written transcripts are redacted on disk even on unredacted reads.
+    let (on_disk_read, plain) = tail(store.read("term-1-1", 4096, false, None));
+    let on_disk_text = String::from_utf8(on_disk_read).unwrap();
+    assert!(!on_disk_text.contains(secret), "{on_disk_text}");
+    assert!(on_disk_text.contains("pushing with"));
     assert!(!plain.redacted);
-    let (masked, tail) = tail(store.read("term-1-1", 4096, true, None));
+
+    // Pre-existing legacy raw `.log` files created before upgrade are still
+    // masked on the read path when `redact` is true.
+    let legacy = files(&dir).join("term-1-2.log");
+    std::fs::write(&legacy, line.as_bytes()).unwrap();
+    let (raw, plain_legacy) = tail(store.read("term-1-2", 4096, false, None));
+    assert!(String::from_utf8(raw).unwrap().contains(secret));
+    assert!(!plain_legacy.redacted);
+    let (masked, tail) = tail(store.read("term-1-2", 4096, true, None));
     let masked = String::from_utf8(masked).unwrap();
     assert!(!masked.contains(secret), "{masked}");
     assert!(masked.contains("pushing with"));
@@ -628,12 +638,16 @@ fn a_recording_failure_is_remembered_by_the_host_that_reads_it_later() {
     {
         let store = store(&dir, small());
         let tap = store.arm("term-1-1", None).unwrap();
-        tap.chunk(&stream(100));
+        let mut first = stream(99);
+        first.push(b'\n');
+        tap.chunk(&first);
         assert!(store.flush(Duration::from_secs(5)));
         // The next rotation cannot happen: its target is a directory.
         let previous = files(&dir).join("term-1-1.log.1");
         std::fs::create_dir(&previous).unwrap();
-        tap.chunk(&stream(300));
+        let mut second = stream(299);
+        second.push(b'\n');
+        tap.chunk(&second);
         assert!(store.flush(Duration::from_secs(5)));
         std::fs::remove_dir(&previous).unwrap();
         let (_, now) = tail(store.read("term-1-1", 4096, false, None));
@@ -1188,4 +1202,215 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     record_for(&store, "term-1-1", Some(&long), b"output");
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
+}
+
+// -- write-path stream redaction ----------------------------------------------
+
+fn on_disk(dir: &TempDir, session: &str) -> Vec<u8> {
+    let mut all = Vec::new();
+    for suffix in ["log.1", "log"] {
+        let path = files(dir).join(format!("{session}.{suffix}"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            all.extend_from_slice(&bytes);
+        }
+    }
+    all
+}
+
+#[test]
+fn raw_disk_files_never_contain_plaintext_secrets_even_on_unredacted_reads() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let gh_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let bearer_secret = "eyJhbGciOiJIUzI1NiJ9.supersecretpayload.sig1234567890";
+    let url_password = "s3cr3tP4ssw0rd99";
+    let key_body_1 = "MIIEpAIBAAKCAQEAsecretKeyBodyLineOne1234567890";
+    let key_body_2 = "MIIEpAIBAAKCAQEAsecretKeyBodyLineTwo0987654321";
+    let payload = format!(
+        "\x1b[32mbuild succeeded\x1b[0m\r\n\
+         token={gh_token}\r\n\
+         Authorization: Bearer {bearer_secret}\r\n\
+         git clone https://alice:{url_password}@example.com/org/repo.git\r\n\
+         -----BEGIN RSA PRIVATE KEY-----\r\n\
+         {key_body_1}\r\n\
+         {key_body_2}\r\n\
+         -----END RSA PRIVATE KEY-----\r\n\
+         done\r\n"
+    );
+    record(&store, "term-1-1", payload.as_bytes(), 128);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let disk = String::from_utf8_lossy(&on_disk(&dir, "term-1-1")).into_owned();
+    for secret in [
+        gh_token,
+        bearer_secret,
+        url_password,
+        key_body_1,
+        key_body_2,
+    ] {
+        assert!(
+            !disk.contains(secret),
+            "raw disk file leaked secret {secret:?}: {disk:?}"
+        );
+    }
+    assert!(disk.contains("\x1b[32mbuild succeeded\x1b[0m"), "{disk:?}");
+    assert!(disk.contains("<private key redacted>"), "{disk:?}");
+    assert!(disk.contains("done"), "{disk:?}");
+
+    let (unredacted_read, _) = tail(store.read("term-1-1", 65536, false, None));
+    let read_text = String::from_utf8(unredacted_read).unwrap();
+    for secret in [
+        gh_token,
+        bearer_secret,
+        url_password,
+        key_body_1,
+        key_body_2,
+    ] {
+        assert!(
+            !read_text.contains(secret),
+            "read(redact=false) leaked secret {secret:?}: {read_text:?}"
+        );
+    }
+    assert!(
+        read_text.contains("\x1b[32mbuild succeeded\x1b[0m"),
+        "{read_text:?}"
+    );
+}
+
+#[test]
+fn secrets_split_at_every_pty_chunk_boundary_never_reach_disk() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let gh_token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let api_key_val = "SuperSecretApiKeyValue987654";
+    let key_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw";
+    let payload = format!(
+        "before {gh_token}\r\n\
+         export API_KEY={api_key_val}\r\n\
+         -----BEGIN PRIVATE KEY-----\r\n\
+         {key_body}\r\n\
+         -----END PRIVATE KEY-----\r\n\
+         after\r\n"
+    );
+    let bytes = payload.as_bytes();
+    for split in 1..bytes.len() {
+        let id = format!("term-2-{split}");
+        let tap = store.arm(&id, None).unwrap();
+        tap.chunk(&bytes[..split]);
+        tap.chunk(&bytes[split..]);
+        drop(tap);
+        assert!(store.flush(Duration::from_secs(5)));
+
+        let disk = String::from_utf8_lossy(&on_disk(&dir, &id)).into_owned();
+        assert!(
+            !disk.contains(gh_token),
+            "split {split}: GitHub token reached disk: {disk:?}"
+        );
+        assert!(
+            !disk.contains(api_key_val),
+            "split {split}: API_KEY value reached disk: {disk:?}"
+        );
+        assert!(
+            !disk.contains(key_body),
+            "split {split}: PEM key body reached disk: {disk:?}"
+        );
+        assert!(disk.contains("before "), "split {split}: {disk:?}");
+        assert!(disk.contains("export API_KEY="), "split {split}: {disk:?}");
+        assert!(
+            disk.contains("<private key redacted>"),
+            "split {split}: {disk:?}"
+        );
+        assert!(disk.contains("after"), "split {split}: {disk:?}");
+    }
+}
+
+#[test]
+fn long_line_without_newline_redacts_secret_straddling_16kib_flush_boundary() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let secret = "ghp_9876543210zyxwvutsrqponmlkjihgfedcba";
+    let prefix_len = 16 * 1024 - 15;
+    let total_len = 20 * 1024;
+    let suffix_len = total_len - prefix_len - 1 - secret.len() - 1;
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend(std::iter::repeat_n(b'a', prefix_len));
+    payload.push(b' ');
+    payload.extend_from_slice(secret.as_bytes());
+    payload.push(b' ');
+    payload.extend(std::iter::repeat_n(b'b', suffix_len));
+    assert!(!payload.contains(&b'\n'));
+
+    // Feed in 4 KiB chunks so the 16 KiB buffer cap is reached mid-token.
+    record(&store, "term-3-1", &payload, 4096);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let disk = String::from_utf8_lossy(&on_disk(&dir, "term-3-1")).into_owned();
+    assert!(
+        !disk.contains(secret),
+        "secret straddling 16 KiB flush boundary reached disk"
+    );
+    assert!(
+        !disk.contains("9876543210zyxwvutsrqponmlkjihgfedcba"),
+        "secret suffix straddling 16 KiB flush boundary reached disk"
+    );
+    assert!(disk.contains("aaaaaaaaaaaaaaaa"));
+    assert!(disk.contains("bbbbbbbbbbbbbbbb"));
+}
+
+#[test]
+fn truncated_secret_and_pem_block_at_eof_are_redacted_on_close() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+
+    // Mid-token without any trailing newline before Op::Close.
+    let tap = store.arm("term-4-1", None).unwrap();
+    tap.chunk(b"prefix API_KEY=TruncatedSecretAtEof12345");
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let disk_token = String::from_utf8_lossy(&on_disk(&dir, "term-4-1")).into_owned();
+    assert!(
+        !disk_token.contains("TruncatedSecretAtEof12345"),
+        "truncated secret reached disk: {disk_token:?}"
+    );
+    assert!(disk_token.contains("prefix API_KEY="), "{disk_token:?}");
+
+    // Mid-PEM block without any closing END marker or trailing newline before Op::Close.
+    let key_body = "MIIEpAIBAAKCAQEAunclosedKeyBodySecret9999";
+    let tap = store.arm("term-4-2", None).unwrap();
+    tap.chunk(format!("before\r\n-----BEGIN RSA PRIVATE KEY-----\r\n{key_body}").as_bytes());
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let disk_pem = String::from_utf8_lossy(&on_disk(&dir, "term-4-2")).into_owned();
+    assert!(
+        !disk_pem.contains(key_body),
+        "unclosed PEM key body reached disk: {disk_pem:?}"
+    );
+    assert!(disk_pem.contains("before\r\n"), "{disk_pem:?}");
+    assert!(disk_pem.contains("<private key redacted>"), "{disk_pem:?}");
 }
