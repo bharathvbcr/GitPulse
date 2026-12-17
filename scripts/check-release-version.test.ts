@@ -8,12 +8,16 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
+  PACKAGING_MANIFESTS,
+  checkPackagingManifests,
   discoverPluginPackages,
   msiVersion,
   parseCargoLockVersion,
   parseCargoTomlVersion,
   parseTag,
 } from "./check-release-version.mjs";
+import { PLATFORM_INSTALLERS, supplementNames } from "./check-release-assets.mjs";
+import { appVersion } from "./app-version.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(new URL("./check-release-version.mjs", import.meta.url));
@@ -138,6 +142,10 @@ describe("release version gate", () => {
       "plugins/waylode/plugin.json",
       "plugins/waylode/.claude-plugin/plugin.json",
       "plugins/waylode/.codex-plugin/plugin.json",
+      PACKAGING_MANIFESTS.homebrew,
+      PACKAGING_MANIFESTS.winget,
+      PACKAGING_MANIFESTS.installSh,
+      PACKAGING_MANIFESTS.installPs1,
     ]) {
       expect(stdout).toContain(label);
     }
@@ -619,4 +627,115 @@ it("maps a beta to its MSI version and a stable to none", () => {
 
 it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])("rejects noncanonical or unsafe release tag %s", tag => {
   expect(parseTag(tag).ok).toBe(false);
+});
+
+describe("packaging manifests and install script contracts", () => {
+  const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+  const INSTALL_SH = path.join(REPO_ROOT, PACKAGING_MANIFESTS.installSh);
+
+  it("validates the repository's packaging manifests against PLATFORM_INSTALLERS and supplementNames", () => {
+    const violations = checkPackagingManifests(appVersion(), REPO_ROOT);
+    expect(violations).toEqual([]);
+  });
+
+  it("rejects :no_check, all-zero SHA-256 placeholders, missing arm64 Winget, and legacy waylode-cli names", async () => {
+    const dir = await scratchTree("bad-packaging");
+    await mkdir(path.join(dir, "packaging", "homebrew"), { recursive: true });
+    await mkdir(path.join(dir, "packaging", "winget"), { recursive: true });
+    await mkdir(path.join(dir, "distribution"), { recursive: true });
+
+    await writeFile(
+      path.join(dir, PACKAGING_MANIFESTS.homebrew),
+      [
+        'cask "waylode" do',
+        '  version "0.4.2"',
+        "  sha256 :no_check",
+        '  url "https://github.com/bharathvbcr/GitPulse/releases/download/v#{version}/Waylode_#{version}_universal.dmg"',
+        "end",
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(dir, PACKAGING_MANIFESTS.winget),
+      [
+        "PackageIdentifier: vbcr.Waylode",
+        "PackageVersion: 0.4.2",
+        "Installers:",
+        "  - Architecture: x64",
+        "    InstallerUrl: https://github.com/bharathvbcr/GitPulse/releases/download/v0.4.2/Waylode_0.4.2_x64-setup.exe",
+        `    InstallerSha256: ${"0".repeat(64)}`,
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(dir, PACKAGING_MANIFESTS.installSh),
+      [
+        'VERSION="${WAYLODE_VERSION:-0.4.2}"',
+        'ASSET="waylode-cli-linux-x64.tar.gz"',
+        'CHECKSUMS="SHA256SUMS.txt"',
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(dir, PACKAGING_MANIFESTS.installPs1),
+      [
+        '[string]$Version = "0.4.2"',
+        '$Asset = "waylode-cli-windows-x64.zip"',
+        '$Checksums = "SHA256SUMS.txt"',
+      ].join("\n"),
+    );
+
+    const violations = checkPackagingManifests("0.4.2", dir);
+    expect(violations.some((e: string) => e.includes(":no_check"))).toBe(true);
+    expect(violations.some((e: string) => e.includes("non-zero 64-character hex digest"))).toBe(true);
+    expect(violations.some((e: string) => e.includes("arm64"))).toBe(true);
+    expect(violations.some((e: string) => e.includes("waylode-cli-"))).toBe(true);
+    expect(violations.some((e: string) => e.includes("Waylode_<version>_SHA256SUMS.txt"))).toBe(true);
+  });
+
+  it("resolves distribution/install.sh --dry-run URLs matching PLATFORM_INSTALLERS and supplementNames", async () => {
+    const current = appVersion();
+    const cases = [
+      {
+        args: ["--dry-run", "--os", "macos", "--arch", "arm64", "--version", current],
+        version: current,
+        expectedAsset: PLATFORM_INSTALLERS["macos-latest"](current).find((n: string) => n.endsWith(".dmg"))!,
+        expectedChecksums: supplementNames(current).checksums,
+      },
+      {
+        args: ["--dry-run", "--os", "linux", "--arch", "x64", "--format", "deb", "--version", current],
+        version: current,
+        expectedAsset: PLATFORM_INSTALLERS["ubuntu-22.04"](current).find((n: string) => n.endsWith(".deb"))!,
+        expectedChecksums: supplementNames(current).checksums,
+      },
+      {
+        args: ["--dry-run", "--os", "linux", "--arch", "arm64", "--format", "appimage", "--version", current],
+        version: current,
+        expectedAsset: PLATFORM_INSTALLERS["ubuntu-22.04-arm"](current).find((n: string) => n.endsWith(".AppImage"))!,
+        expectedChecksums: supplementNames(current).checksums,
+      },
+      {
+        args: ["--dry-run", "--os", "linux", "--arch", "x64", "--format", "rpm", "--version", "1.2.3"],
+        version: "1.2.3",
+        expectedAsset: PLATFORM_INSTALLERS["ubuntu-22.04"]("1.2.3").find((n: string) => n.endsWith(".rpm"))!,
+        expectedChecksums: supplementNames("1.2.3").checksums,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { stdout } = await execFileAsync("bash", [INSTALL_SH, ...testCase.args]);
+      expect(stdout).toContain(`ASSET_NAME=${testCase.expectedAsset}`);
+      expect(stdout).toContain(
+        `CHECKSUMS_URL=https://github.com/bharathvbcr/GitPulse/releases/download/v${testCase.version}/${testCase.expectedChecksums}`,
+      );
+    }
+
+    // Prereleases intentionally omit .rpm; install.sh must refuse rpm on beta tags.
+    let rpmFailed = false;
+    try {
+      await execFileAsync("bash", [INSTALL_SH, "--dry-run", "--os", "linux", "--arch", "x64", "--format", "rpm", "--version", "1.2.3-beta.1"]);
+    } catch (err) {
+      rpmFailed = true;
+      const failure = err as { stderr?: string };
+      expect(failure.stderr ?? "").toMatch(/prerelease|rpm/i);
+    }
+    expect(rpmFailed).toBe(true);
+  });
 });

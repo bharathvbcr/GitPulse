@@ -1080,7 +1080,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}/Waylode_SHA256SUMS.txt
         run: node scripts/release-state.mjs attest
+
+      - name: Sync And Verify Package Manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          node scripts/sync-package-manifests.mjs \
+            --version "$version" \
+            --checksums "$RUNNER_TEMP/Waylode_SHA256SUMS.txt" \
+            --out-dir "$RUNNER_TEMP/package-manifests"
+
+      - name: Upload Synced Package Manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-package-manifests
+          path: ${{ runner.temp }}/package-manifests
+          if-no-files-found: error
+          retention-days: 7
 
   verify:
     name: Verify Release Completeness

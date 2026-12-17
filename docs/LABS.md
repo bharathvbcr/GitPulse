@@ -2,9 +2,9 @@
 
 > **Status:** Waylode Labs features are currently in active development and testing. Rollout may take a while, and plans, tiers, and features are subject to change.
 
-**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is 100% free, local-first, and works with zero sign-in and zero telemetry. **Waylode Labs** is the optional, signed-in hosted tier—served by the separate `gitpulse-relay` and `GitPulse-labs` repositories—for cloud-backed DevMap indexes, cross-machine team collaboration, device sync, mobile steering, private PR gates, and enterprise governance.
+**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is 100% free, local-first, and works with zero sign-in and zero telemetry. **Waylode Labs** is the optional, signed-in hosted tier—served by the separate `gitpulse-relay` (licensed under **`FCL-1.0-MIT`**) and `GitPulse-labs` repositories—for cloud-backed DevMap indexes, cross-machine team collaboration, device sync, mobile steering, private PR gates, and enterprise governance.
 
-See [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for the host-enforced contract.
+See [Pricing & platform support](PRICING.md) for tier launch status and the platform matrix, and [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for the host-enforced contract.
 
 ## Tiers at a Glance
 
@@ -45,3 +45,6 @@ See [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for 
 - **Primary Offline Guarantee**: Waylode Primary never opens a relay socket or touches the Keychain unless you explicitly sign in and opt in.
 - **Crypto-Audit Gate**: end-to-end encrypted capabilities (device sync, Space Radar, live team presence, Team Blast, Cloud A2A, and the team kill switch) fail closed in the host until an external cryptographic review is recorded.
 - **Zero Local Paywalls**: local Waylode, DevCouncil, Manvi, MarkDev, and BYOK workflows never require a Labs account.
+- **Local vs. Enterprise Boundaries (`audit_export` & `policy_bundles`)**:
+  - **`audit_export`**: Local JSON audit export from your machine's WAL event ledger is free and offline in **Waylode Primary**. Centralized organization-wide SIEM streaming and SOC 2 compliance export require **Enterprise**.
+  - **`policy_bundles`**: Local Manvi policy bundles authored and enforced on your own machine are free and offline in **Waylode Primary**. Organization-signed Ed25519 policy bundles verified against a pinned org key and expiration window require **Enterprise**.

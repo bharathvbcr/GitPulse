@@ -24,6 +24,7 @@ import {
   CRATE_NAME,
   MARKETPLACE_MANIFESTS,
   OPTIONAL_PLUGIN_MANIFESTS,
+  PACKAGING_MANIFESTS,
   REQUIRED_PLUGIN_MANIFEST,
   crateFollowsAppVersion,
   defaultSources,
@@ -424,6 +425,31 @@ export function bumpReleaseVersion(options) {
         }
       }),
     );
+  }
+
+  // 6b. Packaging manifests and install scripts (version & download URLs; live SHA-256 hashes are populated by sync-package-manifests.mjs during release)
+  const homebrewFile = path.join(root, PACKAGING_MANIFESTS.homebrew);
+  if (existsSync(homebrewFile)) {
+    plan(homebrewFile, (src) => src.replace(/^(\s*version\s+)"[^"]*"/m, `$1"${version}"`));
+  }
+  const wingetFile = path.join(root, PACKAGING_MANIFESTS.winget);
+  if (existsSync(wingetFile)) {
+    plan(wingetFile, (src) =>
+      src
+        .replace(/^(PackageVersion:\s*)\S+/m, `$1${version}`)
+        .replace(
+          /(https:\/\/github\.com\/bharathvbcr\/GitPulse\/releases\/download\/)v[^\s/]+\/Waylode_[^\s_]+_(x64|arm64)(-setup\.exe|_en-US\.msi)/g,
+          `$1v${version}/Waylode_${version}_$2$3`,
+        ),
+    );
+  }
+  const installShFile = path.join(root, PACKAGING_MANIFESTS.installSh);
+  if (existsSync(installShFile)) {
+    plan(installShFile, (src) => src.replace(/^(DEFAULT_VERSION=)"[^"]*"/m, `$1"${version}"`));
+  }
+  const installPs1File = path.join(root, PACKAGING_MANIFESTS.installPs1);
+  if (existsSync(installPs1File)) {
+    plan(installPs1File, (src) => src.replace(/(\[string\]\$Version\s*=\s*)"[^"]*"/m, `$1"${version}"`));
   }
 
   // 7. Optional CHANGELOG.md promotion

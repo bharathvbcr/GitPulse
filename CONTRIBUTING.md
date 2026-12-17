@@ -675,7 +675,7 @@ can be reviewed in one sitting.
 
 Waylode is dual-licensed under the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your
-option (see [LICENSE](LICENSE)).
+option.
 
 **Inbound = outbound (Apache-2.0 §5):** Unless you explicitly state otherwise,
 any contribution intentionally submitted for inclusion in this work by you, as

@@ -1,7 +1,7 @@
 # Waylode trademark policy
 
 The Waylode (formerly GitPulse) code is dual-licensed under the [MIT License](LICENSE-MIT) or the
-[Apache License, Version 2.0](LICENSE-APACHE) ([LICENSE](LICENSE)). Those
+[Apache License, Version 2.0](LICENSE-APACHE). Those
 licenses cover the code. They do not cover the names **"Waylode"** or the
 historical **"GitPulse"** name, or the associated logos and marks (the Waylode
 Cobalt Way-Arc marks, the Pulse G mark, and the app icons), which are trademarks

@@ -1,6 +1,6 @@
 # Why Waylode
 
-[Documentation index](README.md) · [Features](FEATURES.md) · [Agents guide](AGENTS_GUIDE.md) · [Migrating from Conductor](launch/MIGRATING_FROM_CONDUCTOR.md)
+[Documentation index](README.md) · [Pricing & platforms](PRICING.md) · [Features](FEATURES.md) · [Agents guide](AGENTS_GUIDE.md) · [Migrating from Conductor](launch/MIGRATING_FROM_CONDUCTOR.md)
 
 **Comparison verified 2026-11-27** against `main` (checked by hand against `03c546fdc`, ahead of the [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) pre-release, which still uses the pre-rename names for the app and binaries). Every cell comes from each product's official documentation, changelog or public repository, checked directly on `2026-11-27`; claims about code-index tools, agent-coordination tools and merge queues, and the Conductor, Codex, T3 Code, VS Code, Warp and GitKraken cells, were re-checked on `2026-11-28` (see the [Whale field guide](launch/WHALE_FIELD_GUIDE.md)). Cells marked **?** mean the capability was not found in the pages read; a **?** is not a "no".
 
@@ -141,7 +141,8 @@ Each line names a limit the product's own documentation states. None is an opini
 
 ### Free and open source
 
-- **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Zero sign-in and zero local paywalls across the desktop ADE, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness/policy enforcement and an Anthropic spend cap (`manvi budget`), and **BYOK** compute (your own model keys and your own machines; beta.1 has no remote execution, and on `main` Mavi can run on your SSH hosts).
+- **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Zero sign-in and zero local paywalls across the desktop ADE, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness/policy enforcement and an Anthropic spend cap (`manvi budget`), local JSON audit export, and **BYOK** compute (your own model keys and your own machines; beta.1 has no remote execution, and on `main` Mavi can run on your SSH hosts).
+- **Waylode Labs (Optional Hosted Tiers — *pre-launch beta*):** Served by the separate `gitpulse-relay` server repository under its own **`FCL-1.0-MIT`** license (distinct from Waylode Primary's `MIT OR Apache-2.0`). Adds optional cloud DevMap cache, Spaces & Space Radar, E2EE device sync (pending external crypto review), mobile/web steering, private PR gates, and Enterprise governance. See [Pricing & platform support](PRICING.md) and [Waylode Labs](LABS.md) for tier status and local vs. Enterprise boundaries.
 
 ## Where the others are stronger
 

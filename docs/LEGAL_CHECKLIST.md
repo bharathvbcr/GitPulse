@@ -13,10 +13,6 @@ Every public ecosystem repository is dual-licensed under **MIT OR Apache-2.0**
 
 - `LICENSE-MIT` — Canonical OSI/SPDX MIT License (`Copyright (c) 2026 Bharath Chandra Vaddaram`).
 - `LICENSE-APACHE` — Canonical Apache License, Version 2.0 (201 lines, unmodified).
-- `LICENSE` — Concise dual-license pointer naming both `LICENSE-MIT` and
-  `LICENSE-APACHE` plus the Apache-2.0 §5 inbound=outbound contribution clause.
-  Kept at repository root because npm packaging (`DevCouncil/package.json`),
-  README links, and `TRADEMARKS.md` reference `LICENSE` directly.
 - `NOTICE` — Apache-2.0 §4(d) attribution and third-party notices file.
 - `DCO.txt` — Verbatim Developer Certificate of Origin Version 1.1 text.
 - Package manifests declare SPDX `"MIT OR Apache-2.0"` (`Cargo.toml`, `package.json`,
@@ -27,14 +23,16 @@ Every public ecosystem repository is dual-licensed under **MIT OR Apache-2.0**
 GitHub uses [Licensee](https://github.com/licensee/licensee) to populate the
 repository sidebar license link and API `license` field:
 
-- With unmodified `LICENSE-MIT` and `LICENSE-APACHE` at root alongside a short
-  dual-license `LICENSE` pointer, GitHub renders a **"View license"** link in
-  the sidebar while automated single-license API fields may report `Other` /
-  `NOASSERTION` (which is standard for disjunctive dual-licensed repositories).
-- Never merge both license texts into a single `LICENSE` file or alter the body
-  of `LICENSE-MIT` / `LICENSE-APACHE`; keep those two files canonical.
+- Keeping only the unmodified `LICENSE-MIT` and `LICENSE-APACHE` files at
+  repository root (without a custom root `LICENSE` summary file) allows GitHub
+  Licensee to detect an OSI-approved SPDX license cleanly instead of reporting
+  `NOASSERTION` / `Other`.
+- Never add a custom root `LICENSE` summary file, merge both license texts into
+  one file, or alter the body of `LICENSE-MIT` / `LICENSE-APACHE`; keep both
+  canonical files verbatim at repository root.
 - Always declare `MIT OR Apache-2.0` explicitly in `Cargo.toml`, `package.json`,
-  and `README.md` so Cargo, npm, SBOM scanners, and human auditors parse the
+  `README.md`, and `TRADEMARKS.md` (linking directly to `LICENSE-MIT` and
+  `LICENSE-APACHE`) so Cargo, npm, SBOM scanners, and human auditors parse the
   disjunctive choice unambiguously.
 
 ## 2. Contribution Model: Apache-2.0 §5 + DCO 1.1 (Not a Heavyweight CLA)

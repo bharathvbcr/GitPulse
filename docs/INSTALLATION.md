@@ -1,17 +1,22 @@
 # Install and update Waylode
 
-[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
+[Documentation index](README.md) · [Pricing & platforms](PRICING.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
-Download the Waylode 0.2.0 beta, [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2).
-It is a GitHub pre-release and the first beta with Windows and Linux installers; `v0.2.0-beta.1` shipped macOS only.
-A beta publishes ten installers, named `Waylode_0.2.0-beta.2_<platform>.<ext>`:
+Download published installers from [GitHub Releases](https://github.com/bharathvbcr/GitPulse/releases).
+`v0.2.0-beta.1` shipped macOS only; starting with the `0.2.0-beta.2` release line, the release workflow builds ten installers per beta (macOS, Windows, and Linux desktop; `.rpm` is added on stable `vX.Y.Z` releases), named `Waylode_<version>_<platform>.<ext>`. Always check the [GitHub Releases](https://github.com/bharathvbcr/GitPulse/releases) page to confirm which tag and platform assets are currently published.
 
-| Machine | Download |
+| Machine | Release Asset Pattern (`<version>`, e.g. `0.2.0-beta.2`) |
 | --- | --- |
-| Mac, Apple Silicon or Intel | `Waylode_0.2.0-beta.2_universal.dmg` |
-| Windows, x64 (Intel or AMD) | `Waylode_0.2.0-beta.2_x64-setup.exe`, or `Waylode_0.2.0-beta.2_x64_en-US.msi` |
-| Windows, arm64 | `Waylode_0.2.0-beta.2_arm64-setup.exe`, or `Waylode_0.2.0-beta.2_arm64_en-US.msi` |
-| Linux | `Waylode_0.2.0-beta.2_amd64.deb`, `_arm64.deb`, `_amd64.AppImage` or `_aarch64.AppImage` |
+| Mac, Apple Silicon or Intel | `Waylode_<version>_universal.dmg` (ad-hoc signed) |
+| Windows, x64 (Intel or AMD) | `Waylode_<version>_x64-setup.exe`, or `Waylode_<version>_x64_en-US.msi` (unsigned) |
+| Windows, arm64 | `Waylode_<version>_arm64-setup.exe`, or `Waylode_<version>_arm64_en-US.msi` (unsigned) |
+| Linux (Desktop) | `Waylode_<version>_amd64.deb`, `_arm64.deb`, `_amd64.AppImage` or `_aarch64.AppImage` |
+
+You can also install verified releases using the repository package manifests and installer scripts (which verify against `Waylode_<version>_SHA256SUMS.txt`):
+- **macOS (Homebrew Cask):** `packaging/homebrew/waylode.rb`
+- **Windows (Winget):** `packaging/winget/vbcr.Waylode.installer.yaml`
+- **macOS / Linux shell script:** `distribution/install.sh` (supports `--dry-run`)
+- **Windows PowerShell script:** `distribution/install.ps1` (supports `-DryRun`; installers are currently unsigned)
 
 On Windows, either installer works; the `-setup.exe` is the usual choice. To
 see which Windows you have, open Settings, System, About, and read "System type".

@@ -50,6 +50,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PLATFORM_INSTALLERS, supplementNames } from "./check-release-assets.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -406,6 +407,160 @@ export const MARKETPLACE_MANIFESTS = Object.freeze([
 ]);
 
 /**
+ * Packaging manifests and distribution install scripts checked when present
+ * under the repository root so version, asset names, and SHA-256 digests stay
+ * aligned with `PLATFORM_INSTALLERS` in `scripts/check-release-assets.mjs`.
+ */
+export const PACKAGING_MANIFESTS = Object.freeze({
+  homebrew: path.join("packaging", "homebrew", "waylode.rb"),
+  winget: path.join("packaging", "winget", "vbcr.Waylode.installer.yaml"),
+  installSh: path.join("distribution", "install.sh"),
+  installPs1: path.join("distribution", "install.ps1"),
+});
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const ALL_ZERO_SHA256_RE = /^0{64}$/;
+
+/** @param {string} source */
+export function parseHomebrewCaskVersion(source) {
+  const match = /^\s*version\s+"([^"]+)"/m.exec(source);
+  return match ? match[1] : null;
+}
+
+/** @param {string} source */
+export function parseWingetVersion(source) {
+  const match = /^PackageVersion:\s*(\S+)\s*$/m.exec(source);
+  return match ? match[1] : null;
+}
+
+/** @param {string} source */
+export function parseInstallShVersion(source) {
+  const match = /^DEFAULT_VERSION="([^"]+)"/m.exec(source);
+  return match ? match[1] : null;
+}
+
+/** @param {string} source */
+export function parseInstallPs1Version(source) {
+  const match = /\[string\]\$Version\s*=\s*"([^"]+)"/m.exec(source);
+  return match ? match[1] : null;
+}
+
+/**
+ * Validate Homebrew, Winget, and shell/PowerShell installer files against
+ * `PLATFORM_INSTALLERS` and `supplementNames(version)`.
+ *
+ * @param {string} version
+ * @param {string} root
+ * @returns {string[]} violations
+ */
+export function checkPackagingManifests(version, root) {
+  /** @type {string[]} */
+  const violations = [];
+  const expectedMacDmg = PLATFORM_INSTALLERS["macos-latest"](version).find((name) => name.endsWith(".dmg"));
+  const expectedWinX64 = PLATFORM_INSTALLERS["windows-latest"](version);
+  const expectedWinArm64 = PLATFORM_INSTALLERS["windows-11-arm"](version);
+  const expectedChecksums = supplementNames(version).checksums;
+
+  // 1. Homebrew Cask
+  const homebrewPath = path.join(root, PACKAGING_MANIFESTS.homebrew);
+  if (existsSync(homebrewPath)) {
+    const src = readFileSync(homebrewPath, "utf8");
+    if (/:no_check\b/.test(src)) {
+      violations.push("packaging/homebrew/waylode.rb must not use sha256 :no_check");
+    }
+    const shaMatch = /^\s*sha256\s+"([^"]+)"/m.exec(src);
+    if (!shaMatch || !SHA256_HEX_RE.test(shaMatch[1]) || ALL_ZERO_SHA256_RE.test(shaMatch[1])) {
+      violations.push("packaging/homebrew/waylode.rb must declare a non-zero 64-character SHA-256 digest");
+    }
+    const urlMatch = /^\s*url\s+"([^"]+)"/m.exec(src);
+    const resolvedUrl = urlMatch ? urlMatch[1].replace(/#\{version\}/g, version) : "";
+    const expectedUrlSuffix = `/releases/download/v${version}/${expectedMacDmg}`;
+    if (!urlMatch || !resolvedUrl.endsWith(expectedUrlSuffix)) {
+      violations.push(
+        `packaging/homebrew/waylode.rb url must target ${expectedMacDmg} (expected suffix ${expectedUrlSuffix}, found ${JSON.stringify(urlMatch?.[1] ?? null)})`,
+      );
+    }
+  }
+
+  // 2. Winget Installer Manifest
+  const wingetPath = path.join(root, PACKAGING_MANIFESTS.winget);
+  if (existsSync(wingetPath)) {
+    const src = readFileSync(wingetPath, "utf8");
+    const blocks = src.split(/^\s*-\s+Architecture:\s*/m).slice(1);
+    /** @type {Map<string, { url: string | null, sha: string | null }>} */
+    const installers = new Map();
+    for (const block of blocks) {
+      const arch = /^(\S+)/.exec(block)?.[1] ?? "";
+      const url = /^\s*InstallerUrl:\s*(\S+)/m.exec(block)?.[1] ?? null;
+      const sha = /^\s*InstallerSha256:\s*(\S+)/m.exec(block)?.[1] ?? null;
+      if (arch) installers.set(arch, { url, sha });
+    }
+    for (const [arch, allowedNames] of [
+      ["x64", expectedWinX64],
+      ["arm64", expectedWinArm64],
+    ]) {
+      const entry = installers.get(/** @type {string} */ (arch));
+      if (!entry) {
+        violations.push(`packaging/winget/vbcr.Waylode.installer.yaml is missing an ${arch} installer entry`);
+        continue;
+      }
+      if (!entry.sha || !SHA256_HEX_RE.test(entry.sha) || ALL_ZERO_SHA256_RE.test(entry.sha)) {
+        violations.push(`packaging/winget/vbcr.Waylode.installer.yaml ${arch} InstallerSha256 must be a non-zero 64-character hex digest`);
+      }
+      const allowedSuffixes = (/** @type {string[]} */ (allowedNames)).map((name) => `/releases/download/v${version}/${name}`);
+      if (!entry.url || !allowedSuffixes.some((suffix) => entry.url?.endsWith(suffix))) {
+        violations.push(
+          `packaging/winget/vbcr.Waylode.installer.yaml ${arch} InstallerUrl (${JSON.stringify(entry.url)}) does not match PLATFORM_INSTALLERS (${(/** @type {string[]} */ (allowedNames)).join(", ")})`,
+        );
+      }
+    }
+  }
+
+  // 3. distribution/install.sh
+  const installShPath = path.join(root, PACKAGING_MANIFESTS.installSh);
+  if (existsSync(installShPath)) {
+    const src = readFileSync(installShPath, "utf8");
+    if (src.includes("waylode-cli-")) {
+      violations.push("distribution/install.sh must not reference non-existent waylode-cli-* archives");
+    }
+    const resolvedChecksumsTemplate = expectedChecksums.replace(version, "${VERSION}");
+    if (!src.includes(resolvedChecksumsTemplate)) {
+      violations.push(`distribution/install.sh must verify against ${resolvedChecksumsTemplate}`);
+    }
+    const requiredTemplates = [
+      ...PLATFORM_INSTALLERS["macos-latest"](version).filter((n) => n.endsWith(".dmg")),
+      ...PLATFORM_INSTALLERS["ubuntu-22.04"](version).filter((n) => !n.endsWith(".rpm")),
+      ...PLATFORM_INSTALLERS["ubuntu-22.04-arm"](version).filter((n) => !n.endsWith(".rpm")),
+    ].map((name) => name.replace(version, "${VERSION}"));
+    for (const template of requiredTemplates) {
+      if (!src.includes(template)) {
+        violations.push(`distribution/install.sh is missing PLATFORM_INSTALLERS asset template ${template}`);
+      }
+    }
+  }
+
+  // 4. distribution/install.ps1
+  const installPs1Path = path.join(root, PACKAGING_MANIFESTS.installPs1);
+  if (existsSync(installPs1Path)) {
+    const src = readFileSync(installPs1Path, "utf8");
+    if (src.includes("waylode-cli-")) {
+      violations.push("distribution/install.ps1 must not reference non-existent waylode-cli-* archives");
+    }
+    if (!/Waylode_\$\{(?:Normalized)?Version\}_SHA256SUMS\.txt/.test(src)) {
+      violations.push("distribution/install.ps1 must verify against Waylode_<version>_SHA256SUMS.txt");
+    }
+    if (!/Waylode_\$\{(?:Normalized)?Version\}_\$\{Arch\}-setup\.exe/.test(src)) {
+      violations.push("distribution/install.ps1 must target Waylode_<version>_<arch>-setup.exe matching PLATFORM_INSTALLERS");
+    }
+    if (!/Waylode_\$\{(?:Normalized)?Version\}_\$\{Arch\}_en-US\.msi/.test(src)) {
+      violations.push("distribution/install.ps1 must target Waylode_<version>_<arch>_en-US.msi matching PLATFORM_INSTALLERS");
+    }
+  }
+
+  return violations;
+}
+
+/**
  * Verify internal crates under `src-tauri/crates/<name>/` agree with their own
  * lockfile (if present) and with every repo lockfile that records them
  * (`src-tauri/Cargo.lock`, `crates/<name>/Cargo.lock`). These crates may carry
@@ -645,6 +800,21 @@ export function collectVersions(sources) {
     }
   }
 
+  // Packaging manifests and distribution install scripts, checked when present
+  // under the repo root so they never drift from package.json / Cargo.toml.
+  const packagingReaders = [
+    { rel: PACKAGING_MANIFESTS.homebrew, parse: parseHomebrewCaskVersion },
+    { rel: PACKAGING_MANIFESTS.winget, parse: parseWingetVersion },
+    { rel: PACKAGING_MANIFESTS.installSh, parse: parseInstallShVersion },
+    { rel: PACKAGING_MANIFESTS.installPs1, parse: parseInstallPs1Version },
+  ];
+  for (const { rel, parse } of packagingReaders) {
+    const file = path.join(sources.root, rel);
+    if (!existsSync(file)) continue;
+    const label = rel.split(path.sep).join("/");
+    add(label, file, () => parse(readFileSync(file, "utf8")));
+  }
+
   return found;
 }
 
@@ -684,6 +854,7 @@ export function runVersionCheck({ sources, tag }) {
   if (msiTargetVersion !== null) {
     violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
     violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
+    violations.push(...checkPackagingManifests(msiTargetVersion, sources.root));
   }
 
   violations.push(...checkInternalCrateLocks(sources));

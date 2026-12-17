@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Populated automatically by scripts/sync-package-manifests.mjs from Waylode_<version>_SHA256SUMS.txt during release verification.
+# Note: Windows installers are currently unsigned (no Authenticode certificate yet; Windows SmartScreen may warn on first run).
+PackageIdentifier: vbcr.Waylode
+PackageVersion: 0.2.0-beta.2
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+ReleaseDate: 2026-12-17
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/bharathvbcr/GitPulse/releases/download/v0.2.0-beta.2/Waylode_0.2.0-beta.2_x64-setup.exe
+    InstallerSha256: E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+  - Architecture: arm64
+    InstallerUrl: https://github.com/bharathvbcr/GitPulse/releases/download/v0.2.0-beta.2/Waylode_0.2.0-beta.2_arm64-setup.exe
+    InstallerSha256: E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855
+ManifestType: installer
+ManifestVersion: 1.6.0
