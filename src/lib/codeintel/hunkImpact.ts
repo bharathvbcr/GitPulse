@@ -121,7 +121,7 @@ export function unattributedCalloutText(entry: CodeintelBlastUnattributed): stri
   }
 
   if (entry.reason_kind === "basis_mismatch") {
-    return `${entry.reason} — impact is a lower bound.`;
+    return `${entry.reason} — shown as a file-level estimate at indexed HEAD rather than a hunk lower bound.`;
   }
 
   if (entry.reason_kind === "file_not_indexed") {
@@ -170,15 +170,44 @@ function signalSeverity(signal: string): number {
   }
 }
 
+export interface ComposeHunkImpactOptions {
+  /** True when the upstream forge diff payload was truncated before analysis. */
+  diffTruncated?: boolean;
+  /** Number of files omitted past the forge truncation cut, when known. */
+  skippedFiles?: number | null;
+  /** True when the patch revision was fetched separately from PR metadata and could not be verified. */
+  patchBasisUnverified?: boolean;
+}
+
 /**
  * Compose one or more per-file `CodeintelHunkImpactPayload` responses into a
  * `ComposedBlastRadius` suitable for `BlastRadiusPanel.svelte`.
+ *
+ * Keeps `file_fallback` hunk reach out of exact lower-bound `total_impacted`
+ * totals, and propagates forge truncation (`diffTruncated` / `skippedFiles`)
+ * and unverified patch basis metadata into `layers_truncated` and `walk_incomplete`.
  */
 export function composeHunkImpactPayloads(
   payloads: readonly CodeintelHunkImpactPayload[],
   filePaths: readonly string[] = [],
+  options: ComposeHunkImpactOptions = {},
 ): ComposedBlastRadius {
+  const diffTruncated = Boolean(options.diffTruncated);
+  const skippedFiles =
+    typeof options.skippedFiles === "number" && Number.isFinite(options.skippedFiles) && options.skippedFiles > 0
+      ? Math.trunc(options.skippedFiles)
+      : undefined;
+  const patchBasisUnverified = Boolean(options.patchBasisUnverified);
+
   if (payloads.length === 0) {
+    const emptyWalkParts: string[] = [];
+    if (diffTruncated) {
+      emptyWalkParts.push(
+        skippedFiles
+          ? `Patch truncated by forge (${skippedFiles} ${skippedFiles === 1 ? "file" : "files"} omitted) — blast summary covers loaded files only`
+          : "Patch truncated by forge — blast summary covers loaded files only",
+      );
+    }
     return {
       available: false,
       reason: "no hunks to analyze",
@@ -187,13 +216,17 @@ export function composeHunkImpactPayloads(
       total_impacted: 0,
       overlap_possible: false,
       layers: [],
-      layers_truncated: false,
-      walk_incomplete: null,
+      layers_truncated: diffTruncated,
+      walk_incomplete: summarizeWalkIncomplete(emptyWalkParts),
       unavailable_seeds: [],
       cancelled_seeds: 0,
       affected_tests: [],
       modules: [],
       unattributed: [],
+      ...(diffTruncated ? { forge_truncated: true } : {}),
+      ...(skippedFiles ? { skipped_files: skippedFiles } : {}),
+      file_fallback_hunks: 0,
+      indexed_head: null,
     };
   }
 
@@ -204,7 +237,22 @@ export function composeHunkImpactPayloads(
   const unmatched = new Set<string>();
   const unavailableSeeds: Array<{ seed: string; reason: string }> = [];
   let cancelledSeeds = 0;
-  let layersTruncated = false;
+  let layersTruncated = diffTruncated;
+  let fileFallbackHunks = 0;
+  let indexedHead: string | null = null;
+
+  if (diffTruncated) {
+    walkParts.push(
+      skippedFiles
+        ? `Patch truncated by forge (${skippedFiles} ${skippedFiles === 1 ? "file" : "files"} omitted) — blast summary covers loaded files only`
+        : "Patch truncated by forge — blast summary covers loaded files only",
+    );
+  }
+  if (patchBasisUnverified) {
+    walkParts.push(
+      "Couldn't verify PR patch revision (fetched separately from PR metadata)",
+    );
+  }
 
   const impactedMap = new Map<string, CodeintelBlastImpactedSymbol>();
   const testsMap = new Map<string, CodeintelBlastTest>();
@@ -225,38 +273,74 @@ export function composeHunkImpactPayloads(
     }
 
     anyAvailable = true;
+    if (!indexedHead && payload.scope?.indexed_head) {
+      indexedHead = payload.scope.indexed_head;
+    }
     if (payload.response.truncated) layersTruncated = true;
     if (payload.response.walk_incomplete) walkParts.push(payload.response.walk_incomplete);
     if (payload.scope?.refusals.length) {
       for (const r of payload.scope.refusals) walkParts.push(r);
     }
 
-    for (const h of payload.hunks) {
-      for (const s of h.seeds) seedNames.add(s.qualified_name);
-    }
-    for (const sym of payload.impacted) {
-      const prev = impactedMap.get(sym.qualified_name);
-      if (!prev || sym.distance < prev.distance) {
-        impactedMap.set(sym.qualified_name, sym);
+    if (payload.hunks.length > 0) {
+      for (const h of payload.hunks) {
+        if (h.basis_mode === "file_fallback") {
+          fileFallbackHunks += 1;
+          continue;
+        }
+        for (const s of h.seeds) seedNames.add(s.qualified_name);
+        for (const sym of h.impacted) {
+          const prev = impactedMap.get(sym.qualified_name);
+          if (!prev || sym.distance < prev.distance) {
+            impactedMap.set(sym.qualified_name, sym);
+          }
+        }
+        for (const test of h.affected_tests) {
+          const prev = testsMap.get(test.path);
+          if (!prev || test.distance < prev.distance) {
+            testsMap.set(test.path, test);
+          }
+        }
+        for (const mod of h.modules) {
+          const prev = modulesMap.get(mod.path);
+          if (!prev) {
+            modulesMap.set(mod.path, { ...mod });
+          } else {
+            prev.files = Math.max(prev.files, mod.files);
+            prev.symbols = Math.max(prev.symbols, mod.symbols);
+            prev.nearest_distance = Math.min(prev.nearest_distance, mod.nearest_distance);
+            prev.changed = prev.changed || mod.changed;
+            if (signalSeverity(mod.test_signal) > signalSeverity(prev.test_signal)) {
+              prev.test_signal = mod.test_signal;
+            }
+          }
+        }
       }
-    }
-    for (const test of payload.affected_tests) {
-      const prev = testsMap.get(test.path);
-      if (!prev || test.distance < prev.distance) {
-        testsMap.set(test.path, test);
+    } else {
+      for (const sym of payload.impacted) {
+        const prev = impactedMap.get(sym.qualified_name);
+        if (!prev || sym.distance < prev.distance) {
+          impactedMap.set(sym.qualified_name, sym);
+        }
       }
-    }
-    for (const mod of payload.modules) {
-      const prev = modulesMap.get(mod.path);
-      if (!prev) {
-        modulesMap.set(mod.path, { ...mod });
-      } else {
-        prev.files = Math.max(prev.files, mod.files);
-        prev.symbols = Math.max(prev.symbols, mod.symbols);
-        prev.nearest_distance = Math.min(prev.nearest_distance, mod.nearest_distance);
-        prev.changed = prev.changed || mod.changed;
-        if (signalSeverity(mod.test_signal) > signalSeverity(prev.test_signal)) {
-          prev.test_signal = mod.test_signal;
+      for (const test of payload.affected_tests) {
+        const prev = testsMap.get(test.path);
+        if (!prev || test.distance < prev.distance) {
+          testsMap.set(test.path, test);
+        }
+      }
+      for (const mod of payload.modules) {
+        const prev = modulesMap.get(mod.path);
+        if (!prev) {
+          modulesMap.set(mod.path, { ...mod });
+        } else {
+          prev.files = Math.max(prev.files, mod.files);
+          prev.symbols = Math.max(prev.symbols, mod.symbols);
+          prev.nearest_distance = Math.min(prev.nearest_distance, mod.nearest_distance);
+          prev.changed = prev.changed || mod.changed;
+          if (signalSeverity(mod.test_signal) > signalSeverity(prev.test_signal)) {
+            prev.test_signal = mod.test_signal;
+          }
         }
       }
     }
@@ -306,5 +390,9 @@ export function composeHunkImpactPayloads(
     affected_tests,
     modules,
     unattributed,
+    ...(diffTruncated ? { forge_truncated: true } : {}),
+    ...(skippedFiles ? { skipped_files: skippedFiles } : {}),
+    file_fallback_hunks: fileFallbackHunks,
+    indexed_head: indexedHead,
   };
 }

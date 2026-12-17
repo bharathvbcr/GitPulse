@@ -153,6 +153,7 @@ pub async fn cmd_codeintel_hunk_impact(
     head_sha: Option<String>,
     depth: Option<u32>,
     cancel_token: Option<String>,
+    working_tree: Option<bool>,
 ) -> Result<crate::codeintel::CodeintelHunkImpactPayload, IpcError> {
     off_thread(move || {
         let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
@@ -162,6 +163,7 @@ pub async fn cmd_codeintel_hunk_impact(
             head_sha.as_deref(),
             depth,
             Some(cancel),
+            working_tree.unwrap_or(false),
         );
         crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
         Ok(result)

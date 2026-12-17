@@ -217,11 +217,23 @@
     return prHunkImpacts.get(hunkImpactKey(range.file_path, range.start_line, range.end_line)) ?? null;
   }
 
-  async function loadPrHunkImpact(patchText: string, headOid: string | undefined) {
-    const key = `${repoPath}:${number}:${headOid ?? ""}:${patchText.length}`;
+  async function loadPrHunkImpact(currentDiff: PullRequestDiff, detailHeadOid: string | undefined) {
+    const effectiveHeadOid = currentDiff.head_oid_verified && currentDiff.head_oid
+      ? currentDiff.head_oid
+      : (currentDiff.head_oid ?? detailHeadOid);
+    const patchBasisUnverified = !currentDiff.head_oid_verified;
+    const key = [
+      repoPath,
+      String(number),
+      effectiveHeadOid ?? "",
+      currentDiff.head_oid_verified ? "1" : "0",
+      currentDiff.truncated ? "1" : "0",
+      String(currentDiff.skipped_files ?? 0),
+      String(currentDiff.patch.length),
+    ].join(":");
     if (loadedImpactKey === key) return;
     prImpactGuard?.cancel();
-    const parsedFiles = splitUnifiedPatch(patchText).filter((f) => !f.binary && f.hunks.length > 0);
+    const parsedFiles = splitUnifiedPatch(currentDiff.patch).filter((f) => !f.binary && f.hunks.length > 0);
     if (parsedFiles.length === 0) {
       prHunkImpacts = new Map();
       prBlast = null;
@@ -253,7 +265,7 @@
         const cancelToken = newCodeintelCancelToken();
         tokens.push(cancelToken);
         const payload = await getHunkImpact(repoPath, ranges, {
-          headSha: headOid,
+          headSha: effectiveHeadOid,
           cancelToken,
         });
         if (!guard.isLive()) return;
@@ -267,6 +279,11 @@
       prBlast = composeHunkImpactPayloads(
         payloads,
         parsedFiles.map((f) => f.path),
+        {
+          diffTruncated: currentDiff.truncated,
+          skippedFiles: currentDiff.skipped_files,
+          patchBasisUnverified,
+        },
       );
       loadedImpactKey = key;
     } catch {
@@ -361,7 +378,7 @@
 
   $effect(() => {
     if (activeTab === "files" && diff?.patch) {
-      void loadPrHunkImpact(diff.patch, detail?.head_oid);
+      void loadPrHunkImpact(diff, detail?.head_oid);
     }
   });
 

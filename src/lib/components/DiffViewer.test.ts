@@ -3,9 +3,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
+import { render } from "svelte/server";
 import { parseUnifiedDiff } from "../diff/wordDiff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
+import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+import HunkImpactStrip from "./HunkImpactStrip.svelte";
+import HunkImpactDrawer from "./HunkImpactDrawer.svelte";
+import type { ComposedBlastRadius, SelectedFileBlastImpact } from "../codeintel/blastCompose";
+import type { CodeintelHunkImpactItem } from "../codeintel/types";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
@@ -191,8 +197,115 @@ describe("DiffViewer source contracts", () => {
 
   it("wires per-hunk impact batch IPC, HunkImpactStrip on hunk headers, and HunkImpactDrawer", () => {
     expect(source).toContain("getHunkImpact");
+    expect(source).toContain("workingTree: !commitId");
     expect(source).toContain("<HunkImpactStrip");
     expect(source).toContain("<HunkImpactDrawer");
-    expect(source).toContain("enrichedChangeSetBlast");
+    expect(source).toContain("selectedFileImpact");
+    expect(source).not.toContain("enrichedChangeSetBlast");
+    expect(source).toContain("payload.response.truncated");
+    expect(source).toContain("payload.response.walk_incomplete");
+    expect(source).toContain("payload.scope?.refusals");
+  });
+
+  it("grants allow-cmd-codeintel-hunk-impact to waylode-popout-* windows in popout.json", () => {
+    const popoutRaw = readFileSync(
+      new URL("../../../src-tauri/capabilities/popout.json", import.meta.url),
+      "utf8",
+    );
+    const popout = JSON.parse(popoutRaw) as { windows: string[]; permissions: string[] };
+    expect(popout.windows).toContain("waylode-popout-*");
+    expect(popout.permissions).toContain("allow-cmd-codeintel-hunk-impact");
+  });
+
+  it("renders working-tree estimate labels without >= and keeps selected-file tests and batch refusals scoped in multi-file BlastRadiusPanel", () => {
+    const wtItem: CodeintelHunkImpactItem = {
+      file_path: "src/lib/codeintel/blast.rs",
+      start_line: 42,
+      end_line: 55,
+      complete: false,
+      basis_mode: "uncommitted_approximation",
+      seeds: [
+        {
+          qualified_name: "src/lib/codeintel/blast.rs::resolve_repo",
+          file_path: "src/lib/codeintel/blast.rs",
+          start_line: 40,
+          end_line: 60,
+          changed_lines: 4,
+          deletion_only: false,
+        },
+      ],
+      direct_callers: 2,
+      impacted_count: 2,
+      impacted: [
+        { qualified_name: "src/api/client.rs::load_repo", file_path: "src/api/client.rs", distance: 1 },
+      ],
+      affected_tests: [{ path: "tests/delta_test.rs", distance: 1 }],
+      test_signal: "changed",
+      modules: [],
+      unattributed: [],
+      refusals: [],
+      walk_incomplete: "Uncommitted working-tree line numbers are approximate matches against indexed HEAD",
+    };
+
+    const stripBody = render(HunkImpactStrip, { props: { item: wtItem } }).body;
+    expect(stripBody).toContain("working-tree estimate");
+    expect(stripBody).toContain("2 callers");
+    expect(stripBody).not.toContain("≥2");
+
+    const drawerBody = render(HunkImpactDrawer, {
+      props: { item: wtItem, expanded: true },
+    }).body;
+    expect(drawerBody).toContain("working-tree estimate");
+    expect(drawerBody).not.toContain(">lower bound<");
+
+    const changeSetBlast: ComposedBlastRadius = {
+      available: true,
+      reason: null,
+      seeds: ["src/a.rs", "src/b.rs", "src/lib/codeintel/blast.rs"],
+      unmatched_targets: [],
+      total_impacted: 6,
+      overlap_possible: false,
+      layers: [
+        { depth: 1, nodes: [], node_count: 6, nodes_omitted: 0, lowest_confidence: null },
+      ],
+      layers_truncated: false,
+      walk_incomplete: null,
+      unavailable_seeds: [],
+      cancelled_seeds: 0,
+      affected_tests: [{ path: "tests/changeset_only.test.ts", distance: 1 }],
+      modules: [],
+      unattributed: [],
+    };
+    const selectedFileImpact: SelectedFileBlastImpact = {
+      file_path: "src/lib/codeintel/blast.rs",
+      affected_tests: [{ path: "tests/selected_file_only.test.ts", distance: 1 }],
+      modules: [],
+      unattributed: [],
+      truncated: true,
+      walk_incomplete: "batch capped at 32 hunks",
+      refusals: ["working_tree_approximation: uncommitted lines matched against indexed HEAD"],
+      file_fallback_hunks: 0,
+      working_tree_hunks: 1,
+    };
+
+    const panelBody = render(BlastRadiusPanel, {
+      props: {
+        blast: changeSetBlast,
+        selectedFileImpact,
+        title: "Blast radius · 3 changed files",
+        open: true,
+      },
+    }).body;
+
+    // Change-set test list remains intact and is not overwritten by selected-file tests.
+    const changeSetSectionIdx = panelBody.indexOf('data-testid="blast-affected-tests"');
+    const selectedFileSectionIdx = panelBody.indexOf('data-testid="blast-selected-file-section"');
+    expect(changeSetSectionIdx).toBeGreaterThan(-1);
+    expect(selectedFileSectionIdx).toBeGreaterThan(changeSetSectionIdx);
+    expect(panelBody.slice(changeSetSectionIdx, selectedFileSectionIdx)).toContain("tests/changeset_only.test.ts");
+    expect(panelBody.slice(changeSetSectionIdx, selectedFileSectionIdx)).not.toContain("tests/selected_file_only.test.ts");
+    expect(panelBody.slice(selectedFileSectionIdx)).toContain("tests/selected_file_only.test.ts");
+    expect(panelBody.slice(selectedFileSectionIdx)).toContain("Hunk batch truncated at the 32-hunk cap");
+    expect(panelBody.slice(selectedFileSectionIdx)).toContain("working_tree_approximation");
   });
 });

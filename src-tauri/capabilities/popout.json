@@ -74,6 +74,7 @@
     "allow-cmd-clone-repo",
     "allow-cmd-codeintel-cancel",
     "allow-cmd-codeintel-dead-symbols",
+    "allow-cmd-codeintel-hunk-impact",
     "allow-cmd-codeintel-impact-at-rung",
     "allow-cmd-codeintel-impact-layered-many",
     "allow-cmd-codeintel-neighbors",

@@ -40,6 +40,7 @@ describe("UnifiedPatchView", () => {
       start_line: 42,
       end_line: 59,
       complete: true,
+      basis_mode: "exact",
       seeds: [
         {
           qualified_name: "src/lib/auth/session.ts::validateSessionToken",
@@ -89,6 +90,7 @@ describe("UnifiedPatchView", () => {
       start_line: 116,
       end_line: 124,
       complete: false,
+      basis_mode: "exact",
       seeds: [],
       direct_callers: 0,
       impacted_count: 0,
@@ -117,5 +119,85 @@ describe("UnifiedPatchView", () => {
     const slimCallout = render(HunkImpactDrawer, { props: { item: unattributedItem, expanded: false } }).body;
     expect(slimCallout).toContain('data-testid="hunk-impact-unattributed-callout"');
     expect(slimCallout).toContain("Lines 116-124 fell outside indexed symbols (nearest: parseHeader, 4 lines away) — impact is a lower bound.");
+  });
+
+  it("renders file_fallback and uncommitted_approximation items with estimate labels instead of >= lower bounds", () => {
+    const fallbackItem: CodeintelHunkImpactItem = {
+      file_path: "src/lib/codeintel/blast.rs",
+      start_line: 118,
+      end_line: 130,
+      complete: false,
+      basis_mode: "file_fallback",
+      seeds: [],
+      direct_callers: 4,
+      impacted_count: 4,
+      impacted: [
+        { qualified_name: "src/indexer.rs::index_workspace", file_path: "src/indexer.rs", distance: 1 },
+      ],
+      affected_tests: [{ path: "tests/delta_test.rs", distance: 1 }],
+      test_signal: "changed",
+      modules: [],
+      unattributed: [
+        {
+          path: "src/lib/codeintel/blast.rs",
+          start_line: 118,
+          end_line: 130,
+          reason_kind: "basis_mismatch",
+          reason: "Index built at 8f3a1c2 while diff head is deadbeef",
+        },
+      ],
+      refusals: [],
+    };
+
+    const fallbackStrip = render(HunkImpactStrip, { props: { item: fallbackItem } }).body;
+    expect(fallbackStrip).toContain("Unattributed: basis mismatch");
+    expect(fallbackStrip).toContain("file-level estimate · 4 impacted");
+    expect(fallbackStrip).not.toContain("≥4");
+
+    const fallbackDrawer = render(HunkImpactDrawer, {
+      props: { item: fallbackItem, expanded: true },
+    }).body;
+    expect(fallbackDrawer).toContain("File-level estimate at indexed HEAD");
+    expect(fallbackDrawer).not.toContain(">lower bound<");
+
+    const workingTreeItem: CodeintelHunkImpactItem = {
+      file_path: "src/lib/codeintel/blast.rs",
+      start_line: 42,
+      end_line: 55,
+      complete: false,
+      basis_mode: "uncommitted_approximation",
+      seeds: [
+        {
+          qualified_name: "src/lib/codeintel/blast.rs::resolve_repo",
+          file_path: "src/lib/codeintel/blast.rs",
+          start_line: 40,
+          end_line: 60,
+          changed_lines: 4,
+          deletion_only: false,
+        },
+      ],
+      direct_callers: 2,
+      impacted_count: 2,
+      impacted: [
+        { qualified_name: "src/api/client.rs::load_repo", file_path: "src/api/client.rs", distance: 1 },
+      ],
+      affected_tests: [{ path: "tests/delta_test.rs", distance: 1 }],
+      test_signal: "changed",
+      modules: [],
+      unattributed: [],
+      refusals: [],
+      walk_incomplete: "Uncommitted working-tree line numbers are approximate matches against indexed HEAD 8f3a1c2",
+    };
+
+    const wtStrip = render(HunkImpactStrip, { props: { item: workingTreeItem } }).body;
+    expect(wtStrip).toContain("working-tree estimate");
+    expect(wtStrip).toContain("2 callers");
+    expect(wtStrip).not.toContain("≥2");
+
+    const wtDrawer = render(HunkImpactDrawer, {
+      props: { item: workingTreeItem, expanded: true },
+    }).body;
+    expect(wtDrawer).toContain("working-tree estimate");
+    expect(wtDrawer).not.toContain(">lower bound<");
   });
 });

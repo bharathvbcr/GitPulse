@@ -447,7 +447,7 @@ describe("codeintel client", () => {
         { file_path: "src/lib/auth/session.ts", start_line: 42, end_line: 59 },
         { file_path: "src/lib/auth/session.ts", start_line: 116, end_line: 124 },
       ],
-      { headSha: "abc12345", cancelToken: "tok-hunk" },
+      { headSha: "abc12345", cancelToken: "tok-hunk", workingTree: true },
     );
 
     expect(invoke).toHaveBeenCalledWith("cmd_codeintel_hunk_impact", {
@@ -458,9 +458,11 @@ describe("codeintel client", () => {
       ],
       headSha: "abc12345",
       cancelToken: "tok-hunk",
+      workingTree: true,
     });
     expect(payload.complete).toBe(false);
     expect(payload.hunks).toHaveLength(2);
+    expect(payload.hunks[0].basis_mode).toBe("exact");
     expect(payload.hunks[0].direct_callers).toBe(6);
     expect(payload.hunks[0].test_signal).toBe("stale");
     expect(payload.affected_tests[0].path).toBe("tests/auth/session.test.ts");

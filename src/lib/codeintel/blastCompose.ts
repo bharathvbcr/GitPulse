@@ -57,6 +57,31 @@ export interface ComposedBlastRadius {
   modules?: CodeintelBlastModule[];
   /** Line ranges that could not be attributed to indexed symbols. */
   unattributed?: CodeintelBlastUnattributed[];
+  /** True when the upstream forge diff payload was truncated before analysis. */
+  forge_truncated?: boolean;
+  /** Number of files omitted by forge truncation, when known. */
+  skipped_files?: number;
+  /** Number of hunks evaluated via file-level fallback at indexed HEAD (excluded from exact totals). */
+  file_fallback_hunks?: number;
+  /** Short or full commit SHA the local DevMap index was built at, when known. */
+  indexed_head?: string | null;
+}
+
+/**
+ * Single-file hunk impact summary rendered in its own scoped section inside a
+ * multi-file `BlastRadiusPanel` so selected-file lists never overwrite
+ * change-set totals or drop batch truncation/refusal caveats.
+ */
+export interface SelectedFileBlastImpact {
+  file_path: string;
+  affected_tests: CodeintelBlastTest[];
+  modules: CodeintelBlastModule[];
+  unattributed: CodeintelBlastUnattributed[];
+  truncated: boolean;
+  walk_incomplete: string | null;
+  refusals: string[];
+  file_fallback_hunks: number;
+  working_tree_hunks: number;
 }
 
 function pushWalkIncomplete(

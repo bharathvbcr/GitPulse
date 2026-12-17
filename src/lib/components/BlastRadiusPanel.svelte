@@ -19,12 +19,16 @@
    * and colouring the ordinary case as a warning is what teaches readers to
    * stop seeing the warnings that matter.
    */
-  import { isCancelledReason, type ComposedBlastRadius } from "../codeintel/blastCompose";
+  import {
+    isCancelledReason,
+    type ComposedBlastRadius,
+    type SelectedFileBlastImpact,
+  } from "../codeintel/blastCompose";
   import { boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import { blastGlance, confidenceLabel } from "../codeintel/blastGlance";
   import { nodeLabel } from "../codeintel/codeMap";
   import { unattributedBadgeLabel, unattributedCalloutText } from "../codeintel/hunkImpact";
-  import { AlertTriangle, ChevronDown, ChevronRight, FlaskConical, Loader2 } from "@lucide/svelte";
+  import { AlertTriangle, ChevronDown, ChevronRight, FlaskConical, Info, Loader2 } from "@lucide/svelte";
   import { currentRepoPath } from "../stores/repoStore";
   import MissingToolNotice from "./MissingToolNotice.svelte";
 
@@ -32,11 +36,14 @@
     blast,
     loading = false,
     title = "Blast radius",
+    selectedFileImpact = null,
     open = $bindable(false),
   }: {
     blast: ComposedBlastRadius | null;
     loading?: boolean;
     title?: string;
+    /** Optional single-file impact shown in its own scoped sub-section without overwriting change-set totals. */
+    selectedFileImpact?: SelectedFileBlastImpact | null;
     /** Bindable so a host can remember the reader's choice across files. */
     open?: boolean;
   } = $props();
@@ -57,6 +64,26 @@
   const affectedTests = $derived(blast?.affected_tests ?? []);
   const blastModules = $derived(blast?.modules ?? []);
   const unattributedRanges = $derived(blast?.unattributed ?? []);
+  const fileFallbackHunks = $derived(blast?.file_fallback_hunks ?? 0);
+  const forgeTruncated = $derived(Boolean(blast?.forge_truncated));
+  const skippedFiles = $derived(blast?.skipped_files ?? 0);
+  const selectedFileCaveats = $derived.by(() => {
+    if (!selectedFileImpact) return [];
+    const parts: string[] = [];
+    if (selectedFileImpact.truncated) {
+      parts.push("Hunk batch truncated at the 32-hunk cap");
+    }
+    for (const r of selectedFileImpact.refusals) {
+      if (r.trim() && !parts.includes(r.trim())) parts.push(r.trim());
+    }
+    if (
+      selectedFileImpact.walk_incomplete &&
+      !parts.some((p) => p.includes(selectedFileImpact.walk_incomplete!))
+    ) {
+      parts.push(selectedFileImpact.walk_incomplete);
+    }
+    return parts;
+  });
 
   const summaryTitle = $derived(
     [glance.headline, ...glance.caveats].join(" · "),
@@ -137,12 +164,41 @@
       <div class="flex flex-col gap-2 px-2.5 py-2">
         <div class="flex items-baseline justify-between gap-2">
           <span class="gp-label">{title}</span>
-          {#if blast.available}
-            <span class="font-mono text-micro tabular-nums text-textMuted">
-              {blast.total_impacted.toLocaleString()} impacted
-            </span>
-          {/if}
+          <div class="flex items-center gap-2">
+            {#if blast.indexed_head}
+              <span class="font-mono text-micro text-textMuted">
+                index: {blast.indexed_head.slice(0, 7)}
+              </span>
+            {/if}
+            {#if blast.available}
+              <span class="font-mono text-micro tabular-nums text-textMuted">
+                {blast.total_impacted.toLocaleString()} impacted
+              </span>
+            {/if}
+          </div>
         </div>
+
+        {#if forgeTruncated}
+          <div
+            class="flex items-center gap-1.5 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-warn"
+            data-testid="blast-forge-truncated-banner"
+          >
+            <AlertTriangle size={12} class="shrink-0" />
+            <span>
+              Patch truncated by forge{skippedFiles > 0
+                ? ` (${skippedFiles} ${skippedFiles === 1 ? "file" : "files"} omitted)`
+                : ""} · blast summary covers loaded files only
+            </span>
+          </div>
+        {/if}
+
+        {#if fileFallbackHunks > 0}
+          <div class="flex flex-wrap items-center gap-1.5" data-testid="blast-file-fallback-pill">
+            <span class="rounded border border-edge bg-surface px-2 py-0.5 font-mono text-micro text-textSecondary">
+              +{fileFallbackHunks} file-level {fileFallbackHunks === 1 ? "estimate" : "estimates"} at indexed HEAD
+            </span>
+          </div>
+        {/if}
 
         {#if blast.available}
           {#if blast.layers.length > 0}
@@ -288,6 +344,88 @@
           >
             {refusedSeeds.length} file(s) refused layered impact
           </p>
+        {/if}
+
+        {#if selectedFileImpact}
+          <div
+            class="flex flex-col gap-1.5 rounded-lg border border-edge bg-surface/60 px-2.5 py-2"
+            data-testid="blast-selected-file-section"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-micro font-medium text-textSecondary">
+                Selected file · <span class="font-mono text-textPrimary">{selectedFileImpact.file_path}</span>
+              </span>
+              {#if selectedFileImpact.working_tree_hunks > 0}
+                <span class="rounded border border-warn/35 bg-warn/10 px-1.5 py-0 font-mono text-micro text-warn">
+                  working-tree estimate
+                </span>
+              {/if}
+            </div>
+
+            {#if selectedFileImpact.affected_tests.length > 0}
+              <div class="flex flex-col gap-0.5" data-testid="blast-selected-file-tests">
+                <div class="flex items-center gap-1.5 text-micro text-textSecondary">
+                  <FlaskConical size={11} class="shrink-0 text-ok" />
+                  <span>Selected-file tests · {selectedFileImpact.affected_tests.length}</span>
+                </div>
+                <ul class="flex flex-col gap-0.5 pl-4 font-mono text-micro">
+                  {#each selectedFileImpact.affected_tests.slice(0, 6) as test (test.path)}
+                    <li class="flex items-center justify-between gap-2">
+                      <span class="min-w-0 truncate text-ok" title={test.path}>{test.path}</span>
+                      <span class="shrink-0 tabular-nums text-textMuted">(hop {test.distance})</span>
+                    </li>
+                  {/each}
+                  {#if selectedFileImpact.affected_tests.length > 6}
+                    <li class="text-textMuted">
+                      +{selectedFileImpact.affected_tests.length - 6} more test files
+                    </li>
+                  {/if}
+                </ul>
+              </div>
+            {/if}
+
+            {#if selectedFileImpact.modules.length > 0}
+              <div class="flex flex-wrap items-center gap-1.5" data-testid="blast-selected-file-modules">
+                <span class="text-micro text-textMuted">Selected-file modules:</span>
+                {#each selectedFileImpact.modules.slice(0, 4) as mod (mod.path)}
+                  <span
+                    class="rounded border px-1.5 py-0 font-mono text-micro {mod.test_signal === 'changed'
+                      ? 'border-ok/35 text-ok'
+                      : mod.test_signal === 'stale' || mod.test_signal === 'none'
+                        ? 'border-warn/35 text-warn'
+                        : 'border-edge text-textMuted'}"
+                  >
+                    {mod.path || "."}: {mod.test_signal}
+                  </span>
+                {/each}
+              </div>
+            {/if}
+
+            {#if selectedFileImpact.unattributed.length > 0}
+              <div
+                class="flex flex-col gap-0.5 rounded border border-warn/35 bg-warn/10 px-2 py-1 text-micro text-warn"
+                data-testid="blast-selected-file-unattributed"
+              >
+                {#each selectedFileImpact.unattributed.slice(0, 3) as entry (`${entry.path}:${entry.start_line}:${entry.reason_kind}`)}
+                  <span>{unattributedBadgeLabel(entry.reason_kind)} · {unattributedCalloutText(entry)}</span>
+                {/each}
+              </div>
+            {/if}
+
+            {#if selectedFileCaveats.length > 0}
+              <div
+                class="flex items-start gap-1.5 rounded border border-edge bg-background px-2 py-1.5 text-micro text-textSecondary"
+                data-testid="blast-selected-file-caveats"
+              >
+                <Info size={12} class="mt-0.5 shrink-0 text-textMuted" />
+                <div class="flex min-w-0 flex-col gap-0.5">
+                  {#each selectedFileCaveats as note (note)}
+                    <span>{note}</span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
         {/if}
 
         <!-- The kernel's verbatim account. Folded, never dropped: the reader

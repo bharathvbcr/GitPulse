@@ -1266,6 +1266,8 @@ export const MAX_HUNK_IMPACT_BATCH = 32;
 
 export type HunkTestSignal = "changed" | "stale" | "none" | "na" | "unavailable";
 
+export type HunkBasisMode = "exact" | "file_fallback" | "uncommitted_approximation";
+
 export type UnattributedReasonKind =
   | "outside_every_symbol"
   | "file_not_indexed"
@@ -1341,6 +1343,7 @@ export interface CodeintelHunkImpactItem {
   start_line: number;
   end_line: number;
   complete: boolean;
+  basis_mode: HunkBasisMode | string;
   seeds: CodeintelBlastSeed[];
   direct_callers: number;
   impacted_count: number;
@@ -1469,6 +1472,7 @@ function parseHunkImpactItem(raw: unknown, command: string): CodeintelHunkImpact
     start_line: nonNegInt(raw.start_line),
     end_line: nonNegInt(raw.end_line),
     complete: Boolean(raw.complete),
+    basis_mode: typeof raw.basis_mode === "string" && raw.basis_mode ? raw.basis_mode : "exact",
     seeds,
     direct_callers: nonNegInt(raw.direct_callers),
     impacted_count: nonNegInt(raw.impacted_count, impacted.length),

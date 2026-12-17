@@ -379,6 +379,7 @@
     composeLayeredImpacts,
     emptyComposedBlast,
     type ComposedBlastRadius,
+    type SelectedFileBlastImpact,
   } from "../codeintel/blastCompose";
   import { capFanout, omittedLayeredImpact } from "../codeintel/fanout";
   import { hedgedCount } from "../codeintel/blastGlance";
@@ -1006,23 +1007,37 @@
   const expandedHunkImpact = $derived(
     expandedHunkImpactKey ? (fileHunkImpacts.get(expandedHunkImpactKey) ?? null) : null,
   );
-  const enrichedChangeSetBlast = $derived.by((): ComposedBlastRadius | null => {
-    if (!changeSetBlast) return null;
-    if (!fileHunkImpactPayload?.response.available) return changeSetBlast;
+  const selectedFileImpact = $derived.by((): SelectedFileBlastImpact | null => {
+    const path = singleSection?.path;
+    const payload = fileHunkImpactPayload;
+    if (!path || !payload?.response.available) return null;
+    const refusals = payload.scope?.refusals ?? [];
+    const truncated = payload.response.truncated;
+    const walk_incomplete = payload.response.walk_incomplete ?? null;
+    const file_fallback_hunks = payload.hunks.filter((h) => h.basis_mode === "file_fallback").length;
+    const working_tree_hunks = payload.hunks.filter(
+      (h) => h.basis_mode === "uncommitted_approximation",
+    ).length;
+    const hasContent =
+      payload.affected_tests.length > 0 ||
+      payload.modules.length > 0 ||
+      payload.unattributed.length > 0 ||
+      truncated ||
+      Boolean(walk_incomplete) ||
+      refusals.length > 0 ||
+      file_fallback_hunks > 0 ||
+      working_tree_hunks > 0;
+    if (!hasContent) return null;
     return {
-      ...changeSetBlast,
-      affected_tests:
-        fileHunkImpactPayload.affected_tests.length > 0
-          ? fileHunkImpactPayload.affected_tests
-          : changeSetBlast.affected_tests,
-      modules:
-        fileHunkImpactPayload.modules.length > 0
-          ? fileHunkImpactPayload.modules
-          : changeSetBlast.modules,
-      unattributed:
-        fileHunkImpactPayload.unattributed.length > 0
-          ? fileHunkImpactPayload.unattributed
-          : changeSetBlast.unattributed,
+      file_path: path,
+      affected_tests: payload.affected_tests,
+      modules: payload.modules,
+      unattributed: payload.unattributed,
+      truncated,
+      walk_incomplete,
+      refusals,
+      file_fallback_hunks,
+      working_tree_hunks,
     };
   });
 
@@ -1100,6 +1115,7 @@
       if (hunkRanges.length > 0) {
         void getHunkImpact(repo, hunkRanges, {
           headSha: commitId ?? undefined,
+          workingTree: !commitId,
           cancelToken,
         })
           .then((payload) => {
@@ -2894,7 +2910,8 @@
            set; seeds the fan-out cap skipped come back as unavailable seeds,
            so the summary reports them rather than quietly shrinking. -->
       <BlastRadiusPanel
-        blast={enrichedChangeSetBlast}
+        blast={changeSetBlast}
+        selectedFileImpact={selectedFileImpact}
         loading={changeSetBlastLoading}
         title={rail.entries.length === 1
           ? "Blast radius · 1 changed file"

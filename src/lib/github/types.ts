@@ -233,6 +233,12 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+  /** Verified PR head commit SHA captured atomically with `patch`, when available. */
+  head_oid?: string;
+  /** True only when `head_oid` is verified to match the fetched `patch`. */
+  head_oid_verified: boolean;
+  /** Number of files omitted past the truncation cut when `truncated` is true. */
+  skipped_files?: number;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

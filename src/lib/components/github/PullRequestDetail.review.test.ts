@@ -2,6 +2,11 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import BlastRadiusPanel from "../BlastRadiusPanel.svelte";
+import HunkImpactStrip from "../HunkImpactStrip.svelte";
+import HunkImpactDrawer from "../HunkImpactDrawer.svelte";
+import { composeHunkImpactPayloads } from "../../codeintel/hunkImpact";
+import type { CodeintelHunkImpactItem, CodeintelHunkImpactPayload } from "../../codeintel/types";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
 
 const SAMPLE_PATCH = [
@@ -84,8 +89,93 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
     expect(prSource).toContain("getHunkImpact");
+    expect(prSource).toContain("diffTruncated: currentDiff.truncated");
+    expect(prSource).toContain("skippedFiles: currentDiff.skipped_files");
+    expect(prSource).toContain("patchBasisUnverified");
+    expect(prSource).toContain("head_oid_verified");
     expect(prSource).toContain("<BlastRadiusPanel");
     expect(prSource).toContain("{#snippet hunkExtras");
     expect(prSource).toContain("{#snippet hunkDrawer");
+  });
+
+  it("renders basis_mismatch file-level estimates instead of >= lower bounds and surfaces forge truncation in PR BlastRadiusPanel", () => {
+    const fallbackItem: CodeintelHunkImpactItem = {
+      file_path: "src/auth.ts",
+      start_line: 10,
+      end_line: 16,
+      complete: false,
+      basis_mode: "file_fallback",
+      seeds: [],
+      direct_callers: 3,
+      impacted_count: 4,
+      impacted: [
+        { qualified_name: "src/api.ts::handleLogin", file_path: "src/api.ts", distance: 1 },
+      ],
+      affected_tests: [{ path: "src/auth.test.ts", distance: 1 }],
+      test_signal: "changed",
+      modules: [],
+      unattributed: [
+        {
+          path: "src/auth.ts",
+          start_line: 10,
+          end_line: 16,
+          reason_kind: "basis_mismatch",
+          reason: "Index built at 8f3a1c2 while PR head is deadbeef",
+        },
+      ],
+      refusals: [],
+    };
+    const payload: CodeintelHunkImpactPayload = {
+      response: {
+        source_freshness: { fresh: true },
+        available: true,
+        reason: null,
+        items: [fallbackItem],
+        total: 1,
+        shown: 1,
+        truncated: false,
+      },
+      complete: false,
+      hunks: [fallbackItem],
+      impacted: [],
+      affected_tests: fallbackItem.affected_tests,
+      modules: [],
+      unattributed: fallbackItem.unattributed,
+      scope: {
+        indexed_head: "8f3a1c2",
+        change: "1 hunk(s)",
+        changed_files_count: 1,
+        seed_count: 0,
+        unattributed_count: 1,
+        refusals: ["basis_mismatch: index at 8f3a1c2 vs head deadbeef"],
+      },
+    };
+
+    const composed = composeHunkImpactPayloads([payload], ["src/auth.ts"], {
+      diffTruncated: true,
+      skippedFiles: 2,
+      patchBasisUnverified: true,
+    });
+    expect(composed.total_impacted).toBe(0);
+    expect(composed.layers_truncated).toBe(true);
+    expect(composed.file_fallback_hunks).toBe(1);
+
+    const panelBody = render(BlastRadiusPanel, {
+      props: { blast: composed, title: "Blast radius · PR #42", open: true },
+    }).body;
+    expect(panelBody).toContain('data-testid="blast-forge-truncated-banner"');
+    expect(panelBody).toContain("Patch truncated by forge (2 files omitted)");
+    expect(panelBody).toContain("+1 file-level estimate at indexed HEAD");
+
+    const stripBody = render(HunkImpactStrip, { props: { item: fallbackItem } }).body;
+    expect(stripBody).toContain("Unattributed: basis mismatch");
+    expect(stripBody).toContain("file-level estimate · 4 impacted");
+    expect(stripBody).not.toContain("≥4");
+
+    const drawerBody = render(HunkImpactDrawer, {
+      props: { item: fallbackItem, expanded: true },
+    }).body;
+    expect(drawerBody).toContain("File-level estimate at indexed HEAD");
+    expect(drawerBody).not.toContain(">lower bound<");
   });
 });

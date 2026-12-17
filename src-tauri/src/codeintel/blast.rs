@@ -24,6 +24,17 @@ pub const MAX_BLAST_DEPTH: u32 = MAX_CONE_DEPTH;
 /// `response.walk_incomplete` rather than dropped silently.
 pub const MAX_HUNK_IMPACT_BATCH: usize = 32;
 
+/// Hunk line coordinates were verified against `indexed_head`.
+pub const BASIS_MODE_EXACT: &str = "exact";
+
+/// Diff head differed from `indexed_head`; reach is a whole-file estimate at
+/// `indexed_head` and must never be folded into exact hunk lower bounds.
+pub const BASIS_MODE_FILE_FALLBACK: &str = "file_fallback";
+
+/// Diff came from an uncommitted working tree; post-image line numbers are
+/// approximate matches against `indexed_head`.
+pub const BASIS_MODE_UNCOMMITTED_APPROXIMATION: &str = "uncommitted_approximation";
+
 /// One diff hunk line range requested for hunk-level blast analysis.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeintelHunkRange {
@@ -39,6 +50,9 @@ pub struct CodeintelHunkImpactItem {
     pub start_line: u32,
     pub end_line: u32,
     pub complete: bool,
+    /// Attribution basis for this hunk: `exact`, `file_fallback`, or
+    /// `uncommitted_approximation`.
+    pub basis_mode: String,
     pub seeds: Vec<CodeintelBlastSeed>,
     /// Direct inbound callers at hop distance 1.
     pub direct_callers: u32,
@@ -537,6 +551,7 @@ fn refused_hunk_batch(reason: impl Into<String>) -> CodeintelHunkImpactPayload {
 fn payload_to_hunk_item(
     hunk: &CodeintelHunkRange,
     payload: CodeintelBlastPayload,
+    basis_mode: &str,
 ) -> CodeintelHunkImpactItem {
     let direct_callers = payload
         .impacted
@@ -569,6 +584,7 @@ fn payload_to_hunk_item(
         start_line: hunk.start_line,
         end_line: hunk.end_line,
         complete: payload.complete && payload.response.available,
+        basis_mode: basis_mode.to_string(),
         seeds: payload.seeds,
         direct_callers,
         impacted_count,
@@ -586,15 +602,22 @@ fn payload_to_hunk_item(
 /// repository/graph open, with cooperative cancellation and an explicit batch cap.
 ///
 /// When `head_sha` is supplied and differs from `graph.indexed_head()`, each
-/// hunk receives a `basis_mismatch` unattributed entry naming both commits,
-/// plus cached file-level fallback reach where the file is indexed at
-/// `indexed_head`, so reviewers get honest lower bounds instead of stale line joins.
+/// hunk receives `basis_mode = "file_fallback"` and a `basis_mismatch`
+/// unattributed entry naming both commits, plus cached file-level estimate
+/// reach where the file is indexed at `indexed_head`. File-fallback symbols are
+/// excluded from the batch-level exact `impacted` roll-up so whole-file reach
+/// never inflates hunk lower bounds.
+///
+/// When `working_tree` is true (uncommitted local diff), evaluated hunks are
+/// tagged `basis_mode = "uncommitted_approximation"` so reviewers see that
+/// post-image line numbers are approximate matches against `indexed_head`.
 pub fn hunk_impact_batch_with_cancel(
     repo_path: &str,
     hunks: &[CodeintelHunkRange],
     head_sha: Option<&str>,
     depth: Option<u32>,
     cancel: Option<devmap_query::Cancel>,
+    working_tree: bool,
 ) -> CodeintelHunkImpactPayload {
     if let Some(depth) = depth {
         if depth == 0 || depth > MAX_BLAST_DEPTH {
@@ -658,7 +681,7 @@ pub fn hunk_impact_batch_with_cancel(
 
     let mut items: Vec<CodeintelHunkImpactItem> = Vec::with_capacity(capped_count);
     let mut all_refusals: Vec<String> = Vec::new();
-    let mut all_complete = omitted_hunks == 0 && !head_mismatched;
+    let mut all_complete = omitted_hunks == 0 && !head_mismatched && !working_tree;
 
     if omitted_hunks > 0 {
         all_refusals.push(format!(
@@ -668,9 +691,14 @@ pub fn hunk_impact_batch_with_cancel(
 
     if let (true, Some(req)) = (head_mismatched, requested_head) {
         all_refusals.push(format!(
-            "basis_mismatch: index is at {} while diff head is {}; using file-level fallback reach",
+            "basis_mismatch: index is at {} while diff head is {}; using file-level estimate at indexed HEAD",
             short_sha(&until),
             short_sha(req)
+        ));
+    } else if working_tree {
+        all_refusals.push(format!(
+            "working_tree_approximation: uncommitted line numbers are approximate matches against indexed HEAD {}",
+            short_sha(&until)
         ));
     }
 
@@ -706,6 +734,11 @@ pub fn hunk_impact_batch_with_cancel(
                 start_line: hunk.start_line,
                 end_line: hunk.end_line,
                 complete: false,
+                basis_mode: if working_tree {
+                    BASIS_MODE_UNCOMMITTED_APPROXIMATION.to_string()
+                } else {
+                    BASIS_MODE_EXACT.to_string()
+                },
                 seeds: Vec::new(),
                 direct_callers: 0,
                 impacted_count: 0,
@@ -741,11 +774,11 @@ pub fn hunk_impact_batch_with_cancel(
                 .clone();
 
             let mismatch_reason = format!(
-                "Index built at {} while diff head is {}; exact line spans could not be verified (file-level fallback reach shown where indexed)",
+                "Index built at {} while diff head is {}; exact line spans could not be verified (file-level estimate at indexed HEAD shown where indexed)",
                 short_sha(&until),
                 short_sha(req)
             );
-            let mut item = payload_to_hunk_item(hunk, fallback);
+            let mut item = payload_to_hunk_item(hunk, fallback, BASIS_MODE_FILE_FALLBACK);
             // Exact hunk seeds are not trusted across a head mismatch.
             item.seeds.clear();
             item.complete = false;
@@ -780,6 +813,11 @@ pub fn hunk_impact_batch_with_cancel(
                 start_line: hunk.start_line,
                 end_line: hunk.end_line,
                 complete: false,
+                basis_mode: if working_tree {
+                    BASIS_MODE_UNCOMMITTED_APPROXIMATION.to_string()
+                } else {
+                    BASIS_MODE_EXACT.to_string()
+                },
                 seeds: Vec::new(),
                 direct_callers: 0,
                 impacted_count: 0,
@@ -817,7 +855,23 @@ pub fn hunk_impact_batch_with_cancel(
             &budget,
         );
         let payload = to_payload(report, &until);
-        let item = payload_to_hunk_item(hunk, payload);
+        let basis_mode = if working_tree {
+            BASIS_MODE_UNCOMMITTED_APPROXIMATION
+        } else {
+            BASIS_MODE_EXACT
+        };
+        let mut item = payload_to_hunk_item(hunk, payload, basis_mode);
+        if working_tree {
+            let approx_note = format!(
+                "Uncommitted working-tree line numbers are approximate matches against indexed HEAD {}",
+                short_sha(&until)
+            );
+            item.complete = false;
+            item.walk_incomplete = Some(match item.walk_incomplete {
+                Some(existing) if !existing.is_empty() => format!("{approx_note}; {existing}"),
+                _ => approx_note,
+            });
+        }
         if !item.complete {
             all_complete = false;
         }
@@ -846,15 +900,19 @@ pub fn hunk_impact_batch_with_cancel(
         for seed in &item.seeds {
             seed_names.insert(seed.qualified_name.clone());
         }
-        for sym in &item.impacted {
-            impacted_map
-                .entry(sym.qualified_name.clone())
-                .and_modify(|existing| {
-                    if sym.distance < existing.distance {
-                        existing.distance = sym.distance;
-                    }
-                })
-                .or_insert_with(|| sym.clone());
+        // Keep file-level fallback estimates out of exact hunk lower-bound roll-ups;
+        // reviewers inspect them per-hunk as indexed-HEAD estimates.
+        if item.basis_mode != BASIS_MODE_FILE_FALLBACK {
+            for sym in &item.impacted {
+                impacted_map
+                    .entry(sym.qualified_name.clone())
+                    .and_modify(|existing| {
+                        if sym.distance < existing.distance {
+                            existing.distance = sym.distance;
+                        }
+                    })
+                    .or_insert_with(|| sym.clone());
+            }
         }
         for test in &item.affected_tests {
             tests_map
@@ -1250,7 +1308,7 @@ mod tests {
             },
         ];
 
-        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, None, None);
+        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, None, None, false);
         assert!(payload.response.available, "{:?}", payload.response.reason);
         assert_eq!(payload.hunks.len(), 3);
         assert!(
@@ -1260,6 +1318,7 @@ mod tests {
 
         // Hunk 0: indexed symbol with callers and affected tests.
         let h0 = &payload.hunks[0];
+        assert_eq!(h0.basis_mode, BASIS_MODE_EXACT);
         assert!(
             !h0.seeds.is_empty(),
             "expected attributed seed for src/shared.rs:1-5"
@@ -1322,12 +1381,17 @@ mod tests {
             Some("deadbeefcafe1234567890"),
             None,
             None,
+            false,
         );
         assert!(payload.response.available, "{:?}", payload.response.reason);
         assert!(!payload.complete);
         assert_eq!(payload.hunks.len(), 1);
         let h0 = &payload.hunks[0];
         assert!(!h0.complete);
+        assert_eq!(
+            h0.basis_mode, BASIS_MODE_FILE_FALLBACK,
+            "head mismatch must tag item basis_mode as file_fallback"
+        );
         assert!(
             h0.seeds.is_empty(),
             "exact hunk seeds must not be asserted across a head mismatch"
@@ -1339,10 +1403,15 @@ mod tests {
             "expected basis_mismatch naming PR head: {:?}",
             h0.unattributed
         );
-        // File-level fallback should still surface reach for the indexed file.
+        // File-level fallback should still surface reach on the hunk item,
+        // while staying excluded from exact batch lower-bound impacted totals.
         assert!(
             h0.impacted_count > 0,
             "expected file-level fallback reach on indexed file"
+        );
+        assert!(
+            payload.impacted.is_empty(),
+            "file_fallback symbols must not be folded into exact batch impacted roll-up"
         );
         assert!(payload
             .scope
@@ -1351,6 +1420,41 @@ mod tests {
             .refusals
             .iter()
             .any(|r| r.contains("basis_mismatch")));
+    }
+
+    #[test]
+    fn hunk_impact_batch_tags_working_tree_requests_as_uncommitted_approximation() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/shared.rs".into(),
+            start_line: 1,
+            end_line: 4,
+        }];
+
+        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, None, None, true);
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert!(!payload.complete);
+        assert_eq!(payload.hunks.len(), 1);
+        let h0 = &payload.hunks[0];
+        assert_eq!(
+            h0.basis_mode, BASIS_MODE_UNCOMMITTED_APPROXIMATION,
+            "working-tree requests must tag basis_mode as uncommitted_approximation"
+        );
+        assert!(!h0.complete);
+        assert!(h0
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("approximate")));
+        assert!(payload
+            .scope
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.contains("working_tree_approximation")));
     }
 
     #[test]
@@ -1367,7 +1471,7 @@ mod tests {
             })
             .collect();
 
-        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, Some(1), None);
+        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, Some(1), None, false);
         assert!(payload.response.available, "{:?}", payload.response.reason);
         assert_eq!(payload.hunks.len(), MAX_HUNK_IMPACT_BATCH);
         assert!(!payload.complete);
@@ -1392,8 +1496,14 @@ mod tests {
             start_line: 1,
             end_line: 2,
         }];
-        let cancelled =
-            hunk_impact_batch_with_cancel("/nonexistent-repo", &hunks, None, None, Some(cancel));
+        let cancelled = hunk_impact_batch_with_cancel(
+            "/nonexistent-repo",
+            &hunks,
+            None,
+            None,
+            Some(cancel),
+            false,
+        );
         assert!(!cancelled.response.available);
         assert!(!cancelled.complete);
         assert!(cancelled
@@ -1403,12 +1513,206 @@ mod tests {
             .is_some_and(|r| r.contains("cancelled")));
 
         let bad_depth =
-            hunk_impact_batch_with_cancel("/nonexistent-repo", &hunks, None, Some(0), None);
+            hunk_impact_batch_with_cancel("/nonexistent-repo", &hunks, None, Some(0), None, false);
         assert!(!bad_depth.response.available);
         assert!(bad_depth
             .response
             .reason
             .as_deref()
             .is_some_and(|r| r.contains("depth")));
+    }
+
+    fn in_process_hunk_impact_fixture() -> (tempfile::TempDir, String) {
+        let repo = super::super::tests::repo_with_one_generation();
+        let callee_src = "pub fn probe_callee() {}\n";
+        std::fs::write(repo.path().join("src/callee.rs"), callee_src).expect("write callee");
+
+        let status = std::process::Command::new("git")
+            .args(["add", "src/caller.rs", "src/callee.rs"])
+            .current_dir(repo.path())
+            .status()
+            .expect("git add");
+        assert!(status.success(), "git add failed");
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "seed fixture",
+            ])
+            .current_dir(repo.path())
+            .status()
+            .expect("git commit");
+        assert!(status.success(), "git commit failed");
+
+        let head_out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo.path())
+            .output()
+            .expect("git rev-parse HEAD");
+        assert!(head_out.status.success());
+        let head_sha = String::from_utf8(head_out.stdout)
+            .expect("utf8 head")
+            .trim()
+            .to_string();
+
+        let conn = rusqlite::Connection::open(super::super::map_path(repo.path()))
+            .expect("open fixture db");
+        conn.execute("UPDATE generations SET head_sha = ?1", [&head_sha])
+            .expect("update generation head");
+        conn.execute("UPDATE build_history SET head_sha = ?1", [&head_sha])
+            .expect("update build_history head");
+        let callee_hash = devmap_extract::source_identity(callee_src) as i64;
+        conn.execute(
+            "UPDATE file_payloads SET content_hash = ?1 WHERE file_id = 2",
+            [callee_hash],
+        )
+        .expect("update callee content_hash");
+        conn.execute(
+            "UPDATE payload_nodes SET qualified_name = 'src/caller.rs::probe_caller' WHERE payload_id = 1",
+            [],
+        )
+        .expect("qualify caller node");
+        conn.execute(
+            "UPDATE payload_nodes SET qualified_name = 'src/callee.rs::probe_callee', span_end = ?1 WHERE payload_id = 2",
+            [callee_src.len() as i64],
+        )
+        .expect("update callee node");
+        conn.execute(
+            "UPDATE edge_rows SET source_symbol = 'src/caller.rs::probe_caller', target_symbol = 'src/callee.rs::probe_callee'",
+            [],
+        )
+        .expect("qualify edge symbols");
+        conn.execute("DELETE FROM nodes_fts", [])
+            .expect("clear fts");
+        conn.execute(
+            "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, 'probe_caller', 'src/caller.rs::probe_caller', 'src/caller.rs')",
+            [1i64 << 24],
+        )
+        .expect("insert caller fts");
+        conn.execute(
+            "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, 'probe_callee', 'src/callee.rs::probe_callee', 'src/callee.rs')",
+            [2i64 << 24],
+        )
+        .expect("insert callee fts");
+        drop(conn);
+
+        (repo, head_sha)
+    }
+
+    #[test]
+    fn hunk_impact_batch_in_process_basis_mismatch_uses_file_fallback_and_excludes_exact_rollup() {
+        let (repo, _head_sha) = in_process_hunk_impact_fixture();
+        let root = repo.path().to_str().unwrap();
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/callee.rs".into(),
+            start_line: 1,
+            end_line: 5,
+        }];
+
+        let payload = hunk_impact_batch_with_cancel(
+            root,
+            &hunks,
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            None,
+            None,
+            false,
+        );
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert!(!payload.complete);
+        assert_eq!(payload.hunks.len(), 1);
+        let h0 = &payload.hunks[0];
+        assert_eq!(h0.basis_mode, BASIS_MODE_FILE_FALLBACK);
+        assert!(
+            h0.impacted_count > 0,
+            "expected file-level fallback reach on src/callee.rs"
+        );
+        assert!(
+            payload.impacted.is_empty(),
+            "file_fallback symbols must stay excluded from exact batch impacted roll-up"
+        );
+        assert!(payload
+            .scope
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.contains("basis_mismatch")));
+    }
+
+    #[test]
+    fn hunk_impact_batch_in_process_working_tree_tags_uncommitted_approximation() {
+        let (repo, _head_sha) = in_process_hunk_impact_fixture();
+        let root = repo.path().to_str().unwrap();
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/callee.rs".into(),
+            start_line: 1,
+            end_line: 5,
+        }];
+
+        let payload = hunk_impact_batch_with_cancel(root, &hunks, None, None, None, true);
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert!(!payload.complete);
+        assert_eq!(payload.hunks.len(), 1);
+        let h0 = &payload.hunks[0];
+        assert_eq!(h0.basis_mode, BASIS_MODE_UNCOMMITTED_APPROXIMATION);
+        assert!(!h0.complete);
+        assert!(h0
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("approximate")));
+        assert!(payload
+            .scope
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.contains("working_tree_approximation")));
+    }
+
+    #[test]
+    fn hunk_impact_batch_in_process_exact_basis_populates_batch_impacted() {
+        let (repo, head_sha) = in_process_hunk_impact_fixture();
+        let root = repo.path().to_str().unwrap();
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/callee.rs".into(),
+            start_line: 1,
+            end_line: 5,
+        }];
+
+        let payload =
+            hunk_impact_batch_with_cancel(root, &hunks, Some(&head_sha), None, None, false);
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert_eq!(payload.hunks.len(), 1);
+        let h0 = &payload.hunks[0];
+        assert_eq!(h0.basis_mode, BASIS_MODE_EXACT);
+        assert!(
+            !payload.impacted.is_empty(),
+            "exact basis hunk should populate batch impacted roll-up"
+        );
+
+        // Measure 5 repeated runs for latency median and spread reporting.
+        let mut samples_us: Vec<u128> = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let run =
+                hunk_impact_batch_with_cancel(root, &hunks, Some(&head_sha), None, None, false);
+            let elapsed = start.elapsed().as_micros();
+            assert!(run.response.available);
+            assert_eq!(run.hunks[0].basis_mode, BASIS_MODE_EXACT);
+            assert!(!run.impacted.is_empty());
+            samples_us.push(elapsed);
+        }
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        let spread_us = samples_us[samples_us.len() - 1] - samples_us[0];
+        println!(
+            "hunk_impact_batch_with_cancel 5-run latency (us): samples={samples_us:?} median={median_us}us spread={spread_us}us"
+        );
     }
 }

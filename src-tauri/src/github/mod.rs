@@ -2941,6 +2941,15 @@ pub struct PullRequestDiff {
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    /// Verified PR head commit SHA captured atomically with `patch`, when available.
+    /// `None` when fetched via `gh pr diff` separately from PR detail metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    /// True only when `head_oid` is verified to match the fetched `patch`.
+    pub head_oid_verified: bool,
+    /// Number of files omitted past the truncation cut when `truncated` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_files: Option<u32>,
 }
 
 /// Pure argv builder for `gh pr diff <number> --color=never`.
@@ -2948,8 +2957,18 @@ pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
-pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
+/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary,
+/// attaching a verified `head_oid` when the caller obtained it atomically with
+/// the patch. When `head_oid` is `None` or empty, `head_oid_verified` is false.
+pub fn parse_pr_diff_with_head(
+    number: u64,
+    raw: &str,
+    head_oid: Option<String>,
+) -> PullRequestDiff {
+    let verified_head = head_oid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let head_oid_verified = verified_head.is_some();
     let total_bytes = raw.len();
     if total_bytes <= MAX_PR_DIFF_BYTES {
         return PullRequestDiff {
@@ -2957,6 +2976,9 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
             patch: raw.to_string(),
             truncated: false,
             total_bytes,
+            head_oid: verified_head,
+            head_oid_verified,
+            skipped_files: None,
         };
     }
     let mut end = MAX_PR_DIFF_BYTES;
@@ -2964,12 +2986,26 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
         end -= 1;
     }
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    let omitted = raw[line_cut..]
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .count() as u32;
     PullRequestDiff {
         number,
         patch: raw[..line_cut].to_string(),
         truncated: true,
         total_bytes,
+        head_oid: verified_head,
+        head_oid_verified,
+        skipped_files: Some(omitted),
     }
+}
+
+/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
+/// Because `gh pr diff` does not emit a commit SHA alongside the patch, the
+/// returned diff marks `head_oid_verified = false`.
+pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
+    parse_pr_diff_with_head(number, raw, None)
 }
 
 /// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
@@ -6419,16 +6455,27 @@ mod non_ascii_tail_tests {
         assert!(!ok.truncated);
         assert_eq!(ok.total_bytes, small.len());
         assert_eq!(ok.patch, small);
+        assert_eq!(ok.head_oid, None);
+        assert!(!ok.head_oid_verified);
+        assert_eq!(ok.skipped_files, None);
+
+        let verified = parse_pr_diff_with_head(42, small, Some("abc1234567890".into()));
+        assert_eq!(verified.head_oid.as_deref(), Some("abc1234567890"));
+        assert!(verified.head_oid_verified);
 
         let chunk = format!("+{}\n", "é".repeat(500));
         let mut huge = String::new();
         while huge.len() <= MAX_PR_DIFF_BYTES + 1024 {
             huge.push_str(&chunk);
         }
+        huge.push_str("diff --git a/omitted1.rs b/omitted1.rs\n+one\n");
+        huge.push_str("diff --git a/omitted2.rs b/omitted2.rs\n+two\n");
         let capped = parse_pr_diff(99, &huge);
         assert!(capped.truncated);
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+        assert!(!capped.head_oid_verified);
+        assert_eq!(capped.skipped_files, Some(2));
     }
 }

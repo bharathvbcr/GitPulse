@@ -30,6 +30,8 @@
 
   const hops = $derived(groupImpactedByHop(item.impacted));
   const hasUnattributed = $derived(item.unattributed.length > 0);
+  const isFileFallback = $derived(item.basis_mode === "file_fallback");
+  const isWorkingTreeApprox = $derived(item.basis_mode === "uncommitted_approximation");
   const showSlimCallout = $derived(
     !expanded && showSlimUnattributed && item.seeds.length === 0 && hasUnattributed,
   );
@@ -64,13 +66,26 @@
       <div class="flex min-w-0 flex-col gap-1.5">
         <div class="flex items-center gap-1.5 font-medium text-textPrimary">
           <GitFork size={12} class="shrink-0 text-accent" />
-          <span>
-            Inbound blast · {hops.length} {hops.length === 1 ? "hop" : "hops"}
-          </span>
-          {#if !item.complete}
-            <span class="rounded border border-edge bg-background px-1 py-0 font-mono text-micro text-textMuted">
-              lower bound
+          {#if isFileFallback}
+            <span data-testid="hunk-drawer-fallback-heading">
+              File-level estimate at indexed HEAD
             </span>
+          {:else}
+            <span>
+              Inbound blast · {hops.length} {hops.length === 1 ? "hop" : "hops"}
+            </span>
+            {#if isWorkingTreeApprox}
+              <span
+                class="rounded border border-warn/65 bg-warn/10 px-1 py-0 font-mono text-micro text-warn"
+                data-testid="hunk-drawer-basis-badge"
+              >
+                working-tree estimate
+              </span>
+            {:else if !item.complete}
+              <span class="rounded border border-edge bg-background px-1 py-0 font-mono text-micro text-textMuted">
+                lower bound
+              </span>
+            {/if}
           {/if}
         </div>
         {#if hops.length > 0}

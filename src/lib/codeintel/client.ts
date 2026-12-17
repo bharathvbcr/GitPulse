@@ -175,6 +175,7 @@ export async function getHunkImpact(
     headSha?: string;
     depth?: number;
     cancelToken?: string;
+    workingTree?: boolean;
   },
 ): Promise<CodeintelHunkImpactPayload> {
   return invoke("cmd_codeintel_hunk_impact", {
@@ -183,6 +184,7 @@ export async function getHunkImpact(
     ...(options?.headSha ? { headSha: options.headSha } : {}),
     ...(options?.depth !== undefined ? { depth: options.depth } : {}),
     ...(options?.cancelToken ? { cancelToken: options.cancelToken } : {}),
+    ...(options?.workingTree ? { workingTree: true } : {}),
   }).then((raw) => parseHunkImpactPayload(raw, "cmd_codeintel_hunk_impact"));
 }
 

@@ -243,4 +243,48 @@ describe("BlastRadiusPanel affected tests, module test_signal, and unattributed 
     expect(body).toContain("Unattributed: outside indexed symbol");
     expect(body).toContain("parseHeader");
   });
+
+  it("renders forge-truncation banner, file-level estimate pill, and scoped selected-file section without merging lists", () => {
+    const body = render(BlastRadiusPanel, {
+      props: {
+        blast: radius({
+          total_impacted: 6,
+          forge_truncated: true,
+          skipped_files: 2,
+          file_fallback_hunks: 1,
+          indexed_head: "8f3a1c2deadbeef",
+          affected_tests: [{ path: "tests/changeset_suite.rs", distance: 1 }],
+        }),
+        selectedFileImpact: {
+          file_path: "src/lib/codeintel/blast.rs",
+          affected_tests: [{ path: "tests/delta_test.rs", distance: 1 }],
+          modules: [
+            { path: "src/lib/codeintel", files: 1, symbols: 2, nearest_distance: 0, changed: true, test_signal: "changed" },
+          ],
+          unattributed: [],
+          truncated: true,
+          walk_incomplete: "batch capped at 32 hunks; 4 hunk(s) omitted",
+          refusals: ["basis_mismatch: index is at 8f3a1c2 while diff head is deadbeef"],
+          file_fallback_hunks: 1,
+          working_tree_hunks: 1,
+        },
+        open: true,
+      },
+    }).body;
+
+    expect(body).toContain('data-testid="blast-forge-truncated-banner"');
+    expect(body).toContain("Patch truncated by forge (2 files omitted)");
+    expect(body).toContain('data-testid="blast-file-fallback-pill"');
+    expect(body).toContain("+1 file-level estimate at indexed HEAD");
+    expect(body).toContain("index: 8f3a1c2");
+    expect(body).toContain('data-testid="blast-affected-tests"');
+    expect(body).toContain("tests/changeset_suite.rs");
+    expect(body).toContain('data-testid="blast-selected-file-section"');
+    expect(body).toContain("Selected file");
+    expect(body).toContain("src/lib/codeintel/blast.rs");
+    expect(body).toContain("tests/delta_test.rs");
+    expect(body).toContain('data-testid="blast-selected-file-caveats"');
+    expect(body).toContain("Hunk batch truncated at the 32-hunk cap");
+    expect(body).toContain("basis_mismatch");
+  });
 });
