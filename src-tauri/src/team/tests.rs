@@ -40,8 +40,10 @@ fn init_temp_repo() -> tempfile::TempDir {
 }
 
 fn enable_team_space_in(config_dir: &Path) {
-    let mut cfg = crate::tool_config::ToolConfig::default();
-    cfg.team_space = TeamSpaceSettings { enabled: true };
+    let cfg = crate::tool_config::ToolConfig {
+        team_space: TeamSpaceSettings { enabled: true },
+        ..Default::default()
+    };
     let json = serde_json::to_vec_pretty(&cfg).expect("serialize tools.json");
     std::fs::write(config_dir.join("tools.json"), json).expect("write tools.json");
 }

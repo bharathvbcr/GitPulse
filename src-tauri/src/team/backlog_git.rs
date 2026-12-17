@@ -381,15 +381,17 @@ pub fn task_commit_history(
         ));
     }
     let raw = String::from_utf8_lossy(&run.stdout);
-    let mut rows: Vec<(
-        String,
-        String,
-        String,
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-    )> = Vec::new();
+    struct TaskLogRow {
+        oid: String,
+        author_name: String,
+        author_email: String,
+        timestamp: i64,
+        subject: String,
+        action: Option<String>,
+        roster_account: Option<String>,
+    }
+
+    let mut rows: Vec<TaskLogRow> = Vec::new();
     for rec in raw.split('\x1e') {
         let rec = rec.trim();
         if rec.is_empty() {
@@ -420,7 +422,7 @@ pub fn task_commit_history(
                 Some(s.to_string())
             }
         };
-        rows.push((
+        rows.push(TaskLogRow {
             oid,
             author_name,
             author_email,
@@ -428,22 +430,20 @@ pub fn task_commit_history(
             subject,
             action,
             roster_account,
-        ));
+        });
     }
 
     // Load each commit's task snapshot so we can compute exact field diffs
     // chronologically (oldest -> newest), then return newest-first.
     let mut parsed_versions: Vec<Option<SpaceTaskRecord>> = Vec::with_capacity(rows.len());
-    for (oid, ..) in &rows {
-        let parsed = read_blob_at(repo, oid, &rel_path)?
+    for row in &rows {
+        let parsed = read_blob_at(repo, &row.oid, &rel_path)?
             .and_then(|b| serde_json::from_slice::<SpaceTaskRecord>(&b).ok());
         parsed_versions.push(parsed);
     }
 
     let mut entries = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        let (oid, author_name, author_email, timestamp, subject, action, roster_account) =
-            rows[i].clone();
+    for (i, row) in rows.into_iter().enumerate() {
         let after = parsed_versions[i].as_ref();
         let before = parsed_versions.get(i + 1).and_then(|v| v.as_ref());
         let diffs = match after {
@@ -451,13 +451,13 @@ pub fn task_commit_history(
             None => Vec::new(),
         };
         entries.push(SpaceTaskHistoryEntry {
-            commit_oid: oid,
-            author_name,
-            author_email,
-            timestamp,
-            subject,
-            action,
-            roster_account,
+            commit_oid: row.oid,
+            author_name: row.author_name,
+            author_email: row.author_email,
+            timestamp: row.timestamp,
+            subject: row.subject,
+            action: row.action,
+            roster_account: row.roster_account,
             diffs,
         });
     }
@@ -520,7 +520,7 @@ pub fn merge_backlog_refs(
         let cas_zero = absent_oid_for_len(theirs_oid.len());
         let upd = git_captured(
             repo,
-            &["update-ref", "--no-deref", &ref_name, theirs_oid, &cas_zero],
+            &["update-ref", "--no-deref", &ref_name, theirs_oid, cas_zero],
         )
         .map_err(|e| e.message().to_string())?;
         if !upd.success {

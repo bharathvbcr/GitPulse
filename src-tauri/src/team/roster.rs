@@ -33,27 +33,8 @@ struct CanonicalRosterPayload<'a> {
     members: &'a [RosterMember],
 }
 
-fn canonical_signing_bytes(
-    schema_version: u32,
-    space_id: &str,
-    space_name: &str,
-    version: u64,
-    updated_at: &str,
-    signer_account: &str,
-    signer_public_key_b64: &str,
-    members: &[RosterMember],
-) -> Result<Vec<u8>, String> {
-    let payload = CanonicalRosterPayload {
-        schema_version,
-        space_id,
-        space_name,
-        version,
-        updated_at,
-        signer_account,
-        signer_public_key_b64,
-        members,
-    };
-    let json = serde_json::to_vec(&payload)
+fn canonical_signing_bytes(payload: &CanonicalRosterPayload<'_>) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(payload)
         .map_err(|e| format!("failed to serialize canonical roster payload: {e}"))?;
     let mut out = Vec::with_capacity(ROSTER_SIGN_DOMAIN.len() + json.len());
     out.extend_from_slice(ROSTER_SIGN_DOMAIN);
@@ -75,16 +56,17 @@ pub fn sign_roster_manifest(
 ) -> Result<SignedRosterManifest, String> {
     members.sort_by(|a, b| a.account.cmp(&b.account));
     let signer_public_key_b64 = encode_verifying_key(&signing_key.verifying_key());
-    let msg = canonical_signing_bytes(
-        ROSTER_SCHEMA_VERSION,
+    let payload = CanonicalRosterPayload {
+        schema_version: ROSTER_SCHEMA_VERSION,
         space_id,
         space_name,
         version,
         updated_at,
         signer_account,
-        &signer_public_key_b64,
-        &members,
-    )?;
+        signer_public_key_b64: &signer_public_key_b64,
+        members: &members,
+    };
+    let msg = canonical_signing_bytes(&payload)?;
     let sig: Signature = signing_key.sign(&msg);
     Ok(SignedRosterManifest {
         schema_version: ROSTER_SCHEMA_VERSION,
@@ -197,16 +179,17 @@ pub fn verify_roster_manifest(
     };
     let signature = Signature::from_bytes(&sig_arr);
 
-    let msg = match canonical_signing_bytes(
-        manifest.schema_version,
-        &manifest.space_id,
-        &manifest.space_name,
-        manifest.version,
-        &manifest.updated_at,
-        &manifest.signer_account,
-        &manifest.signer_public_key_b64,
-        &manifest.members,
-    ) {
+    let payload = CanonicalRosterPayload {
+        schema_version: manifest.schema_version,
+        space_id: &manifest.space_id,
+        space_name: &manifest.space_name,
+        version: manifest.version,
+        updated_at: &manifest.updated_at,
+        signer_account: &manifest.signer_account,
+        signer_public_key_b64: &manifest.signer_public_key_b64,
+        members: &manifest.members,
+    };
+    let msg = match canonical_signing_bytes(&payload) {
         Ok(m) => m,
         Err(e) => return RosterVerification::Invalid(e),
     };
