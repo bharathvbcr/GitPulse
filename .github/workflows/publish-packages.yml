@@ -1,0 +1,184 @@
+# Publishes updated Homebrew cask (`Casks/waylode.rb`) to the public Homebrew
+# tap and submits automated `winget-pkgs` manifest PRs on stable releases.
+#
+# Runs ONLY after a GitHub Release is published (`release: [published]`), which
+# occurs strictly after `release.yml`'s `attest` and `verify` jobs pass and the
+# maintainer publishes the verified draft. Verifies `Waylode_<version>_SHA256SUMS.txt`
+# is attached before generating any manifest.
+name: Publish Package Managers
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag to sync (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-manifests:
+    name: Generate Package Manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_stable: ${{ steps.resolve.outputs.is_stable }}
+    steps:
+      - name: Resolve Published Release Tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            echo "::error::Unsupported release tag: $tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          is_stable="true"
+          if [[ "$version" == *-beta.* ]]; then
+            is_stable="false"
+          fi
+          # Confirm the release is published (not draft) and carries SHA256SUMS.txt.
+          release_json=$(gh api "repos/${GH_REPO}/releases/tags/${tag}")
+          draft=$(printf '%s' "$release_json" | node -e 'const r = JSON.parse(require("node:fs").readFileSync(0,"utf8")); console.log(String(r.draft));')
+          if [ "$draft" != "false" ]; then
+            echo "::error::Release $tag is still a draft — refusing to publish package manifests."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_stable=$is_stable" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download Verified SHA256SUMS.txt And Render Manifests
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          sums_name="Waylode_${RELEASE_VERSION}_SHA256SUMS.txt"
+          sums_path="$RUNNER_TEMP/$sums_name"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --pattern "$sums_name" --output "$sums_path"
+          node scripts/update-package-manifests.mjs \
+            --version "$RELEASE_VERSION" \
+            --checksums "$sums_path" \
+            --repo "$GH_REPO"
+
+      - name: Upload Rendered Package Manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-manifests-${{ steps.resolve.outputs.version }}
+          path: |
+            packaging/homebrew/waylode.rb
+            packaging/winget/vbcr.Waylode.yaml
+            packaging/winget/vbcr.Waylode.installer.yaml
+            packaging/winget/vbcr.Waylode.locale.en-US.yaml
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-homebrew:
+    name: Publish Homebrew Tap Cask
+    needs: [prepare-manifests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: package-publishing
+    permissions:
+      contents: read
+    steps:
+      - name: Download Rendered Manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifests-${{ needs.prepare-manifests.outputs.version }}
+          path: ${{ runner.temp }}/manifests
+
+      - name: Push Casks/waylode.rb To Public Homebrew Tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'bharathvbcr/homebrew-waylode' }}
+          RELEASE_VERSION: ${{ needs.prepare-manifests.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::error::Missing HOMEBREW_TAP_TOKEN in package-publishing environment."
+            exit 1
+          fi
+          tap_dir="$RUNNER_TEMP/homebrew-tap"
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" "$tap_dir"
+          mkdir -p "$tap_dir/Casks"
+          cp "$RUNNER_TEMP/manifests/homebrew/waylode.rb" "$tap_dir/Casks/waylode.rb"
+          cd "$tap_dir"
+          git config user.name "waylode-release-bot"
+          git config user.email "waylode-release-bot@users.noreply.github.com"
+          if git diff --quiet -- Casks/waylode.rb && [ -n "$(git ls-files Casks/waylode.rb)" ]; then
+            echo "Homebrew cask Casks/waylode.rb is already up to date for $RELEASE_VERSION."
+            exit 0
+          fi
+          git add Casks/waylode.rb
+          git commit -m "waylode ${RELEASE_VERSION}"
+          git push origin HEAD
+
+  publish-winget:
+    name: Submit Winget Manifest PR
+    needs: [prepare-manifests]
+    # Winget community repository accepts stable releases only (not -beta. prereleases).
+    if: needs.prepare-manifests.outputs.is_stable == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    environment: package-publishing
+    permissions:
+      contents: read
+    steps:
+      - name: Download Rendered Manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-manifests-${{ needs.prepare-manifests.outputs.version }}
+          path: ${{ runner.temp }}\manifests
+
+      - name: Submit Manifests To microsoft/winget-pkgs
+        env:
+          WINGET_PR_TOKEN: ${{ secrets.WINGET_PR_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare-manifests.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrEmpty($env:WINGET_PR_TOKEN)) {
+            throw "Missing WINGET_PR_TOKEN in package-publishing environment."
+          }
+          $manifestDir = Join-Path $env:RUNNER_TEMP "manifests\winget"
+          wingetcreate validate $manifestDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate validate failed for $manifestDir"
+          }
+          wingetcreate submit --token $env:WINGET_PR_TOKEN $manifestDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate submit failed for vbcr.Waylode $env:RELEASE_VERSION"
+          }

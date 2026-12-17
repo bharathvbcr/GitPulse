@@ -11,20 +11,37 @@ import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, format
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const buildWorkflow = readFileSync(new URL("../.github/workflows/build-installers.yml", import.meta.url), "utf8");
+const signWorkflow = readFileSync(new URL("../.github/workflows/sign-installers.yml", import.meta.url), "utf8");
+const publishPackagesWorkflow = readFileSync(new URL("../.github/workflows/publish-packages.yml", import.meta.url), "utf8");
 
-const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n"));
-/** Job ids in file order. */
-const jobNames = [...jobsSection.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map(match => match[1]);
-/** One job's block: from its key up to the next job's key, or the end of the file. */
-function job(name: string): string {
-  const start = jobsSection.indexOf(`\n  ${name}:\n`);
-  if (start < 0) return "";
-  const rest = jobsSection.slice(start + 1);
-  const next = rest.search(/\n {2}[a-z][a-z0-9_-]*:\n/);
-  return next < 0 ? rest : rest.slice(0, next + 1);
+function parseJobs(yamlText: string) {
+  const section = yamlText.slice(yamlText.indexOf("\njobs:\n"));
+  const names = [...section.matchAll(/\n {2}([a-z][a-z0-9_-]*):\n/g)].map(match => match[1]);
+  const getJob = (name: string): string => {
+    const start = section.indexOf(`\n  ${name}:\n`);
+    if (start < 0) return "";
+    const rest = section.slice(start + 1);
+    const next = rest.search(/\n {2}[a-z][a-z0-9_-]*:\n/);
+    return next < 0 ? rest : rest.slice(0, next + 1);
+  };
+  const getNeeds = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(getJob(name))?.[1].split(",").map(id => id.trim()) ?? [];
+  return { section, names, job: getJob, needs: getNeeds };
 }
-/** The job ids a job waits for. */
-const needs = (name: string) => /^ {4}needs: \[([^\]]*)\]$/m.exec(job(name))?.[1].split(",").map(id => id.trim()) ?? [];
+
+const releaseGraph = parseJobs(workflow);
+const buildGraph = parseJobs(buildWorkflow);
+const signGraph = parseJobs(signWorkflow);
+const publishPackagesGraph = parseJobs(publishPackagesWorkflow);
+
+/** Job ids in release.yml in file order. */
+const jobNames = releaseGraph.names;
+/** One job's block from release.yml. */
+const job = releaseGraph.job;
+/** The job ids a job in release.yml waits for. */
+const needs = releaseGraph.needs;
+/** One job's block from build-installers.yml. */
+const buildJob = buildGraph.job;
 
 /**
  * Every way the `permissions:` key at `indent` spaces grants write access; null
@@ -75,12 +92,12 @@ const steps = (block: string) => block.slice(block.indexOf("\n    steps:\n")).sp
  * The comparison has to run every time and its failure has to fail the job: a
  * step-level `if`, or `continue-on-error` on the step or the job, is refused.
  */
-function pinsCheckoutFirst(block: string): boolean {
+function pinsCheckoutFirst(block: string, commitExpr = "${{ needs.preflight.outputs.commit }}"): boolean {
   const [first = "", second = ""] = steps(block);
   return first.includes("uses: actions/checkout@")
     && first.includes("ref: refs/tags/${{ env.RELEASE_TAG }}")
     && second.includes("- name: Confirm Checkout Is The Preflight Commit")
-    && second.includes("PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}")
+    && second.includes(`PREFLIGHT_COMMIT: ${commitExpr}`)
     && exitsWhenHeadDiffers(second)
     && !/^ {8}(?:if|continue-on-error):/m.test(second)
     && !/^ {4}continue-on-error:/m.test(block);
@@ -175,48 +192,63 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "build", "sign", "verify-windows-install", "publish", "attest", "verify"]);
+    expect(buildGraph.names).toEqual(["release", "macos-frontend", "macos-arch", "macos-bundle"]);
+    expect(signGraph.names).toEqual(["sign-macos", "sign-windows"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
-    expect(needs("release")).toEqual(["preflight"]);
-    expect(needs("macos-frontend")).toEqual(["preflight"]);
-    expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
-    expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
+    expect(needs("build")).toEqual(["preflight"]);
+    expect(needs("sign")).toEqual(["preflight", "tests", "build"]);
+    expect(needs("verify-windows-install")).toEqual(["preflight", "tests", "sign"]);
+    expect(buildGraph.needs("release")).toEqual([]);
+    expect(buildGraph.needs("macos-frontend")).toEqual([]);
+    expect(buildGraph.needs("macos-arch")).toEqual(["macos-frontend"]);
+    expect(buildGraph.needs("macos-bundle")).toEqual(["macos-arch"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
-    // The workflow default is read-only, so a job with no permissions block cannot write.
+    // All workflow defaults are read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
+    expect(workflowWriteGrants(buildWorkflow)).toEqual([]);
+    expect(workflowWriteGrants(signWorkflow)).toEqual([]);
+    expect(workflowWriteGrants(publishPackagesWorkflow)).toEqual([]);
     for (const name of jobNames) {
       if (needs(name).includes("tests")) continue;
-      // preflight, the tests themselves and the builds: read-only, and no token.
+      // preflight, the tests themselves and the build caller: read-only, and no token.
       const block = job(name);
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+    }
+    for (const name of buildGraph.names) {
+      const block = buildJob(name);
+      expect(writeGrants(block), `build-installers.${name} must be read-only`).toEqual([]);
+      expect(holdsToken(block), `build-installers.${name} must hold no token or secret`).toBe(false);
     }
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
-    // The tests run on the commit preflight identified (checked out by tag, then
-    // compared), and a failure is named in the verdict, which is written whatever
-    // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle"]) {
+    // The tests and Windows smoke-test jobs check out by tag, then compare with preflight's commit.
+    for (const name of ["tests", "verify-windows-install"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
-      // The comparison is the step right after the checkout: nothing from the checkout runs before it.
       expect(pinsCheckoutFirst(block), name).toBe(true);
+    }
+    // The macOS jobs in build-installers.yml check out by tag and compare against inputs.commit.
+    for (const name of ["macos-frontend", "macos-arch", "macos-bundle"]) {
+      const block = buildJob(name);
+      expect(block, name).not.toContain("ref: ${{ inputs.commit }}");
+      expect(pinsCheckoutFirst(block, "${{ inputs.commit }}"), name).toBe(true);
     }
     const verify = job("verify");
     expect(verify).toContain("if: always()");
     expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
     // After a failed tests job, "Re-run failed jobs" publishes the installers the
     // first attempt built. They have to outlive more than a day for that.
-    expect(job("release")).toContain("retention-days: 7");
-    expect(job("macos-bundle")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    expect(buildJob("release")).toContain("retention-days: 7");
+    expect(buildJob("macos-bundle")).toContain("retention-days: 7");
+    // publish and verify wait for build, sign, and verify-windows-install.
+    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "build", "sign", "verify-windows-install"]);
+    for (const name of ["build", "sign", "verify-windows-install", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -249,16 +281,19 @@ describe("release workflow contracts", () => {
   it("uses tauri-action v1's uploadUpdaterJson input, not the v0 name", () => {
     // v1 renamed includeUpdaterJson; the old key is ignored and the default
     // (true) would start publishing latest.json without a decision.
-    expect(workflow).toContain("uploadUpdaterJson: false");
+    expect(buildWorkflow).toContain("uploadUpdaterJson: false");
+    expect(buildWorkflow).not.toMatch(/^\s*includeUpdaterJson:/m);
     expect(workflow).not.toMatch(/^\s*includeUpdaterJson:/m);
   });
 });
 
 it("pins all build and verification jobs to the preflight commit", () => {
-  const builds = workflow.slice(workflow.indexOf("\n  release:"));
-  expect(builds).not.toContain("ref: ${{ env.RELEASE_TAG }}");
-  expect(builds).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(builds).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
+  const afterPrepare = workflow.slice(workflow.indexOf("\n  build:"));
+  expect(afterPrepare).not.toContain("ref: ${{ env.RELEASE_TAG }}");
+  expect(afterPrepare).toContain("commit: ${{ needs.preflight.outputs.commit }}");
+  expect(afterPrepare).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(afterPrepare).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
+  expect(buildWorkflow).toContain("ref: ${{ inputs.commit }}");
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {
@@ -268,31 +303,30 @@ it("guards draft identity before uploads and verifies the notes round trip", () 
   expect(workflow).toContain("node scripts/release-state.mjs finalize");
 });
 
-it("keeps compile jobs contents:read without tauri-action upload tokens and uploads into the prepared release id in publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-  expect(release).toContain("contents: read");
-  expect(release).not.toContain("contents: write");
-  expect(release).not.toContain("GITHUB_TOKEN");
-  expect(release).not.toContain("releaseId:");
-  expect(release).not.toMatch(/^\s+tagName:/m);
-  expect(release).not.toMatch(/^\s+releaseCommitish:/m);
-  expect(release).toContain("uploadUpdaterJson: false");
+it("keeps compile jobs contents:read without tauri-action upload tokens and uploads signed installers into the prepared release id in publish", () => {
+  expect(buildWorkflow).toContain("contents: read");
+  expect(buildWorkflow).not.toContain("contents: write");
+  expect(buildWorkflow).not.toContain("GITHUB_TOKEN");
+  expect(buildWorkflow).not.toContain("secrets.");
+  expect(buildWorkflow).not.toContain("releaseId:");
+  expect(buildWorkflow).not.toMatch(/^\s+tagName:/m);
+  expect(buildWorkflow).not.toMatch(/^\s+releaseCommitish:/m);
+  expect(buildWorkflow).toContain("uploadUpdaterJson: false");
 
-  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
+  const publish = job("publish");
+  expect(publish).toContain("needs: [preflight, tests, prepare, build, sign, verify-windows-install]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
+  expect(publish).toContain("name: release-assets-signed-macos");
+  expect(publish).toContain("name: release-assets-signed-windows");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
 
 it("runs the macOS universal build through the package tauri script so PATH shims are reached", () => {
-  // tauri-action finds bun.lock and runs `bun tauri`, which resolves to the
-  // package.json tauri script, only when the action does not set tauriScript. That script is scripts/tauri.mjs,
-  // which prepends scripts/bin so lipo and codesign wrap the system tools.
-  // Override either and the next universal release dies at bundling/signing.
   expect(workflow).not.toMatch(/^\s*tauriScript:/m);
+  expect(buildWorkflow).not.toMatch(/^\s*tauriScript:/m);
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   expect(pkg.scripts.tauri).toBe("node scripts/tauri.mjs");
 });
@@ -310,12 +344,16 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 });
 
 it("pins third-party actions to the commit their tag resolved to", () => {
-  const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
-  expect(floating).toEqual([]);
+  const allWorkflows = [workflow, buildWorkflow, signWorkflow, publishPackagesWorkflow];
+  for (const text of allWorkflows) {
+    const uses = [...text.matchAll(/^\s*(?:- )?uses:\s+(\S+)/gm)]
+      .map((match) => match[1])
+      .filter((use) => !use.startsWith("./"));
+    const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+    expect(floating).toEqual([]);
+  }
+  const combined = allWorkflows.join("\n");
   for (const pin of [
-    // The stable branch's head. That branch's action.yml defaults `toolchain`
-    // to stable, so the pin freezes the action's code and keeps its behaviour.
     "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable",
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
     "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7",
@@ -325,47 +363,55 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   ]) {
-    expect(workflow).toContain(`uses: ${pin}`);
+    expect(combined).toContain(`uses: ${pin}`);
   }
 });
 
 it("does not persist credentials from any checkout", () => {
-  const steps = workflow.split(/\n(?= {6}- )/);
-  const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
-  for (const step of checkouts) {
-    expect(step).toContain("persist-credentials: false");
+  const allWorkflows = [
+    { name: "release.yml", text: workflow, expected: 7 },
+    { name: "build-installers.yml", text: buildWorkflow, expected: 4 },
+    { name: "sign-installers.yml", text: signWorkflow, expected: 2 },
+    { name: "publish-packages.yml", text: publishPackagesWorkflow, expected: 1 },
+  ];
+  for (const { name, text, expected } of allWorkflows) {
+    const checkouts = text.split(/\n(?= {6}- )/).filter((step) => step.includes("uses: actions/checkout@"));
+    expect(checkouts, name).toHaveLength(expected);
+    for (const step of checkouts) {
+      expect(step, name).toContain("persist-credentials: false");
+    }
   }
 });
 
 it("does not run dependency scripts in compile jobs and splits contents:write into publish", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-  expect(release).toContain("contents: read");
-  expect(release).not.toContain("contents: write");
-  expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
-  expect(release).not.toContain("run: bun install --frozen-lockfile\n");
+  expect(buildWorkflow).toContain("contents: read");
+  expect(buildWorkflow).not.toContain("contents: write");
+  expect(buildWorkflow).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(buildWorkflow).not.toContain("run: bun install --frozen-lockfile\n");
 
-  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
+  const publish = job("publish");
   expect(publish).toContain("contents: write");
   expect(publish).not.toContain("bun install");
 });
 
-it("fails the release when any platform leg fails rather than publishing a partial draft", () => {
-  const verify = workflow.slice(workflow.indexOf("\n  verify:"));
+it("fails the release when any platform leg, signing, or Windows smoke test fails rather than publishing a partial draft", () => {
+  const verify = job("verify");
   expect(verify).toContain("if: always()");
-  expect(verify).toContain("needs.release.result");
+  expect(verify).toContain("needs.build.result");
+  expect(verify).toContain("needs.sign.result");
+  expect(verify).toContain("needs.verify-windows-install.result");
   expect(verify).toContain("needs.publish.result");
   expect(verify).toContain("do not publish it");
 });
 
 it("builds Linux aarch64 and Windows arm64 on native runners with the Linux dependencies installed", () => {
-  const release = job("release");
+  const release = buildJob("release");
   for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-latest", "windows-11-arm"]) {
     expect(release).toContain(`- platform: '${platform}'`);
   }
   // macOS is the macos-* jobs, and its installers still arrive under the leg's artifact name.
   expect(release).not.toContain("- platform: 'macos-latest'");
-  expect(job("macos-bundle")).toContain("name: release-assets-macos-latest");
+  expect(buildJob("macos-bundle")).toContain("name: release-assets-macos-latest");
   expect(release).toContain("if: startsWith(matrix.platform, 'ubuntu-')");
 });
 
@@ -483,8 +529,8 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
 });
 
 it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
-  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
+  const attest = job("attest");
+  expect(attest).toContain("needs: [preflight, tests, prepare, build, sign, verify-windows-install, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
@@ -492,8 +538,8 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
-  const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  const verify = job("verify");
+  expect(verify).toContain("needs: [preflight, tests, prepare, build, sign, verify-windows-install, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -516,9 +562,7 @@ it("gives the tests job headroom for the serial Rust suite and installs pinned d
 });
 
 it("gives every build matrix leg its own limit, and each macOS compile one that fits a cold single-codegen-unit build", () => {
-  // A shared 90-minute limit cancelled the v0.2.0-beta.2 macOS leg before its first
-  // architecture pass finished; run 47635513607 then took 189m05s for the two passes in one job.
-  const release = job("release");
+  const release = buildJob("release");
   expect(release).toMatch(/^ {4}timeout-minutes: \$\{\{ matrix\.limit \}\}$/m);
   const entries = release.split(/^ {10}- platform: /m).slice(1);
   expect(entries.length).toBeGreaterThanOrEqual(4);
@@ -530,74 +574,57 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
     expect(Number.isInteger(limit) && limit > 0, `matrix leg ${platform} has no limit`).toBe(true);
     limits.set(platform, limit);
   }
-  // The slowest of these four legs took 57m30s cold in run 47635513607 (57 minutes in 47562712800).
   const slowestOtherLegMinutes = 57.5;
   for (const [platform, limit] of limits) {
     expect(limit, `${platform} limit leaves under 25% over the slowest leg measured`).toBeGreaterThanOrEqual(Math.ceil(slowestOtherLegMinutes * 1.25));
     expect(limit, `${platform} limit exceeds the 360-minute hosted-job ceiling`).toBeLessThanOrEqual(360);
   }
-  // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
-  // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
-  // in 47702893706.
-  const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job("macos-arch"))?.[1]);
+  const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob("macos-arch"))?.[1]);
   expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
   expect(archLimit).toBeLessThanOrEqual(360);
   for (const name of ["macos-frontend", "macos-bundle"]) {
-    const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]);
+    const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(buildJob(name))?.[1]);
     expect(limit, name).toBeGreaterThanOrEqual(15);
     expect(limit, name).toBeLessThanOrEqual(60);
   }
 });
 
 it("builds macOS as one frontend, two compiles that embed it, and a bundle that compiles nothing", () => {
-  // A `--target universal-apple-darwin` build compiles the architectures one after the
-  // other in one job. Side by side they cost the slower one, but every `vite build` gets
-  // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
-  // different frontend in each half of the app. The frontend is built once and shared.
-  expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
+  expect(buildWorkflow).not.toContain("args: '--target universal-apple-darwin'");
   const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-  // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 
-  const frontend = job("macos-frontend");
+  const frontend = buildJob("macos-frontend");
   expect(frontend).toContain("runs-on: macos-latest");
   expect(frontend.match(/^ {8}run: bun run build$/gm)).toHaveLength(1);
   expect(frontend).toContain("dist_sha256: ${{ steps.stage.outputs.sha256 }}");
   expect(frontend).toContain("name: macos-frontend-dist");
 
-  const arch = job("macos-arch");
+  const arch = buildJob("macos-arch");
   expect(arch).toContain("triple: [aarch64-apple-darwin, x86_64-apple-darwin]");
   expect(arch).toContain("targets: ${{ matrix.triple }}");
-  // The Rust cache of one architecture is no use to the other.
   expect(arch).toContain("key: ${{ matrix.triple }}");
   expect(arch).not.toMatch(/bun run build$/m);
   expect(arch).toContain("DIST_SHA256: ${{ needs.macos-frontend.outputs.dist_sha256 }}");
   expect(arch).toContain('if [ -z "$DIST_SHA256" ] || [ "$got" != "$DIST_SHA256" ]; then');
   const compile = 'bun tauri build --target "$TRIPLE" --no-bundle --config \'{"build":{"beforeBuildCommand":""}}\' -- --locked';
   expect(arch).toContain(compile);
-  // The frontend is unpacked and fingerprinted before the compile and compared after it.
   const order = ["- name: Unpack The Frontend", compile, "- name: Confirm The Build Did Not Rebuild The Frontend", "- name: Stage The Binaries"].map(step => arch.indexOf(step));
   expect(order.every(index => index > 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   expect(arch).toContain('cmp -s "$RUNNER_TEMP/dist.before" "$RUNNER_TEMP/dist.after"');
-  // Every declared binary is staged, each checked to be the one architecture.
   expect(arch).toContain('declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"))');
   expect(arch).toContain("if (archs !== expected) throw new Error");
 
-  const bundle = job("macos-bundle");
+  const bundle = buildJob("macos-bundle");
   expect(bundle).toContain("pattern: macos-bins-*");
-  // Stitched by the repository wrapper, which builds every other [[bin]] from the main one.
   expect(bundle).toContain('scripts/bin/lipo -create -output "$out/$main"');
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
   expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
   expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
-  // The names are read from the upload steps, and each download asks for what
-  // the job before it uploaded. Only the bundle job's artifact matches what
-  // publish downloads: an intermediate one under release-assets-* would be
-  // uploaded to the draft as if it were an installer.
-  const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
+  const uploaded = (name: string) => [...buildJob(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
   expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
@@ -608,10 +635,6 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
 });
 
 it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
-  // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
-  // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
-  // Run 47635513607 took 85m48s. Those steps are the tests job now; the 9 seconds of
-  // identity, version and changelog gates stayed in preflight.
   const preflight = job("tests");
   const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
   const measuredMinutes = 99 + 57 / 60;
@@ -621,30 +644,92 @@ it("gives the tests job at least 150 minutes, more than 25% over the longest run
 });
 
 it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
-  // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
-  // while building an arbitrary tag would be restored by CI on main (CodeQL
-  // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
-  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
-  expect(steps.length).toBeGreaterThanOrEqual(2);
-  for (const step of steps) {
+  const releaseSteps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(releaseSteps.length).toBeGreaterThanOrEqual(1);
+  for (const step of releaseSteps) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
   }
+  const buildSteps = buildWorkflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(buildSteps.length).toBeGreaterThanOrEqual(2);
+  for (const step of buildSteps) {
+    const block = step.split("\n      - name:")[0];
+    expect(block).toContain("save-if: ${{ inputs.save_cache }}");
+  }
+  expect(job("build")).toContain("save_cache: ${{ github.event_name == 'push' }}");
 });
 
 it("verifies per-leg installer names, macOS app bundle integrity, release waylode-ptyd symbols, and preserves Rust cache on failure", () => {
-  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
+  const prepare = job("prepare");
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
-  const release = job("release");
+  const release = buildJob("release");
   expect(release).toContain("cache-on-failure: true");
-  expect(job("macos-arch")).toContain("cache-on-failure: true");
+  expect(buildJob("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(buildJob("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
   expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
-  const verify = workflow.slice(workflow.indexOf("\n  verify:"));
+  const verify = job("verify");
   expect(verify).toContain("needs.preflight.result");
   expect(verify).toContain("needs.prepare.result");
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
+});
+
+it("isolates Apple Developer ID, notarization, and Windows Authenticode signing strictly inside environment: release-signing", () => {
+  // No signing secret may appear in release.yml or build-installers.yml, and
+  // sign-installers.yml must not declare a workflow_call secrets: block.
+  for (const text of [workflow, buildWorkflow]) {
+    expect(text).not.toMatch(/APPLE_CERTIFICATE|APPLE_ID|APPLE_PASSWORD|APPLE_TEAM_ID|WINDOWS_SIGNING_CERT|AZURE_CLIENT_SECRET/);
+  }
+  const signHeader = signWorkflow.slice(0, signWorkflow.indexOf("\njobs:\n"));
+  expect(signHeader).not.toMatch(/^\s+secrets:/m);
+
+  const signMacos = signGraph.job("sign-macos");
+  expect(signMacos).toContain("environment: release-signing");
+  expect(writeGrants(signMacos)).toEqual([]);
+  expect(signMacos).toContain("codesign --force --deep --options runtime --timestamp");
+  expect(signMacos).toContain("xcrun notarytool submit");
+  expect(signMacos).toContain("xcrun stapler staple");
+  expect(signMacos).toContain("xcrun stapler validate");
+  expect(signMacos).toContain("spctl --assess --type open --context context:primary-signature");
+
+  const signWindows = signGraph.job("sign-windows");
+  expect(signWindows).toContain("environment: release-signing");
+  expect(writeGrants(signWindows)).toEqual([]);
+  expect(signWindows).toContain("AZURE_SIGNING_ENDPOINT");
+  expect(signWindows).toContain("WINDOWS_SIGNING_CERT_BASE64");
+  expect(signWindows).toContain("Get-AuthenticodeSignature");
+  expect(signWindows).toContain('$sig.Status -ne "Valid"');
+});
+
+it("runs automated Windows silent NSIS and MSI install, startup smoke-check, and clean uninstall before publish", () => {
+  const smoke = job("verify-windows-install");
+  expect(smoke).toContain("runs-on: windows-latest");
+  expect(writeGrants(smoke)).toEqual([]);
+  expect(smoke).toContain("Get-AuthenticodeSignature");
+  expect(smoke).toContain('"/S", "/D=$nsisDir"');
+  expect(smoke).toContain("uninstall.exe");
+  expect(smoke).toContain("msiexec.exe");
+  expect(smoke).toContain('"/i"');
+  expect(smoke).toContain('"/x"');
+  expect(smoke).toContain('"/qn"');
+});
+
+it("publishes Homebrew tap and stable-only Winget manifests only after a published release passes attest and verify", () => {
+  expect(publishPackagesWorkflow).toContain("types: [published]");
+  expect(publishPackagesGraph.names).toEqual(["prepare-manifests", "publish-homebrew", "publish-winget"]);
+  const prepare = publishPackagesGraph.job("prepare-manifests");
+  expect(prepare).toContain('if [ "$draft" != "false" ]; then');
+  expect(prepare).toContain("Waylode_${RELEASE_VERSION}_SHA256SUMS.txt");
+  expect(prepare).toContain("node scripts/update-package-manifests.mjs");
+
+  const brew = publishPackagesGraph.job("publish-homebrew");
+  expect(brew).toContain("Casks/waylode.rb");
+  expect(brew).toContain("HOMEBREW_TAP_TOKEN");
+
+  const winget = publishPackagesGraph.job("publish-winget");
+  expect(winget).toContain("if: needs.prepare-manifests.outputs.is_stable == 'true'");
+  expect(winget).toContain("wingetcreate validate");
+  expect(winget).toContain("wingetcreate submit");
 });

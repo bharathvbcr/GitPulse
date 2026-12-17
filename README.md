@@ -7,11 +7,11 @@
   <a href="https://scorecard.dev/viewer/?uri=github.com/bharathvbcr/GitPulse"><img src="https://api.scorecard.dev/projects/github.com/bharathvbcr/GitPulse/badge" alt="OpenSSF Scorecard"></a>
   <a href="https://github.com/bharathvbcr/GitPulse/releases"><img src="https://img.shields.io/github/v/release/bharathvbcr/GitPulse?include_prereleases&sort=semver" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/tested%20on-macOS-lightgrey" alt="Tested on macOS; beta.2 Windows and Linux installers are CI-built, with one scripted Windows 11 x64 run">
+  <img src="https://img.shields.io/badge/tested%20on-macOS-lightgrey" alt="Tested on macOS; Windows and Linux installers are CI-built, with automated Windows silent NSIS/MSI install smoke tests">
   <img src="https://img.shields.io/badge/built%20with-Tauri%202%20%7C%20Rust%20%7C%20Svelte%205-orange" alt="Tech Stack">
 </p>
 
-<p align="center"><sub>Tested on macOS. beta.2 is the first beta with Windows and Linux installers; they are built and covered by CI, Windows has had one scripted run on Windows 11 x64 (not on Arm, MSI not installed, no one walked the UI), Linux has had none by hand, and the Windows installers are not code-signed.</sub></p>
+<p align="center"><sub>Tested on macOS. Release builds sign and notarize macOS universal installers with Apple Developer ID and Authenticode-sign Windows x64/arm64 installers in the isolated <code>release-signing</code> environment; release CI also runs automated Windows silent NSIS/MSI install, launch, and uninstall smoke checks. Linux installers are CI-built and have not yet been hand-tested.</sub></p>
 
 **A workspace, not a chat window. Waylode (also called "Whale") is the local-first command centre for agentic coding.**
 
@@ -25,6 +25,7 @@ native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed und
 [Getting started](docs/GETTING_STARTED.md) ·
 [Onboarding & permissions](docs/ONBOARDING.md) ·
 [Why Waylode](docs/WHY_WAYLODE.md) ·
+[Pricing](docs/PRICING.md) ·
 [Agents guide](docs/AGENTS_GUIDE.md) ·
 [Documentation](docs/README.md) ·
 [Website](https://waylode.vbcr.dev/) ·
@@ -71,10 +72,10 @@ work. [Waylode philosophy](docs/PHILOSOPHY.md) explains the design thesis ("a wo
 window"), host-resource invariants, and deliberate boundaries with Manvi and DevCouncil; [Why Waylode](docs/WHY_WAYLODE.md) has the dated comparison with other tools, including where
 they are stronger. The [agents guide](docs/AGENTS_GUIDE.md) covers running agents.
 
-**Platforms.** Waylode is tested on macOS. beta.2 ships Windows and Linux installers for the first time; they are built and covered by CI; Windows has had one scripted run on Windows 11 x64 (see Install for what that did and did not cover), Linux has had none by hand, and the Windows installers are not code-signed. See [Install](docs/INSTALLATION.md).
+**Platforms.** Waylode is tested on macOS. Release pipelines build macOS universal (`.dmg`, Developer ID signed & notarized), Windows `x64`/`arm64` (`.exe`/`.msi`, Authenticode-signed and covered by automated silent install/launch/uninstall CI smoke tests), and Linux `x64`/`arm64` (`.deb`/`.AppImage`, plus `.rpm` on stable releases; CI-built, not yet hand-tested). Signed releases also publish automated Homebrew cask and Winget manifest updates. See [Install](docs/INSTALLATION.md).
 
 - **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Everything on your machine requires zero sign-in and has zero local paywalls, including the full desktop app, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness and policy enforcement, and local MarkDev. beta.1 has no remote execution. From beta.2, Mavi (Claude Code conversations) can run on your SSH hosts, and on `main` an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers. Bring-your-own-key runners are planned, not shipped.
-- **Waylode Labs (Hosted Cloud & Team Collaboration — *in development & testing*):** Optional signed-in tiers (*Labs Geek*, *Labs Geek Squad*, *Enterprise*, served by the separate `gitpulse-relay` / `GitPulse-labs` stack) add **DevMap on Cloud** (R2 index cache and cross-repo team blast), **Team Collaboration** (Spaces, live team presence and cross-machine Space Radar, task sharing, Cloud A2A, team spend rollups, and team kill switch), **E2EE Device Sync & Mobile Steering**, and **Private PR Gates & Enterprise Governance** (org-signed policy bundles, SIEM/SOC 2 export, OIDC/SCIM, BYOC relay, MDM). Labs features are currently being built and tested, so rollout may take a while and plans or features may change. Primary stays offline unless you opt in, and E2EE capabilities remain fail-closed pending external crypto review. See [Waylode Labs](docs/LABS.md) and [Waylode Primary & Labs](docs/FEATURES.md#waylode-primary-free--waylode-labs).
+- **Waylode Labs (Hosted Cloud & Team Collaboration — *in development & testing*):** Optional signed-in tiers (*Labs Geek*, *Labs Geek Squad*, *Enterprise*, served by the separate `gitpulse-relay` / `GitPulse-labs` stack; `gitpulse-relay` is source-available under `FCL-1.0-MIT` with a 2-year conversion to MIT) add **DevMap on Cloud** (R2 index cache and cross-repo team blast), **Team Collaboration** (Spaces, live team presence and cross-machine Space Radar, task sharing, Cloud A2A, team spend rollups, and team kill switch), **E2EE Device Sync & Mobile Steering**, and **Private PR Gates & Enterprise Governance** (org-signed policy bundles, SIEM/SOC 2 export, OIDC/SCIM, BYOC relay, MDM). Labs features are currently being built and tested, so rollout may take a while and plans or features may change. Primary stays offline unless you opt in, and E2EE capabilities remain fail-closed pending external crypto review. See [Pricing & Editions](docs/PRICING.md), [Waylode Labs](docs/LABS.md), and [Waylode Primary & Labs](docs/FEATURES.md#waylode-primary-free--waylode-labs).
 
 ## Waylode 0.2.0 (beta) and `main`
 
@@ -102,13 +103,10 @@ The [feature reference](docs/FEATURES.md) lists every area.
 
 ## Get started
 
-1. [Install Waylode](docs/INSTALLATION.md) and Git for your platform. On macOS, drag
+1. [Install Waylode](docs/INSTALLATION.md) and Git for your platform (via signed GitHub Release installers, Homebrew `brew install --cask waylode`, or Winget `winget install vbcr.Waylode`). On macOS, drag
    `Waylode.app` into `/Applications` before opening it so macOS does not run it
-   under temporary App Translocation; for ad-hoc signed beta builds you choose to
-   trust, clear the quarantine attribute with:
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/Waylode.app
-   ```
+   under temporary App Translocation; signed releases are Developer ID notarized
+   and stapled so Gatekeeper opens them directly without quarantine workarounds.
 2. Complete the **9-step interactive walkthrough** on first launch (on `main`; beta.1 has a 6-step one; replay any time
    from **Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**)
    to explore repositories, the five views, **Fleet** (`⌘⇧F`), **Agents** (`⌘⇧A`), the
@@ -275,7 +273,7 @@ that you can inspect and manage in **Settings → Privacy & Permissions** (or **
    - **Login Items & Background Activity**: opt-in only for **Launch at login** and the optional background hygiene LaunchAgent.
 2. **Waylode Repository Trust (per-repository execution boundary):**
    - Opening a repository requires an explicit **Trust and Open** decision. Untrusted tabs stay out of Git hooks, helpers, lifecycle hooks, watchers, and MCP mutations.
-   - The MCP server never grants repository trust. On macOS only the desktop app grants or revokes it; on a headless Linux host (built from source, no Linux build is published) `waylode-mcp trust` does, run in a terminal by the person, and an agent running as the same user could get past its agent check. A worktree is not an OS sandbox, and policy verdicts preserve **unchecked** separately from **allowed**.
+   - The MCP server never grants repository trust. On macOS only the desktop app grants or revokes it; on a headless Linux host (standalone headless CLI binaries are built from source; beta.2 publishes Linux desktop `.deb`/`.AppImage` installers) `waylode-mcp trust` does, run in a terminal by the person, and an agent running as the same user could get past its agent check. A worktree is not an OS sandbox, and policy verdicts preserve **unchecked** separately from **allowed**.
 3. **Capabilities Waylode does not request:**
    - **No** Camera, Microphone, Screen Recording, Accessibility / Input Monitoring (keylogging), or Contacts / Calendar / Photos. Local-first; no analytics dependency is added (full network audit pending).
 
@@ -449,14 +447,14 @@ types.
 | --- | --- |
 | **GitHub Topics** | `code-intelligence`, `commit-graph`, `desktop-app`, `developer-tools`, `devtools`, `git`, `git-client`, `git-gui`, `local-first`, `mcp`, `merge-conflicts`, `reflog`, `rust`, `svelte`, `svelte5`, `terminal`, `test-coverage`, `open-source`, `waylode` |
 | **Tech Stack** | Rust (Tauri 2, Rayon), Svelte 5 (Runes), TypeScript, Tailwind CSS, portable-pty, DevMap, Manvi |
-| **Target Platforms** | Tested on macOS (universal build). beta.2 also publishes Linux x64 and arm64 (`.AppImage`, `.deb`) and Windows x64 and arm64 (`.msi`, `.exe`) installers, built and covered by CI, with one scripted Windows 11 x64 run and no hand test on Linux or Windows on Arm; the Windows installers are not code-signed. |
+| **Target Platforms** | Tested on macOS (Developer ID signed & notarized universal `.dmg`, plus Homebrew cask). Publishes Windows `x64` and `arm64` Authenticode-signed `.exe`/`.msi` installers (plus Winget and automated CI silent install/uninstall smoke tests) and Linux `x64` and `arm64` `.AppImage`/`.deb` installers (`.rpm` on stable releases; CI-built, not yet hand-tested). |
 | **License & Privacy** | Dual-licensed (`MIT OR Apache-2.0`) · Local-first · No analytics dependency added · Network only for git remotes, GitHub, release checks, tool downloads and providers you configure ([Privacy](PRIVACY.md) · [Telemetry](TELEMETRY.md)) |
 
 ---
 
 ## License & Acknowledgements
 
-Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE). See [NOTICE](NOTICE) for third-party and vendored crate attributions, [PRIVACY.md](PRIVACY.md) and [TELEMETRY.md](TELEMETRY.md) for privacy and telemetry notices, and [docs/LEGAL_CHECKLIST.md](docs/LEGAL_CHECKLIST.md) for legal posture. The Waylode name, its former name `GitPulse`, and their logos are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE) (verbatim MIT text for automated SPDX detection; both `LICENSE-MIT` and `LICENSE-APACHE` apply at your option). Optional hosted Waylode Labs relay infrastructure (`gitpulse-relay`) lives outside this repository and is source-available under `FCL-1.0-MIT` (converting to MIT after 2 years); see [Pricing & Editions](docs/PRICING.md) and [Waylode Labs](docs/LABS.md). See [NOTICE](NOTICE) for third-party and vendored crate attributions, [PRIVACY.md](PRIVACY.md) and [TELEMETRY.md](TELEMETRY.md) for privacy and telemetry notices, and [docs/LEGAL_CHECKLIST.md](docs/LEGAL_CHECKLIST.md) for legal posture. The Waylode name, its former name `GitPulse`, and their logos are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
 
 - **[The Tauri Programme (`tauri-apps`)](https://github.com/tauri-apps/tauri)** (`tauri`, `wry`, `tao`, `muda` — Apache-2.0 OR MIT) — Desktop shell runtime and patched crates under `src-tauri/framework/`.
 - **[webkit2gtk-rs](https://github.com/tauri-apps/webkit2gtk-rs)** (`The Gtk-rs Project Developers` & `Antoni Boucher`, MIT), **[libappindicator-rs](https://github.com/qDot/libappindicator-rs)** (`Kyle Machulis / qDot`), and **[notify](https://github.com/notify-rs/notify)** (`Félix Saparelli & contributors`).

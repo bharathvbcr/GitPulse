@@ -181,12 +181,13 @@ describe("release metadata cannot imply an unperformed upload", () => {
 });
 
 describe("installer manifest follows the release matrix", () => {
-  it("names exactly the runners release.yml builds on", () => {
+  it("names exactly the runners build-installers.yml builds on (called by release.yml)", () => {
     // Every build job uploads its installers as `release-assets-<runner>`: the
     // matrix legs under their own label, and the macOS bundle job, which is
     // not a leg, under a name written out in full.
-    const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-    const builds = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+    const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    expect(release).toContain("uses: ./.github/workflows/build-installers.yml");
+    const builds = readFileSync(new URL("../.github/workflows/build-installers.yml", import.meta.url), "utf8");
     const legs = [...builds.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
     const named = [...builds.matchAll(/^ {10}name: release-assets-([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect(builds).toContain("          name: release-assets-${{ matrix.platform }}\n");
@@ -205,14 +206,14 @@ describe("installer manifest follows the release matrix", () => {
     expect(job).toContain("node scripts/check-release-assets.mjs --bundles");
   });
 
-  it("passes each runner's bundle args to tauri build, in release.yml and in ci.yml's arm-bundle job", () => {
+  it("passes each runner's bundle args to tauri build, in build-installers.yml and in ci.yml's arm-bundle job", () => {
     // The targets bundled and the names this manifest expects come from one
     // rule (bundleArgs): a workflow that bundled all targets for a beta would
     // fail on the rpm, and one that dropped the args would never reach it.
-    const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    const buildInstallers = readFileSync(new URL("../.github/workflows/build-installers.yml", import.meta.url), "utf8");
     const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
     const jobs = [
-      release.slice(release.indexOf("\n  release:"), release.indexOf("\n  attest:")),
+      buildInstallers.slice(buildInstallers.indexOf("\n  release:"), buildInstallers.indexOf("\n  macos-frontend:")),
       ci.slice(ci.indexOf("\n  arm-bundle:"), ci.indexOf("\n  gusset:")),
     ];
     for (const job of jobs) {

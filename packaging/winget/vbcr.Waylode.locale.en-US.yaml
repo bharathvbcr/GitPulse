@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: vbcr.Waylode
+PackageVersion: 0.2.0-beta.2
+PackageLocale: en-US
+Publisher: Bharath Chandra Vaddaram
+PublisherUrl: https://github.com/bharathvbcr
+PublisherSupportUrl: https://github.com/bharathvbcr/GitPulse/issues
+Author: Bharath Chandra Vaddaram
+PackageName: Waylode
+PackageUrl: https://github.com/bharathvbcr/GitPulse
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/bharathvbcr/GitPulse/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Bharath Chandra Vaddaram
+ShortDescription: Local-first command centre for agentic coding, worktrees, and native Git.
+Description: >-
+  Waylode runs Claude Code, Codex, Grok, Antigravity, Manvi, and shell agents
+  side by side across your repositories with isolated worktrees, policy guards,
+  DevMap code intelligence, and a full native Git client. Zero telemetry.
+Moniker: waylode
+Tags:
+  - git
+  - git-client
+  - developer-tools
+  - coding-agents
+  - worktrees
+  - mcp
+  - terminal
+ReleaseNotesUrl: https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

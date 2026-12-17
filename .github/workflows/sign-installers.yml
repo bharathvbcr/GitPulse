@@ -1,0 +1,259 @@
+# Signs and notarizes macOS installers (Apple Developer ID + xcrun notarytool +
+# xcrun stapler) and Authenticode-signs Windows x64/arm64 installers (Azure
+# Trusted Signing or EV PFX certificate).
+#
+# Security boundary:
+# - This is the ONLY workflow that reads Apple Developer ID, notarization, or
+#   Windows Authenticode secrets, and it reads them ONLY from the
+#   `release-signing` GitHub Actions environment (never repository secrets and
+#   never via `workflow_call` `secrets:` forwarding).
+# - All jobs run with `contents: read` so no signing job can modify releases
+#   or repository refs.
+name: Sign Installers
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'Full SHA of the verified release commit'
+        required: true
+        type: string
+      version:
+        description: 'Release version without leading v (e.g. 0.2.0)'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sign-macos:
+    name: Sign & Notarize macOS Installers
+    runs-on: macos-latest
+    timeout-minutes: 30
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Download Built macOS Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-macos-latest
+          path: ${{ runner.temp }}/macos-raw
+
+      - name: Sign, Notarize & Staple macOS Installers
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required release-signing secret: $var"
+              exit 1
+            fi
+          done
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/waylode-signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -base64 32)
+          CERT_P12="$RUNNER_TEMP/waylode-devid.p12"
+          WORK_DIR="$RUNNER_TEMP/macos-work"
+          OUT_DIR="$RUNNER_TEMP/macos-signed"
+          mkdir -p "$WORK_DIR" "$OUT_DIR"
+
+          cleanup() {
+            rm -f "$CERT_P12"
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_P12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_P12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          TAR_NAME="Waylode_${RELEASE_VERSION}_universal.app.tar.gz"
+          DMG_NAME="Waylode_${RELEASE_VERSION}_universal.dmg"
+          tar -xzf "$RUNNER_TEMP/macos-raw/$TAR_NAME" -C "$WORK_DIR"
+          APP_PATH="$WORK_DIR/Waylode.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Expected Waylode.app inside $TAR_NAME"
+            exit 1
+          fi
+
+          # Sign nested binaries first, then the outer .app bundle with Hardened Runtime.
+          find "$APP_PATH/Contents/MacOS" -type f -perm +111 -print0 | while IFS= read -r -d '' bin; do
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+          done
+          codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          # Notarize and staple the .app bundle before re-archiving .app.tar.gz.
+          APP_ZIP="$WORK_DIR/Waylode.app.zip"
+          ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP"
+          xcrun notarytool submit "$APP_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+          COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$TAR_NAME" -C "$WORK_DIR" "Waylode.app"
+
+          # Build, sign, notarize, staple, and Gatekeeper-verify the universal DMG.
+          DMG_STAGING="$WORK_DIR/dmg-staging"
+          mkdir -p "$DMG_STAGING"
+          cp -R "$APP_PATH" "$DMG_STAGING/"
+          ln -s /Applications "$DMG_STAGING/Applications"
+          hdiutil create -volname "Waylode" -srcfolder "$DMG_STAGING" -ov -format UDZO "$OUT_DIR/$DMG_NAME"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$OUT_DIR/$DMG_NAME"
+          xcrun notarytool submit "$OUT_DIR/$DMG_NAME" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$OUT_DIR/$DMG_NAME"
+          xcrun stapler validate "$OUT_DIR/$DMG_NAME"
+          codesign --verify --strict --verbose=2 "$OUT_DIR/$DMG_NAME"
+          spctl --assess --type open --context context:primary-signature -vv "$OUT_DIR/$DMG_NAME"
+
+      - name: Upload Signed macOS Installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-signed-macos
+          path: ${{ runner.temp }}/macos-signed/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-windows:
+    name: Sign Windows Installers (Authenticode)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Download Built Windows x64 Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-windows-latest
+          path: ${{ runner.temp }}\windows-signed
+
+      - name: Download Built Windows ARM64 Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-windows-11-arm
+          path: ${{ runner.temp }}\windows-signed
+
+      - name: Authenticode Sign Windows Installers
+        env:
+          # Option A: Azure Trusted Signing secrets
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          # Option B: EV / Authenticode PFX certificate secrets
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits"
+          }
+
+          $targets = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "windows-signed") -File | Where-Object { $_.Extension -in @(".exe", ".msi") }
+          if ($targets.Count -ne 4) {
+            throw "Expected 4 Windows installers (x64 + arm64 .exe/.msi), found $($targets.Count)"
+          }
+
+          $hasAzure = -not [string]::IsNullOrEmpty($env:AZURE_CLIENT_ID) -and
+                      -not [string]::IsNullOrEmpty($env:AZURE_TENANT_ID) -and
+                      -not [string]::IsNullOrEmpty($env:AZURE_CLIENT_SECRET) -and
+                      -not [string]::IsNullOrEmpty($env:AZURE_SIGNING_ENDPOINT) -and
+                      -not [string]::IsNullOrEmpty($env:AZURE_SIGNING_ACCOUNT) -and
+                      -not [string]::IsNullOrEmpty($env:AZURE_SIGNING_PROFILE)
+          $hasPfx = -not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_CERT_BASE64) -and
+                    -not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_CERT_PASSWORD)
+
+          if ($hasAzure) {
+            Write-Host "Signing Windows installers with Azure Trusted Signing..."
+            $nugetDir = Join-Path $env:RUNNER_TEMP "trusted-signing"
+            dotnet new console -o $nugetDir --force | Out-Null
+            dotnet add $nugetDir package Microsoft.Trusted.Signing.Client --version 1.0.53 | Out-Null
+            $dlib = Get-ChildItem -Path $env:USERPROFILE\.nuget\packages\microsoft.trusted.signing.client -Recurse -Filter "Azure.CodeSigning.Dlib.dll" | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+            if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll not found" }
+            $metadataPath = Join-Path $env:RUNNER_TEMP "azure-signing-metadata.json"
+            @{
+              Endpoint               = $env:AZURE_SIGNING_ENDPOINT
+              CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+              CertificateProfileName = $env:AZURE_SIGNING_PROFILE
+            } | ConvertTo-Json | Set-Content -Path $metadataPath -Encoding UTF8
+            try {
+              foreach ($file in $targets) {
+                & $signtool.FullName sign /v /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $dlib.FullName /dmdf $metadataPath $file.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Azure Trusted Signing failed for $($file.Name)" }
+              }
+            } finally {
+              if (Test-Path $metadataPath) { Remove-Item -Force $metadataPath }
+            }
+          } elseif ($hasPfx) {
+            Write-Host "Signing Windows installers with EV/Authenticode PFX certificate..."
+            $pfxPath = Join-Path $env:RUNNER_TEMP "waylode-authenticode.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_BASE64))
+              foreach ($file in $targets) {
+                & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $file.FullName
+                if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $($file.Name)" }
+              }
+            } finally {
+              if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+            }
+          } else {
+            throw "Missing required release-signing secrets: configure either Azure Trusted Signing (AZURE_*) or EV PFX (WINDOWS_SIGNING_CERT_BASE64 + WINDOWS_SIGNING_CERT_PASSWORD)."
+          }
+
+          # Fail-closed Authenticode verification on every signed Windows installer.
+          foreach ($file in $targets) {
+            $sig = Get-AuthenticodeSignature -FilePath $file.FullName
+            Write-Host "$($file.Name): Status=$($sig.Status) Signer=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode signature verification failed for $($file.Name): status=$($sig.Status)"
+            }
+          }
+
+      - name: Upload Signed Windows Installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-signed-windows
+          path: ${{ runner.temp }}\windows-signed\*
+          if-no-files-found: error
+          retention-days: 7

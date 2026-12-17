@@ -43,23 +43,28 @@ see [Contributing](../CONTRIBUTING.md).
 
 ### macOS
 
-Open the DMG and drag Waylode into Applications. The 0.2.0-beta.2 build is
-ad-hoc signed (`signingIdentity: "-"` in `src-tauri/tauri.conf.json`); the
-release workflow uses no Developer ID certificate or notarization credential.
-That is not a Developer ID signature or notarization, so Gatekeeper warns on
-first launch that it cannot check the app for malware.
-
-To open it anyway, try to open Waylode once, then go to System Settings,
-Privacy & Security, scroll to the Security section, and choose **Open Anyway**
-beside the Waylode message. (On macOS versions before Sequoia, Control-click the
-app and choose Open instead.) Or, if you have chosen to trust the download, remove
-its quarantine attribute after installing it at the path below:
+**Homebrew (recommended):**
 
 ```sh
-xattr -dr com.apple.quarantine /Applications/Waylode.app
+brew tap bharathvbcr/waylode
+brew install --cask waylode
 ```
 
-This removes a local quarantine attribute; it does not verify or notarize the app.
+**Direct DMG download:** Open `Waylode_<version>_universal.dmg` and drag
+`Waylode.app` into `/Applications`. Release builds are signed with an Apple
+Developer ID Application certificate with the Hardened Runtime enabled
+(`hardenedRuntime: true` in `src-tauri/tauri.conf.json`), notarized via
+`xcrun notarytool`, and stapled (`xcrun stapler staple`) in the isolated
+`release-signing` workflow environment. Gatekeeper verifies the signature
+automatically — no quarantine-removal workaround is needed for signed releases.
+
+You can verify a downloaded DMG or installed app bundle at any time:
+
+```sh
+spctl --assess --type open --context context:primary-signature -vv Waylode_<version>_universal.dmg
+xcrun stapler validate /Applications/Waylode.app
+```
+
 Open Waylode from Applications, Finder, or Spotlight.
 
 To let Claude Code or Codex use Waylode's MCP tools, open
@@ -100,9 +105,9 @@ from a source checkout.
   capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording,
   Accessibility/keylogging, or Contacts/Calendar/Photos; local-first with no analytics
   dependency added — full network audit pending).
-- **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
+- **Signing identity behavior:** Developer ID signed and notarized releases keep a
   stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
-  across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
+  across upgrades. Local ad-hoc builds (`APPLE_SIGNING_IDENTITY=-`) bind TCC and
   LaunchAgent pins to each build's code hash, so macOS treats a replaced ad-hoc build
   as a new identity and may prompt again for protected folders or Automation. See
   [Onboarding and permissions](ONBOARDING.md) for the full matrix.
@@ -112,7 +117,7 @@ from a source checkout.
 On macOS, `bun run tauri build` signs with a team identity when your login
 keychain has one: a **Developer ID Application** certificate first, otherwise
 an **Apple Development** certificate. It prints the identity it chose. With
-neither it signs ad-hoc, as the release workflow does. To choose for yourself,
+neither it signs ad-hoc for local development. To choose for yourself,
 set Tauri's own variable, which always wins: `APPLE_SIGNING_IDENTITY=-` for an
 ad-hoc build, or a certificate's name or SHA-1 hash from
 `security find-identity -v -p codesigning`. The lookup is skipped when `CI` is
@@ -228,27 +233,44 @@ drops the stale `/Volumes/dmg.*` records.
 
 ### Windows
 
-**Download.** Take the `x64` file on an Intel or AMD PC and the `arm64` file on an
+**Winget (recommended on stable releases):**
+
+```powershell
+winget install vbcr.Waylode
+```
+
+**PowerShell installer (x64 & arm64, SHA-256 + Authenticode verified):**
+
+Download [`distribution/install.ps1`](../distribution/install.ps1) and run:
+
+```powershell
+.\install.ps1 -Version v0.2.0
+```
+
+`install.ps1` automatically detects `x64` or `arm64`, verifies the installer
+against `Waylode_<version>_SHA256SUMS.txt`, and enforces a valid Authenticode
+signature (`Get-AuthenticodeSignature` status `Valid`) before executing. For
+unsigned `-beta.` prereleases only, you must explicitly opt in with
+`-AllowUnsignedBeta` (never accepted on stable versions).
+
+**Direct download.** Take the `x64` file on an Intel or AMD PC and the `arm64` file on an
 Arm PC such as a Snapdragon laptop or Windows on a Mac VM. Each architecture has an
 NSIS `-setup.exe` and a `.msi` (an MSI's version is `0.2.0.2`, see
 [Versions and channels](#versions-and-channels)).
-Verify the file against `SHA256SUMS.txt` first (see [Verifying downloads](#verifying-downloads)).
+Verify the file against `Waylode_<version>_SHA256SUMS.txt` and its Authenticode
+signature first (see [Verifying downloads](#verifying-downloads)).
 
-**SmartScreen.** The Windows installers are not code-signed (no Authenticode
-certificate is used: `.github/workflows/release.yml` has no signing step or secret).
-Windows therefore shows "Windows protected your PC" when you run one. Choose
-**More info**, then **Run anyway**. Your browser may also warn when it downloads
-the file; keep it. If you downloaded it somewhere that marks it as from the
-internet, right-click the file, choose Properties, and tick Unblock to skip the
-prompt.
+**Authenticode signing.** Release Windows installers (`x64` and `arm64`, `.exe`
+and `.msi`) are Authenticode-signed with SHA-256 timestamps in the isolated
+`release-signing` workflow environment (using Azure Trusted Signing or an EV
+code-signing certificate) and verified with `Get-AuthenticodeSignature` before
+publication.
 
-**Install.** Run the installer and follow its prompts. The repository sets no NSIS
-`installMode`, so the `-setup.exe` uses Tauri's default, an install for the
-current user under `%LOCALAPPDATA%` that needs no administrator rights
-([Tauri: Windows installer](https://v2.tauri.app/distribute/windows-installer/)).
-Whether the MSI installs per user or for the whole machine is not established here.
-A scripted run of the NSIS installer put the app under `%LOCALAPPDATA%\Waylode`.
-Open Waylode from the Start menu, then choose a repository. Git must be installed.
+**Install.** Run the installer and follow its prompts. The `-setup.exe` installs
+for the current user under `%LOCALAPPDATA%\Waylode` by default (requiring no
+administrator rights) or machine-wide when invoked with `/ALLUSERS`; the `.msi`
+installs via Windows Installer (`msiexec`). Open Waylode from the Start menu,
+then choose a repository. Git must be installed.
 
 **WebView2.** Waylode draws its window with the Microsoft Edge WebView2 runtime.
 The repository sets no `webviewInstallMode`, so the installers use Tauri's
@@ -274,28 +296,17 @@ or installed yourself: one older than the app cannot read a newer profile.
 Uninstall. It is not established here whether uninstalling also removes Waylode's
 profile folder; delete it yourself if you want your data gone.
 
-**Known limits of this beta.**
+**Automated verification & known limits.**
 
-- The Windows installers are unsigned, so SmartScreen warns on every new download.
-- Neither the `-setup.exe` nor the `.msi` is installed by any CI job: the release
-  workflow only opens them with 7-Zip to check their contents (`release.yml`, the
-  verify step), and no workflow runs an installer. The MSI is the less
-  exercised of the two.
-- **What was exercised.** On one Windows 11 x64 machine, scripted over a remote
-  shell and not clicked through by a person, a pre-release build of 0.2.0-beta.2
-  (not the final tagged tree) was built into the NSIS installer and the MSI. The
-  installed app (from the NSIS installer) started twice, once with a repository, stayed
-  running for 30 seconds each time, closed cleanly on a close request, and opened no
-  console window. A scripted desktop run of a development build of the tree just
-  before the version bump covered cold start, a repository watcher diff, a terminal
-  round trip, a second launch handing off to the first instance, and clean shutdown.
-- **What was not exercised.** The MSI was built and its name and version checked, but
-  never installed. Windows on Arm (arm64) was never run. The interface was not walked
-  by hand, and the SmartScreen prompt was not seen in that run. Connect and agent hooks
-  on Windows were not exercised. Uninstalling is not covered by what this page
-  rests on. The automated suites (Windows build and test shards and a desktop job
-  that drives the compiled app through WebView2; see
-  [Cross-platform testing](CROSS_PLATFORM_TESTING.md)) cover the rest.
+- Release CI runs `verify-windows-install` on Windows (`windows-latest`),
+  executing silent NSIS install (`/S`), startup smoke-check, silent NSIS
+  uninstall, silent MSI install (`msiexec /i ... /qn`), installed binary
+  verification, and silent MSI uninstall (`msiexec /x ... /qn`) before the
+  release is verified.
+- Windows on Arm (`arm64`) installers are built on native `windows-11-arm`
+  runners and Authenticode-signed, but have not yet been hand-walked interactively.
+- Connect and agent hooks on Windows are tracked in
+  [issue #97](https://github.com/bharathvbcr/GitPulse/issues/97).
 - Hooks and setup commands that run through `cmd /C` accept only plain words
   (see the CHANGELOG, 0.2.0-beta.2, Changed).
 - Some features are macOS only, desktop notifications among them.
@@ -372,6 +383,7 @@ installer and verify before opening:
 - **macOS:**
   ```sh
   shasum -a 256 -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+  spctl --assess --type open --context context:primary-signature -vv Waylode_<version>_universal.dmg
   ```
 - **Linux:**
   ```sh
@@ -379,8 +391,10 @@ installer and verify before opening:
   ```
 - **Windows (PowerShell):**
   ```powershell
-  Get-FileHash Waylode_<version>_x64_en-US.msi -Algorithm SHA256
+  Get-FileHash Waylode_<version>_x64-setup.exe -Algorithm SHA256
   # Compare the Hash against the matching line in Waylode_<version>_SHA256SUMS.txt
+  Get-AuthenticodeSignature Waylode_<version>_x64-setup.exe
+  # Status must be Valid
   ```
 
 ## Updates

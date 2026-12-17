@@ -142,6 +142,7 @@ Each line names a limit the product's own documentation states. None is an opini
 ### Free and open source
 
 - **Waylode Primary (Free & Open Source, `MIT OR Apache-2.0`):** Zero sign-in and zero local paywalls across the desktop ADE, local DevCouncil engines (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi harness/policy enforcement and an Anthropic spend cap (`manvi budget`), and **BYOK** compute (your own model keys and your own machines; beta.1 has no remote execution, and on `main` Mavi can run on your SSH hosts).
+- **Waylode Labs (Optional Hosted Tiers, `gitpulse-relay` under `FCL-1.0-MIT`):** Transparent hosted pricing for cross-device sync, cloud DevMap caches, team spaces, private PR gates, and enterprise governance — see [Pricing & editions](PRICING.md) and [Waylode Labs](LABS.md).
 
 ## Where the others are stronger
 

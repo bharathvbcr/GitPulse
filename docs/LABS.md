@@ -2,18 +2,18 @@
 
 > **Status:** Waylode Labs features are currently in active development and testing. Rollout may take a while, and plans, tiers, and features are subject to change.
 
-**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is 100% free, local-first, and works with zero sign-in and zero telemetry. **Waylode Labs** is the optional, signed-in hosted tier—served by the separate `gitpulse-relay` and `GitPulse-labs` repositories—for cloud-backed DevMap indexes, cross-machine team collaboration, device sync, mobile steering, private PR gates, and enterprise governance.
+**Waylode Primary** (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`) is 100% free, local-first, and works with zero sign-in and zero telemetry. **Waylode Labs** is the optional, signed-in hosted tier—served by the separate `gitpulse-relay` (`FCL-1.0-MIT`) and `GitPulse-labs` repositories—for cloud-backed DevMap indexes, cross-machine team collaboration, device sync, mobile steering, private PR gates, and enterprise governance.
 
-See [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for the host-enforced contract.
+See [Pricing & editions](PRICING.md) for explicit tier pricing and [Edition boundary spec](../specs/003-primary-and-labs-editions/spec.md) for the host-enforced contract.
 
 ## Tiers at a Glance
 
-| Tier | Capabilities |
-| --- | --- |
-| **Free Inbox** (signed-in) | Receive shared tasks without a paid plan. |
-| **Labs Geek** | End-to-end encrypted device sync, task sharing (up to 5 recipients), cloud-backed DevMap cache, mobile/web steering, and private PR gates. |
-| **Labs Geek Squad** | Everything in *Labs Geek* plus Spaces & live team presence, cross-machine Space Radar, cross-repo Team Blast, Cloud A2A coordination, team kill switch, unlimited private PR gates, and team spend rollups. |
-| **Enterprise** | Everything in *Labs Geek Squad* plus org-signed policy bundles, SIEM/SOC 2 audit export, OIDC/SCIM provisioning, bring-your-own-cloud (BYOC) relay, and signed MDM builds. |
+| Tier | Price | Capabilities |
+| --- | --- | --- |
+| **Free Inbox** (signed-in) | **$0** | Receive shared tasks without a paid plan. |
+| **Labs Geek** | **$8/mo** *(or $79/yr)* | End-to-end encrypted device sync, task sharing (up to 5 recipients), cloud-backed DevMap cache, mobile/web steering, and private PR gates (up to 5 private repos). |
+| **Labs Geek Squad** | **$24/seat/mo** | Everything in *Labs Geek* plus Spaces & live team presence, cross-machine Space Radar, cross-repo Team Blast, Cloud A2A coordination, team kill switch, unlimited private PR gates, and team spend rollups. |
+| **Enterprise** | **From $49/seat/mo** *(or custom annual)* | Everything in *Labs Geek Squad* plus org-signed policy bundles, SIEM/SOC 2 audit export, OIDC/SCIM provisioning, bring-your-own-cloud (BYOC) relay, and signed MDM builds. |
 
 ## Capabilities
 

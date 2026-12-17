@@ -13,10 +13,13 @@ Every public ecosystem repository is dual-licensed under **MIT OR Apache-2.0**
 
 - `LICENSE-MIT` — Canonical OSI/SPDX MIT License (`Copyright (c) 2026 Bharath Chandra Vaddaram`).
 - `LICENSE-APACHE` — Canonical Apache License, Version 2.0 (201 lines, unmodified).
-- `LICENSE` — Concise dual-license pointer naming both `LICENSE-MIT` and
-  `LICENSE-APACHE` plus the Apache-2.0 §5 inbound=outbound contribution clause.
-  Kept at repository root because npm packaging (`DevCouncil/package.json`),
-  README links, and `TRADEMARKS.md` reference `LICENSE` directly.
+- `LICENSE` — Verbatim canonical MIT License text (matching `LICENSE-MIT`) so
+  GitHub Licensee detects a valid OSI SPDX license (`MIT`) instead of
+  `NOASSERTION`, while npm packaging, README links, and `TRADEMARKS.md` can
+  continue referencing `LICENSE` directly. Downstream users may still choose
+  either `LICENSE-MIT` or `LICENSE-APACHE` under the repository's `MIT OR
+  Apache-2.0` dual license, and contributions follow Apache-2.0 §5
+  inbound=outbound dual licensing.
 - `NOTICE` — Apache-2.0 §4(d) attribution and third-party notices file.
 - `DCO.txt` — Verbatim Developer Certificate of Origin Version 1.1 text.
 - Package manifests declare SPDX `"MIT OR Apache-2.0"` (`Cargo.toml`, `package.json`,
@@ -27,10 +30,10 @@ Every public ecosystem repository is dual-licensed under **MIT OR Apache-2.0**
 GitHub uses [Licensee](https://github.com/licensee/licensee) to populate the
 repository sidebar license link and API `license` field:
 
-- With unmodified `LICENSE-MIT` and `LICENSE-APACHE` at root alongside a short
-  dual-license `LICENSE` pointer, GitHub renders a **"View license"** link in
-  the sidebar while automated single-license API fields may report `Other` /
-  `NOASSERTION` (which is standard for disjunctive dual-licensed repositories).
+- Keeping `LICENSE` as verbatim canonical MIT text alongside unmodified
+  `LICENSE-MIT` and `LICENSE-APACHE` at root lets GitHub's repository API and
+  sidebar detect a valid OSI SPDX license (`MIT`) rather than `Other` /
+  `NOASSERTION`.
 - Never merge both license texts into a single `LICENSE` file or alter the body
   of `LICENSE-MIT` / `LICENSE-APACHE`; keep those two files canonical.
 - Always declare `MIT OR Apache-2.0` explicitly in `Cargo.toml`, `package.json`,

@@ -60,7 +60,7 @@
   "bundle": {
     "active": true,
     "macOS": {
-      "signingIdentity": "-"
+      "hardenedRuntime": true
     },
     "windows": {
       "wix": {
