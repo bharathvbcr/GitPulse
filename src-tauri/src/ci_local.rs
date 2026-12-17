@@ -144,11 +144,24 @@ impl CiTestScope {
     }
 }
 
+/// Ecosystem a CI step or changed file belongs to, used for runner filtering
+/// and pruning untouched build/lint/format steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CiEcosystem {
+    Frontend,
+    Rust,
+    Go,
+    Python,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiStep {
     pub name: String,
     pub program: String,
     pub args: Vec<String>,
+    /// Ecosystem scope for pruning. `None` marks unscoped custom steps (e.g.
+    /// from `.waylode/ci.toml`) that must always be retained.
+    pub ecosystem: Option<CiEcosystem>,
 }
 
 /// Planned pipeline plus the test-scope decision HealthPanel / coverage can read
@@ -469,6 +482,21 @@ struct RawStepTable {
     program: Option<String>,
     args: Option<Vec<String>>,
     command: Option<String>,
+    ecosystem: Option<CiEcosystem>,
+}
+
+fn parse_declarative_ecosystem(raw: &str) -> Result<CiEcosystem, CommandError> {
+    let val = parse_toml_string(raw)?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "frontend" => Ok(CiEcosystem::Frontend),
+        "rust" => Ok(CiEcosystem::Rust),
+        "go" => Ok(CiEcosystem::Go),
+        "python" => Ok(CiEcosystem::Python),
+        other => Err(format!(
+            "Unknown ecosystem `{other}` in .waylode/ci.toml (expected frontend, rust, go, or python)"
+        )
+        .into()),
+    }
 }
 
 const ALLOWED_DECLARATIVE_CI_PROGRAMS: &[&str] = &[
@@ -542,11 +570,13 @@ fn finalize_step_table(raw: RawStepTable) -> Result<CiStep, CommandError> {
         .name
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| CommandError::from("`.waylode/ci.toml` [[step]] is missing `name`"))?;
+    let ecosystem = raw.ecosystem;
     let step = match (raw.program, raw.args, raw.command) {
         (Some(program), args, None) => CiStep {
             name,
             program,
             args: args.unwrap_or_default(),
+            ecosystem,
         },
         (None, None, Some(cmd)) => {
             let (program, args) = split_ci_command(&cmd)?;
@@ -554,6 +584,7 @@ fn finalize_step_table(raw: RawStepTable) -> Result<CiStep, CommandError> {
                 name,
                 program,
                 args,
+                ecosystem,
             }
         }
         (Some(_), _, Some(_)) => {
@@ -630,6 +661,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                 "program" => step.program = Some(parse_toml_string(val)?),
                 "args" => step.args = Some(parse_toml_string_array(val)?),
                 "command" => step.command = Some(parse_toml_string(val)?),
+                "ecosystem" => step.ecosystem = Some(parse_declarative_ecosystem(val)?),
                 _ => {
                     return Err(format!(
                         "Unknown step key `{key}` on line {} of .waylode/ci.toml",
@@ -723,10 +755,18 @@ fn apply_nextest_if_installed(steps: &mut [CiStep], use_nextest: bool) {
 /// path can narrow test steps to the files the code map reaches, or fall back
 /// to this full suite loudly when the graph cannot be trusted.
 pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
+    plan_ci_from_manifest(repo_root, false)
+}
+
+/// Plans manifest-derived CI steps, emitting `cargo nextest run` directly for
+/// Rust test steps when `use_nextest` is true.
+pub fn plan_ci_from_manifest(repo_root: &Path, use_nextest: bool) -> Vec<CiStep> {
     let declarative = load_declarative_ci_config(repo_root).ok().flatten();
     if let Some(cfg) = &declarative {
         if cfg.replace_auto {
-            return cfg.steps.clone();
+            let mut steps = cfg.steps.clone();
+            apply_nextest_if_installed(&mut steps, use_nextest);
+            return steps;
         }
     }
 
@@ -736,16 +776,19 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             name: "Frontend type-check".into(),
             program: npm_program().to_string(),
             args: vec!["run".into(), "check".into()],
+            ecosystem: Some(CiEcosystem::Frontend),
         });
         steps.push(CiStep {
             name: "Frontend unit tests".into(),
             program: npm_program().to_string(),
             args: vec!["test".into()],
+            ecosystem: Some(CiEcosystem::Frontend),
         });
         steps.push(CiStep {
             name: "Frontend build".into(),
             program: npm_program().to_string(),
             args: vec!["run".into(), "build".into()],
+            ecosystem: Some(CiEcosystem::Frontend),
         });
     }
     for (sub_label, manifest) in find_cargo_manifests(repo_root) {
@@ -765,6 +808,7 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
                 "--".into(),
                 "--check".into(),
             ],
+            ecosystem: Some(CiEcosystem::Rust),
         });
         steps.push(CiStep {
             name: format!("Rust lint (clippy){suffix}"),
@@ -778,12 +822,32 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
                 "-D".into(),
                 "warnings".into(),
             ],
+            ecosystem: Some(CiEcosystem::Rust),
         });
-        steps.push(CiStep {
-            name: format!("Rust tests{suffix}"),
-            program: "cargo".into(),
-            args: vec!["test".into(), "--manifest-path".into(), manifest],
-        });
+        if use_nextest {
+            let test_name = match sub_label.as_deref() {
+                Some(l) => format!("Rust tests (nextest — {l})"),
+                None => "Rust tests (nextest)".to_string(),
+            };
+            steps.push(CiStep {
+                name: test_name,
+                program: "cargo".into(),
+                args: vec![
+                    "nextest".into(),
+                    "run".into(),
+                    "--manifest-path".into(),
+                    manifest,
+                ],
+                ecosystem: Some(CiEcosystem::Rust),
+            });
+        } else {
+            steps.push(CiStep {
+                name: format!("Rust tests{suffix}"),
+                program: "cargo".into(),
+                args: vec!["test".into(), "--manifest-path".into(), manifest],
+                ecosystem: Some(CiEcosystem::Rust),
+            });
+        }
     }
     for sub_dir in find_go_modules(repo_root) {
         let suffix = sub_dir
@@ -804,11 +868,13 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             name: format!("Go vet{suffix}"),
             program: "go".into(),
             args: vet_args,
+            ecosystem: Some(CiEcosystem::Go),
         });
         steps.push(CiStep {
             name: format!("Go tests{suffix}"),
             program: "go".into(),
             args: test_args,
+            ecosystem: Some(CiEcosystem::Go),
         });
     }
     if python_test_runner_available(repo_root) {
@@ -816,10 +882,13 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             name: "Python tests".into(),
             program: "pytest".into(),
             args: Vec::new(),
+            ecosystem: Some(CiEcosystem::Python),
         });
     }
     if let Some(cfg) = declarative {
-        steps.extend(cfg.steps);
+        let mut custom = cfg.steps;
+        apply_nextest_if_installed(&mut custom, use_nextest);
+        steps.extend(custom);
     }
     steps
 }
@@ -855,24 +924,15 @@ pub fn seed_paths_from_statuses(statuses: &[crate::engine::git_reader::FileStatu
     seeds
 }
 
-/// Ecosystem a test **file** path belongs to, for runner filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TestRunnerFamily {
-    Frontend,
-    Rust,
-    Go,
-    Python,
-}
-
-fn test_runner_family(path: &str) -> Option<TestRunnerFamily> {
+fn test_runner_family(path: &str) -> Option<CiEcosystem> {
     let lower = path.replace('\\', "/").to_lowercase();
     let file = lower.rsplit('/').next().unwrap_or(&lower);
     if file.ends_with(".py") {
-        Some(TestRunnerFamily::Python)
+        Some(CiEcosystem::Python)
     } else if file.ends_with(".rs") {
-        Some(TestRunnerFamily::Rust)
+        Some(CiEcosystem::Rust)
     } else if file.ends_with(".go") {
-        Some(TestRunnerFamily::Go)
+        Some(CiEcosystem::Go)
     } else if file.ends_with(".ts")
         || file.ends_with(".tsx")
         || file.ends_with(".js")
@@ -881,10 +941,223 @@ fn test_runner_family(path: &str) -> Option<TestRunnerFamily> {
         || file.ends_with(".cts")
         || file.ends_with(".svelte")
     {
-        Some(TestRunnerFamily::Frontend)
+        Some(CiEcosystem::Frontend)
     } else {
         None
     }
+}
+
+/// Classification of a changed seed path for ecosystem pruning and shared-config
+/// retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedClassification {
+    /// Cross-ecosystem CI configuration (e.g. `.waylode/ci.toml`).
+    GlobalSharedConfig,
+    /// Belongs to one ecosystem; `shared_config` retains full build/lint/format
+    /// checks for that ecosystem without package narrowing.
+    Ecosystem {
+        ecosystem: CiEcosystem,
+        shared_config: bool,
+    },
+    /// Unrecognized path; planner must fail closed to the full suite.
+    Unknown,
+}
+
+fn classify_seed_path(path: &str) -> SeedClassification {
+    let norm = path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    let lower = trimmed.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+
+    if lower == ".waylode/ci.toml" {
+        return SeedClassification::GlobalSharedConfig;
+    }
+
+    // Rust shared configuration files.
+    if matches!(
+        file,
+        "cargo.toml"
+            | "cargo.lock"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | "clippy.toml"
+            | ".clippy.toml"
+            | "rustfmt.toml"
+            | ".rustfmt.toml"
+            | "deny.toml"
+            | "build.rs"
+    ) || lower.ends_with("/.cargo/config.toml")
+        || lower == ".cargo/config.toml"
+        || lower.ends_with("/.cargo/config")
+        || lower == ".cargo/config"
+    {
+        return SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Rust,
+            shared_config: true,
+        };
+    }
+
+    // Frontend shared configuration files.
+    if matches!(
+        file,
+        "package.json"
+            | "package-lock.json"
+            | "bun.lock"
+            | "bun.lockb"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "tsconfig.json"
+            | "jsconfig.json"
+    ) || (file.starts_with("tsconfig.") && file.ends_with(".json"))
+        || file.starts_with("vite.config.")
+        || file.starts_with("vitest.config.")
+        || file.starts_with("svelte.config.")
+        || file.starts_with("eslint.config.")
+        || file.starts_with(".eslintrc")
+        || file.starts_with("prettier.config.")
+        || file.starts_with(".prettierrc")
+        || file.starts_with("tailwind.config.")
+        || file.starts_with("postcss.config.")
+        || file.starts_with("playwright.config.")
+    {
+        return SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Frontend,
+            shared_config: true,
+        };
+    }
+
+    // Go shared configuration files.
+    if matches!(
+        file,
+        "go.mod" | "go.sum" | "go.work" | "go.work.sum" | ".golangci.yml" | ".golangci.yaml"
+    ) {
+        return SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Go,
+            shared_config: true,
+        };
+    }
+
+    // Python shared configuration files.
+    if matches!(
+        file,
+        "pyproject.toml"
+            | "pytest.ini"
+            | "setup.py"
+            | "setup.cfg"
+            | "requirements.txt"
+            | "poetry.lock"
+            | "uv.lock"
+            | "conftest.py"
+            | "ruff.toml"
+            | ".ruff.toml"
+            | "mypy.ini"
+    ) || (file.starts_with("requirements-") && file.ends_with(".txt"))
+    {
+        return SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Python,
+            shared_config: true,
+        };
+    }
+
+    // Source files by extension.
+    if file.ends_with(".rs") {
+        SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Rust,
+            shared_config: false,
+        }
+    } else if file.ends_with(".go") {
+        SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Go,
+            shared_config: false,
+        }
+    } else if file.ends_with(".py") || file.ends_with(".pyi") {
+        SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Python,
+            shared_config: false,
+        }
+    } else if file.ends_with(".ts")
+        || file.ends_with(".tsx")
+        || file.ends_with(".js")
+        || file.ends_with(".jsx")
+        || file.ends_with(".mts")
+        || file.ends_with(".cts")
+        || file.ends_with(".mjs")
+        || file.ends_with(".cjs")
+        || file.ends_with(".svelte")
+        || file.ends_with(".css")
+        || file.ends_with(".scss")
+        || file.ends_with(".html")
+        || file.ends_with(".vue")
+    {
+        SeedClassification::Ecosystem {
+            ecosystem: CiEcosystem::Frontend,
+            shared_config: false,
+        }
+    } else {
+        SeedClassification::Unknown
+    }
+}
+
+fn is_valid_cargo_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn parse_cargo_package_name(toml_text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw_line in toml_text.lines() {
+        let clean = strip_toml_comment(raw_line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('[') {
+            in_package = clean == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, val)) = clean.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "name" {
+            let parsed = parse_toml_string(val).ok()?;
+            return is_valid_cargo_ident(&parsed).then_some(parsed);
+        }
+    }
+    None
+}
+
+/// Resolves the Cargo package name for a repository-relative Rust file path by
+/// walking upward to the nearest `Cargo.toml` with a `[package]` section within
+/// `repo_root`.
+fn cargo_package_name_for_path(repo_root: &Path, rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    let full = repo_root.join(trimmed);
+    let mut dir = full.parent()?;
+    loop {
+        let candidate = dir.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&candidate) {
+                if let Some(pkg) = parse_cargo_package_name(&text) {
+                    return Some(pkg);
+                }
+            }
+            // A virtual workspace Cargo.toml without [package] has no package name.
+            return None;
+        }
+        if dir == repo_root {
+            break;
+        }
+        dir = dir.parent()?;
+        if !dir.starts_with(repo_root) {
+            break;
+        }
+    }
+    None
 }
 
 fn is_test_step_name(name: &str) -> bool {
@@ -905,7 +1178,17 @@ fn annotate_full_suite_steps(steps: &mut [CiStep], reason: &str) {
     };
     for step in steps.iter_mut() {
         if is_test_step_name(&step.name) && !step.name.contains("full suite") {
-            step.name = format!("{} (full suite — {short})", base_test_step_name(&step.name));
+            let is_nextest = step.name.contains("nextest")
+                || (step.program == "cargo"
+                    && step.args.first().map(String::as_str) == Some("nextest"));
+            if is_nextest {
+                step.name = format!(
+                    "{} (nextest — full suite — {short})",
+                    base_test_step_name(&step.name)
+                );
+            } else {
+                step.name = format!("{} (full suite — {short})", base_test_step_name(&step.name));
+            }
         }
     }
 }
@@ -941,14 +1224,22 @@ fn rust_integration_test_name(path: &str) -> Option<String> {
     Some(file.trim_end_matches(".rs").to_string())
 }
 
-/// The module-name filter for a unit-test file, or why there is none.
+/// Classification of a single Rust unit-test file under `src/`.
+enum RustUnitFile {
+    /// Named module stem usable as a `test(<stem>)` or `-- <stem>` filter.
+    Module(String),
+    /// Root or `mod.rs` stem (`mod`, `lib`, `main`) requiring package-level
+    /// lib/bin scoping instead of a stem substring filter.
+    PackageRoot,
+}
+
+/// Classifies a unit-test file under `src/`, or explains why it cannot be
+/// narrowed safely.
 ///
 /// Only a file under a `src/` directory holds unit tests; `tests/sub/x.rs`
 /// (not a cargo target), `benches/`, `examples/` and `build.rs` do not, and a
-/// substring filter built from their stems would run something unrelated. The
-/// stem must also be a Rust identifier a test path can contain, and not one of
-/// the non-module stems in [`NON_FILTER_STEMS`].
-fn rust_unit_filter(path: &str) -> Result<String, String> {
+/// substring filter built from their stems would run something unrelated.
+fn classify_rust_unit_file(path: &str) -> Result<RustUnitFile, String> {
     let norm = path.replace('\\', "/");
     let (parent, file) = norm.rsplit_once('/').unwrap_or(("", norm.as_str()));
     let dirs: Vec<&str> = parent.split('/').collect();
@@ -965,12 +1256,15 @@ fn rust_unit_filter(path: &str) -> Result<String, String> {
     let identifier = !stem.is_empty()
         && !stem.starts_with(|c: char| c.is_ascii_digit())
         && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !identifier || NON_FILTER_STEMS.contains(&stem.as_str()) {
+    if !identifier {
         return Err(format!(
             "affected Rust unit-test file {path} has no module name a cargo filter could match"
         ));
     }
-    Ok(stem)
+    if NON_FILTER_STEMS.contains(&stem.as_str()) {
+        return Ok(RustUnitFile::PackageRoot);
+    }
+    Ok(RustUnitFile::Module(stem))
 }
 
 fn frontend_test_args(paths: &[String]) -> Vec<String> {
@@ -979,17 +1273,19 @@ fn frontend_test_args(paths: &[String]) -> Vec<String> {
     args
 }
 
-/// How a narrowed `cargo test` can honestly name a set of affected Rust test
-/// files. Cargo has no multi-file path filter and `--test` excludes the lib
-/// target, so only two shapes exist; every other shape is [`Err`] so the planner
-/// widens to the full suite instead of silently running something smaller than
-/// what was asked for.
+/// How a narrowed Rust test invocation can honestly name a set of affected
+/// Rust test files without silently dropping targets.
 #[derive(Debug, PartialEq, Eq)]
 enum RustScope {
-    /// Integration targets only: `--test a --test b`.
+    /// Integration targets only (`cargo test --test a --test b`).
     Integration(Vec<String>),
-    /// Exactly one unit-test file, named by a module-path substring filter.
+    /// Exactly one unit-test file (`cargo test -- <stem>`).
     UnitFilter(String),
+    /// Package-scoped fallback (`cargo test -p <pkg> ...`) when `use_nextest`
+    /// is false and paths are multi-file, mixed, or root-stem (`mod`/`lib`/`main`).
+    Packages(Vec<String>),
+    /// Nextest filterset expression (`cargo nextest run -E <expr>`).
+    NextestFilterset(String),
 }
 
 /// Stems that are not module names: `src/x/mod.rs`, `src/lib.rs` and
@@ -997,58 +1293,166 @@ enum RustScope {
 /// (nearly) no test, so the step would exit 0 having run nothing.
 const NON_FILTER_STEMS: &[&str] = &["mod", "lib", "main"];
 
-fn rust_scope(paths: &[String]) -> Result<RustScope, String> {
+fn rust_scope(repo_root: &Path, paths: &[String], use_nextest: bool) -> Result<RustScope, String> {
+    if paths.is_empty() {
+        return Err("no affected Rust test files to scope".into());
+    }
     let mut integration = Vec::new();
-    let mut unit = Vec::new();
+    let mut unit_modules = Vec::new();
+    let mut root_paths = Vec::new();
+    let mut unit_paths = Vec::new();
+
     for path in paths {
-        match rust_integration_test_name(path) {
-            Some(name) => integration.push(name),
-            None => unit.push(path.as_str()),
+        if let Some(name) = rust_integration_test_name(path) {
+            if !is_valid_cargo_ident(&name) {
+                return Err(format!(
+                    "affected Rust integration target {path} has an unsupported target name"
+                ));
+            }
+            integration.push(name);
+        } else {
+            match classify_rust_unit_file(path)? {
+                RustUnitFile::Module(stem) => {
+                    unit_modules.push(stem);
+                    unit_paths.push(path.as_str());
+                }
+                RustUnitFile::PackageRoot => {
+                    root_paths.push(path.as_str());
+                }
+            }
         }
     }
     integration.sort();
     integration.dedup();
-    unit.sort_unstable();
-    unit.dedup();
+    unit_modules.sort();
+    unit_modules.dedup();
+    root_paths.sort_unstable();
+    root_paths.dedup();
 
-    if !integration.is_empty() && !unit.is_empty() {
-        return Err(format!(
-            "affected Rust tests mix integration targets ({}) with unit-test files ({}) — cargo cannot run both as one narrowed command",
-            integration.join(", "),
-            unit.join(", ")
-        ));
+    if use_nextest {
+        let mut root_pkgs = Vec::new();
+        for path in &root_paths {
+            let pkg = cargo_package_name_for_path(repo_root, path).ok_or_else(|| {
+                format!(
+                    "affected Rust file {path} has no resolvable Cargo package for nextest filterset"
+                )
+            })?;
+            root_pkgs.push(pkg);
+        }
+        root_pkgs.sort();
+        root_pkgs.dedup();
+
+        let total_clauses = integration.len() + unit_modules.len() + root_pkgs.len();
+        let mut clauses = Vec::with_capacity(total_clauses);
+        for target in integration {
+            clauses.push(format!("binary({target})"));
+        }
+        for module in unit_modules {
+            clauses.push(format!("test({module})"));
+        }
+        for pkg in root_pkgs {
+            if total_clauses > 1 {
+                clauses.push(format!("(package({pkg}) & (kind(lib) | kind(bin)))"));
+            } else {
+                clauses.push(format!("package({pkg}) & (kind(lib) | kind(bin))"));
+            }
+        }
+        return Ok(RustScope::NextestFilterset(clauses.join(" | ")));
     }
-    if unit.len() > 1 {
-        return Err(format!(
-            "affected Rust unit-test files cannot be path-filtered together ({})",
-            unit.join(", ")
-        ));
+
+    // Standard `cargo test` mode: prefer exact integration/single-unit filters,
+    // then fall back to package-scoped `-p <pkg>` before widening to full suite.
+    if unit_modules.is_empty() && root_paths.is_empty() {
+        return Ok(RustScope::Integration(integration));
     }
-    if let Some(path) = unit.first() {
-        return rust_unit_filter(path).map(RustScope::UnitFilter);
+    if integration.is_empty() && root_paths.is_empty() && unit_modules.len() == 1 {
+        return Ok(RustScope::UnitFilter(unit_modules.remove(0)));
     }
-    Ok(RustScope::Integration(integration))
+
+    let mut pkgs = Vec::new();
+    for path in paths {
+        let Some(pkg) = cargo_package_name_for_path(repo_root, path) else {
+            return Err(format!(
+                "affected Rust test files cannot be path-filtered together and {path} has no resolvable Cargo package"
+            ));
+        };
+        pkgs.push(pkg);
+    }
+    pkgs.sort();
+    pkgs.dedup();
+    if pkgs.is_empty() {
+        return Err("no Cargo packages resolved for affected Rust test files".into());
+    }
+    Ok(RustScope::Packages(pkgs))
 }
 
 fn rust_test_args(manifest: &str, scope: &RustScope) -> Vec<String> {
-    let mut args = vec![
-        "test".into(),
-        "--manifest-path".into(),
-        manifest.to_string(),
-    ];
     match scope {
+        RustScope::NextestFilterset(expr) => vec![
+            "nextest".into(),
+            "run".into(),
+            "--manifest-path".into(),
+            manifest.to_string(),
+            "-E".into(),
+            expr.clone(),
+        ],
         RustScope::Integration(names) => {
+            let mut args = vec![
+                "test".into(),
+                "--manifest-path".into(),
+                manifest.to_string(),
+            ];
             for name in names {
                 args.push("--test".into());
                 args.push(name.clone());
             }
+            args
         }
-        RustScope::UnitFilter(stem) => {
-            args.push("--".into());
-            args.push(stem.clone());
+        RustScope::UnitFilter(stem) => vec![
+            "test".into(),
+            "--manifest-path".into(),
+            manifest.to_string(),
+            "--".into(),
+            stem.clone(),
+        ],
+        RustScope::Packages(pkgs) => {
+            let mut args = vec![
+                "test".into(),
+                "--manifest-path".into(),
+                manifest.to_string(),
+            ];
+            for pkg in pkgs {
+                args.push("-p".into());
+                args.push(pkg.clone());
+            }
+            args
         }
     }
-    args
+}
+
+fn narrow_clippy_args(args: &[String], pkgs: &[String]) -> Vec<String> {
+    if pkgs.is_empty() || args.iter().any(|a| a == "-p" || a == "--package") {
+        return args.to_vec();
+    }
+    let mut out = Vec::with_capacity(args.len() + pkgs.len() * 2);
+    let mut inserted = false;
+    for arg in args {
+        if !inserted && (arg == "--all-targets" || arg == "--") {
+            for pkg in pkgs {
+                out.push("-p".into());
+                out.push(pkg.clone());
+            }
+            inserted = true;
+        }
+        out.push(arg.clone());
+    }
+    if !inserted {
+        for pkg in pkgs {
+            out.push("-p".into());
+            out.push(pkg.clone());
+        }
+    }
+    out
 }
 
 fn python_test_args(paths: &[String]) -> Vec<String> {
@@ -1082,8 +1486,9 @@ pub fn plan_ci_from_affected(
     repo_root: &Path,
     seeds: &[String],
     affected: &crate::codeintel::CodeintelAffectedTests,
+    use_nextest: bool,
 ) -> CiPlan {
-    let mut steps = plan_ci_steps(repo_root);
+    let mut steps = plan_ci_from_manifest(repo_root, use_nextest);
     let seed_owned = seeds.to_vec();
 
     if seeds.is_empty() {
@@ -1126,12 +1531,63 @@ pub fn plan_ci_from_affected(
         };
     }
 
-    let mut by_family: std::collections::BTreeMap<TestRunnerFamily, Vec<String>> =
+    let mut touched_ecosystems: std::collections::BTreeSet<CiEcosystem> =
+        std::collections::BTreeSet::new();
+    let mut rust_shared_config = false;
+    let mut global_shared_config = false;
+    let mut unknown_seeds = Vec::new();
+    let mut rust_seed_paths = Vec::new();
+
+    for seed in seeds {
+        match classify_seed_path(seed) {
+            SeedClassification::GlobalSharedConfig => {
+                global_shared_config = true;
+                rust_shared_config = true;
+                touched_ecosystems.insert(CiEcosystem::Frontend);
+                touched_ecosystems.insert(CiEcosystem::Rust);
+                touched_ecosystems.insert(CiEcosystem::Go);
+                touched_ecosystems.insert(CiEcosystem::Python);
+            }
+            SeedClassification::Ecosystem {
+                ecosystem,
+                shared_config,
+            } => {
+                touched_ecosystems.insert(ecosystem);
+                if ecosystem == CiEcosystem::Rust {
+                    if shared_config {
+                        rust_shared_config = true;
+                    } else {
+                        rust_seed_paths.push(seed.as_str());
+                    }
+                }
+            }
+            SeedClassification::Unknown => {
+                unknown_seeds.push(seed.clone());
+            }
+        }
+    }
+
+    if !unknown_seeds.is_empty() {
+        let reason = format!(
+            "changed file(s) map to an unknown ecosystem: {} — running the full suite",
+            unknown_seeds.join(", ")
+        );
+        annotate_full_suite_steps(&mut steps, &reason);
+        return CiPlan {
+            steps,
+            test_scope: CiTestScope::full_suite(reason, seed_owned),
+        };
+    }
+
+    let mut by_family: std::collections::BTreeMap<CiEcosystem, Vec<String>> =
         std::collections::BTreeMap::new();
     let mut uncovered = Vec::new();
     for path in &test_files {
         match test_runner_family(path) {
-            Some(family) => by_family.entry(family).or_default().push(path.clone()),
+            Some(family) => {
+                touched_ecosystems.insert(family);
+                by_family.entry(family).or_default().push(path.clone());
+            }
             None => uncovered.push(path.clone()),
         }
     }
@@ -1147,12 +1603,9 @@ pub fn plan_ci_from_affected(
         };
     }
 
-    // A Rust path set cargo cannot name as one narrowed command (mixed
-    // integration + unit files, several unit files, a `mod`/`lib`/`main` stem)
-    // fails closed: narrowing it would drop a file or run zero tests.
     let rust_scope = match by_family
-        .get(&TestRunnerFamily::Rust)
-        .map(|p| rust_scope(p))
+        .get(&CiEcosystem::Rust)
+        .map(|p| rust_scope(repo_root, p, use_nextest))
     {
         Some(Err(why)) => {
             let reason = format!("{why} — running the full suite");
@@ -1176,23 +1629,23 @@ pub fn plan_ci_from_affected(
     let has_python = steps.iter().any(|s| s.name == "Python tests");
     for family in by_family.keys() {
         let covered = match family {
-            TestRunnerFamily::Frontend => has_frontend,
-            TestRunnerFamily::Rust => has_rust,
-            TestRunnerFamily::Go => has_go,
-            TestRunnerFamily::Python => has_python,
+            CiEcosystem::Frontend => has_frontend,
+            CiEcosystem::Rust => has_rust,
+            CiEcosystem::Go => has_go,
+            CiEcosystem::Python => has_python,
         };
         if !covered {
             let reason = match family {
-                TestRunnerFamily::Frontend => {
+                CiEcosystem::Frontend => {
                     "affected Frontend test file(s) but no matching CI runner is planned — running the full suite"
                 }
-                TestRunnerFamily::Rust => {
+                CiEcosystem::Rust => {
                     "affected Rust test file(s) but no matching CI runner is planned — running the full suite"
                 }
-                TestRunnerFamily::Go => {
+                CiEcosystem::Go => {
                     "affected Go test file(s) but no matching CI runner is planned — running the full suite"
                 }
-                TestRunnerFamily::Python => {
+                CiEcosystem::Python => {
                     "affected Python test file(s) but no matching CI runner is planned — running the full suite"
                 }
             }
@@ -1205,40 +1658,83 @@ pub fn plan_ci_from_affected(
         }
     }
 
+    // Resolve affected Rust Cargo packages for clippy narrowing when no Rust or
+    // global shared config file changed.
+    let clippy_packages: Option<Vec<String>> = if touched_ecosystems.contains(&CiEcosystem::Rust)
+        && !rust_shared_config
+        && !global_shared_config
+    {
+        let mut pkgs = Vec::new();
+        let mut all_resolved = true;
+        for path in rust_seed_paths.iter().copied().chain(
+            by_family
+                .get(&CiEcosystem::Rust)
+                .into_iter()
+                .flat_map(|v| v.iter().map(String::as_str)),
+        ) {
+            match cargo_package_name_for_path(repo_root, path) {
+                Some(pkg) => pkgs.push(pkg),
+                None => {
+                    all_resolved = false;
+                    break;
+                }
+            }
+        }
+        pkgs.sort();
+        pkgs.dedup();
+        (all_resolved && !pkgs.is_empty()).then_some(pkgs)
+    } else {
+        None
+    };
+
     let manifest = find_cargo_manifest(repo_root).map(|p| p.to_string_lossy().to_string());
     steps.retain(|s| {
-        if !is_test_step_name(&s.name) {
-            return true;
+        if is_test_step_name(&s.name) {
+            return match base_test_step_name(&s.name) {
+                "Frontend unit tests" => by_family.contains_key(&CiEcosystem::Frontend),
+                "Rust tests" => by_family.contains_key(&CiEcosystem::Rust),
+                "Go tests" => by_family.contains_key(&CiEcosystem::Go),
+                "Python tests" => by_family.contains_key(&CiEcosystem::Python),
+                _ => true,
+            };
         }
-        match base_test_step_name(&s.name) {
-            "Frontend unit tests" => by_family.contains_key(&TestRunnerFamily::Frontend),
-            "Rust tests" => by_family.contains_key(&TestRunnerFamily::Rust),
-            "Go tests" => by_family.contains_key(&TestRunnerFamily::Go),
-            "Python tests" => by_family.contains_key(&TestRunnerFamily::Python),
-            _ => true,
+        // Unscoped declarative custom steps (`ecosystem: None`) are always retained.
+        match s.ecosystem {
+            Some(eco) => touched_ecosystems.contains(&eco),
+            None => true,
         }
     });
 
     for step in steps.iter_mut() {
+        if step.name.starts_with("Rust lint (clippy)") {
+            if let Some(pkgs) = clippy_packages.as_deref() {
+                step.args = narrow_clippy_args(&step.args, pkgs);
+            }
+            continue;
+        }
         match base_test_step_name(&step.name) {
             "Frontend unit tests" => {
-                if let Some(paths) = by_family.get(&TestRunnerFamily::Frontend) {
+                if let Some(paths) = by_family.get(&CiEcosystem::Frontend) {
                     step.name = format!("Frontend unit tests ({} affected)", paths.len());
                     step.args = frontend_test_args(paths);
                 }
             }
             "Rust tests" => {
                 if let (Some(paths), Some(scope), Some(manifest)) = (
-                    by_family.get(&TestRunnerFamily::Rust),
+                    by_family.get(&CiEcosystem::Rust),
                     rust_scope.as_ref(),
                     manifest.as_deref(),
                 ) {
-                    step.name = format!("Rust tests ({} affected)", paths.len());
+                    step.name = if matches!(scope, RustScope::NextestFilterset(_)) {
+                        format!("Rust tests (nextest — {} affected)", paths.len())
+                    } else {
+                        format!("Rust tests ({} affected)", paths.len())
+                    };
                     step.args = rust_test_args(manifest, scope);
                 }
             }
             "Go tests" => {
-                if let Some(paths) = by_family.get(&TestRunnerFamily::Go) {
+                if let Some(paths) = by_family.get(&CiEcosystem::Go) {
                     // Sub-module Go steps (`-C <subdir>`) fall back cleanly to their scoped module unless root go.mod is present.
                     if !step.args.iter().any(|a| a == "-C") {
                         step.name = format!("Go tests ({} affected)", paths.len());
@@ -1247,7 +1743,7 @@ pub fn plan_ci_from_affected(
                 }
             }
             "Python tests" => {
-                if let Some(paths) = by_family.get(&TestRunnerFamily::Python) {
+                if let Some(paths) = by_family.get(&CiEcosystem::Python) {
                     step.name = format!("Python tests ({} affected)", paths.len());
                     step.args = python_test_args(paths);
                 }
@@ -1264,7 +1760,7 @@ pub fn plan_ci_from_affected(
 
 /// Seed from changed paths, query affected tests, and plan — or fall back to
 /// the full suite with a loud reason when the graph is partial.
-pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
+pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String], use_nextest: bool) -> CiPlan {
     if seeds.is_empty() {
         return plan_ci_from_affected(
             repo_root,
@@ -1283,6 +1779,7 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
                 fail_closed: true,
                 fail_closed_reason: Some("no seeds provided".into()),
             },
+            use_nextest,
         );
     }
     let repo_str = repo_root.to_string_lossy();
@@ -1292,7 +1789,7 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
         None,
         crate::codeintel::WalkBounds::default(),
     );
-    plan_ci_from_affected(repo_root, seeds, &affected)
+    plan_ci_from_affected(repo_root, seeds, &affected, use_nextest)
 }
 
 /// Quieter, non-interactive npm output without disabling lifecycle scripts
@@ -1672,14 +2169,13 @@ pub fn run_ci_local_for(
         Err(e) => {
             // Not knowing the changed-file set is the same class of failure as
             // an unmatched seed: never narrow tests on a guess.
-            let mut steps = plan_ci_steps(&repo);
+            let mut steps = plan_ci_from_manifest(&repo, use_nextest);
             if steps.is_empty() {
                 return Err(
                     "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
                         .into(),
                 );
             }
-            apply_nextest_if_installed(&mut steps, use_nextest);
             let reason = format!(
                 "could not read git status to seed affected tests: {e}",
                 e = e.message()
@@ -1692,14 +2188,13 @@ pub fn run_ci_local_for(
             return Ok(finish_run(&repo, plan, started, attempt_task));
         }
     };
-    let mut plan = plan_ci_with_affected(&repo, &seeds);
+    let plan = plan_ci_with_affected(&repo, &seeds, use_nextest);
     if plan.steps.is_empty() {
         return Err(
             "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
                 .into(),
         );
     }
-    apply_nextest_if_installed(&mut plan.steps, use_nextest);
     Ok(finish_run(&repo, plan, started, attempt_task))
 }
 
@@ -1997,6 +2492,7 @@ mod tests {
             name: "Frontend unit tests".into(),
             program: "npm".into(),
             args: vec!["test".into()],
+            ecosystem: Some(CiEcosystem::Frontend),
         }
     }
 
@@ -2106,6 +2602,7 @@ mod tests {
                 name: (*name).into(),
                 program: "npm".into(),
                 args: vec!["test".into()],
+                ecosystem: None,
             })
             .collect()
     }
@@ -2270,6 +2767,7 @@ mod tests {
                 "--manifest-path".into(),
                 "/repo with space/Cargo.toml".into(),
             ],
+            ecosystem: Some(CiEcosystem::Rust),
         };
         assert_eq!(
             step.rendered_command(),
@@ -2360,7 +2858,7 @@ mod tests {
     fn empty_seeds_fail_closed_to_the_full_suite() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        let plan = plan_ci_from_affected(dir.path(), &[], &fail_closed_affected("no seeds"));
+        let plan = plan_ci_from_affected(dir.path(), &[], &fail_closed_affected("no seeds"), false);
         assert_eq!(plan.test_scope.mode, "full_suite");
         assert!(plan.test_scope.fail_closed);
         assert!(
@@ -2398,6 +2896,7 @@ mod tests {
             dir.path(),
             &seeds,
             &fail_closed_affected("2 seed(s) matched nothing in the map"),
+            false,
         );
         assert!(plan.test_scope.fail_closed);
         assert_eq!(plan.test_scope.mode, "full_suite");
@@ -2424,8 +2923,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let seeds = vec!["src/lib/foo.ts".into()];
-        let plan =
-            plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["src/lib/foo.test.ts"]));
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &seeds,
+            &ok_affected(&["src/lib/foo.test.ts"]),
+            false,
+        );
         assert!(!plan.test_scope.fail_closed);
         assert_eq!(plan.test_scope.mode, "affected");
         assert_eq!(
@@ -2460,7 +2963,8 @@ mod tests {
         )
         .unwrap();
         let seeds = vec!["src/lib.rs".into()];
-        let plan = plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["tests/smoke.rs"]));
+        let plan =
+            plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["tests/smoke.rs"]), false);
         assert_eq!(plan.test_scope.mode, "affected");
         let rust = plan
             .steps
@@ -2482,6 +2986,7 @@ mod tests {
             dir.path(),
             &["src/x.rs".into()],
             &ok_affected(&["tests/x.rs"]),
+            false,
         );
         assert!(plan.test_scope.fail_closed);
         assert!(
@@ -2493,7 +2998,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_rust_unit_test_files_fail_closed() {
+    fn multiple_rust_unit_test_files_fall_back_to_package_scope_without_nextest() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
@@ -2504,12 +3009,15 @@ mod tests {
             dir.path(),
             &["src/a.rs".into()],
             &ok_affected(&["src/a.rs", "src/b.rs"]),
+            false,
         );
-        assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        assert!(!plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        assert_eq!(plan.test_scope.mode, "affected");
+        let rust = rust_step(&plan).expect("rust tests");
         assert!(
-            plan.test_scope.reason.contains("cannot be path-filtered"),
-            "{}",
-            plan.test_scope.reason
+            rust.args.windows(2).any(|w| w[0] == "-p" && w[1] == "t"),
+            "expected package-scoped cargo test -p t, got {:?}",
+            rust.args
         );
     }
 
@@ -2550,36 +3058,37 @@ mod tests {
         plan.steps.iter().find(|s| s.name.starts_with("Rust tests"))
     }
 
-    /// `--test foo --` used to be emitted here: the `bar` unit filter was
-    /// dropped and the lib target (where `bar`'s tests live) was excluded.
+    /// Without nextest, mixed integration + unit files fall back to package-scoped
+    /// `cargo test -p <pkg>` instead of dropping either target.
     #[test]
-    fn integration_targets_mixed_with_a_unit_file_fail_closed() {
+    fn integration_targets_mixed_with_a_unit_file_fall_back_to_package_scope() {
         let dir = rust_dir();
         let plan = plan_ci_from_affected(
             dir.path(),
             &["src/bar.rs".into()],
             &ok_affected(&["tests/foo.rs", "src/bar.rs"]),
+            false,
         );
-        assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
-        assert_eq!(plan.test_scope.mode, "full_suite");
+        assert!(!plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        assert_eq!(plan.test_scope.mode, "affected");
         let rust = rust_step(&plan).expect("rust tests");
-        assert_eq!(
-            rust.args.len(),
-            3,
-            "full suite, no narrowing: {:?}",
+        assert!(
+            rust.args.windows(2).any(|w| w[0] == "-p" && w[1] == "t"),
+            "expected package-scoped cargo test -p t, got {:?}",
             rust.args
         );
     }
 
-    /// `mod`/`lib`/`main` as a cargo filter matches ~nothing, exits 0, and
-    /// the step "passes" having run no test.
+    /// Without nextest, `mod`/`lib`/`main` fall back to package-scoped `cargo test -p <pkg>`
+    /// (and never pass `-- mod`/`-- lib`/`-- main`).
     #[test]
-    fn a_unit_file_named_mod_lib_or_main_fails_closed() {
+    fn a_unit_file_named_mod_lib_or_main_uses_package_scope_without_nextest() {
         for file in ["src/x/mod.rs", "src/lib.rs", "src/main.rs"] {
             let dir = rust_dir();
-            let plan = plan_ci_from_affected(dir.path(), &[file.into()], &ok_affected(&[file]));
+            let plan =
+                plan_ci_from_affected(dir.path(), &[file.into()], &ok_affected(&[file]), false);
             assert!(
-                plan.test_scope.fail_closed,
+                !plan.test_scope.fail_closed,
                 "{file}: {}",
                 plan.test_scope.reason
             );
@@ -2589,7 +3098,27 @@ mod tests {
                 "{file}: {:?}",
                 rust.args
             );
+            assert!(
+                rust.args.windows(2).any(|w| w[0] == "-p" && w[1] == "t"),
+                "{file}: {:?}",
+                rust.args
+            );
         }
+    }
+
+    #[test]
+    fn unresolvable_package_for_multi_file_rust_still_fails_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Virtual workspace root with no [package] section and no member manifest for src/a.rs.
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/a.rs".into()],
+            &ok_affected(&["src/a.rs", "src/b.rs"]),
+            false,
+        );
+        assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        assert_eq!(plan.test_scope.mode, "full_suite");
     }
 
     #[test]
@@ -2599,6 +3128,7 @@ mod tests {
             dir.path(),
             &["src/bar.rs".into()],
             &ok_affected(&["src/bar.rs"]),
+            false,
         );
         assert_eq!(plan.test_scope.mode, "affected");
         let rust = rust_step(&plan).expect("rust tests");
@@ -2610,6 +3140,7 @@ mod tests {
             name: "Rust tests".into(),
             program: "cargo".into(),
             args: vec!["test".into()],
+            ecosystem: Some(CiEcosystem::Rust),
         }
     }
 
@@ -2653,6 +3184,7 @@ mod tests {
                 name: name.into(),
                 program: program.into(),
                 args: Vec::new(),
+                ecosystem: None,
             };
             let r = step_result(&step, Ok(captured(true, 0, out, "")), 1);
             assert_eq!(r.status, "failed", "{name}: {}", r.detail);
@@ -2662,6 +3194,7 @@ mod tests {
             name: "Frontend build".into(),
             program: "npm".into(),
             args: Vec::new(),
+            ecosystem: Some(CiEcosystem::Frontend),
         };
         assert_eq!(
             step_result(&build, Ok(captured(true, 0, "built", "")), 1).status,
@@ -2683,6 +3216,7 @@ mod tests {
             name: "Frontend unit tests (2 affected)".into(),
             program: "npm".into(),
             args: vec!["test".into()],
+            ecosystem: Some(CiEcosystem::Frontend),
         };
         let r = step_result(
             &vitest,
@@ -2711,6 +3245,7 @@ mod tests {
             name: "Python tests".into(),
             program: "pytest".into(),
             args: Vec::new(),
+            ecosystem: Some(CiEcosystem::Python),
         };
         let r = step_result(
             &py,
@@ -3198,7 +3733,12 @@ mod polyglot_ci_tests {
             fail_closed: false,
             fail_closed_reason: None,
         };
-        let plan = plan_ci_from_affected(dir.path(), &["internal/auth/token.go".into()], &affected);
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &["internal/auth/token.go".into()],
+            &affected,
+            false,
+        );
         let go_step = plan
             .steps
             .iter()
@@ -3260,6 +3800,7 @@ mod polyglot_ci_tests {
                 "--".into(),
                 "bar".into(),
             ],
+            ecosystem: Some(CiEcosystem::Rust),
         }];
         apply_nextest_if_installed(&mut steps, true);
         assert_eq!(steps[0].name, "Rust tests (nextest — 1 affected)");
@@ -3346,6 +3887,296 @@ command = "go test ./integration/..."
                 parse_declarative_ci_toml(bad_toml).is_err(),
                 "{bad_toml:?} must be rejected fail-closed"
             );
+        }
+    }
+
+    fn affected_paths(paths: &[&str]) -> crate::codeintel::CodeintelAffectedTests {
+        let items: Vec<_> = paths
+            .iter()
+            .map(|path| crate::codeintel::CodeintelAffectedTest {
+                path: (*path).into(),
+                depth: 1,
+                symbols: vec!["probe".into()],
+                reached_symbols: 1,
+            })
+            .collect();
+        let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+        crate::codeintel::CodeintelAffectedTests {
+            available: true,
+            reason: None,
+            targets: Vec::new(),
+            tests: crate::codeintel::CodeintelResponse::ok(items, shown, shown, false),
+            blast_radius: crate::codeintel::CodeintelBlastRadius {
+                seeds: Vec::new(),
+                unmatched_targets: Vec::new(),
+                layers: crate::codeintel::CodeintelResponse::ok(Vec::new(), 0, 0, false),
+                total_impacted: 0,
+            },
+            fail_closed: false,
+            fail_closed_reason: None,
+        }
+    }
+
+    #[test]
+    fn nextest_filterset_handles_mixed_multi_file_and_root_stem_rust_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // Mixed unit + integration + root stem (src/lib.rs)
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &[
+                "src/a.rs".into(),
+                "src/b.rs".into(),
+                "src/lib.rs".into(),
+                "tests/smoke.rs".into(),
+            ],
+            &affected_paths(&["src/a.rs", "src/b.rs", "src/lib.rs", "tests/smoke.rs"]),
+            true,
+        );
+        assert!(!plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        assert_eq!(plan.test_scope.mode, "affected");
+        let rust = plan
+            .steps
+            .iter()
+            .find(|s| base_test_step_name(&s.name) == "Rust tests")
+            .expect("rust test step");
+        assert!(rust.name.contains("nextest"), "{}", rust.name);
+        assert_eq!(rust.program, "cargo");
+        assert_eq!(rust.args[0], "nextest");
+        assert_eq!(rust.args[1], "run");
+        let e_pos = rust.args.iter().position(|a| a == "-E").expect("-E flag");
+        let expr = &rust.args[e_pos + 1];
+        assert_eq!(
+            expr,
+            "binary(smoke) | test(a) | test(b) | (package(demo_pkg) & (kind(lib) | kind(bin)))"
+        );
+
+        // Single mod.rs root stem
+        let mod_plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/sub/mod.rs".into()],
+            &affected_paths(&["src/sub/mod.rs"]),
+            true,
+        );
+        assert!(!mod_plan.test_scope.fail_closed);
+        let mod_rust = mod_plan
+            .steps
+            .iter()
+            .find(|s| base_test_step_name(&s.name) == "Rust tests")
+            .unwrap();
+        let e_pos = mod_rust.args.iter().position(|a| a == "-E").unwrap();
+        assert_eq!(
+            mod_rust.args[e_pos + 1],
+            "package(demo_pkg) & (kind(lib) | kind(bin))"
+        );
+
+        // Zero-test failure detection still catches a narrowed nextest step that ran 0 tests.
+        let zero_out = CapturedOutput {
+            stdout: b"     Summary [   0.01s] 0 tests run: 0 passed, 0 skipped\n".to_vec(),
+            stderr: Vec::new(),
+            success: true,
+            status_code: 0,
+        };
+        let res = step_result(rust, Ok(zero_out), 10);
+        assert_eq!(res.status, "failed", "{}", res.detail);
+        assert!(res.detail.starts_with(COULD_NOT_RUN), "{}", res.detail);
+    }
+
+    #[test]
+    fn ecosystem_pruning_skips_untouched_ecosystems_and_retains_custom_steps() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/demo\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".waylode")).unwrap();
+        std::fs::write(
+            dir.path().join(".waylode/ci.toml"),
+            r#"
+[[step]]
+name = "Custom repo check"
+program = "just"
+args = ["check"]
+
+[[step]]
+name = "Scoped Go custom"
+program = "go"
+args = ["test", "./..."]
+ecosystem = "go"
+"#,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(dir.path());
+
+        // Rust-only edit prunes Frontend type-check/build, Go vet, and Go-scoped custom step,
+        // while keeping Rust steps and unscoped custom step.
+        let rust_plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/bar.rs".into()],
+            &affected_paths(&["src/bar.rs"]),
+            true,
+        );
+        assert!(!rust_plan.test_scope.fail_closed);
+        assert!(!rust_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Frontend type-check"));
+        assert!(!rust_plan.steps.iter().any(|s| s.name == "Frontend build"));
+        assert!(!rust_plan.steps.iter().any(|s| s.name == "Go vet"));
+        assert!(!rust_plan.steps.iter().any(|s| s.name == "Scoped Go custom"));
+        assert!(rust_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Rust format check"));
+        assert!(rust_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Rust lint (clippy)"));
+        assert!(rust_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Custom repo check"));
+
+        // Frontend-only edit prunes Rust format check, Rust lint (clippy), and Go vet.
+        let fe_plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/app.ts".into()],
+            &affected_paths(&["src/app.test.ts"]),
+            true,
+        );
+        assert!(!fe_plan.test_scope.fail_closed);
+        assert!(fe_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Frontend type-check"));
+        assert!(fe_plan.steps.iter().any(|s| s.name == "Frontend build"));
+        assert!(!fe_plan.steps.iter().any(|s| s.name == "Rust format check"));
+        assert!(!fe_plan.steps.iter().any(|s| s.name == "Rust lint (clippy)"));
+        assert!(!fe_plan.steps.iter().any(|s| s.name == "Go vet"));
+        assert!(fe_plan.steps.iter().any(|s| s.name == "Custom repo check"));
+
+        // Unknown ecosystem seed fails closed to full suite retaining all ecosystems.
+        let unknown_plan = plan_ci_from_affected(
+            dir.path(),
+            &["Makefile".into()],
+            &affected_paths(&["src/bar.rs"]),
+            true,
+        );
+        assert!(unknown_plan.test_scope.fail_closed);
+        assert!(unknown_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Frontend type-check"));
+        assert!(unknown_plan
+            .steps
+            .iter()
+            .any(|s| s.name == "Rust lint (clippy)"));
+        assert!(unknown_plan.steps.iter().any(|s| s.name == "Go vet"));
+    }
+
+    #[test]
+    fn clippy_narrows_to_workspace_crate_and_retains_full_checks_on_shared_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            dir.path().join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/beta/src")).unwrap();
+        std::fs::write(
+            dir.path().join("crates/beta/Cargo.toml"),
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        // Editing a file inside crates/alpha narrows clippy with `-p alpha`.
+        let scoped = plan_ci_from_affected(
+            dir.path(),
+            &["crates/alpha/src/util.rs".into()],
+            &affected_paths(&["crates/alpha/src/util.rs"]),
+            true,
+        );
+        assert!(!scoped.test_scope.fail_closed);
+        let clippy = scoped
+            .steps
+            .iter()
+            .find(|s| s.name == "Rust lint (clippy)")
+            .expect("clippy step");
+        assert!(
+            clippy
+                .args
+                .windows(2)
+                .any(|w| w[0] == "-p" && w[1] == "alpha"),
+            "expected -p alpha in clippy args: {:?}",
+            clippy.args
+        );
+        assert!(
+            !clippy.args.iter().any(|a| a == "beta"),
+            "untouched crate beta must not be in clippy args: {:?}",
+            clippy.args
+        );
+
+        // Editing Cargo.toml or Cargo.lock retains full clippy without `-p`.
+        for cfg_file in ["Cargo.toml", "Cargo.lock"] {
+            let full_rust = plan_ci_from_affected(
+                dir.path(),
+                &[cfg_file.into()],
+                &affected_paths(&["crates/alpha/src/util.rs"]),
+                true,
+            );
+            assert!(!full_rust.test_scope.fail_closed);
+            let clippy = full_rust
+                .steps
+                .iter()
+                .find(|s| s.name == "Rust lint (clippy)")
+                .expect("clippy step");
+            assert!(
+                !clippy.args.iter().any(|a| a == "-p"),
+                "{cfg_file} must retain full clippy without -p: {:?}",
+                clippy.args
+            );
+            assert!(full_rust
+                .steps
+                .iter()
+                .any(|s| s.name == "Rust format check"));
+        }
+
+        // Editing package.json or tsconfig.json retains Frontend type-check and build.
+        for fe_cfg in ["package.json", "tsconfig.json"] {
+            let full_fe = plan_ci_from_affected(
+                dir.path(),
+                &[fe_cfg.into()],
+                &affected_paths(&["src/app.test.ts"]),
+                true,
+            );
+            assert!(!full_fe.test_scope.fail_closed);
+            assert!(full_fe
+                .steps
+                .iter()
+                .any(|s| s.name == "Frontend type-check"));
+            assert!(full_fe.steps.iter().any(|s| s.name == "Frontend build"));
         }
     }
 }

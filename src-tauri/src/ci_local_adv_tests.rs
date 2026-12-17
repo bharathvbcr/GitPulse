@@ -17,6 +17,7 @@ fn named(name: &str, program: &str) -> CiStep {
         name: name.into(),
         program: program.into(),
         args: Vec::new(),
+        ecosystem: None,
     }
 }
 
@@ -243,7 +244,8 @@ fn a_non_test_step_is_never_judged_by_a_summary() {
 /// A real pass becomes a failed step.
 #[test]
 fn hyphenated_integration_target_keeps_its_hyphen() {
-    let scope = rust_scope(&["tests/my-test.rs".to_string()]).unwrap();
+    let empty = Path::new("/nonexistent");
+    let scope = rust_scope(empty, &["tests/my-test.rs".to_string()], false).unwrap();
     let args = rust_test_args("Cargo.toml", &scope);
     assert!(args.contains(&"my-test".to_string()), "{args:?}");
 }
@@ -253,22 +255,25 @@ fn hyphenated_integration_target_keeps_its_hyphen() {
 /// the integration target that includes the file. Expected: fail closed.
 #[test]
 fn nested_tests_dir_file_is_not_a_unit_filter() {
-    assert!(rust_scope(&["tests/sub/x.rs".to_string()]).is_err());
+    let empty = Path::new("/nonexistent");
+    assert!(rust_scope(empty, &["tests/sub/x.rs".to_string()], false).is_err());
 }
 
 /// `benches/` and `examples/` files are not unit tests.
 #[test]
 fn benches_and_examples_are_not_unit_filters() {
-    assert!(rust_scope(&["benches/b.rs".to_string()]).is_err());
-    assert!(rust_scope(&["examples/e.rs".to_string()]).is_err());
+    let empty = Path::new("/nonexistent");
+    assert!(rust_scope(empty, &["benches/b.rs".to_string()], false).is_err());
+    assert!(rust_scope(empty, &["examples/e.rs".to_string()], false).is_err());
 }
 
 /// `.rs` has file_stem `.rs`, which passes the empty-stem guard.
 #[test]
 fn dot_rs_has_no_module_name() {
-    assert!(rust_scope(&["src/.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/1a.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/a b.rs".to_string()]).is_err());
+    let empty = Path::new("/nonexistent");
+    assert!(rust_scope(empty, &["src/.rs".to_string()], false).is_err());
+    assert!(rust_scope(empty, &["src/1a.rs".to_string()], false).is_err());
+    assert!(rust_scope(empty, &["src/a b.rs".to_string()], false).is_err());
 }
 
 /// A unit-test file pulled in with `#[path = "x_tests.rs"]` yields a filter that
@@ -277,8 +282,9 @@ fn dot_rs_has_no_module_name() {
 /// could-not-run.
 #[test]
 fn a_path_attribute_test_file_filter_that_matches_nothing_is_could_not_run() {
+    let empty = Path::new("/nonexistent");
     assert_eq!(
-        rust_scope(&["src/ci_local_adv_tests.rs".to_string()]),
+        rust_scope(empty, &["src/ci_local_adv_tests.rs".to_string()], false),
         Ok(RustScope::UnitFilter("ci_local_adv_tests".into()))
     );
     let nothing = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
@@ -289,20 +295,35 @@ fn a_path_attribute_test_file_filter_that_matches_nothing_is_could_not_run() {
 
 #[test]
 fn rust_scope_normalisation_that_holds() {
+    let empty = Path::new("/nonexistent");
     assert_eq!(
-        rust_scope(&[
-            "./tests/a.rs".to_string(),
-            "src-tauri/tests/a.rs".to_string()
-        ]),
+        rust_scope(
+            empty,
+            &[
+                "./tests/a.rs".to_string(),
+                "src-tauri/tests/a.rs".to_string()
+            ],
+            false,
+        ),
         Ok(RustScope::Integration(vec!["a".into()]))
     );
     assert_eq!(
-        rust_scope(&["src/a-b.rs".to_string()]),
+        rust_scope(empty, &["src/a-b.rs".to_string()], false),
         Ok(RustScope::UnitFilter("a_b".into()))
     );
-    assert!(rust_scope(&["tests/a.rs".to_string(), "src/b.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/b.rs".to_string(), "src/c.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/x/mod.rs".to_string()]).is_err());
+    assert!(rust_scope(
+        empty,
+        &["tests/a.rs".to_string(), "src/b.rs".to_string()],
+        false
+    )
+    .is_err());
+    assert!(rust_scope(
+        empty,
+        &["src/b.rs".to_string(), "src/c.rs".to_string()],
+        false
+    )
+    .is_err());
+    assert!(rust_scope(empty, &["src/x/mod.rs".to_string()], false).is_err());
 }
 
 #[test]
@@ -317,6 +338,7 @@ fn backslash_paths_normalise_through_the_planner() {
         dir.path(),
         &["src\\bar.rs".into()],
         &affected_of(&["src\\bar.rs"]),
+        false,
     );
     let rust = plan
         .steps
@@ -344,7 +366,7 @@ fn a_report_with_no_steps_is_not_a_pass() {
 fn an_empty_affected_list_never_yields_a_narrowed_scope() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-    let plan = plan_ci_from_affected(dir.path(), &["a.ts".into()], &affected_of(&[]));
+    let plan = plan_ci_from_affected(dir.path(), &["a.ts".into()], &affected_of(&[]), false);
     assert!(plan.test_scope.fail_closed);
     assert!(!plan.test_scope.is_narrowed());
 }
@@ -362,6 +384,7 @@ fn a_frontend_only_narrowing_drops_the_rust_suite_and_is_still_narrowed() {
         dir.path(),
         &["src/a.ts".into()],
         &affected_of(&["src/a.test.ts"]),
+        false,
     );
     assert!(plan.test_scope.is_narrowed());
     assert!(!plan.steps.iter().any(|s| s.name.starts_with("Rust tests")));

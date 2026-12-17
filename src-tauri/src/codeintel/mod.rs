@@ -2589,6 +2589,100 @@ fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAf
     }
 }
 
+fn dedup_affected_tests(response: &mut CodeintelResponse<CodeintelAffectedTest>) {
+    let mut by_path: std::collections::BTreeMap<String, CodeintelAffectedTest> =
+        std::collections::BTreeMap::new();
+    for item in std::mem::take(&mut response.items) {
+        match by_path.get_mut(&item.path) {
+            Some(existing) => {
+                existing.depth = existing.depth.min(item.depth);
+                existing.symbols.extend(item.symbols);
+                existing.symbols.sort();
+                existing.symbols.dedup();
+                let merged_len = u32::try_from(existing.symbols.len()).unwrap_or(u32::MAX);
+                existing.reached_symbols = existing
+                    .reached_symbols
+                    .max(item.reached_symbols)
+                    .max(merged_len);
+            }
+            None => {
+                let mut normalized = item;
+                normalized.symbols.sort();
+                normalized.symbols.dedup();
+                let merged_len = u32::try_from(normalized.symbols.len()).unwrap_or(u32::MAX);
+                normalized.reached_symbols = normalized.reached_symbols.max(merged_len);
+                by_path.insert(normalized.path.clone(), normalized);
+            }
+        }
+    }
+    let mut items: Vec<CodeintelAffectedTest> = by_path.into_values().collect();
+    items.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
+    let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    response.items = items;
+    response.shown = shown;
+    if !response.truncated {
+        response.total = shown;
+    } else {
+        response.total = response.total.max(shown);
+    }
+}
+
+fn dedup_blast_layers(response: &mut CodeintelResponse<CodeintelBlastLayer>) -> u32 {
+    let mut by_depth: std::collections::BTreeMap<usize, CodeintelBlastLayer> =
+        std::collections::BTreeMap::new();
+    for layer in std::mem::take(&mut response.items) {
+        match by_depth.get_mut(&layer.depth) {
+            Some(existing) => {
+                existing.nodes.extend(layer.nodes);
+                existing.nodes.sort();
+                existing.nodes.dedup();
+                existing.nodes_omitted = existing.nodes_omitted.saturating_add(layer.nodes_omitted);
+                existing.node_count = u32::try_from(existing.nodes.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(existing.nodes_omitted);
+                existing.lowest_confidence =
+                    match (existing.lowest_confidence, layer.lowest_confidence) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+            }
+            None => {
+                let mut normalized = layer;
+                normalized.nodes.sort();
+                normalized.nodes.dedup();
+                normalized.node_count = u32::try_from(normalized.nodes.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(normalized.nodes_omitted);
+                by_depth.insert(normalized.depth, normalized);
+            }
+        }
+    }
+    let mut unique_nodes = std::collections::BTreeSet::new();
+    let mut total_omitted = 0u32;
+    let items: Vec<CodeintelBlastLayer> = by_depth
+        .into_values()
+        .inspect(|layer| {
+            for node in &layer.nodes {
+                unique_nodes.insert(node.clone());
+            }
+            total_omitted = total_omitted.saturating_add(layer.nodes_omitted);
+        })
+        .collect();
+    let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    response.items = items;
+    response.shown = shown;
+    if !response.truncated {
+        response.total = shown;
+    } else {
+        response.total = response.total.max(shown);
+    }
+    u32::try_from(unique_nodes.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(total_omitted)
+}
+
 fn affected_tests_from_store(
     store: &Store,
     stacked: Option<&devmap_query::StackedStore>,
@@ -2597,12 +2691,22 @@ fn affected_tests_from_store(
     min_confidence: f32,
     depth: usize,
 ) -> CodeintelAffectedTests {
+    let pinned_generation = match store.latest_generation_id() {
+        Ok(gen_id) => gen_id,
+        Err(e) => {
+            return affected_tests_unavailable(
+                targets,
+                format!("affected_tests failed to read store generation: {e}"),
+            );
+        }
+    };
     let engine = StoreQueryEngine::new(store).with_stacked(stacked);
     let mut tests = None;
     let mut layers = None;
     let mut unmatched = Vec::new();
     let mut seeds = Vec::new();
     let mut total_impacted = 0u32;
+    let mut generation_drifted = false;
     let chunks = targets.chunks(MAX_NEIGHBOR_TARGETS);
     let chunk_count = u32::try_from(chunks.len()).unwrap_or(u32::MAX).max(1);
     for (index, chunk) in chunks.enumerate() {
@@ -2611,6 +2715,22 @@ fn affected_tests_from_store(
             budget / chunk_count + u32::from(index < (budget % chunk_count) as usize);
         match engine.affected_tests(chunk, chunk_budget, min_confidence, depth) {
             Ok(report) => {
+                if let Some(expected) = pinned_generation {
+                    if report
+                        .tests
+                        .source_freshness
+                        .generation_id
+                        .is_some_and(|seen| seen != expected)
+                        || report
+                            .blast_radius
+                            .layers
+                            .source_freshness
+                            .generation_id
+                            .is_some_and(|seen| seen != expected)
+                    {
+                        generation_drifted = true;
+                    }
+                }
                 unmatched.extend(report.blast_radius.unmatched_targets);
                 seeds.extend(report.blast_radius.seeds);
                 total_impacted = total_impacted.saturating_add(report.blast_radius.total_impacted);
@@ -2657,11 +2777,38 @@ fn affected_tests_from_store(
     let mut tests = tests.unwrap_or_else(|| CodeintelResponse::unavailable("no target batches"));
     let mut layers = layers.unwrap_or_else(|| CodeintelResponse::unavailable("no target batches"));
     if chunk_count > 1 {
-        // Batches can overlap and observe different generations. Do not claim
-        // a unique, coherent union from their independently bounded answers.
-        let scope = format!("combined {chunk_count} independently queried target batches; totals count occurrences across batches and may repeat symbols or files");
-        append_affected_reason(&mut tests.walk_incomplete, Some(scope.clone()));
-        append_affected_reason(&mut layers.walk_incomplete, Some(scope));
+        match store.latest_generation_id() {
+            Ok(end_gen) if end_gen == pinned_generation => {}
+            Ok(end_gen) => {
+                generation_drifted = true;
+                let drift = format!(
+                    "store generation changed across target batches (started at {pinned_generation:?}, ended at {end_gen:?})"
+                );
+                append_affected_reason(&mut tests.walk_incomplete, Some(drift.clone()));
+                append_affected_reason(&mut layers.walk_incomplete, Some(drift));
+            }
+            Err(e) => {
+                generation_drifted = true;
+                let drift = format!("failed to verify store generation across target batches: {e}");
+                append_affected_reason(&mut tests.walk_incomplete, Some(drift.clone()));
+                append_affected_reason(&mut layers.walk_incomplete, Some(drift));
+            }
+        }
+        if generation_drifted && tests.walk_incomplete.is_none() && layers.walk_incomplete.is_none()
+        {
+            let drift = "store generation changed across target batches".to_string();
+            append_affected_reason(&mut tests.walk_incomplete, Some(drift.clone()));
+            append_affected_reason(&mut layers.walk_incomplete, Some(drift));
+        }
+        seeds.sort();
+        seeds.dedup();
+        unmatched.sort();
+        unmatched.dedup();
+        dedup_affected_tests(&mut tests);
+        let dedup_impacted = dedup_blast_layers(&mut layers);
+        if !layers.truncated {
+            total_impacted = dedup_impacted;
+        }
     }
     let available = tests.available && layers.available;
     let mut reason = tests.reason.clone();
@@ -4484,7 +4631,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn affected_test_batches_share_budget_and_disclose_overlap() {
+    fn affected_test_batches_share_budget_and_deduplicate_without_failing_closed() {
         let repo = repo_with_one_generation();
         let conn = rusqlite::Connection::open(map_path(repo.path())).unwrap();
         conn.execute(
@@ -4495,26 +4642,52 @@ pub(crate) mod tests {
         drop(conn);
         let store = Store::open_read_only(map_path(repo.path())).unwrap();
         let targets = vec!["probe_callee".to_owned(); MAX_NEIGHBOR_TARGETS + 1];
-        let report = affected_tests_from_store(&store, None, &targets, 100, 0.0, 10);
-        let engine = StoreQueryEngine::new(&store);
-        let mut expected_shown = 0;
-        let mut tokens = 0;
-        for chunk in targets.chunks(MAX_NEIGHBOR_TARGETS) {
-            let part = engine.affected_tests(chunk, 50, 0.0, 10).unwrap();
-            tokens += part.tests.tokens_used + part.blast_radius.layers.tokens_used;
-            expected_shown += part.tests.shown;
-        }
-        assert!(tokens <= 100);
-        assert_eq!(report.tests.shown, expected_shown);
-        assert_eq!(report.tests.total, 2);
-        assert!(report
-            .tests
-            .walk_incomplete
+        let report = affected_tests_from_store(&store, None, &targets, 2000, 0.0, 10);
+        assert!(report.available);
+        assert!(!report.fail_closed, "{:?}", report.fail_closed_reason);
+        assert!(report.tests.walk_incomplete.is_none());
+        assert!(report.blast_radius.layers.walk_incomplete.is_none());
+        assert_eq!(report.tests.items.len(), 1);
+        assert_eq!(report.tests.items[0].path, "tests/probe_test.rs");
+        assert_eq!(report.tests.shown, 1);
+        assert_eq!(report.tests.total, 1);
+        assert_eq!(report.blast_radius.seeds.len(), 1);
+        assert_eq!(report.blast_radius.layers.items.len(), 1);
+        assert_eq!(report.blast_radius.layers.shown, 1);
+        assert_eq!(report.blast_radius.layers.total, 1);
+    }
+
+    #[test]
+    fn affected_test_batches_still_fail_closed_on_truncation_or_unmatched_seeds() {
+        let repo = repo_with_one_generation();
+        let conn = rusqlite::Connection::open(map_path(repo.path())).unwrap();
+        conn.execute(
+            "UPDATE paths SET path = 'tests/probe_test.rs' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let store = Store::open_read_only(map_path(repo.path())).unwrap();
+        let mut targets = vec!["probe_callee".to_owned(); MAX_NEIGHBOR_TARGETS + 1];
+
+        // Budget 0 truncates chunks and must still fail closed.
+        let truncated = affected_tests_from_store(&store, None, &targets, 0, 0.0, 10);
+        assert!(truncated.tests.truncated || truncated.blast_radius.layers.truncated);
+        assert!(truncated.fail_closed);
+
+        // An unmatched seed in a later chunk must still fail closed.
+        targets.push("nonexistent_symbol_xyz".to_owned());
+        let unmatched = affected_tests_from_store(&store, None, &targets, 2000, 0.0, 10);
+        assert!(unmatched.fail_closed);
+        assert!(unmatched
+            .fail_closed_reason
             .as_deref()
-            .unwrap()
-            .contains("count occurrences"));
-        assert!(report.blast_radius.layers.walk_incomplete.is_some());
-        assert!(report.fail_closed);
+            .unwrap_or("")
+            .contains("matched nothing"));
+        assert_eq!(
+            unmatched.blast_radius.unmatched_targets,
+            vec!["nonexistent_symbol_xyz".to_string()]
+        );
     }
 
     #[test]
