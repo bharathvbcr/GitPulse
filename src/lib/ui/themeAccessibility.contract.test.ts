@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
@@ -124,71 +125,69 @@ function listSvelteFiles(dir: string): string[] {
   return out.sort();
 }
 
+interface SvelteElementNode {
+  type: "RegularElement";
+  name: string;
+  start: number;
+  end: number;
+  attributes: Array<{ start: number; end: number }>;
+}
+
+/** Recursively collects all `RegularElement` nodes inside a parsed Svelte template fragment. */
+function collectRegularElements(node: unknown, out: SvelteElementNode[]): void {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectRegularElements(item, out);
+    return;
+  }
+  const record = node as Record<string, unknown>;
+  if (
+    record.type === "RegularElement" &&
+    typeof record.name === "string" &&
+    typeof record.start === "number" &&
+    typeof record.end === "number" &&
+    Array.isArray(record.attributes)
+  ) {
+    out.push(record as unknown as SvelteElementNode);
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "type" || key === "start" || key === "end" || key === "name") continue;
+    collectRegularElements(value, out);
+  }
+}
+
 /**
- * Scans Svelte template markup for Tailwind `focus:outline-none` on interactive
- * controls that neither wear a shared field utility (`gp-field` / `gp-select`)
- * nor declare an explicit `forced-colors:focus-visible:` outline override.
+ * Parses Svelte template markup with `svelte/compiler` and checks for Tailwind
+ * `focus:outline-none` on interactive controls that neither wear a shared field
+ * utility (`gp-field` / `gp-select`) nor declare an explicit
+ * `forced-colors:focus-visible:` outline override.
  * Programmatic focus targets (`tabindex="-1"`) and `focus-visible:outline-none`
  * containers with forced-colors overrides are excluded to avoid false positives.
  */
 function findUnwrappedFocusOutlineNoneViolations(source: string, fileLabel: string): string[] {
-  const stripped = source
-    .replace(/<script\b[\s\S]*?<\/script>/gi, (m) => m.replace(/[^\n]/g, " "))
-    .replace(/<style\b[\s\S]*?<\/style>/gi, (m) => m.replace(/[^\n]/g, " "))
-    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+  const ast = parse(source, { modern: true, filename: fileLabel });
+  const elements: SvelteElementNode[] = [];
+  collectRegularElements(ast.fragment, elements);
 
   const violations: string[] = [];
-  let i = 0;
-  while (i < stripped.length) {
-    if (stripped[i] !== "<") {
-      i += 1;
-      continue;
-    }
-    const next = stripped[i + 1];
-    if (!next || !/[a-zA-Z]/.test(next)) {
-      i += 1;
-      continue;
-    }
-    const start = i;
-    let quote: string | null = null;
-    let braceDepth = 0;
-    i += 1;
-    while (i < stripped.length) {
-      const ch = stripped[i];
-      if (quote) {
-        if (ch === "\\" && i + 1 < stripped.length) {
-          i += 2;
-          continue;
-        }
-        if (ch === quote) quote = null;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === "{") {
-        braceDepth += 1;
-      } else if (ch === "}" && braceDepth > 0) {
-        braceDepth -= 1;
-      } else if (ch === ">" && braceDepth === 0) {
-        i += 1;
-        break;
-      }
-      i += 1;
-    }
+  for (const element of elements) {
+    const attrsText = element.attributes
+      .map((attr) => source.slice(attr.start, attr.end))
+      .join(" ");
+    if (!FOCUS_OUTLINE_NONE.test(attrsText)) continue;
+    if (ALLOWED_FOCUS_GUARD.test(attrsText)) continue;
 
-    const tagText = stripped.slice(start, i);
-    if (!FOCUS_OUTLINE_NONE.test(tagText)) continue;
-    if (ALLOWED_FOCUS_GUARD.test(tagText)) continue;
-
-    const tagMatch = /^<([a-zA-Z][\w:-]*)/.exec(tagText);
-    if (!tagMatch) continue;
-    const tagName = tagMatch[1].toLowerCase();
+    const tagName = element.name.toLowerCase();
     const isInteractive =
       INTERACTIVE_TAGS.has(tagName) ||
-      INTERACTIVE_ROLES.test(tagText) ||
-      TABBABLE_ATTR.test(tagText);
+      INTERACTIVE_ROLES.test(attrsText) ||
+      TABBABLE_ATTR.test(attrsText);
     if (!isInteractive) continue;
 
-    const line = stripped.slice(0, start).split("\n").length;
-    violations.push(`${fileLabel}:${line} <${tagName}> uses focus:outline-none without gp-field or forced-colors:focus-visible outline`);
+    const line = source.slice(0, element.start).split("\n").length;
+    violations.push(
+      `${fileLabel}:${line} <${tagName}> uses focus:outline-none without gp-field or forced-colors:focus-visible outline`,
+    );
   }
   return violations;
 }
@@ -214,6 +213,8 @@ describe("templates do not strip forced-colours outlines with Tailwind focus:out
     expect(
       findUnwrappedFocusOutlineNoneViolations(
         [
+          '<script>const example = \'<button class="focus:outline-none">ignored</button>\';</script >',
+          '<!-- <button class="focus:outline-none">commented</button> -->',
           '<input type="text" class="gp-field focus:outline-none" />',
           '<input type="text" class="focus:outline-none forced-colors:focus-visible:[outline:2px_solid_Highlight]" />',
           '<div tabindex="-1" class="focus:outline-none">stage</div>',
