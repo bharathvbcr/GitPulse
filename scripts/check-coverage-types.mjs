@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
- * 466 structs, spanning both wire surfaces: command returns and event payloads.
+ * 464 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -429,7 +429,7 @@ export const CONTRACTS = Object.freeze([
   { label: "policy-dry-run", rustPath: rust("harness", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["PolicyDryRunResult"] },
   { label: "capability-grants", rustPath: rust("grants", "capability.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["CapabilityGrant"] },
   { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
-  { label: "workspace-import", rustPath: rust("workspace", "importers.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["WorkspaceImportPreview", "ImportedRepoEntry", "ImportedMcpEntry", "GitKrakenProfileSummary", "AppliedMcpServerOutcome", "ApplyMcpServersResult"] },
+  { label: "workspace-import", rustPath: rust("workspace", "importers.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["WorkspaceImportPreview", "ImportedRepoEntry", "ImportedMcpEntry", "GitKrakenProfileSummary"] },
   { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
   { label: "forge", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeNoteReceipt", "ForgeRepoRef"] },
   { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask"] },

@@ -4,22 +4,18 @@
 //! (`.code-workspace` JSONC + `~/.cursor/mcp.json`), Claude Code
 //! (`~/.claude.json`), and Codex (`~/.codex/config.toml`).
 //!
-//! External client scanners never mutate any external configuration file.
-//! Direct MCP apply writes only to Waylode's own user `mcp.json` atomically
-//! while refusing symlinks and redacting sensitive values.
+//! External client scanners are strictly read-only and never mutate any
+//! external or Waylode configuration file.
 
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_IMPORT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_MCP_APPLY_BATCH: usize = 64;
-const MAX_MCP_NAME_LEN: usize = 128;
-const MAX_MCP_COMMAND_LEN: usize = 1024;
-const MAX_MCP_ARGS_COUNT: usize = 64;
+const MAX_IMPORT_LABEL_BYTES: usize = 256;
 const MAX_PLIST_DEPTH: usize = 64;
 const MAX_PLIST_NODES: usize = 16_384;
 const MAX_YAML_LIST_ITEMS: usize = 4_096;
@@ -66,26 +62,6 @@ pub struct GitKrakenProfileSummary {
     pub ssh_key_path: Option<String>,
     pub use_local_ssh_agent: Option<bool>,
     pub workspace_names: Vec<String>,
-}
-
-/// Per-server outcome reported by [`cmd_workspace_import_apply_mcp`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedMcpServerOutcome {
-    pub original_name: String,
-    pub saved_name: String,
-    pub source: String,
-    pub status: String,
-}
-
-/// Summary returned after atomically applying discovered MCP servers into
-/// Waylode's user `mcp.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyMcpServersResult {
-    pub config_path: String,
-    pub applied_count: usize,
-    pub skipped_count: usize,
-    pub renamed_count: usize,
-    pub outcomes: Vec<AppliedMcpServerOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,21 +124,6 @@ pub async fn cmd_workspace_import_preview(
     .map_err(|e| IpcError::from(format!("workspace import preview task failed: {e}")))?
 }
 
-/// Explicitly validates, deduplicates, redacts, and atomically applies selected
-/// discovered MCP server definitions into Waylode user configuration.
-#[cfg_attr(feature = "gui", tauri::command(async))]
-pub async fn cmd_workspace_import_apply_mcp(
-    servers: Vec<ImportedMcpEntry>,
-) -> Result<ApplyMcpServersResult, IpcError> {
-    tokio::task::spawn_blocking(move || {
-        crate::ipc_error::run_command_as(Some("cmd_workspace_import_apply_mcp"), move || {
-            apply_imported_mcp_servers(servers)
-        })
-    })
-    .await
-    .map_err(|e| IpcError::from(format!("workspace MCP apply task failed: {e}")))?
-}
-
 /// Scans configured external workspace/MCP files read-only and returns a
 /// previewable list of repositories, workspace groups, and MCP servers.
 pub fn preview_workspace_imports(
@@ -203,7 +164,7 @@ pub fn preview_workspace_imports_with_platform_roots(
     let mut acc = Accumulator::default();
 
     if let Some(custom) = custom_path.filter(|p| !p.as_os_str().is_empty()) {
-        scan_custom_path(custom, &mut acc);
+        scan_custom_path(custom, filter, &mut acc);
         return Ok(acc.finish());
     }
 
@@ -342,10 +303,7 @@ impl Accumulator {
         if name.is_empty() || command.is_empty() {
             return;
         }
-        let clean_args: Vec<String> = args
-            .into_iter()
-            .map(|a| crate::ledger::redact::text(&a))
-            .collect();
+        let clean_args = redact_mcp_args(args);
         if !self
             .seen_mcps
             .insert((source.to_owned(), name.to_owned(), command.clone()))
@@ -360,10 +318,13 @@ impl Accumulator {
         });
     }
 
-    fn record_gitkraken_profile(&mut self, summary: GitKrakenProfileSummary) {
-        let key = format!("{}:{}", summary.source, summary.profile_name);
+    fn record_gitkraken_profile(&mut self, profile_id: &str, summary: GitKrakenProfileSummary) {
+        let key = format!("{}:{profile_id}", summary.source);
         match self.gitkraken_profiles.get_mut(&key) {
             Some(existing) => {
+                if existing.profile_name == profile_id && summary.profile_name != profile_id {
+                    existing.profile_name = summary.profile_name;
+                }
                 if existing.git_user_name.is_none() {
                     existing.git_user_name = summary.git_user_name;
                 }
@@ -409,6 +370,84 @@ impl Accumulator {
             gitkraken_profiles: self.gitkraken_profiles.into_values().collect(),
             warnings: self.warnings,
         }
+    }
+}
+
+fn is_secret_value_flag(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "--password"
+            | "--passwd"
+            | "--api-key"
+            | "--apikey"
+            | "--access-token"
+            | "--refresh-token"
+            | "--client-secret"
+            | "--secret"
+            | "--token"
+            | "--auth-token"
+            | "--oauth-token"
+            | "--oauth2-bearer"
+            | "--aws-secret-access-key"
+            | "--aws-session-token"
+            | "--aws-access-key-id"
+    )
+}
+
+fn is_userinfo_flag(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "--user" | "--userpass" | "--proxy-user" | "-u"
+    )
+}
+
+/// Redacts MCP argument vectors while keeping secret CLI flags paired with
+/// their following standalone argument value so contextual rules in
+/// `crate::ledger::redact::text` catch opaque tokens passed across two argv
+/// elements (e.g. `["--api-key", "opaque-secret"]`).
+fn redact_mcp_args(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let cur = &args[i];
+        if (is_secret_value_flag(cur) || is_userinfo_flag(cur)) && i + 1 < args.len() {
+            let next = &args[i + 1];
+            let paired = format!("{cur} {next}");
+            let redacted_pair = crate::ledger::redact::text(&paired);
+            let redacted_next = redacted_pair
+                .strip_prefix(&format!("{cur} "))
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::ledger::redact::text(next));
+            out.push(crate::ledger::redact::text(cur));
+            out.push(redacted_next);
+            i += 2;
+        } else {
+            out.push(crate::ledger::redact::text(cur));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Trims and bounds a display/group label from external client files so a
+/// single oversized label cannot be cloned across thousands of repo tuples.
+fn cap_import_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_IMPORT_LABEL_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_IMPORT_LABEL_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = trimmed[..end].trim_end();
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded.to_owned())
     }
 }
 
@@ -486,7 +525,7 @@ fn read_bounded(path: &Path) -> Result<String, String> {
     })
 }
 
-fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
+fn scan_custom_path(path: &Path, filter: ImportSourceFilter, acc: &mut Accumulator) {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => {
@@ -543,24 +582,87 @@ fn scan_custom_path(path: &Path, acc: &mut Accumulator) {
         scan_lazygit_state_file(path, acc);
     } else if lower_name.ends_with(".sublime_session") {
         scan_sublime_merge_session_file(path, acc);
-    } else if lower_name == "repositories.json" && lower_path.contains("fork") {
-        scan_fork_repositories_file(path, acc);
-    } else if lower_name == "repositories.json" && lower_path.contains("github") {
-        scan_github_desktop_json_file(path, acc);
     } else if lower_name.ends_with(".json") {
-        // Could be mcp.json, Fork repositories.json, GitHub Desktop JSON, or GitKraken config.
-        if lower_name == "repositories.json" || lower_name == "local-repositories.json" {
-            scan_fork_repositories_file(path, acc);
-        } else {
-            let source = if lower_path.contains("cursor") {
-                "cursor"
-            } else {
-                "claude_code"
-            };
-            scan_mcp_json_file(path, source, acc);
+        match filter {
+            ImportSourceFilter::GitHubDesktop => scan_github_desktop_json_file(path, acc),
+            ImportSourceFilter::Fork => scan_fork_repositories_file(path, acc),
+            ImportSourceFilter::GitKraken => {
+                let _ = scan_gitkraken_config(path, "custom", None, acc);
+            }
+            ImportSourceFilter::Cursor => scan_mcp_json_file(path, "cursor", acc),
+            ImportSourceFilter::ClaudeCode => scan_mcp_json_file(path, "claude_code", acc),
+            _ => {
+                if lower_name == "repositories.json" || lower_name == "local-repositories.json" {
+                    scan_repo_list_json_auto(path, acc);
+                } else {
+                    let source = if lower_path.contains("cursor") {
+                        "cursor"
+                    } else {
+                        "claude_code"
+                    };
+                    scan_mcp_json_file(path, source, acc);
+                }
+            }
         }
     } else {
-        scan_gitkraken_config(path, None, acc);
+        let _ = scan_gitkraken_config(path, "custom", None, acc);
+    }
+}
+
+/// Inspects a neutral `repositories.json` / `local-repositories.json` file's
+/// JSON structure to distinguish GitHub Desktop exports (`localRepositories`,
+/// `lastSelectedRepository`, `localPath`, `owner`) from Fork formats regardless
+/// of directory name.
+fn scan_repo_list_json_auto(path: &Path, acc: &mut Accumulator) {
+    acc.record_source(path);
+    let text = match read_bounded(path) {
+        Ok(t) => t,
+        Err(e) => {
+            acc.warnings.push(e);
+            return;
+        }
+    };
+    let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
+        Ok(v) => v,
+        Err(e) => {
+            acc.warnings
+                .push(format!("Could not parse {}: {e}", path.display()));
+            return;
+        }
+    };
+    if looks_like_github_desktop_json(&val, 0) {
+        collect_github_desktop_entries(&val, None, 0, acc);
+    } else {
+        let mut out = Vec::new();
+        collect_fork_entries(&val, None, 0, &mut out);
+        for (raw_path, name, group) in out {
+            acc.push_repo(&raw_path, name.as_deref(), "fork", group.as_deref());
+        }
+    }
+}
+
+fn looks_like_github_desktop_json(val: &Value, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match val {
+        Value::Object(obj) => {
+            if obj.contains_key("localRepositories")
+                || obj.contains_key("lastSelectedRepository")
+                || obj.contains_key("lastSelectedRepositoryPath")
+                || obj.contains_key("localPath")
+                || obj.contains_key("owner")
+            {
+                return true;
+            }
+            obj.values()
+                .any(|v| looks_like_github_desktop_json(v, depth + 1))
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .take(32)
+            .any(|item| looks_like_github_desktop_json(item, depth + 1)),
+        _ => false,
     }
 }
 
@@ -832,10 +934,17 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
     }
     for root in dedup_paths(roots) {
         let root_cfg = root.join("config");
-        if path_exists_or_symlink(&root_cfg) {
-            scan_gitkraken_config(&root_cfg, Some("default"), acc);
-        }
-        scan_gitkraken_workspace_dir(&root.join("workspaces"), Some("default"), acc);
+        let root_display = if path_exists_or_symlink(&root_cfg) {
+            scan_gitkraken_config(&root_cfg, "default", Some("default"), acc)
+        } else {
+            None
+        };
+        scan_gitkraken_workspace_dir(
+            &root.join("workspaces"),
+            "default",
+            root_display.as_deref().or(Some("default")),
+            acc,
+        );
 
         let profiles_dir = root.join("profiles");
         if profiles_dir.is_dir() {
@@ -845,14 +954,22 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
                     if !p.is_dir() {
                         continue;
                     }
-                    let profile_group = p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                    let profile_id = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_owned();
                     let cfg = p.join("config");
-                    if path_exists_or_symlink(&cfg) {
-                        scan_gitkraken_config(&cfg, profile_group.as_deref(), acc);
-                    }
+                    let display_name = if path_exists_or_symlink(&cfg) {
+                        scan_gitkraken_config(&cfg, &profile_id, Some(&profile_id), acc)
+                    } else {
+                        None
+                    };
                     scan_gitkraken_workspace_dir(
                         &p.join("workspaces"),
-                        profile_group.as_deref(),
+                        &profile_id,
+                        display_name.as_deref().or(Some(&profile_id)),
                         acc,
                     );
                 }
@@ -861,7 +978,12 @@ fn scan_gitkraken(home: &Path, appdata: Option<&Path>, acc: &mut Accumulator) {
     }
 }
 
-fn scan_gitkraken_workspace_dir(ws_dir: &Path, default_group: Option<&str>, acc: &mut Accumulator) {
+fn scan_gitkraken_workspace_dir(
+    ws_dir: &Path,
+    profile_id: &str,
+    display_group: Option<&str>,
+    acc: &mut Accumulator,
+) {
     if !ws_dir.is_dir() {
         return;
     }
@@ -901,18 +1023,21 @@ fn scan_gitkraken_workspace_dir(ws_dir: &Path, default_group: Option<&str>, acc:
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(fallback_name);
-        let group_label = format_gitkraken_group(default_group, ws_name);
+        let group_label = format_gitkraken_group(display_group, ws_name);
         extract_gitkraken_repo_list(&val, group_label.as_deref(), acc);
         if let Some(ws_label) = ws_name {
-            acc.record_gitkraken_profile(GitKrakenProfileSummary {
-                profile_name: default_group.unwrap_or("default").to_owned(),
-                source: "gitkraken".to_owned(),
-                git_user_name: None,
-                git_user_email: None,
-                ssh_key_path: None,
-                use_local_ssh_agent: None,
-                workspace_names: vec![ws_label.to_owned()],
-            });
+            acc.record_gitkraken_profile(
+                profile_id,
+                GitKrakenProfileSummary {
+                    profile_name: display_group.unwrap_or(profile_id).to_owned(),
+                    source: "gitkraken".to_owned(),
+                    git_user_name: None,
+                    git_user_email: None,
+                    ssh_key_path: None,
+                    use_local_ssh_agent: None,
+                    workspace_names: vec![ws_label.to_owned()],
+                },
+            );
         }
     }
 }
@@ -989,13 +1114,18 @@ fn redact_ssh_path_reference(raw: Option<&str>) -> Option<String> {
     redact_profile_field(Some(trimmed))
 }
 
-fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Accumulator) {
+fn scan_gitkraken_config(
+    path: &Path,
+    profile_id: &str,
+    default_group: Option<&str>,
+    acc: &mut Accumulator,
+) -> Option<String> {
     acc.record_source(path);
     let text = match read_bounded(path) {
         Ok(t) => t,
         Err(e) => {
             acc.warnings.push(e);
-            return;
+            return None;
         }
     };
     let val: Value = match serde_json::from_str(&strip_jsonc(&text)) {
@@ -1003,7 +1133,7 @@ fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Acc
         Err(e) => {
             acc.warnings
                 .push(format!("Could not parse {}: {e}", path.display()));
-            return;
+            return None;
         }
     };
     let profile_name = val
@@ -1014,38 +1144,8 @@ fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Acc
         .filter(|s| !s.is_empty())
         .or(default_group);
 
-    for key in ["recentRepos", "repositories", "projects", "recentProjects"] {
-        if let Some(arr) = val.get(key).and_then(Value::as_array) {
-            extract_gitkraken_repo_items(arr, profile_name, acc);
-        }
-    }
-
-    // Bookmarked / pinned / favorite repositories.
-    let bookmark_group = format_gitkraken_group(profile_name, Some("Bookmarks"));
-    for key in [
-        "bookmarks",
-        "bookmarkedRepos",
-        "pinnedRepos",
-        "favorites",
-        "favoriteRepos",
-    ] {
-        if let Some(arr) = val.get(key).and_then(Value::as_array) {
-            extract_gitkraken_repo_items(arr, bookmark_group.as_deref(), acc);
-        } else if let Some(obj) = val.get(key).and_then(Value::as_object) {
-            for (folder_name, entry) in obj {
-                let grp = format_gitkraken_group(profile_name, Some(folder_name));
-                if let Some(arr) = entry.as_array() {
-                    extract_gitkraken_repo_items(arr, grp.as_deref(), acc);
-                } else if let Some(s) = entry.as_str() {
-                    acc.push_repo(s, None, "gitkraken", grp.as_deref());
-                } else if entry.is_object() {
-                    extract_gitkraken_repo_items(std::slice::from_ref(entry), grp.as_deref(), acc);
-                }
-            }
-        }
-    }
-
-    // Inline workspace definitions.
+    // Inline workspace definitions first so explicit workspace labels take
+    // precedence over generic recent-repository entries.
     let mut workspace_names = Vec::new();
     if let Some(workspaces) = val.get("workspaces") {
         match workspaces {
@@ -1086,6 +1186,38 @@ fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Acc
         }
     }
 
+    // Bookmarked / pinned / favorite repositories before recentRepos so
+    // explicit bookmark groups are retained when a repo is also recent.
+    let bookmark_group = format_gitkraken_group(profile_name, Some("Bookmarks"));
+    for key in [
+        "bookmarks",
+        "bookmarkedRepos",
+        "pinnedRepos",
+        "favorites",
+        "favoriteRepos",
+    ] {
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            extract_gitkraken_repo_items(arr, bookmark_group.as_deref(), acc);
+        } else if let Some(obj) = val.get(key).and_then(Value::as_object) {
+            for (folder_name, entry) in obj {
+                let grp = format_gitkraken_group(profile_name, Some(folder_name));
+                if let Some(arr) = entry.as_array() {
+                    extract_gitkraken_repo_items(arr, grp.as_deref(), acc);
+                } else if let Some(s) = entry.as_str() {
+                    acc.push_repo(s, None, "gitkraken", grp.as_deref());
+                } else if entry.is_object() {
+                    extract_gitkraken_repo_items(std::slice::from_ref(entry), grp.as_deref(), acc);
+                }
+            }
+        }
+    }
+
+    for key in ["recentRepos", "repositories", "projects", "recentProjects"] {
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            extract_gitkraken_repo_items(arr, profile_name, acc);
+        }
+    }
+
     // Redacted per-profile Git author and SSH path reference metadata.
     let git_user_name = redact_profile_field(
         val.get("userName")
@@ -1120,16 +1252,20 @@ fn scan_gitkraken_config(path: &Path, default_group: Option<&str>, acc: &mut Acc
         || use_local_ssh_agent.is_some()
         || !workspace_names.is_empty()
     {
-        acc.record_gitkraken_profile(GitKrakenProfileSummary {
-            profile_name: profile_name.unwrap_or("default").to_owned(),
-            source: "gitkraken".to_owned(),
-            git_user_name,
-            git_user_email,
-            ssh_key_path,
-            use_local_ssh_agent,
-            workspace_names,
-        });
+        acc.record_gitkraken_profile(
+            profile_id,
+            GitKrakenProfileSummary {
+                profile_name: profile_name.unwrap_or(profile_id).to_owned(),
+                source: "gitkraken".to_owned(),
+                git_user_name,
+                git_user_email,
+                ssh_key_path,
+                use_local_ssh_agent,
+                workspace_names,
+            },
+        );
     }
+    profile_name.map(str::to_owned)
 }
 
 fn scan_fork(
@@ -1207,13 +1343,12 @@ fn collect_fork_entries(
             }
         }
         Value::Object(obj) => {
-            let local_group = obj
+            let owned_local_group = obj
                 .get("group")
                 .or_else(|| obj.get("category"))
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(inherited_group);
+                .and_then(cap_import_label);
+            let local_group = owned_local_group.as_deref().or(inherited_group);
 
             if let Some(raw_path) = obj
                 .get("path")
@@ -1224,7 +1359,7 @@ fn collect_fork_entries(
                     .get("name")
                     .or_else(|| obj.get("title"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .and_then(cap_import_label);
                 out.push((raw_path.to_owned(), name, local_group.map(str::to_owned)));
             }
 
@@ -1240,12 +1375,11 @@ fn collect_fork_entries(
                             .get("name")
                             .or_else(|| child.get("title"))
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
+                            .and_then(cap_import_label);
                         if child.get("path").is_some() || child.get("repoPath").is_some() {
                             collect_fork_entries(child, local_group, depth + 1, out);
                         } else {
-                            let next_group = child_group.or(local_group);
+                            let next_group = child_group.as_deref().or(local_group);
                             collect_fork_entries(child, next_group, depth + 1, out);
                         }
                     }
@@ -1298,33 +1432,19 @@ fn scan_sublime_merge_session_file(path: &Path, acc: &mut Accumulator) {
 }
 
 /// Parses Sublime Merge `Session.sublime_session` JSON into
-/// `(path, optional_name, optional_group)` tuples.
+/// `(path, optional_name, optional_group)` tuples. Active window tabs are
+/// emitted before `recent` entries so deduplication preserves tab title and
+/// window group metadata.
 pub fn parse_sublime_merge_session(text: &str) -> Result<Vec<ParsedRepoTuple>, String> {
     let val: Value =
         serde_json::from_str(&strip_jsonc(text)).map_err(|e| format!("invalid JSON: {e}"))?;
     let mut out = Vec::new();
-    if let Some(recent) = val.get("recent").and_then(Value::as_array) {
-        for item in recent {
-            match item {
-                Value::String(s) => out.push((s.clone(), None, Some("Recent".to_owned()))),
-                Value::Object(obj) => {
-                    if let Some(p) = obj.get("path").and_then(Value::as_str) {
-                        let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
-                        out.push((p.to_owned(), name, Some("Recent".to_owned())));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     if let Some(windows) = val.get("windows").and_then(Value::as_array) {
         for (idx, win) in windows.iter().enumerate() {
             let group = win
                 .get("name")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+                .and_then(cap_import_label)
                 .unwrap_or_else(|| format!("Window {}", idx + 1));
             if let Some(tabs) = win.get("tabs").and_then(Value::as_array) {
                 for tab in tabs {
@@ -1337,10 +1457,27 @@ pub fn parse_sublime_merge_session(text: &str) -> Result<Vec<ParsedRepoTuple>, S
                             .get("title")
                             .or_else(|| tab.get("name"))
                             .and_then(Value::as_str)
-                            .map(str::to_owned);
+                            .and_then(cap_import_label);
                         out.push((raw.to_owned(), name, Some(group.clone())));
                     }
                 }
+            }
+        }
+    }
+    if let Some(recent) = val.get("recent").and_then(Value::as_array) {
+        for item in recent {
+            match item {
+                Value::String(s) => out.push((s.clone(), None, Some("Recent".to_owned()))),
+                Value::Object(obj) => {
+                    if let Some(p) = obj.get("path").and_then(Value::as_str) {
+                        let name = obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .and_then(cap_import_label);
+                        out.push((p.to_owned(), name, Some("Recent".to_owned())));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1841,10 +1978,7 @@ fn collect_tower_plist_nodes(
             }
         }
         PlistValue::Dict(_) => {
-            let name = node
-                .get_str("name")
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let name = node.get_str("name").and_then(cap_import_label);
             let raw_path = node
                 .get_str("fileURL")
                 .or_else(|| node.get_str("fileUrl"))
@@ -1853,15 +1987,11 @@ fn collect_tower_plist_nodes(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(raw) = raw_path {
-                out.push((
-                    raw.to_owned(),
-                    name.map(str::to_owned),
-                    group.map(str::to_owned),
-                ));
+                out.push((raw.to_owned(), name.clone(), group.map(str::to_owned)));
             }
             if let Some(children) = node.get("children") {
                 let next_group = if raw_path.is_none() {
-                    name.or(group)
+                    name.as_deref().or(group)
                 } else {
                     group
                 };
@@ -1980,322 +2110,6 @@ fn collect_github_desktop_entries(
         }
         _ => {}
     }
-}
-
-/// Resolves Waylode's user MCP configuration file (`<config_dir>/mcp.json`).
-pub fn default_waylode_mcp_config_path() -> Result<PathBuf, CommandError> {
-    crate::tool_config::default_config_dir()
-        .map(|dir| dir.join("mcp.json"))
-        .ok_or_else(|| CommandError::plain("Could not determine Waylode user config directory"))
-}
-
-/// Validates, deduplicates, redacts, and atomically applies selected MCP
-/// servers into Waylode's user `mcp.json`.
-pub fn apply_imported_mcp_servers(
-    servers: Vec<ImportedMcpEntry>,
-) -> Result<ApplyMcpServersResult, CommandError> {
-    let path = default_waylode_mcp_config_path()?;
-    apply_imported_mcp_servers_to_path(&path, &servers)
-}
-
-/// Applies selected MCP servers to an explicit target path (used by
-/// [`apply_imported_mcp_servers`] and hermetic unit tests).
-pub fn apply_imported_mcp_servers_to_path(
-    path: &Path,
-    servers: &[ImportedMcpEntry],
-) -> Result<ApplyMcpServersResult, CommandError> {
-    if servers.is_empty() {
-        return Err(CommandError::plain(
-            "Select at least one MCP server to apply",
-        ));
-    }
-    if servers.len() > MAX_MCP_APPLY_BATCH {
-        return Err(CommandError::plain(format!(
-            "Cannot apply more than {MAX_MCP_APPLY_BATCH} MCP servers at once"
-        )));
-    }
-
-    let mut root = read_waylode_mcp_config_for_write(path).map_err(CommandError::plain)?;
-    let servers_map = match root.get_mut("mcpServers") {
-        Some(Value::Object(map)) => map,
-        Some(_) => {
-            return Err(CommandError::plain(format!(
-                "{} has a non-object `mcpServers` field",
-                path.display()
-            )));
-        }
-        None => {
-            root.insert(
-                "mcpServers".to_owned(),
-                Value::Object(serde_json::Map::new()),
-            );
-            match root.get_mut("mcpServers") {
-                Some(Value::Object(map)) => map,
-                _ => unreachable!(),
-            }
-        }
-    };
-
-    let mut result = ApplyMcpServersResult {
-        config_path: path.display().to_string(),
-        applied_count: 0,
-        skipped_count: 0,
-        renamed_count: 0,
-        outcomes: Vec::with_capacity(servers.len()),
-    };
-    let mut dirty = false;
-
-    for raw in servers {
-        let name = validate_mcp_server_name(&raw.name).map_err(CommandError::plain)?;
-        let command = validate_mcp_command(&raw.command).map_err(CommandError::plain)?;
-        let args = validate_mcp_args(&raw.args).map_err(CommandError::plain)?;
-        let source = raw.source.trim().to_owned();
-
-        let candidate_val = serde_json::json!({
-            "command": command,
-            "args": args,
-        });
-
-        if let Some(existing) = servers_map.get(&name) {
-            if mcp_server_matches(existing, &command, &args) {
-                result.skipped_count += 1;
-                result.outcomes.push(AppliedMcpServerOutcome {
-                    original_name: name.clone(),
-                    saved_name: name,
-                    source,
-                    status: "skipped_duplicate".to_owned(),
-                });
-                continue;
-            }
-            // Existing entry differs: pick a conflict-safe name without overwriting.
-            let renamed = pick_conflict_safe_mcp_name(servers_map, &name, &source);
-            servers_map.insert(renamed.clone(), candidate_val);
-            result.applied_count += 1;
-            result.renamed_count += 1;
-            dirty = true;
-            result.outcomes.push(AppliedMcpServerOutcome {
-                original_name: name,
-                saved_name: renamed,
-                source,
-                status: "renamed".to_owned(),
-            });
-        } else {
-            servers_map.insert(name.clone(), candidate_val);
-            result.applied_count += 1;
-            dirty = true;
-            result.outcomes.push(AppliedMcpServerOutcome {
-                original_name: name.clone(),
-                saved_name: name,
-                source,
-                status: "added".to_owned(),
-            });
-        }
-    }
-
-    if dirty {
-        write_waylode_mcp_config_atomic(path, &root).map_err(CommandError::plain)?;
-    }
-    Ok(result)
-}
-
-fn validate_mcp_server_name(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("MCP server name cannot be empty".to_owned());
-    }
-    if trimmed.len() > MAX_MCP_NAME_LEN {
-        return Err(format!(
-            "MCP server name '{trimmed}' exceeds {MAX_MCP_NAME_LEN} characters"
-        ));
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(format!(
-            "MCP server name '{trimmed}' contains invalid control characters"
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn validate_mcp_command(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("MCP server command cannot be empty".to_owned());
-    }
-    if trimmed.len() > MAX_MCP_COMMAND_LEN {
-        return Err(format!(
-            "MCP server command exceeds {MAX_MCP_COMMAND_LEN} characters"
-        ));
-    }
-    if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
-        return Err("MCP server command contains invalid control characters".to_owned());
-    }
-    Ok(crate::ledger::redact::text(trimmed))
-}
-
-fn validate_mcp_args(args: &[String]) -> Result<Vec<String>, String> {
-    if args.len() > MAX_MCP_ARGS_COUNT {
-        return Err(format!(
-            "MCP server has more than {MAX_MCP_ARGS_COUNT} arguments"
-        ));
-    }
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        if arg.contains('\0') {
-            return Err("MCP server argument contains NUL byte".to_owned());
-        }
-        out.push(crate::ledger::redact::text(arg));
-    }
-    Ok(out)
-}
-
-fn mcp_server_matches(existing: &Value, command: &str, args: &[String]) -> bool {
-    let existing_cmd = existing
-        .get("command")
-        .or_else(|| existing.get("url"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if existing_cmd != command {
-        return false;
-    }
-    let existing_args: Vec<&str> = existing
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    existing_args.len() == args.len()
-        && existing_args
-            .iter()
-            .zip(args.iter())
-            .all(|(a, b)| *a == b.as_str())
-}
-
-fn pick_conflict_safe_mcp_name(
-    existing: &serde_json::Map<String, Value>,
-    base_name: &str,
-    source: &str,
-) -> String {
-    let slug: String = source
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let slug = slug.trim_matches('-');
-    if !slug.is_empty() {
-        let with_source = format!("{base_name}-{slug}");
-        if !existing.contains_key(&with_source) {
-            return with_source;
-        }
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = if !slug.is_empty() {
-            format!("{base_name}-{slug}-{n}")
-        } else {
-            format!("{base_name}-{n}")
-        };
-        if !existing.contains_key(&candidate) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn ensure_non_symlink_parent(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    match std::fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to write under symlinked directory {}",
-                    parent.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("{} is not a directory", parent.display()));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ensure_non_symlink_parent(parent)?;
-            std::fs::create_dir(parent)
-                .map_err(|err| format!("could not create {}: {err}", parent.display()))
-        }
-        Err(e) => Err(format!("could not inspect {}: {e}", parent.display())),
-    }
-}
-
-fn read_waylode_mcp_config_for_write(
-    path: &Path,
-) -> Result<serde_json::Map<String, Value>, String> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
-        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "Refusing to overwrite symlinked or non-regular file at {}",
-                    path.display()
-                ));
-            }
-            let raw = read_bounded(path)?;
-            if raw.trim().is_empty() {
-                return Ok(serde_json::Map::new());
-            }
-            match serde_json::from_str::<Value>(&raw) {
-                Ok(Value::Object(map)) => Ok(map),
-                Ok(_) => Err(format!("{} is not a JSON object", path.display())),
-                Err(e) => Err(format!("{} is not valid JSON: {e}", path.display())),
-            }
-        }
-    }
-}
-
-fn write_waylode_mcp_config_atomic(
-    path: &Path,
-    root: &serde_json::Map<String, Value>,
-) -> Result<(), String> {
-    ensure_non_symlink_parent(path)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "Refusing to overwrite symlinked or non-regular file at {}",
-                path.display()
-            ));
-        }
-    }
-    let mut text = serde_json::to_string_pretty(root)
-        .map_err(|e| format!("could not serialize {}: {e}", path.display()))?;
-    text.push('\n');
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mcp.json");
-    let tmp = parent.join(format!(".{file_name}.waylode-tmp-{}", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .map_err(|e| format!("could not create {}: {e}", tmp.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("could not write {}: {e}", tmp.display())
-        })?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("could not replace {}: {e}", path.display())
-    })
 }
 
 fn scan_codex_toml(path: &Path, acc: &mut Accumulator) {
@@ -2921,7 +2735,10 @@ mod tests {
         assert!(preview
             .repositories
             .iter()
-            .any(|r| r.source == "sublime_merge" && r.path == repo_smerge.to_string_lossy()));
+            .any(|r| r.source == "sublime_merge"
+                && r.name == "Core"
+                && r.group.as_deref() == Some("Main")
+                && r.path == repo_smerge.to_string_lossy()));
         assert!(preview
             .repositories
             .iter()
@@ -3045,12 +2862,14 @@ mod tests {
                 "userEmail": "ada@example.com",
                 "sshPrivateKey": "/Users/ada/.ssh/id_ed25519",
                 "useLocalAgent": true,
+                "recentRepos": [{{ "path": {}, "name": "Bookmark Tool" }}],
                 "bookmarks": [{{ "path": {}, "name": "Bookmark Tool" }}],
                 "workspaces": [{{
                     "name": "Platform",
                     "repositories": [{{ "path": {}, "name": "Service" }}]
                 }}]
             }}"#,
+            quoted(&bm_repo),
             quoted(&bm_repo),
             quoted(&ws_repo)
         );
@@ -3091,8 +2910,10 @@ mod tests {
             && r.group.as_deref() == Some("Corp / Platform")));
         assert!(preview.repositories.iter().any(|r| r.source == "gitkraken"
             && r.path == ext_ws_repo.to_string_lossy()
-            && r.group.as_deref() == Some("corp / Shared Libs")));
+            && r.group.as_deref() == Some("Corp / Shared Libs")));
 
+        // `Corp` and directory `corp` must merge into a single profile summary.
+        assert_eq!(preview.gitkraken_profiles.len(), 2);
         let corp = preview
             .gitkraken_profiles
             .iter()
@@ -3105,7 +2926,10 @@ mod tests {
             Some("/Users/ada/.ssh/id_ed25519")
         );
         assert_eq!(corp.use_local_ssh_agent, Some(true));
-        assert!(corp.workspace_names.contains(&"Platform".to_owned()));
+        assert_eq!(
+            corp.workspace_names,
+            vec!["Platform".to_owned(), "Shared Libs".to_owned()]
+        );
 
         let leak = preview
             .gitkraken_profiles
@@ -3165,100 +2989,87 @@ mod tests {
     }
 
     #[test]
-    fn apply_mcp_servers_deduplicates_renames_redacts_and_refuses_symlinks() {
+    fn redacts_standalone_secret_flag_value_and_handles_neutral_github_desktop_json_and_long_labels(
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("waylode/mcp.json");
+        let repo = dir.path().join("neutral-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let quoted = serde_json::to_string(&repo.to_string_lossy()).unwrap();
 
-        // Pre-seed an existing user entry for "waylode" with different args.
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        // 1. Standalone opaque value after `--api-key` must be redacted in preview.
+        let mcp_path = dir.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
         std::fs::write(
-            &cfg_path,
+            &mcp_path,
             r#"{
-  "mcpServers": {
-    "waylode": { "command": "waylode-mcp", "args": ["--custom"] },
-    "devmap": { "command": "devmap", "args": ["mcp"] }
-  }
-}"#,
+                "mcpServers": {
+                    "opaque": {
+                        "command": "npx",
+                        "args": ["-y", "--api-key", "opaque-non-vendor-secret-999"]
+                    }
+                }
+            }"#,
         )
         .unwrap();
-
-        let incoming = vec![
-            // Exact duplicate of existing "devmap" -> skipped_duplicate
-            ImportedMcpEntry {
-                name: "devmap".to_owned(),
-                command: "devmap".to_owned(),
-                args: vec!["mcp".to_owned()],
-                source: "claude_code".to_owned(),
-            },
-            // Name collision with different args -> conflict-safe rename, never overwrite!
-            ImportedMcpEntry {
-                name: "waylode".to_owned(),
-                command: "waylode-mcp".to_owned(),
-                args: vec!["--read-only".to_owned()],
-                source: "codex".to_owned(),
-            },
-            // New server with secret token in args -> redacted via ledger::redact::text
-            ImportedMcpEntry {
-                name: "linear".to_owned(),
-                command: "npx".to_owned(),
-                args: vec![
-                    "-y".to_owned(),
-                    "--api-key".to_owned(),
-                    "sk-proj-secret1234567890abcdef".to_owned(),
-                ],
-                source: "cursor".to_owned(),
-            },
-        ];
-
-        let res = apply_imported_mcp_servers_to_path(&cfg_path, &incoming).unwrap();
-        assert_eq!(res.applied_count, 2);
-        assert_eq!(res.skipped_count, 1);
-        assert_eq!(res.renamed_count, 1);
-        assert_eq!(res.outcomes[0].status, "skipped_duplicate");
-        assert_eq!(res.outcomes[1].status, "renamed");
-        assert_eq!(res.outcomes[1].saved_name, "waylode-codex");
-        assert_eq!(res.outcomes[2].status, "added");
-
-        let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        // Original user "waylode" entry must be untouched.
-        assert_eq!(
-            written
-                .pointer("/mcpServers/waylode/args/0")
-                .and_then(Value::as_str),
-            Some("--custom")
-        );
-        // Renamed entry is present.
-        assert_eq!(
-            written
-                .pointer("/mcpServers/waylode-codex/args/0")
-                .and_then(Value::as_str),
-            Some("--read-only")
-        );
-        // Secret was redacted.
-        let linear_args = written
-            .pointer("/mcpServers/linear/args")
-            .and_then(Value::as_array)
-            .unwrap();
+        let mcp_preview = preview_workspace_imports_with_roots(
+            Some(dir.path()),
+            None,
+            ImportSourceFilter::Cursor,
+            None,
+        )
+        .unwrap();
+        let opaque = mcp_preview
+            .mcp_servers
+            .iter()
+            .find(|m| m.name == "opaque")
+            .expect("opaque MCP server parsed");
         assert!(
-            !linear_args
+            !opaque
+                .args
                 .iter()
-                .any(|v| v.as_str().unwrap_or_default().contains("sk-proj-secret")),
-            "secret leaked into written mcp.json: {linear_args:?}"
+                .any(|a| a.contains("opaque-non-vendor-secret-999")),
+            "standalone secret value leaked into preview: {:?}",
+            opaque.args
         );
 
-        #[cfg(unix)]
-        {
-            let real = dir.path().join("real-target.json");
-            std::fs::write(&real, "{}").unwrap();
-            let sym = dir.path().join("sym-mcp.json");
-            std::os::unix::fs::symlink(&real, &sym).unwrap();
-            let err = apply_imported_mcp_servers_to_path(&sym, &incoming).unwrap_err();
+        // 2. Neutral Downloads/repositories.json with GitHub Desktop `localRepositories` + `localPath`.
+        let downloads = dir.path().join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let ghd_export = downloads.join("repositories.json");
+        std::fs::write(
+            &ghd_export,
+            format!(
+                r#"{{ "localRepositories": [{{ "localPath": {quoted}, "name": "Neutral" }}] }}"#
+            ),
+        )
+        .unwrap();
+        for filter in [ImportSourceFilter::GitHubDesktop, ImportSourceFilter::All] {
+            let custom_preview = preview_workspace_imports_with_roots(
+                Some(dir.path()),
+                None,
+                filter,
+                Some(&ghd_export),
+            )
+            .unwrap();
             assert!(
-                err.message().to_lowercase().contains("symlink"),
-                "{}",
-                err.message()
+                custom_preview.repositories.iter().any(|r| {
+                    r.source == "github_desktop"
+                        && r.name == "Neutral"
+                        && r.path == repo.to_string_lossy()
+                }),
+                "filter {filter:?} failed to parse neutral GitHub Desktop JSON: {:?}",
+                custom_preview.repositories
             );
         }
+
+        // 3. Oversized Fork group labels are capped to MAX_IMPORT_LABEL_BYTES.
+        let huge_label = "g".repeat(2_048);
+        let fork_json = format!(
+            r#"{{ "groups": [{{ "name": "{huge_label}", "repositories": [{quoted}] }}] }}"#
+        );
+        let parsed = parse_fork_repositories_json(&fork_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let grp = parsed[0].2.as_deref().expect("group present");
+        assert!(grp.len() <= MAX_IMPORT_LABEL_BYTES, "len={}", grp.len());
     }
 }

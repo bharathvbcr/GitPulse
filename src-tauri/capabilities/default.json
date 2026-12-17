@@ -496,7 +496,6 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-workspace-import-apply-mcp",
     "allow-cmd-export-diagnostics-bundle"
   ]
 }

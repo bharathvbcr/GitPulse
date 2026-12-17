@@ -4,7 +4,6 @@
   import {
     Check,
     Copy,
-    Download,
     FolderGit2,
     KeyRound,
     Layers,
@@ -19,10 +18,7 @@
   import Checkbox from "../Checkbox.svelte";
   import type { FolderList, FolderListing, FolderPreview } from "../../repos/trustedFolders";
   import {
-    applyImportedMcpServers,
     previewWorkspaceImport,
-    type ApplyMcpServersResult,
-    type ImportedMcpEntry,
     type WorkspaceImportPreview,
   } from "../../settings/platformOps";
   import {
@@ -58,7 +54,6 @@
   let openingSelected = $state(false);
   let trustingFolder = $state<string | null>(null);
   let trustNotice = $state<string | null>(null);
-  let applyingMcpKey = $state<string | null>(null);
   let mcpStatusNotice = $state<string | null>(null);
   let mcpError = $state<string | null>(null);
   let copiedKey = $state<string | null>(null);
@@ -167,39 +162,6 @@
       trustNotice = formatError(err);
     } finally {
       trustingFolder = null;
-    }
-  }
-
-  function formatApplySummary(res: ApplyMcpServersResult): string {
-    const parts: string[] = [];
-    if (res.applied_count > 0) {
-      parts.push(`Applied ${res.applied_count} MCP server${res.applied_count === 1 ? "" : "s"}`);
-    }
-    if (res.renamed_count > 0) {
-      const renamedLabels = res.outcomes
-        .filter((o) => o.status === "renamed")
-        .map((o) => `${o.original_name} → ${o.saved_name}`);
-      parts.push(`renamed on conflict (${renamedLabels.join(", ")})`);
-    }
-    if (res.skipped_count > 0) {
-      parts.push(`${res.skipped_count} already configured`);
-    }
-    const summary = parts.length > 0 ? parts.join(" · ") : "No changes written";
-    return `${summary} (${res.config_path})`;
-  }
-
-  async function applyMcpEntries(entries: ImportedMcpEntry[], key: string) {
-    if (entries.length === 0 || applyingMcpKey) return;
-    applyingMcpKey = key;
-    mcpError = null;
-    mcpStatusNotice = null;
-    try {
-      const res = await applyImportedMcpServers(entries);
-      mcpStatusNotice = formatApplySummary(res);
-    } catch (err) {
-      mcpError = formatError(err);
-    } finally {
-      applyingMcpKey = null;
     }
   }
 
@@ -458,18 +420,6 @@
                   <button
                     type="button"
                     class="gp-btn"
-                    data-variant="primary"
-                    data-size="xs"
-                    disabled={applyingMcpKey !== null}
-                    onclick={() => void applyMcpEntries(preview.mcp_servers, "__all__")}
-                    data-testid="mcp-apply-all-btn"
-                  >
-                    <Download size={11} />
-                    <span>Apply all</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-btn"
                     data-size="xs"
                     onclick={() =>
                       void copyJson(formatAllMcpServersJson(preview.mcp_servers), "__all__")
@@ -516,7 +466,7 @@
                         <span>{item.entry.name}</span>
                         {#if item.renamed}
                           <span class="gp-chip" data-tone="warn">
-                            Saves as {item.resolvedName}
+                            Copies as {item.resolvedName}
                           </span>
                         {/if}
                         <span class="gp-chip" data-tone="neutral">
@@ -528,18 +478,6 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-variant="primary"
-                        data-size="xs"
-                        disabled={applyingMcpKey !== null}
-                        onclick={() => void applyMcpEntries([item.entry], rowKey)}
-                        data-testid="mcp-apply-btn"
-                      >
-                        <Download size={11} />
-                        <span>Apply</span>
-                      </button>
                       <button
                         type="button"
                         class="gp-btn"
