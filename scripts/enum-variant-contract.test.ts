@@ -364,6 +364,22 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "SigningMode",
+    "Study 004 off-by-default research_provenance prototype (engine/research_provenance/dsse.rs): serialized only to Git notes and the research CLI's JSON output; no Tauri command or event returns it",
+  ],
+  [
+    "DsseVerifyError",
+    "Study 004 off-by-default research_provenance prototype (engine/research_provenance/dsse.rs): internal verification error returned only by the research CLI and tests; no Tauri command or event returns it",
+  ],
+  [
+    "AttestationStatus",
+    "Study 004 off-by-default research_provenance prototype (engine/research_provenance/rekor.rs): serialized inside Git attestation notes; BlameLine exposes only an optional string summary when the research feature is enabled",
+  ],
+  [
+    "VerificationOutcome",
+    "Study 004 off-by-default research_provenance prototype (engine/research_provenance/rekor.rs): serialized only by the research CLI verifier and tests; no Tauri command or event returns it",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

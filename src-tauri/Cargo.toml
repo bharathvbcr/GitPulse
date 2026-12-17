@@ -73,11 +73,6 @@ path = "src/bin/waylode-hook.rs"
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
 
-[[bin]]
-name = "waylode-provenance"
-path = "src/bin/waylode-provenance.rs"
-required-features = ["research-code-provenance"]
-
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
 # and the gate is deeper than the name suggests: it forwards `wry/transparent`,
@@ -365,6 +360,11 @@ path = "examples/webview_regressions.rs"
 [[example]]
 name = "e2e_seed_trust"
 path = "examples/e2e_seed_trust.rs"
+
+[[example]]
+name = "waylode-provenance"
+path = "examples/waylode-provenance.rs"
+required-features = ["research-code-provenance"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

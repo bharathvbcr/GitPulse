@@ -77,9 +77,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn init_temp_repo() -> tempfile::TempDir {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/study004-tests");
-    std::fs::create_dir_all(&base).expect("create target/study004-tests");
-    let dir = tempfile::tempdir_in(&base).expect("tempdir");
+    let dir = tempfile::tempdir().expect("tempdir");
     run_git(dir.path(), &["init", "-b", "main"]);
     run_git(dir.path(), &["config", "user.name", "Test User"]);
     run_git(dir.path(), &["config", "user.email", "test@waylode.dev"]);
