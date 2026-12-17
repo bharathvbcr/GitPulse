@@ -669,9 +669,9 @@
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
       {#if unreachable}
-        <button type="button" class="text-xs underline hover:text-white" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
+        <button type="button" class="text-xs underline hover:text-textPrimary" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
       {/if}
-      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
+      <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
     </div>
   {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>

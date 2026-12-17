@@ -52,7 +52,7 @@ export const BRAND_LOGO_PALETTE_MAP: Readonly<Record<BrandLogoPalette, BrandLogo
     shade: ["#1d4ed8", "#1e3a8a"],
     deep: "#0c1b4d",
     darkGrad: ["#7dd3fc", "#38bdf8", "#3b82f6"],
-    lightGrad: ["#0284c7", "#2563eb", "#1d4ed8"],
+    lightGrad: ["#0369a1", "#2563eb", "#1d4ed8"],
   },
   lodestar: {
     id: "lodestar",
@@ -63,7 +63,7 @@ export const BRAND_LOGO_PALETTE_MAP: Readonly<Record<BrandLogoPalette, BrandLogo
     shade: ["#0f766e", "#0369a1"],
     deep: "#082f49",
     darkGrad: ["#fbbf24", "#2dd4bf", "#38bdf8"],
-    lightGrad: ["#d97706", "#0d9488", "#0284c7"],
+    lightGrad: ["#b45309", "#0f766e", "#0369a1"],
   },
   oxblood: {
     id: "oxblood",
@@ -73,7 +73,7 @@ export const BRAND_LOGO_PALETTE_MAP: Readonly<Record<BrandLogoPalette, BrandLogo
     lit: ["#f87171", "#ef4444", "#b91c1c"],
     shade: ["#991b1b", "#630e0e"],
     deep: "#330606",
-    darkGrad: ["#f87171", "#ef4444", "#b91c1c"],
+    darkGrad: ["#fca5a5", "#f87171", "#ef4444"],
     lightGrad: ["#dc2626", "#b91c1c", "#991b1b"],
   },
   gilded: {
@@ -85,7 +85,7 @@ export const BRAND_LOGO_PALETTE_MAP: Readonly<Record<BrandLogoPalette, BrandLogo
     shade: ["#b45309", "#78350f"],
     deep: "#3b1806",
     darkGrad: ["#fef08a", "#fbbf24", "#d97706"],
-    lightGrad: ["#d97706", "#b45309", "#92400e"],
+    lightGrad: ["#b45309", "#92400e", "#78350f"],
   },
 } as const;
 

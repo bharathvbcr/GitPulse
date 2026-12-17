@@ -2,9 +2,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
+import { BRAND_LOGO_PALETTES, BRAND_LOGO_PALETTE_MAP } from "./appearance/brandLogo";
 import { TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -223,6 +224,42 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       for (const preset of ACCENTS) {
         expect(contrastRatio(ink, preset.rgb[theme]), `${preset.id} (${theme})`).toBeGreaterThanOrEqual(TEXT_MIN);
       }
+    });
+
+    it("keeps on-accent ink at 4.5:1 across every stop and midpoint of every brand gradient palette and default CSS declaration", () => {
+      const ink = triplet(theme, "c-on-accent");
+      const toRgb = (hex: string): Rgb => {
+        const rgb = parseHex(hex);
+        if (!rgb) throw new Error(`invalid hex color ${hex}`);
+        return rgb;
+      };
+      const midpoint = (a: Rgb, b: Rgb): Rgb => [
+        (a[0] + b[0]) / 2,
+        (a[1] + b[1]) / 2,
+        (a[2] + b[2]) / 2,
+      ];
+      const checkStops = (label: string, stops: readonly string[]) => {
+        const rgbs = stops.map(toRgb);
+        rgbs.forEach((rgb, index) => {
+          expect(contrastRatio(ink, rgb), `${label} stop ${index} (${stops[index]})`).toBeGreaterThanOrEqual(TEXT_MIN);
+        });
+        for (let i = 0; i < rgbs.length - 1; i += 1) {
+          const mid = midpoint(rgbs[i], rgbs[i + 1]);
+          expect(contrastRatio(ink, mid), `${label} midpoint ${i}-${i + 1} (${stops[i]}..${stops[i + 1]})`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      };
+
+      for (const palette of BRAND_LOGO_PALETTES) {
+        const stops = theme === "light" ? palette.lightGrad : palette.darkGrad;
+        checkStops(`${palette.id} (${theme})`, stops);
+      }
+
+      const gradMatch = blocks[theme].match(/--brand-gradient:\s*linear-gradient\(([\s\S]*?)\);/);
+      if (!gradMatch) throw new Error(`missing --brand-gradient in the ${theme} theme`);
+      const cssStops = [...gradMatch[1].matchAll(/#[0-9a-fA-F]{6}\b/g)].map((m) => m[0].toLowerCase());
+      const expectedDefault = theme === "light" ? BRAND_LOGO_PALETTE_MAP.cobalt.lightGrad : BRAND_LOGO_PALETTE_MAP.cobalt.darkGrad;
+      expect(cssStops, `default --brand-gradient (${theme})`).toEqual([...expectedDefault]);
+      checkStops(`app.css default (${theme})`, cssStops);
     });
 
     it("is what deriveTokens produces for the shipped base (the CSS has not drifted from the derivation)", () => {

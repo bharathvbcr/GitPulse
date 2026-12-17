@@ -1264,7 +1264,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --field-focus-edge: rgb(var(--c-accent) / 0.55);
     --brand-gradient: linear-gradient(
       135deg,
-      #0284c7 0%,
+      #0369a1 0%,
       #2563eb 52%,
       #1d4ed8 100%
     );

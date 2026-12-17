@@ -599,7 +599,7 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const lodestarLight = planAppearance(prefs({ logoPalette: "lodestar" }), macLight);
     expect(lodestarLight.vars["--brand-gradient"]).toBe(
-      "linear-gradient(135deg, #d97706 0%, #0d9488 52%, #0284c7 100%)",
+      "linear-gradient(135deg, #b45309 0%, #0f766e 52%, #0369a1 100%)",
     );
 
     const oxbloodDark = planAppearance(prefs({ logoPalette: "oxblood" }), mac);

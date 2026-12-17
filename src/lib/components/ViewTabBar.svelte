@@ -379,7 +379,7 @@
         <SectionIcon size={13} class="shrink-0 text-textMuted" aria-hidden="true" />
         <span class="flex-1 min-w-0 truncate">{section.label}</span>
         {#if flag}
-          <span class="shrink-0 rounded-full px-1.5 text-micro font-semibold text-white {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'}" title={flag.reason}
+          <span class="shrink-0 rounded-full px-1.5 text-micro font-semibold {flag.tone === 'rose' ? 'bg-danger text-onDanger' : 'bg-warn text-onWarn'}" title={flag.reason}
             >{flag.count ?? "!"}</span
           >
         {/if}
