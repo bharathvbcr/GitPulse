@@ -1300,8 +1300,8 @@ export interface CodeintelBlastUnattributed {
   end_line: number | null;
   reason_kind: UnattributedReasonKind | string;
   reason: string;
-  nearest_symbol?: string | null;
-  lines_away?: number | null;
+  nearest_symbol?: string;
+  lines_away?: number;
 }
 
 /** One symbol reached by the inbound walk from a hunk's seeds. */
@@ -1353,7 +1353,7 @@ export interface CodeintelHunkImpactItem {
   modules: CodeintelBlastModule[];
   unattributed: CodeintelBlastUnattributed[];
   refusals: string[];
-  walk_incomplete?: string | null;
+  walk_incomplete?: string;
 }
 
 /** Batch response from `cmd_codeintel_hunk_impact`. */

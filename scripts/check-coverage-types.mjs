@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * 468 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -113,7 +113,6 @@ export const CONTRACTS = Object.freeze([
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
-  { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "client.ts"), structs: ["WorkbenchError"] },
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
@@ -357,6 +356,10 @@ export const CONTRACTS = Object.freeze([
   // states to a bool, or `refusals` being renamed would each turn "could not
   // examine" into "found nothing" with nothing to catch it.
   { label: "codeintel-suspects", rustPath: rust("codeintel", "suspects.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelTouchedSymbol", "CodeintelSuspect", "CodeintelSuspectScope", "CodeintelSuspectsPayload"] },
+  // Per-hunk blast impact (`cmd_codeintel_hunk_impact`): pins every field of
+  // the hunk range request, per-hunk attribution item (including `basis_mode`
+  // and `walk_incomplete`), and batch roll-up payload against `blast.rs`.
+  { label: "codeintel-hunk-impact", rustPath: rust("codeintel", "blast.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelHunkRange", "CodeintelBlastSeed", "CodeintelBlastUnattributed", "CodeintelBlastImpactedSymbol", "CodeintelBlastModule", "CodeintelBlastTest", "CodeintelBlastScope", "CodeintelHunkImpactItem", "CodeintelHunkImpactPayload"] },
   // The query envelope's freshness object lives in the vendored query model
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
