@@ -129,7 +129,13 @@
       if (summary.appliedRecipesCount > 0) {
         parts.push(`${summary.appliedRecipesCount} terminal recipe(s)`);
       }
-      importStatus = parts.length > 0 ? `Imported ${parts.join(", ")}.` : "Config imported (no recognized sections).";
+      const baseStatus =
+        parts.length > 0
+          ? `Imported ${parts.join(", ")}.`
+          : "Config imported (no recognized sections).";
+      importStatus = summary.strippedCustomEditor
+        ? `${baseStatus} Custom editor command was skipped and must be approved locally in Settings.`
+        : baseStatus;
     } catch (err) {
       importError = formatError(err);
     }

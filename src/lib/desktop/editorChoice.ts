@@ -3,7 +3,8 @@
  *
  * Mirrors `EditorChoice` in `src-tauri/src/desktop/editor.rs`
  * (`#[serde(rename_all = "snake_case")]`), supporting the 11 named editor
- * presets plus `{"custom": "<template>"}` with `{file}`, `{line}`, `{col}`, `{repo}`.
+ * presets plus `"custom"`, which selects the backend-approved template in
+ * `ToolConfig` (never a raw command string over IPC).
  */
 export type EditorPreset =
   | "auto"
@@ -18,14 +19,9 @@ export type EditorPreset =
   | "sublime"
   | "windsurf";
 
-/** A type alias rather than an interface, so scripts/enum-variant-contract.test.ts can resolve it as the `Custom` payload variant. */
-export type CustomEditorChoice = {
-  custom: string;
-};
+export type EditorChoice = EditorPreset | "custom";
 
-export type EditorChoice = EditorPreset | CustomEditorChoice;
-
-export type EditorSegmentValue = EditorPreset | "custom";
+export type EditorSegmentValue = EditorChoice;
 
 /** The first installed of the configured auto-discovery order. */
 export const DEFAULT_EDITOR_CHOICE: EditorChoice = "auto";
@@ -45,30 +41,21 @@ export const EDITOR_CHOICES: readonly { value: EditorPreset; label: string }[] =
   { value: "windsurf", label: "Windsurf" },
 ];
 
-/** Settings segmented/selector options including the custom `$EDITOR` template mode. */
+/** Settings selector options including the backend-approved custom editor mode. */
 export const EDITOR_SEGMENT_OPTIONS: readonly { value: EditorSegmentValue; label: string }[] = [
   ...EDITOR_CHOICES,
   { value: "custom", label: "Custom command…" },
 ];
-
-export function isCustomEditorChoice(value: unknown): value is CustomEditorChoice {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const keys = Object.keys(value);
-  if (keys.length !== 1 || keys[0] !== "custom") return false;
-  const raw = (value as { custom: unknown }).custom;
-  return typeof raw === "string" && raw.trim().length > 0;
-}
 
 export function isEditorPreset(value: unknown): value is EditorPreset {
   return typeof value === "string" && EDITOR_CHOICES.some((choice) => choice.value === value);
 }
 
 export function isEditorChoice(value: unknown): value is EditorChoice {
-  return isEditorPreset(value) || isCustomEditorChoice(value);
+  return isEditorPreset(value) || value === "custom";
 }
 
 export function normalizeEditorChoice(value: unknown): EditorChoice {
-  if (isEditorPreset(value)) return value;
-  if (isCustomEditorChoice(value)) return { custom: value.custom.trim() };
+  if (isEditorChoice(value)) return value;
   return DEFAULT_EDITOR_CHOICE;
 }

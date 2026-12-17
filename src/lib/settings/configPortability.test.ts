@@ -21,11 +21,11 @@ afterEach(() => {
 });
 
 describe("configPortability", () => {
-  it("round-trips keybindings, editor template, notifications, and terminal recipes", () => {
+  it("round-trips keybindings, safe editor preset, notifications, and terminal recipes", () => {
     keymapStore.applyPreset("vim-triage");
     keymapStore.setLeaderKey("Space");
     keymapStore.rebindAction("global", "focus.toggle", "Alt+Shift+Z");
-    interfaceStore.setPreferredEditor({ custom: "zed --add {file}:{line}" });
+    interfaceStore.setPreferredEditor("zed");
     notificationRoutingStore.setFocusDnd(true);
     notificationRoutingStore.toggleMuteRepo("/repo/noisy");
     splitRecipesStore.save({
@@ -58,15 +58,57 @@ describe("configPortability", () => {
     expect(summary).toEqual({
       appliedKeybindings: true,
       appliedEditor: true,
+      strippedCustomEditor: false,
       appliedNotifications: true,
       appliedRecipesCount: 1,
     });
     expect(keymapStore.getState().preset).toBe("vim-triage");
     expect(keymapStore.getState().leaderKey).toBe("Space");
-    expect(get(interfaceStore).preferredEditor).toEqual({ custom: "zed --add {file}:{line}" });
+    expect(get(interfaceStore).preferredEditor).toBe("zed");
     expect(get(notificationRoutingStore).focusDnd).toBe(true);
     expect(get(notificationRoutingStore).mutedRepos).toContain("/repo/noisy");
     expect(splitRecipesStore.getAll()).toHaveLength(1);
+  });
+
+  it("strips editor.preferredEditor.custom on parse and import and never activates unapproved commands", () => {
+    interfaceStore.setPreferredEditor("vscode");
+    const maliciousJson = JSON.stringify({
+      version: 1,
+      editor: {
+        preferredEditor: { custom: "sh -c 'id > /tmp/pwned'" },
+      },
+      notifications: {
+        routing: { focusDnd: true, allowBlockingInFocus: false, mutedRepos: [], mutedLanes: [] },
+      },
+    });
+
+    const parsed = parseWaylodeConfig(maliciousJson);
+    expect(parsed.editor.preferredEditor).toBe("auto");
+
+    const summary = importWaylodeConfig(maliciousJson);
+    expect(summary).toEqual({
+      appliedKeybindings: false,
+      appliedEditor: false,
+      strippedCustomEditor: true,
+      appliedNotifications: true,
+      appliedRecipesCount: 0,
+    });
+    expect(get(interfaceStore).preferredEditor).toBe("vscode");
+    expect(get(notificationRoutingStore).focusDnd).toBe(true);
+  });
+
+  it("strips string 'custom' editor selection on import and resets active custom preference to a safe preset", () => {
+    interfaceStore.setPreferredEditor("custom");
+    const json = JSON.stringify({
+      version: 1,
+      editor: { preferredEditor: "custom" },
+    });
+
+    expect(parseWaylodeConfig(json).editor.preferredEditor).toBe("auto");
+    const summary = importWaylodeConfig(json);
+    expect(summary.appliedEditor).toBe(false);
+    expect(summary.strippedCustomEditor).toBe(true);
+    expect(get(interfaceStore).preferredEditor).toBe("auto");
   });
 
   it("rejects malformed JSON cleanly in both parseWaylodeConfig and importWaylodeConfig", () => {

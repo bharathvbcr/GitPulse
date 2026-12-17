@@ -139,11 +139,13 @@
   import HostLoadDiskGuardSetting from "./HostLoadDiskGuardSetting.svelte";
   import WatchScopeSetting from "./WatchScopeSetting.svelte";
   import {
+    DEFAULT_EDITOR_CHOICE,
     EDITOR_SEGMENT_OPTIONS,
-    isCustomEditorChoice,
     isEditorPreset,
     type EditorSegmentValue,
   } from "../desktop/editorChoice";
+  import { getToolConfig, saveToolConfig } from "../tools/externalTools";
+  import { describeError } from "../ui/copy/describeFailure";
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
@@ -285,42 +287,63 @@
   // Live, not cached with the platform snapshot: a model can finish downloading
   // and Apple Intelligence can be switched off while GitPulse is running.
   let apple = $state<AppleIntelligenceStatus | null>(null);
-  let customEditorSelected = $state(isCustomEditorChoice($interfaceStore.preferredEditor));
-  let customEditorTemplate = $state(
-    isCustomEditorChoice($interfaceStore.preferredEditor)
-      ? $interfaceStore.preferredEditor.custom
-      : "",
-  );
+  let customEditorSelected = $state($interfaceStore.preferredEditor === "custom");
+  let savedCustomEditor = $state<string | null>(null);
+  let customEditorTemplate = $state("");
+  let customEditorDirty = $state(false);
+  let customEditorSaving = $state(false);
+  let customEditorStatus = $state<string | null>(null);
+  let customEditorError = $state<string | null>(null);
+
+  async function refreshCustomEditor() {
+    try {
+      const view = await getToolConfig();
+      if (!isOpen) return;
+      const approved = view.config.custom_editor?.trim() || null;
+      savedCustomEditor = approved;
+      if (!customEditorDirty) {
+        customEditorTemplate = approved ?? "";
+      }
+    } catch {
+      // Non-desktop harness or unavailable config; keep local draft state.
+    }
+  }
+
+  $effect(() => {
+    if (isOpen) {
+      untrack(() => {
+        customEditorDirty = false;
+        customEditorStatus = null;
+        customEditorError = null;
+      });
+      void refreshCustomEditor();
+    }
+  });
 
   $effect(() => {
     const pref = $interfaceStore.preferredEditor;
-    if (isCustomEditorChoice(pref)) {
+    if (pref === "custom") {
       customEditorSelected = true;
-      customEditorTemplate = pref.custom;
-    } else if (!untrack(() => customEditorSelected)) {
-      // Untracked: this effect writes the flag above, so reading it tracked
-      // would make it invalidate itself. Leaving the custom segment clears the
-      // template in `selectEditorSegment`, where the flag changes.
-      customEditorTemplate = "";
     }
   });
 
   const selectedEditorSegment = $derived<EditorSegmentValue>(
-    isCustomEditorChoice($interfaceStore.preferredEditor) || customEditorSelected
+    $interfaceStore.preferredEditor === "custom" || customEditorSelected
       ? "custom"
       : $interfaceStore.preferredEditor,
   );
 
   function selectEditorSegment(next: EditorSegmentValue) {
+    customEditorStatus = null;
+    customEditorError = null;
     if (next === "custom") {
       customEditorSelected = true;
-      if (customEditorTemplate.trim().length > 0) {
-        interfaceStore.setPreferredEditor({ custom: customEditorTemplate.trim() });
+      if (savedCustomEditor) {
+        interfaceStore.setPreferredEditor("custom");
       }
       return;
     }
     customEditorSelected = false;
-    customEditorTemplate = "";
     if (isEditorPreset(next)) {
       interfaceStore.setPreferredEditor(next);
     }
@@ -328,9 +351,61 @@
 
   function updateCustomEditorTemplate(value: string) {
     customEditorTemplate = value;
+    customEditorDirty = true;
     customEditorSelected = true;
-    if (value.trim().length > 0) {
-      interfaceStore.setPreferredEditor({ custom: value.trim() });
+    customEditorStatus = null;
+    customEditorError = null;
+  }
+
+  async function saveCustomEditorTemplate() {
+    const trimmed = customEditorTemplate.trim();
+    customEditorStatus = null;
+    customEditorError = null;
+    if (!trimmed) {
+      customEditorError = "Enter a custom editor command template before saving.";
+      return;
+    }
+    customEditorSaving = true;
+    try {
+      const view = await getToolConfig();
+      const updated = await saveToolConfig({
+        ...view.config,
+        custom_editor: trimmed,
+      });
+      const approved = updated.config.custom_editor?.trim() || trimmed;
+      savedCustomEditor = approved;
+      customEditorTemplate = approved;
+      customEditorDirty = false;
+      interfaceStore.setPreferredEditor("custom");
+      customEditorStatus = "Custom editor approved and saved.";
+    } catch (err) {
+      customEditorError = describeError(err, "repo");
+    } finally {
+      customEditorSaving = false;
+    }
+  }
+
+  async function clearCustomEditorTemplate() {
+    customEditorStatus = null;
+    customEditorError = null;
+    customEditorSaving = true;
+    try {
+      const view = await getToolConfig();
+      await saveToolConfig({
+        ...view.config,
+        custom_editor: null,
+      });
+      savedCustomEditor = null;
+      customEditorTemplate = "";
+      customEditorDirty = false;
+      if ($interfaceStore.preferredEditor === "custom") {
+        interfaceStore.setPreferredEditor(DEFAULT_EDITOR_CHOICE);
+      }
+      customEditorStatus = "Custom editor cleared.";
+    } catch (err) {
+      customEditorError = describeError(err, "repo");
+    } finally {
+      customEditorSaving = false;
     }
   }
 
@@ -1668,19 +1743,54 @@
                       {/each}
                     </select>
                     {#if selectedEditorSegment === "custom"}
-                      <div class="mt-2 space-y-1">
-                        <input
-                          type="text"
-                          aria-label="Custom editor command template"
-                          data-testid="preferred-editor-custom-input"
-                          class="gp-field w-full font-mono text-meta"
-                          placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
-                          value={customEditorTemplate}
-                          oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
-                        />
+                      <div class="mt-2 space-y-1.5">
+                        <div class="flex items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label="Custom editor command template"
+                            data-testid="preferred-editor-custom-input"
+                            class="gp-field flex-1 font-mono text-meta"
+                            placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
+                            value={customEditorTemplate}
+                            disabled={customEditorSaving}
+                            oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
+                          />
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="preferred-editor-custom-save"
+                            disabled={customEditorSaving || customEditorTemplate.trim().length === 0}
+                            onclick={() => void saveCustomEditorTemplate()}
+                          >
+                            {customEditorSaving ? "Saving…" : "Save"}
+                          </button>
+                          {#if savedCustomEditor}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-testid="preferred-editor-custom-clear"
+                              disabled={customEditorSaving}
+                              onclick={() => void clearCustomEditorTemplate()}
+                            >
+                              Clear
+                            </button>
+                          {/if}
+                        </div>
                         <p class="text-textMuted text-micro">
-                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
+                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>). Saving requires native OS confirmation and rejects raw shell interpreters.
                         </p>
+                        {#if customEditorStatus}
+                          <p class="text-textSecondary text-micro" data-testid="preferred-editor-custom-status">
+                            {customEditorStatus}
+                          </p>
+                        {/if}
+                        {#if customEditorError}
+                          <p class="text-danger text-micro" data-testid="preferred-editor-custom-error">
+                            {customEditorError}
+                          </p>
+                        {/if}
                       </div>
                     {/if}
                     <p class="text-textMuted text-micro mt-1.5">

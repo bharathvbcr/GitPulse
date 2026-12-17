@@ -98,6 +98,7 @@ export interface ToolConfigView {
       dismissed: boolean;
     };
     shared_checkout_guard?: SharedCheckoutGuardMode;
+    custom_editor?: string | null;
   };
   path: string;
   stale: Array<{ field: string; path: string; reason: string; detail: string }>;

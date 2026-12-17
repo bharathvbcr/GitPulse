@@ -2,8 +2,10 @@
 //!
 //! GitPulse cannot host editor extensions, so it hands the file to the editor
 //! the user already has. The webview picks from a **closed** set
-//! ([`EditorChoice`]); the program names and flags in here are constants, so
-//! the page can never name a program to run, only which of four to prefer.
+//! ([`EditorChoice`]); built-in program names and flags are constants here, and
+//! [`EditorChoice::Custom`] resolves solely from the backend-approved template
+//! in [`crate::tool_config`] (gated by native OS confirmation), so the page can
+//! never supply a command string over IPC.
 //!
 //! The path is validated by the same gate "open with the default app" uses
 //! ([`super::shell::resolve_trusted`]): repository root and relative path
@@ -33,7 +35,7 @@ const STDERR_TAIL_BYTES: usize = 2048;
 
 /// Which editor to hand a file to. Spelled `auto`, `vscode`, `antigravity`,
 /// `cursor`, `zed`, `neovim`, `helix`, `emacs`, `jetbrains`, `sublime`,
-/// `windsurf`, or `{"custom": "..."}` on the wire.
+/// `windsurf`, or `custom` on the wire.
 /// `antigravity` is the Antigravity IDE (a VS Code fork), not the separate
 /// Antigravity agent app, which has no file-open launcher.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -52,8 +54,8 @@ pub enum EditorChoice {
     Jetbrains,
     Sublime,
     Windsurf,
-    /// User-configured command template supporting `{file}`, `{line}`, `{col}`, `{repo}`.
-    Custom(String),
+    /// Selects the backend-approved custom editor template stored in `ToolConfig`.
+    Custom,
 }
 
 /// One concrete editor: everything about launching it is a constant here.
@@ -82,7 +84,7 @@ const AUTO_ORDER: [Editor; 4] = [
 impl Editor {
     fn from_choice(choice: &EditorChoice) -> Option<Self> {
         match choice {
-            EditorChoice::Auto | EditorChoice::Custom(_) => None,
+            EditorChoice::Auto | EditorChoice::Custom => None,
             EditorChoice::Vscode => Some(Self::VsCode),
             EditorChoice::Antigravity => Some(Self::Antigravity),
             EditorChoice::Cursor => Some(Self::Cursor),
@@ -251,108 +253,6 @@ fn locate(
         .find_map(|prog| find_on_path(prog).map(PathBuf::from))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedTemplate {
-    program: String,
-    args: Vec<String>,
-}
-
-fn split_template_words(template: &str) -> Result<Vec<String>, CommandError> {
-    let trimmed = template.trim();
-    if trimmed.is_empty() {
-        return Err("Custom editor template cannot be empty".into());
-    }
-    if trimmed.contains(['\0', '\r', '\n']) {
-        return Err("Custom editor template cannot contain control characters".into());
-    }
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some('"') => {
-                if ch == '"' {
-                    quote = None;
-                } else if ch == '\\' {
-                    let Some(next) = chars.next() else {
-                        return Err("Custom editor template has a trailing backslash".into());
-                    };
-                    if matches!(next, '"' | '\\' | '$' | '`') {
-                        cur.push(next);
-                    } else {
-                        cur.push('\\');
-                        cur.push(next);
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            None => match ch {
-                ' ' | '\t' => {
-                    if in_token {
-                        words.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                '\'' | '"' => {
-                    in_token = true;
-                    quote = Some(ch);
-                }
-                '\\' => {
-                    let Some(next) = chars.next() else {
-                        return Err("Custom editor template has a trailing backslash".into());
-                    };
-                    in_token = true;
-                    cur.push(next);
-                }
-                other => {
-                    in_token = true;
-                    cur.push(other);
-                }
-            },
-            Some(_) => {}
-        }
-    }
-    if quote.is_some() {
-        return Err("Custom editor template has an unclosed quote".into());
-    }
-    if in_token {
-        words.push(cur);
-    }
-    if words.is_empty() || words[0].is_empty() {
-        return Err("Custom editor template must name a program".into());
-    }
-    if words[0].contains("{file}")
-        || words[0].contains("{line}")
-        || words[0].contains("{col}")
-        || words[0].contains("{repo}")
-    {
-        return Err("Custom editor template program cannot be a placeholder".into());
-    }
-    Ok(words)
-}
-
-fn parse_custom_template(template: &str) -> Result<ParsedTemplate, CommandError> {
-    let mut words = split_template_words(template)?;
-    let program = words.remove(0);
-    if !words.iter().any(|w| w.contains("{file}")) {
-        words.push("{file}".to_string());
-    }
-    Ok(ParsedTemplate {
-        program,
-        args: words,
-    })
-}
-
 fn expand_custom_args(
     args: &[String],
     file: &str,
@@ -406,28 +306,29 @@ fn expand_custom_args(
     out
 }
 
-/// Parses `$VISUAL` / `$EDITOR` style strings into an [`EditorChoice`].
+/// Parses `$VISUAL` / `$EDITOR` style strings into a built-in [`EditorChoice`].
+/// Never promotes an arbitrary command into an unconfirmed custom execution path.
 pub fn from_env_editor_value(value: &str) -> Option<EditorChoice> {
-    let words = split_template_words(value).ok()?;
+    let words = crate::tool_config::split_custom_editor_words(value).ok()?;
     if words.len() == 1 && !words[0].contains('/') && !words[0].contains('\\') {
         let base = words[0].to_ascii_lowercase();
-        return Some(match base.as_str() {
-            "code" => EditorChoice::Vscode,
-            "antigravity-ide" => EditorChoice::Antigravity,
-            "cursor" => EditorChoice::Cursor,
-            "zed" => EditorChoice::Zed,
-            "nvim" | "neovim" => EditorChoice::Neovim,
-            "hx" | "helix" => EditorChoice::Helix,
-            "emacs" | "emacsclient" => EditorChoice::Emacs,
+        return match base.as_str() {
+            "code" => Some(EditorChoice::Vscode),
+            "antigravity-ide" => Some(EditorChoice::Antigravity),
+            "cursor" => Some(EditorChoice::Cursor),
+            "zed" => Some(EditorChoice::Zed),
+            "nvim" | "neovim" => Some(EditorChoice::Neovim),
+            "hx" | "helix" => Some(EditorChoice::Helix),
+            "emacs" | "emacsclient" => Some(EditorChoice::Emacs),
             "idea" | "rustrover" | "webstorm" | "pycharm" | "goland" | "clion" => {
-                EditorChoice::Jetbrains
+                Some(EditorChoice::Jetbrains)
             }
-            "subl" => EditorChoice::Sublime,
-            "windsurf" => EditorChoice::Windsurf,
-            _ => EditorChoice::Custom(value.trim().to_string()),
-        });
+            "subl" => Some(EditorChoice::Sublime),
+            "windsurf" => Some(EditorChoice::Windsurf),
+            _ => None,
+        };
     }
-    Some(EditorChoice::Custom(value.trim().to_string()))
+    None
 }
 
 /// Reads `$VISUAL` then `$EDITOR` to resolve a user-preferred editor choice.
@@ -493,12 +394,25 @@ fn locate_custom(
 /// The editor to run and where its launcher is.
 fn resolve_editor(
     choice: &EditorChoice,
+    custom_template: Option<&str>,
     macos: bool,
     find_in_dir: &dyn Fn(&str, &Path) -> Option<PathBuf>,
     find_on_path: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(ResolvedEditor, PathBuf), CommandError> {
-    if let EditorChoice::Custom(template) = choice {
-        let parsed = parse_custom_template(template)?;
+    if matches!(choice, EditorChoice::Custom) {
+        let template = custom_template
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                not_found(
+                    EditorChoice::Custom,
+                    "No approved custom editor is configured. Configure and approve a custom \
+                     editor command in Settings."
+                        .to_string(),
+                )
+            })?;
+        let parsed = crate::tool_config::validate_custom_editor_template(template)
+            .map_err(CommandError::plain)?;
         let launcher =
             locate_custom(&parsed.program, find_in_dir, find_on_path).ok_or_else(|| {
                 not_found(
@@ -630,6 +544,7 @@ fn open_with(
         relative,
         None,
         choice,
+        None,
         line,
         column,
         macos,
@@ -645,6 +560,7 @@ fn open_with_repo(
     relative: &str,
     repo_root: Option<&str>,
     choice: EditorChoice,
+    custom_template: Option<&str>,
     line: Option<u32>,
     column: Option<u32>,
     macos: bool,
@@ -652,7 +568,8 @@ fn open_with_repo(
     find_on_path: &dyn Fn(&str) -> Option<String>,
     run: &RunLauncher<'_>,
 ) -> Result<(), CommandError> {
-    let (editor, launcher) = resolve_editor(&choice, macos, find_in_dir, find_on_path)?;
+    let (editor, launcher) =
+        resolve_editor(&choice, custom_template, macos, find_in_dir, find_on_path)?;
     check_position(&editor, target, line, column)?;
     // The absolute path the gate built, so no argument can begin with `-`.
     let path = process::plain_path_text(&target.to_string_lossy());
@@ -720,11 +637,15 @@ fn open_in_editor(
     line: Option<u32>,
     column: Option<u32>,
 ) -> Result<(), CommandError> {
+    let approved_custom = matches!(choice, EditorChoice::Custom)
+        .then(crate::tool_config::custom_editor)
+        .flatten();
     open_with_repo(
         target,
         relative,
         repo,
         choice,
+        approved_custom.as_deref(),
         line,
         column,
         cfg!(target_os = "macos"),
@@ -1446,20 +1367,57 @@ mod tests {
     }
 
     #[test]
-    fn custom_editor_templates_serialize_and_expand_placeholders_safely() {
-        let choice =
-            EditorChoice::Custom("my-ed --repo {repo} --line {line} --col {col} {file}".into());
-        let wire = serde_json::to_string(&choice).unwrap();
-        let back: EditorChoice = serde_json::from_str(&wire).unwrap();
-        assert_eq!(back, choice);
+    fn custom_editor_choice_is_closed_set_and_resolves_only_backend_template() {
+        // Closed-set IPC: `"custom"` deserializes to unit variant, raw `{"custom": "..."}` is rejected.
+        assert_eq!(
+            serde_json::from_str::<EditorChoice>("\"custom\"").unwrap(),
+            EditorChoice::Custom
+        );
+        assert_eq!(
+            serde_json::to_string(&EditorChoice::Custom).unwrap(),
+            "\"custom\""
+        );
+        for raw in [
+            r#"{"custom":"sh -c id"}"#,
+            r#"{"custom":"nvim {file}"}"#,
+            r#"{"custom":""}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<EditorChoice>(raw).is_err(),
+                "{raw} must be rejected at IPC deserialization"
+            );
+        }
 
         let (_dir, target) = file_in_temp("a.rs");
+
+        // Fails closed when no approved backend template is configured.
+        let (no_calls, no_run) = recording();
+        let err = open_with_repo(
+            &target,
+            "src/a.rs",
+            Some("/repo"),
+            EditorChoice::Custom,
+            None,
+            Some(10),
+            None,
+            false,
+            &|_, _| None,
+            &|_| Some("/usr/local/bin/my-ed".to_string()),
+            &no_run,
+        )
+        .expect_err("unconfigured custom editor must fail closed");
+        assert_eq!(err.kind(), IpcErrorKind::EditorNotFound);
+        assert!(no_calls.borrow().is_empty());
+
+        // Runs only the backend-supplied template and expands placeholders safely.
+        let template = "my-ed --repo {repo} --line {line} --col {col} {file}";
         let (calls, run) = recording();
         open_with_repo(
             &target,
             "src/a.rs",
             Some("/repo"),
-            choice.clone(),
+            EditorChoice::Custom,
+            Some(template),
             Some(42),
             Some(7),
             false,
@@ -1490,7 +1448,8 @@ mod tests {
             &target,
             "src/a.rs",
             Some("/repo"),
-            choice,
+            EditorChoice::Custom,
+            Some(template),
             None,
             None,
             false,
@@ -1505,13 +1464,13 @@ mod tests {
         );
 
         // Bare `{file}:{line}:{col}` template drops `:{line}:{col}` when None, and `:{col}` when col is None.
-        let compact = EditorChoice::Custom("hx {file}:{line}:{col}".into());
         let (calls3, run3) = recording();
         open_with_repo(
             &target,
             "src/a.rs",
             Some("/repo"),
-            compact.clone(),
+            EditorChoice::Custom,
+            Some("hx {file}:{line}:{col}"),
             Some(9),
             None,
             false,
@@ -1525,16 +1484,25 @@ mod tests {
             vec![format!("{}:9", target.to_string_lossy())]
         );
 
-        // Invalid custom templates are rejected.
-        for bad in ["", "   ", "ed 'unclosed", "{file} arg", "ed\narg"] {
-            assert!(parse_custom_template(bad).is_err(), "{bad:?} must fail");
+        // Invalid custom templates (including raw shells) are rejected even if present on disk.
+        for bad in [
+            "",
+            "   ",
+            "ed 'unclosed",
+            "{file} arg",
+            "ed\narg",
+            "sh -c id",
+            "/bin/bash -lc id",
+        ] {
+            assert!(
+                crate::tool_config::validate_custom_editor_template(bad).is_err(),
+                "{bad:?} must fail"
+            );
         }
 
-        // $EDITOR mapping works cleanly.
+        // $EDITOR mapping matches built-in presets only and never promotes arbitrary commands.
         assert_eq!(from_env_editor_value("nvim"), Some(EditorChoice::Neovim));
-        assert_eq!(
-            from_env_editor_value("wezterm cli -- {file}:{line}"),
-            Some(EditorChoice::Custom("wezterm cli -- {file}:{line}".into()))
-        );
+        assert_eq!(from_env_editor_value("wezterm cli -- {file}:{line}"), None);
+        assert_eq!(from_env_editor_value("sh -c id"), None);
     }
 }

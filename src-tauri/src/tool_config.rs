@@ -2140,6 +2140,12 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// User-approved custom external editor command template (e.g.
+    /// `nvim --server /tmp/nvim.pipe --remote +{line} {file}`). Gated behind
+    /// `desktop::confirm::native` in [`save_confirmed`] so webview script
+    /// cannot register an arbitrary executable without native OS approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_editor: Option<String>,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,6 +2252,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            custom_editor: None,
             unknown: serde_json::Map::new(),
         }
     }
@@ -3560,6 +3567,187 @@ pub fn invalidate_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// Maximum byte length accepted for a persisted custom editor command template.
+const MAX_CUSTOM_EDITOR_TEMPLATE_BYTES: usize = 2048;
+
+/// Raw shell and script interpreters rejected as direct custom editor programs
+/// so the custom editor setting cannot be abused as a generic shell runner.
+const FORBIDDEN_CUSTOM_EDITOR_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "mksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "nu",
+    "nushell",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "osascript",
+];
+
+/// Parsed and validated custom editor command template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCustomEditorTemplate {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+fn is_raw_shell_interpreter(program: &str) -> bool {
+    let base = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(&base);
+    FORBIDDEN_CUSTOM_EDITOR_SHELLS.contains(&stem)
+}
+
+/// Splits a custom editor template into argv words, handling single/double
+/// quotes and backslash escapes without invoking a shell.
+pub(crate) fn split_custom_editor_words(template: &str) -> Result<Vec<String>, String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err("Custom editor template cannot be empty".into());
+    }
+    if trimmed.len() > MAX_CUSTOM_EDITOR_TEMPLATE_BYTES {
+        return Err(format!(
+            "Custom editor template exceeds {MAX_CUSTOM_EDITOR_TEMPLATE_BYTES} bytes"
+        ));
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err("Custom editor template cannot contain control characters".into());
+    }
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    let Some(next) = chars.next() else {
+                        return Err("Custom editor template has a trailing backslash".into());
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        words.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err("Custom editor template has a trailing backslash".into());
+                    };
+                    in_token = true;
+                    if matches!(next, ' ' | '\t' | '\'' | '"' | '\\') {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                }
+                other => {
+                    in_token = true;
+                    cur.push(other);
+                }
+            },
+            Some(_) => {}
+        }
+    }
+    if quote.is_some() {
+        return Err("Custom editor template has an unclosed quote".into());
+    }
+    if in_token {
+        words.push(cur);
+    }
+    if words.is_empty() || words[0].is_empty() {
+        return Err("Custom editor template must name a program".into());
+    }
+    if words[0].starts_with('-') {
+        return Err("Custom editor template program cannot begin with '-'".into());
+    }
+    if words[0].contains("{file}")
+        || words[0].contains("{line}")
+        || words[0].contains("{col}")
+        || words[0].contains("{repo}")
+    {
+        return Err("Custom editor template program cannot be a placeholder".into());
+    }
+    Ok(words)
+}
+
+/// Validates a custom editor command template before native confirmation or
+/// execution. Rejects empty, malformed, placeholder-only, and raw shell
+/// interpreter programs.
+pub fn validate_custom_editor_template(
+    template: &str,
+) -> Result<ParsedCustomEditorTemplate, String> {
+    let mut words = split_custom_editor_words(template)?;
+    let program = words.remove(0);
+    if is_raw_shell_interpreter(&program) {
+        return Err(format!(
+            "Custom editor cannot use raw shell interpreter `{program}`; configure the editor executable directly."
+        ));
+    }
+    if !words.iter().any(|w| w.contains("{file}")) {
+        words.push("{file}".to_string());
+    }
+    Ok(ParsedCustomEditorTemplate {
+        program,
+        args: words,
+    })
+}
+
+/// Returns the backend-approved custom editor template from `tools.json`, if
+/// configured.
+pub fn custom_editor() -> Option<String> {
+    load().ok().and_then(|cfg| {
+        cfg.custom_editor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// Executable locations `next` points at that `current` did not: a tool
 /// binary or a source checkout GitPulse would build and run code from.
 ///
@@ -3590,6 +3778,25 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
             out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
         }
     }
+    let old_editor = current
+        .custom_editor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let new_editor = next
+        .custom_editor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(template) = new_editor {
+        if old_editor != Some(template) {
+            if let Ok(parsed) = validate_custom_editor_template(template) {
+                out.push(format!("custom editor ({}): {template}", parsed.program));
+            } else {
+                out.push(format!("custom editor: {template}"));
+            }
+        }
+    }
     out
 }
 
@@ -3601,8 +3808,13 @@ pub fn save_confirmed(
     config: &ToolConfig,
     confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<PathBuf, String> {
+    let mut next = config.clone();
+    if let Some(raw) = next.custom_editor.as_deref() {
+        validate_custom_editor_template(raw)?;
+        next.custom_editor = Some(raw.trim().to_string());
+    }
     let current = load().unwrap_or_default();
-    let changes = new_executable_paths(&current, config);
+    let changes = new_executable_paths(&current, &next);
     if !changes.is_empty() {
         let message = format!(
             "Waylode will run programs from these locations:\n\n{}\n\nOnly continue if you chose them.",
@@ -3612,7 +3824,7 @@ pub fn save_confirmed(
             return Err("Tool locations were not changed: the change was not confirmed".into());
         }
     }
-    save(config)
+    save(&next)
 }
 
 /// Atomically publishes `config` (`devmap_query::write_atomic`: unique
@@ -7999,6 +8211,123 @@ mod model_setting_tests {
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
+    }
+
+    #[test]
+    fn custom_editor_template_validation_rejects_empty_placeholder_and_shells() {
+        for bad in [
+            "",
+            "   ",
+            "{file} --line {line}",
+            "ed 'unclosed",
+            "ed\narg",
+            "-flag {file}",
+            "sh -c id",
+            "/bin/sh -c 'whoami'",
+            "/usr/bin/bash -lc id",
+            "zsh -c id",
+            "fish -c id",
+            "cmd.exe /c calc",
+            "C:\\Windows\\System32\\powershell.exe -Command id",
+            "pwsh -c id",
+            "osascript -e 'beep'",
+        ] {
+            assert!(
+                validate_custom_editor_template(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        let parsed =
+            validate_custom_editor_template("nvim --server /tmp/nvim.pipe --remote +{line} {file}")
+                .expect("valid custom editor template");
+        assert_eq!(parsed.program, "nvim");
+        assert_eq!(
+            parsed.args,
+            vec![
+                "--server",
+                "/tmp/nvim.pipe",
+                "--remote",
+                "+{line}",
+                "{file}"
+            ]
+        );
+    }
+
+    #[test]
+    fn save_confirmed_gates_custom_editor_and_fails_closed_on_refusal() {
+        with_temp_config(|_path| {
+            assert_eq!(custom_editor(), None);
+
+            // Invalid templates are rejected BEFORE calling confirm.
+            let mut shell_cfg = ToolConfig::default();
+            shell_cfg.custom_editor = Some("sh -c id".into());
+            assert!(save_confirmed(&shell_cfg, &|_, _| panic!(
+                "must not prompt for invalid template"
+            ))
+            .is_err());
+            assert_eq!(custom_editor(), None);
+
+            let mut empty_cfg = ToolConfig::default();
+            empty_cfg.custom_editor = Some("   ".into());
+            assert!(save_confirmed(&empty_cfg, &|_, _| panic!(
+                "must not prompt for empty template"
+            ))
+            .is_err());
+            assert_eq!(custom_editor(), None);
+
+            // Valid new custom editor prompts with program and template; refusal writes nothing.
+            let mut next = ToolConfig::default();
+            next.custom_editor = Some("/usr/local/bin/my-ed --line {line} {file}".into());
+            let saw_prompt = std::cell::Cell::new(false);
+            let refused = save_confirmed(&next, &|_, body| {
+                saw_prompt.set(true);
+                assert!(body.contains("/usr/local/bin/my-ed"), "{body}");
+                assert!(
+                    body.contains("/usr/local/bin/my-ed --line {line} {file}"),
+                    "{body}"
+                );
+                false
+            });
+            assert!(refused.is_err());
+            assert!(saw_prompt.get());
+            assert_eq!(custom_editor(), None);
+
+            // Approval persists the custom editor.
+            save_confirmed(&next, &|_, _| true).expect("approved save");
+            assert_eq!(
+                custom_editor().as_deref(),
+                Some("/usr/local/bin/my-ed --line {line} {file}")
+            );
+
+            // Re-saving unchanged custom editor does not prompt again.
+            save_confirmed(&next, &|_, _| {
+                panic!("unchanged custom editor must not prompt")
+            })
+            .expect("unchanged save");
+
+            // Modifying custom editor prompts again; refusal preserves previous value.
+            let mut modified = next.clone();
+            modified.custom_editor = Some("hx {file}:{line}".into());
+            assert!(save_confirmed(&modified, &|_, body| {
+                assert!(body.contains("hx"), "{body}");
+                false
+            })
+            .is_err());
+            assert_eq!(
+                custom_editor().as_deref(),
+                Some("/usr/local/bin/my-ed --line {line} {file}")
+            );
+
+            // Clearing custom editor (None) succeeds without prompting.
+            let mut cleared = next.clone();
+            cleared.custom_editor = None;
+            save_confirmed(&cleared, &|_, _| {
+                panic!("clearing custom editor must not prompt")
+            })
+            .expect("clear custom editor");
+            assert_eq!(custom_editor(), None);
+        });
     }
 }
 

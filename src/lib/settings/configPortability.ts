@@ -1,5 +1,10 @@
 import { get } from "svelte/store";
-import { normalizeEditorChoice, type EditorChoice } from "../desktop/editorChoice";
+import {
+  DEFAULT_EDITOR_CHOICE,
+  isEditorPreset,
+  normalizeEditorChoice,
+  type EditorChoice,
+} from "../desktop/editorChoice";
 import { notificationRoutingStore, type NotificationRoutingPrefs } from "../notifications/routing";
 import { interfaceStore } from "../stores/interfaceStore";
 import {
@@ -38,8 +43,17 @@ export interface PortableWaylodeConfig {
 export interface ConfigImportSummary {
   appliedKeybindings: boolean;
   appliedEditor: boolean;
+  strippedCustomEditor: boolean;
   appliedNotifications: boolean;
   appliedRecipesCount: number;
+}
+
+function isCustomEditorImportValue(value: unknown): boolean {
+  if (value === "custom") return true;
+  if (value && typeof value === "object" && !Array.isArray(value) && "custom" in value) {
+    return true;
+  }
+  return false;
 }
 
 /** Captures portable dotfiles config JSON from current stores. */
@@ -112,7 +126,11 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
     obj.editor && typeof obj.editor === "object" && !Array.isArray(obj.editor)
       ? (obj.editor as Record<string, unknown>)
       : {};
-  const preferredEditor = normalizeEditorChoice(editorRaw.preferredEditor);
+  const normalizedEditor = normalizeEditorChoice(editorRaw.preferredEditor);
+  const preferredEditor =
+    isCustomEditorImportValue(editorRaw.preferredEditor) || !isEditorPreset(normalizedEditor)
+      ? DEFAULT_EDITOR_CHOICE
+      : normalizedEditor;
 
   const notifRaw =
     obj.notifications && typeof obj.notifications === "object" && !Array.isArray(obj.notifications)
@@ -156,8 +174,15 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   const rawObj = parseRawConfigObject(input);
   const parsed = parseWaylodeConfig(rawObj);
 
+  const editorRaw =
+    rawObj.editor && typeof rawObj.editor === "object" && !Array.isArray(rawObj.editor)
+      ? (rawObj.editor as Record<string, unknown>)
+      : null;
+  const strippedCustomEditor = Boolean(
+    editorRaw && isCustomEditorImportValue(editorRaw.preferredEditor),
+  );
   const hasKeybindings = Boolean(rawObj && typeof rawObj === "object" && "keybindings" in rawObj);
-  const hasEditor = Boolean(rawObj && typeof rawObj === "object" && "editor" in rawObj);
+  const hasEditor = Boolean(editorRaw && !strippedCustomEditor);
   const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
 
@@ -168,6 +193,8 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);
+  } else if (strippedCustomEditor && get(interfaceStore).preferredEditor === "custom") {
+    interfaceStore.setPreferredEditor(DEFAULT_EDITOR_CHOICE);
   }
   if (hasNotifications) {
     const r = parsed.notifications.routing;
@@ -185,6 +212,7 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   return {
     appliedKeybindings: hasKeybindings,
     appliedEditor: hasEditor,
+    strippedCustomEditor,
     appliedNotifications: hasNotifications,
     appliedRecipesCount,
   };
