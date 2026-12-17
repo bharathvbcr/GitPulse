@@ -50,6 +50,8 @@ pub async fn cmd_merge_branch(
     repo_path: String,
     branch_name: String,
     mode: Option<MergeMode>,
+    message: Option<String>,
+    no_commit: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
@@ -57,6 +59,8 @@ pub async fn cmd_merge_branch(
             &repo_path,
             &branch_name,
             mode.unwrap_or_default(),
+            message.as_deref(),
+            no_commit.unwrap_or(false),
             &mut |args| {
                 let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
                 fold.record(guard(&repo_path, &argv)?);

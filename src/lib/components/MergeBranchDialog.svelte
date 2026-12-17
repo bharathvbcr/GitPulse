@@ -6,6 +6,7 @@
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
+  import Checkbox from "./Checkbox.svelte";
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -16,6 +17,8 @@
   let { request, onClose }: { request: MergeRequest; onClose: () => void } = $props();
   let selectedRef = $state(untrack(() => request.sourceRef));
   let mode = $state(untrack(() => request.mode));
+  let message = $state("");
+  let noCommit = $state(false);
   let query = $state("");
   let scope = $state<"all" | "local" | "remote">("all");
   let busy = $state(false);
@@ -35,6 +38,9 @@
   let blocked = $derived(mergeBlockedReason($repoStore, request));
   let selectionMissing = $derived(selectedRef !== "" && !source);
   let conflicted = $derived($repoStore.operation.operation?.conflicted_total || $repoStore.conflictedCount);
+  let optionsDisabled = $derived(mode === "ff-only");
+  let effectiveNoCommit = $derived(!optionsDisabled && noCommit);
+  let messageDisabled = $derived(busy || optionsDisabled || effectiveNoCommit);
 
   // Child bindings settle after actions; focus only once the input is mounted.
   onMount(() => { searchInput?.focus(); });
@@ -85,12 +91,22 @@
     busy = true;
     error = null;
     try {
-      const outcome = await repoStore.mergeBranch(mergeRef(chosen), mode);
+      const trimmedMessage = effectiveNoCommit || optionsDisabled ? undefined : message.trim() || undefined;
+      const outcome = await repoStore.mergeBranch(mergeRef(chosen), mode, {
+        message: trimmedMessage,
+        noCommit: effectiveNoCommit,
+      });
       if ($repoStore.currentPath !== request.repoPath) return;
       if (outcome.ok) {
-        toastStore.success(mode === "squash"
-          ? `Squashed ${chosen.name} into ${request.targetBranch}`
-          : `Merged ${chosen.name} into ${request.targetBranch}`);
+        toastStore.success(
+          effectiveNoCommit
+            ? (mode === "squash"
+              ? `Staged squashed changes from ${chosen.name} into ${request.targetBranch} without committing`
+              : `Staged merge of ${chosen.name} into ${request.targetBranch} without committing`)
+            : (mode === "squash"
+              ? `Squashed ${chosen.name} into ${request.targetBranch}`
+              : `Merged ${chosen.name} into ${request.targetBranch}`),
+        );
         onClose();
       } else {
         const failure = describeFailure({ verb: "merge", object: chosen.name }, outcome.error ?? "");
@@ -206,12 +222,32 @@
           <label class="flex items-start gap-2.5 cursor-pointer"><input type="radio" name="merge-mode" value={option.mode} bind:group={mode} class="accent-accent mt-0.5" /><span>{option.label}<span class="block text-micro text-textMuted mt-0.5">{option.detail}</span></span></label>
         {/each}
       </fieldset>
-      {#if busy}<HookRunNotice />{/if}
-      <div class="flex items-center justify-end gap-2 pt-1">
-        {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
-        <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
-        <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
+      <div class="space-y-1.5">
+        <label for="merge-commit-message" class="gp-label block">Commit message (optional)</label>
+        <input
+          id="merge-commit-message"
+          type="text"
+          bind:value={message}
+          disabled={messageDisabled}
+          placeholder={mode === "squash" ? "Leave blank for default squash message" : "Leave blank for Git's default merge message"}
+          class="gp-field w-full"
+        />
       </div>
+      <Checkbox
+        id="merge-no-commit"
+        label="Stage without committing (--no-commit)"
+        description="Leave the merged changes staged in the index so you can review or edit before committing."
+        checked={effectiveNoCommit}
+        disabled={busy || optionsDisabled}
+        onchange={(next) => { noCommit = next; }}
+      />
+      {#if busy}<HookRunNotice />{/if}
+    </div>
+
+    <div class="px-5 pb-5 pt-2 shrink-0 flex items-center justify-end gap-2">
+      {#if conflicted && $repoStore.currentPath === request.repoPath}<button type="button" class="gp-btn" disabled={busy} onclick={() => { openConflicts(); close(); }}>Resolve conflicts</button>{/if}
+      <button type="button" class="gp-btn" disabled={busy} onclick={close}>Cancel</button>
+      <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
     </div>
   </div>
 </div>

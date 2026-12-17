@@ -6721,7 +6721,7 @@ fn in_checkout_merge(
         let squash_res = if let Some(custom) = custom_msg {
             squash_merge_with_message_locked(repo, branch, custom, gate)
         } else {
-            GitWriter::squash_merge_locked(repo, branch, gate).map(drop)
+            GitWriter::squash_merge_locked(repo, branch, None, false, gate).map(drop)
         };
         // Nothing staged means the branch's changes are already on the
         // target and there is nothing to commit — not a failure. A failed
@@ -6782,9 +6782,10 @@ fn squash_merge_with_message_locked(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<(), SquashFailure> {
     GitWriter::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
-    let merge = GitWriter::merge_argv(branch, MergeMode::Squash);
-    gate(&merge).map_err(SquashFailure::Merge)?;
-    git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
+    let merge = GitWriter::merge_argv(branch, MergeMode::Squash, None, false);
+    let merge_refs: Vec<&str> = merge.iter().map(String::as_str).collect();
+    gate(&merge_refs).map_err(SquashFailure::Merge)?;
+    git_text(repo, &merge_refs).map_err(SquashFailure::Conflict)?;
     let staged_note = |e: CommandError| {
         SquashFailure::Commit(e.wrap(|e| {
             format!(
@@ -7726,10 +7727,7 @@ fn remove_with_retry(
 /// A squash is the one [`GitWriter::merge_argv`] runs for every squash merge.
 pub fn merge_teardown_argv(branch: &str, squash: bool) -> Vec<String> {
     if squash {
-        GitWriter::merge_argv(branch, MergeMode::Squash)
-            .into_iter()
-            .map(String::from)
-            .collect()
+        GitWriter::merge_argv(branch, MergeMode::Squash, None, false)
     } else {
         vec!["merge".into(), "--ff-only".into(), branch.into()]
     }

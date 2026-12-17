@@ -1239,9 +1239,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),
       ),
-    mergeBranch: async (branchName: string, mode: MergeMode = "default") =>
+    mergeBranch: async (
+      branchName: string,
+      mode: MergeMode = "default",
+      options?: { message?: string; noCommit?: boolean },
+    ) =>
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
-        invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
+        invokeFn("cmd_merge_branch", {
+          repoPath: path,
+          branchName,
+          mode,
+          message: options?.message,
+          noCommit: options?.noCommit,
+        }),
       ),
     fetch: async (remote?: string, target?: MutationTarget | null) =>
       runMutating(

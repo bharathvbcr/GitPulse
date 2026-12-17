@@ -44,10 +44,12 @@ function makeBranch(
 
 function makeBranchHarness(config: BranchFixtureConfig) {
   const calls: Record<string, number> = {};
+  const callArgs: Record<string, Array<Record<string, unknown> | undefined>> = {};
   let currentBranches = config.branches.map((b) => ({ ...b }));
 
   const invoke: InvokeFn = async (cmd, args) => {
     calls[cmd] = (calls[cmd] ?? 0) + 1;
+    (callArgs[cmd] ??= []).push(args);
     const path = String(args?.repoPath ?? "/repo");
 
     switch (cmd) {
@@ -133,12 +135,14 @@ function makeBranchHarness(config: BranchFixtureConfig) {
 
   return {
     calls,
+    callArgs,
     getBranches: () => currentBranches,
     setBranches: (next: BranchInfo[]) => {
       currentBranches = next.map((b) => ({ ...b }));
     },
     resetCounts: () => {
       for (const k of Object.keys(calls)) delete calls[k];
+      for (const k of Object.keys(callArgs)) delete callArgs[k];
     },
     invoke,
   };
@@ -585,5 +589,56 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
     const first = get(store).branches.find((b) => b.name === "feat/first-from-trunk");
     expect(first?.compared_to).toBe("trunk");
     expect(first?.additions).toBe(0);
+  });
+
+  it("forwards custom message and noCommit options in mergeBranch to cmd_merge_branch", async () => {
+    const harness = makeBranchHarness({
+      branches: [
+        makeBranch({
+          name: "main",
+          is_current: true,
+          tip_commit_id: "1111111111111111111111111111111111111111",
+          is_default: true,
+        }),
+        makeBranch({
+          name: "feat/merge-me",
+          tip_commit_id: "2222222222222222222222222222222222222222",
+        }),
+      ],
+    });
+
+    const store = createRepoStore({
+      invoke: harness.invoke,
+      storage: memoryStorage(),
+    });
+
+    await store.openRepo("/repo");
+    await new Promise((r) => setTimeout(r, 15));
+    harness.resetCounts();
+
+    const squashRes = await store.mergeBranch("refs/heads/feat/merge-me", "squash", {
+      message: "Custom squash subject",
+      noCommit: false,
+    });
+    expect(squashRes.ok).toBe(true);
+    expect(harness.callArgs.cmd_merge_branch?.[0]).toEqual({
+      repoPath: "/repo",
+      branchName: "refs/heads/feat/merge-me",
+      mode: "squash",
+      message: "Custom squash subject",
+      noCommit: false,
+    });
+
+    const stagedRes = await store.mergeBranch("refs/heads/feat/merge-me", "no-ff", {
+      noCommit: true,
+    });
+    expect(stagedRes.ok).toBe(true);
+    expect(harness.callArgs.cmd_merge_branch?.[1]).toEqual({
+      repoPath: "/repo",
+      branchName: "refs/heads/feat/merge-me",
+      mode: "no-ff",
+      message: undefined,
+      noCommit: true,
+    });
   });
 });

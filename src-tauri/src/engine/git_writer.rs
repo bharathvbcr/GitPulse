@@ -3392,32 +3392,83 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// Git's arguments (no program) for the merge step of `mode`. Shared by
     /// the command gate and [`Self::merge_branch`], so the judged line is the
     /// line that runs. A squash is `merge --squash`, followed by the commit
-    /// [`Self::squash_commit_argv`] describes when anything was staged.
-    pub fn merge_argv(branch: &str, mode: MergeMode) -> Vec<&str> {
+    /// [`Self::squash_commit_argv`] describes when anything was staged and
+    /// `no_commit` is false.
+    pub fn merge_argv(
+        branch: &str,
+        mode: MergeMode,
+        message: Option<&str>,
+        no_commit: bool,
+    ) -> Vec<String> {
+        let trimmed = message.map(str::trim).filter(|m| !m.is_empty());
         match mode {
-            MergeMode::Default => vec!["merge", "--no-edit", branch],
-            MergeMode::FfOnly => vec!["merge", "--ff-only", "--no-edit", branch],
-            MergeMode::NoFf => vec!["merge", "--no-ff", "--no-edit", branch],
-            MergeMode::Squash => vec!["merge", "--squash", branch],
+            MergeMode::Default => {
+                if no_commit {
+                    vec!["merge".into(), "--no-commit".into(), branch.into()]
+                } else if let Some(msg) = trimmed {
+                    vec!["merge".into(), "-m".into(), msg.into(), branch.into()]
+                } else {
+                    vec!["merge".into(), "--no-edit".into(), branch.into()]
+                }
+            }
+            MergeMode::FfOnly => {
+                vec![
+                    "merge".into(),
+                    "--ff-only".into(),
+                    "--no-edit".into(),
+                    branch.into(),
+                ]
+            }
+            MergeMode::NoFf => {
+                if no_commit {
+                    vec![
+                        "merge".into(),
+                        "--no-ff".into(),
+                        "--no-commit".into(),
+                        branch.into(),
+                    ]
+                } else if let Some(msg) = trimmed {
+                    vec![
+                        "merge".into(),
+                        "--no-ff".into(),
+                        "-m".into(),
+                        msg.into(),
+                        branch.into(),
+                    ]
+                } else {
+                    vec![
+                        "merge".into(),
+                        "--no-ff".into(),
+                        "--no-edit".into(),
+                        branch.into(),
+                    ]
+                }
+            }
+            MergeMode::Squash => vec!["merge".into(), "--squash".into(), branch.into()],
         }
     }
 
-    /// The commit that records a squash of `branch`, message included.
-    pub fn squash_commit_argv(branch: &str) -> [String; 3] {
-        [
-            "commit".into(),
-            "-m".into(),
-            format!("Merge branch '{branch}' (squashed)"),
-        ]
+    /// The commit that records a squash of `branch`, using a trimmed custom
+    /// message when provided or the default squash message otherwise.
+    pub fn squash_commit_argv(branch: &str, message: Option<&str>) -> [String; 3] {
+        let msg = message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("Merge branch '{branch}' (squashed)"));
+        ["commit".into(), "-m".into(), msg]
     }
 
     /// Merges `branch_name` into the checked-out branch. `gate` is asked
     /// about each git command, as git's arguments, before it runs; a squash
-    /// asks twice, for the merge and then for its commit.
+    /// asks twice (for the merge and then for its commit) unless `no_commit`
+    /// is true.
     pub fn merge_branch(
         repo_path: &str,
         branch_name: &str,
         mode: MergeMode,
+        message: Option<&str>,
+        no_commit: bool,
         gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -3427,40 +3478,52 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if mode == MergeMode::Squash {
-            return Self::squash_merge_locked(&repo, branch_name, gate)
-                .map(|committed| {
-                    if committed {
-                        format!("Squashed {branch_name} into one commit")
+            return Self::squash_merge_locked(&repo, branch_name, message, no_commit, gate)
+                .map(|staged_or_committed| {
+                    if staged_or_committed {
+                        if no_commit {
+                            format!("Squashed {branch_name} into staged changes (not committed)")
+                        } else {
+                            format!("Squashed {branch_name} into one commit")
+                        }
                     } else {
                         format!("Nothing to squash: {branch_name} is already merged")
                     }
                 })
                 .map_err(SquashFailure::into_error);
         }
-        // Only a fast-forward-only merge is guaranteed to write no commit.
-        if mode != MergeMode::FfOnly {
+        // Only a fast-forward-only merge or a --no-commit merge is guaranteed
+        // to write no commit.
+        if mode != MergeMode::FfOnly && !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::merge_argv(branch_name, mode);
-        gate(&argv)?;
-        git_text(&repo, &argv)
+        let argv = Self::merge_argv(branch_name, mode, message, no_commit);
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        gate(&argv_refs)?;
+        git_text(&repo, &argv_refs)
     }
 
-    /// Squash-merges `branch` into the checkout at `repo` and commits it.
-    /// `Ok(false)` when the merge staged nothing: the branch's changes are
-    /// already there, which is not a failure. Caller MUST hold the repository
-    /// mutation lock. The one squash path: worktree teardown uses it too.
+    /// Squash-merges `branch` into the checkout at `repo` and, unless
+    /// `no_commit` is true, commits it. `Ok(false)` when the merge staged
+    /// nothing: the branch's changes are already there, which is not a
+    /// failure. Caller MUST hold the repository mutation lock. The one squash
+    /// path: worktree teardown uses it too.
     pub(crate) fn squash_merge_locked(
         repo: &Path,
         branch: &str,
+        message: Option<&str>,
+        no_commit: bool,
         gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     ) -> Result<bool, SquashFailure> {
-        // Checked first: once the merge has staged the squash, a missing
-        // identity would leave it stranded in the index.
-        Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
-        let merge = Self::merge_argv(branch, MergeMode::Squash);
-        gate(&merge).map_err(SquashFailure::Merge)?;
-        git_text(repo, &merge).map_err(SquashFailure::Conflict)?;
+        // Checked first when committing: once the merge has staged the squash,
+        // a missing identity would leave it stranded in the index.
+        if !no_commit {
+            Self::require_commit_identity(repo).map_err(SquashFailure::Merge)?;
+        }
+        let merge = Self::merge_argv(branch, MergeMode::Squash, None, no_commit);
+        let merge_refs: Vec<&str> = merge.iter().map(String::as_str).collect();
+        gate(&merge_refs).map_err(SquashFailure::Merge)?;
+        git_text(repo, &merge_refs).map_err(SquashFailure::Conflict)?;
         let staged_note = |e: CommandError| {
             SquashFailure::Commit(e.wrap(|e| {
                 format!(
@@ -3494,7 +3557,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             return Ok(false);
         }
-        let commit = Self::squash_commit_argv(branch);
+        if no_commit {
+            return Ok(true);
+        }
+        let commit = Self::squash_commit_argv(branch, message);
         let commit: Vec<&str> = commit.iter().map(String::as_str).collect();
         gate(&commit).map_err(staged_note)?;
         git_text(repo, &commit).map_err(staged_note)?;
@@ -7377,7 +7443,14 @@ mod tests {
         for mode in [MergeMode::Default, MergeMode::NoFf, MergeMode::Squash] {
             let (dir, _) = guarded_checkout_with_a_fixture_identity();
             let before = refs_snapshot(dir.path());
-            let result = GitWriter::merge_branch(dir.path().to_str().unwrap(), "side", mode, pass);
+            let result = GitWriter::merge_branch(
+                dir.path().to_str().unwrap(),
+                "side",
+                mode,
+                None,
+                false,
+                pass,
+            );
             assert_refused(dir.path(), &format!("merge {mode:?}"), result);
             assert_eq!(
                 refs_snapshot(dir.path()),
@@ -7451,7 +7524,7 @@ mod tests {
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
         let pass = &mut |_: &[&str]| Ok(());
-        GitWriter::merge_branch(repo, "main", MergeMode::FfOnly, pass)
+        GitWriter::merge_branch(repo, "main", MergeMode::FfOnly, None, false, pass)
             .expect("a fast-forward records nothing");
         assert_eq!(
             git_stdout(dir.path(), &["rev-parse", "HEAD"]),
@@ -7564,6 +7637,8 @@ mod tests {
             &path,
             "refs/gitpulse/ops/1",
             MergeMode::Default,
+            None,
+            false,
             &mut |_| Ok(())
         )
         .is_err());
@@ -10960,25 +11035,82 @@ mod tests {
     #[test]
     fn merge_modes_run_the_argv_the_gate_was_shown() {
         assert_eq!(
-            GitWriter::merge_argv("f", MergeMode::Default),
+            GitWriter::merge_argv("f", MergeMode::Default, None, false),
             ["merge", "--no-edit", "f"]
         );
         assert_eq!(
-            GitWriter::merge_argv("f", MergeMode::FfOnly),
+            GitWriter::merge_argv("f", MergeMode::FfOnly, None, false),
             ["merge", "--ff-only", "--no-edit", "f"]
         );
         assert_eq!(
-            GitWriter::merge_argv("f", MergeMode::NoFf),
+            GitWriter::merge_argv("f", MergeMode::NoFf, None, false),
             ["merge", "--no-ff", "--no-edit", "f"]
         );
         assert_eq!(
-            GitWriter::merge_argv("f", MergeMode::Squash),
+            GitWriter::merge_argv("f", MergeMode::Squash, None, false),
             ["merge", "--squash", "f"]
         );
         assert_eq!(
             crate::engine::worktree::merge_teardown_argv("f", true),
-            GitWriter::merge_argv("f", MergeMode::Squash),
+            GitWriter::merge_argv("f", MergeMode::Squash, None, false),
             "worktree teardown squashes through the same path"
+        );
+    }
+
+    #[test]
+    fn merge_argv_supports_custom_message_and_no_commit() {
+        // Custom trimmed messages replace --no-edit for Default and NoFf.
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::Default, Some("  ship it  "), false),
+            ["merge", "-m", "ship it", "f"]
+        );
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::NoFf, Some("  release v2  "), false),
+            ["merge", "--no-ff", "-m", "release v2", "f"]
+        );
+        // Whitespace-only messages fall back to --no-edit.
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::Default, Some("   \t\n "), false),
+            ["merge", "--no-edit", "f"]
+        );
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::NoFf, Some("   "), false),
+            ["merge", "--no-ff", "--no-edit", "f"]
+        );
+        // --no-commit takes precedence over -m when both are supplied.
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::Default, Some("ignored"), true),
+            ["merge", "--no-commit", "f"]
+        );
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::NoFf, Some("ignored"), true),
+            ["merge", "--no-ff", "--no-commit", "f"]
+        );
+        // FfOnly ignores both message and no_commit.
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::FfOnly, Some("ignored"), true),
+            ["merge", "--ff-only", "--no-edit", "f"]
+        );
+        // Squash always emits merge --squash.
+        assert_eq!(
+            GitWriter::merge_argv("f", MergeMode::Squash, Some("ignored"), true),
+            ["merge", "--squash", "f"]
+        );
+    }
+
+    #[test]
+    fn squash_commit_argv_uses_trimmed_custom_message_or_default() {
+        assert_eq!(
+            GitWriter::squash_commit_argv("feature", None),
+            ["commit", "-m", "Merge branch 'feature' (squashed)"]
+        );
+        assert_eq!(
+            GitWriter::squash_commit_argv("feature", Some("   \n ")),
+            ["commit", "-m", "Merge branch 'feature' (squashed)"]
+        );
+        assert_eq!(
+            GitWriter::squash_commit_argv("feature", Some("  feat: custom squash  ")),
+            ["commit", "-m", "feat: custom squash"]
         );
     }
 
@@ -10986,13 +11118,74 @@ mod tests {
     fn no_ff_records_a_merge_commit_where_a_fast_forward_was_possible() {
         let dir = feature_ahead();
         let mut asked = Vec::new();
-        GitWriter::merge_branch(&repo_path(&dir), "feature", MergeMode::NoFf, &mut |args| {
-            asked.push(args.join(" "));
-            Ok(())
-        })
+        GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::NoFf,
+            None,
+            false,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(asked, ["merge --no-ff --no-edit feature"]);
         assert_eq!(parents_of_head(&dir), 2);
+    }
+
+    #[test]
+    fn no_ff_with_custom_message_records_requested_commit_subject() {
+        let dir = feature_ahead();
+        let mut asked = Vec::new();
+        GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::NoFf,
+            Some("  Merge feature with custom note  "),
+            false,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            asked,
+            ["merge --no-ff -m Merge feature with custom note feature"]
+        );
+        assert_eq!(parents_of_head(&dir), 2);
+        let subject = git_text(dir.path(), &["log", "-1", "--pretty=%s"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(subject, "Merge feature with custom note");
+    }
+
+    #[test]
+    fn no_ff_with_no_commit_stages_changes_without_moving_head() {
+        let dir = feature_ahead();
+        let before = head_oid(&dir);
+        let mut asked = Vec::new();
+        GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::NoFf,
+            Some("should be ignored"),
+            true,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, ["merge --no-ff --no-commit feature"]);
+        assert_eq!(head_oid(&dir), before, "HEAD must not move on --no-commit");
+        let staged = git_text(dir.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(
+            staged.contains("a.txt") && staged.contains("b.txt"),
+            "{staged}"
+        );
     }
 
     #[test]
@@ -11004,6 +11197,8 @@ mod tests {
             &repo_path(&dir),
             "feature",
             MergeMode::Squash,
+            None,
+            false,
             &mut |args| {
                 asked.push(args.join(" "));
                 Ok(())
@@ -11027,12 +11222,132 @@ mod tests {
         );
         assert!(dir.path().join("a.txt").exists() && dir.path().join("b.txt").exists());
 
-        let refused =
-            GitWriter::merge_branch(&repo_path(&dir), "feature", MergeMode::Squash, &mut |_| {
-                Err("policy: no".into())
-            })
-            .unwrap_err();
+        let refused = GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::Squash,
+            None,
+            false,
+            &mut |_| Err("policy: no".into()),
+        )
+        .unwrap_err();
         assert_eq!(refused, "policy: no");
+    }
+
+    #[test]
+    fn squash_with_custom_message_commits_with_trimmed_message() {
+        let dir = feature_ahead();
+        let before = head_oid(&dir);
+        let mut asked = Vec::new();
+        let output = GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::Squash,
+            Some("  feat: squashed feature in one step  "),
+            false,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            asked,
+            [
+                "merge --squash feature",
+                "commit -m feat: squashed feature in one step"
+            ]
+        );
+        assert!(output.contains("Squashed feature"), "{output}");
+        assert_eq!(parents_of_head(&dir), 1);
+        assert_eq!(
+            git_text(dir.path(), &["rev-parse", "HEAD~1"])
+                .unwrap()
+                .trim(),
+            before
+        );
+        let subject = git_text(dir.path(), &["log", "-1", "--pretty=%s"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(subject, "feat: squashed feature in one step");
+    }
+
+    #[test]
+    fn squash_with_no_commit_stages_changes_without_committing_or_gating_commit() {
+        let dir = feature_ahead();
+        let before = head_oid(&dir);
+        let mut asked = Vec::new();
+        let output = GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::Squash,
+            Some("ignored when no_commit"),
+            true,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            asked,
+            ["merge --squash feature"],
+            "gate must be called only for merge --squash when no_commit is true"
+        );
+        assert!(output.contains("staged"), "{output}");
+        assert_eq!(head_oid(&dir), before, "HEAD must remain unchanged");
+        let staged = git_text(dir.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(
+            staged.contains("a.txt") && staged.contains("b.txt"),
+            "{staged}"
+        );
+    }
+
+    #[test]
+    fn squash_with_no_commit_and_nothing_to_squash_removes_squash_msg() {
+        let dir = feature_ahead();
+        // Fast-forward main to feature first so feature has nothing left to squash.
+        git_in(dir.path(), &["merge", "--ff-only", "feature"]);
+        let mut asked = Vec::new();
+        let output = GitWriter::merge_branch(
+            &repo_path(&dir),
+            "feature",
+            MergeMode::Squash,
+            None,
+            true,
+            &mut |args| {
+                asked.push(args.join(" "));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, ["merge --squash feature"]);
+        assert!(output.contains("Nothing to squash"), "{output}");
+        let squash_msg = crate::engine::git_cli::resolve_git_dir(dir.path())
+            .unwrap()
+            .join("SQUASH_MSG");
+        assert!(
+            !squash_msg.exists(),
+            "SQUASH_MSG must be removed when squash --no-commit stages zero files"
+        );
+    }
+
+    #[test]
+    fn merge_with_no_commit_runs_under_fixture_identity_for_no_ff_and_squash() {
+        for mode in [MergeMode::NoFf, MergeMode::Squash] {
+            let (dir, _) = guarded_checkout_with_a_fixture_identity();
+            let before = head_oid(&dir);
+            let pass = &mut |_: &[&str]| Ok(());
+            GitWriter::merge_branch(dir.path().to_str().unwrap(), "side", mode, None, true, pass)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "merge {mode:?} with no_commit should not refuse fixture identity: {}",
+                        e.message()
+                    )
+                });
+            assert_eq!(head_oid(&dir), before);
+        }
     }
 
     #[test]
