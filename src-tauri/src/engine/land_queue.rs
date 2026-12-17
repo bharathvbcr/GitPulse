@@ -62,6 +62,21 @@ const CAS_BACKOFF_MAX_MS: u64 = 100;
 const TICKET_BRANCH_WIDE_KEY: &str = "\x00branch_wide";
 const MAX_STREAM_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_STDERR_BYTES: usize = 64 * 1024;
+/// Maximum wall-clock budget for pre-merge path-overlap clustering before
+/// falling back to FIFO ordering (well below `DEFAULT_TARGET_LATENCY` = 500ms).
+const CLUSTERING_TIME_BUDGET: Duration = Duration::from_millis(100);
+/// Cap on tracked historically flaky paths per lane to keep memory bounded.
+const MAX_FLAKY_PATHS_PER_LANE: usize = 256;
+/// EWMA smoothing factor for lane failure and bisection rates.
+const HEALTH_EWMA_ALPHA: f64 = 0.35;
+/// Failure rate threshold at or above which AIMD halves `max_size`.
+const HIGH_FAILURE_RATE_THRESHOLD: f64 = 0.10;
+/// Bisection rate threshold at or above which AIMD halves `max_size`.
+const HIGH_BISECTION_RATE_THRESHOLD: f64 = 0.25;
+/// Failure rate ceiling below which AIMD may grow `max_size` on fast batches.
+const CLEAN_FAILURE_RATE_CEILING: f64 = 0.05;
+/// Bisection rate ceiling below which AIMD may grow `max_size` on fast batches.
+const CLEAN_BISECTION_RATE_CEILING: f64 = 0.10;
 
 static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -151,6 +166,12 @@ pub struct LandTelemetry {
     pub batch_members: usize,
     pub completed_early: bool,
     pub solo_fallback: bool,
+    /// Number of conflict-clustered sub-batches the collected batch was split into.
+    pub sub_batch_count: usize,
+    /// Bisection depth at which this item was resolved (`0` if never bisected).
+    pub bisection_depth: usize,
+    /// Total scratch verification runs executed during bisection for this sub-batch.
+    pub bisection_verification_runs: usize,
 }
 
 /// Successful outcome of a [`LandRequest`].
@@ -298,8 +319,37 @@ struct LaneKey {
     target_branch: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LaneHealthState {
+    failure_rate: f64,
+    bisection_rate: f64,
+}
+
+impl LaneHealthState {
+    fn record_batch(&mut self, summary: &BatchExecutionSummary) {
+        if summary.total_items == 0 {
+            return;
+        }
+        let batch_failure_rate = summary.failed_items as f64 / summary.total_items as f64;
+        let batch_bisected = if summary.bisected { 1.0 } else { 0.0 };
+        self.failure_rate =
+            HEALTH_EWMA_ALPHA * batch_failure_rate + (1.0 - HEALTH_EWMA_ALPHA) * self.failure_rate;
+        self.bisection_rate =
+            HEALTH_EWMA_ALPHA * batch_bisected + (1.0 - HEALTH_EWMA_ALPHA) * self.bisection_rate;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BatchExecutionSummary {
+    total_items: usize,
+    failed_items: usize,
+    bisected: bool,
+}
+
 struct KeyState {
     max_size: usize,
+    health: LaneHealthState,
+    flaky_paths: HashSet<String>,
     idle_since: Instant,
 }
 
@@ -349,6 +399,8 @@ struct Lane {
     queue: Mutex<VecDeque<Arc<QueueEntry>>>,
     cv: Condvar,
     max_size: Mutex<usize>,
+    health: Mutex<LaneHealthState>,
+    flaky_paths: Mutex<HashSet<String>>,
 }
 
 struct RegistryInner {
@@ -531,18 +583,30 @@ impl LandQueueRegistry {
                 return;
             };
             let started = Instant::now();
-            registry.execute_batch(&lane.key, batch);
+            let summary = registry.execute_batch(&lane, batch);
             let took = started.elapsed();
+
+            let health_snapshot = {
+                let mut health = lane
+                    .health
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                health.record_batch(&summary);
+                *health
+            };
 
             let mut max_size = lane
                 .max_size
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *max_size = adapt_batch_size(
+            *max_size = adapt_batch_size_with_health(
                 *max_size,
                 took,
                 registry.config.target_latency,
                 registry.config.hard_cap,
+                health_snapshot.failure_rate,
+                health_snapshot.bisection_rate,
+                summary.bisected,
             );
         }
     }
@@ -574,11 +638,22 @@ impl LandQueueRegistry {
                         .max_size
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let health = *lane
+                        .health
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let flaky_paths = lane
+                        .flaky_paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     inner.lanes.remove(&lane.key);
                     inner.key_states.insert(
                         lane.key.clone(),
                         KeyState {
                             max_size: adapted,
+                            health,
+                            flaky_paths,
                             idle_since: Instant::now(),
                         },
                     );
@@ -621,18 +696,101 @@ impl LandQueueRegistry {
         Some(batch)
     }
 
-    fn execute_batch(&self, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
+    fn execute_batch(
+        &self,
+        lane: &Arc<Lane>,
+        batch: Vec<Arc<QueueEntry>>,
+    ) -> BatchExecutionSummary {
         if batch.is_empty() {
-            return;
+            return BatchExecutionSummary::default();
         }
+        let key = &lane.key;
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
-        let mut remaining: Vec<usize> = (0..batch_size).collect();
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
+        let mut any_bisected = false;
+
+        let flaky_snapshot = lane
+            .flaky_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let (sub_batches, touched_by_item) =
+            partition_into_sub_batches(&repo, &key.target_branch, &batch, &flaky_snapshot);
+        let sub_batch_count = sub_batches.len().max(1);
+
+        for sub_indices in sub_batches {
+            let sub_bisected = self.execute_sub_batch(
+                lane,
+                &repo,
+                &batch,
+                sub_indices,
+                batch_size,
+                sub_batch_count,
+                &touched_by_item,
+                &mut quarantine_runs,
+                &mut cas_attempts,
+                &mut final_outcomes,
+            );
+            if sub_bisected {
+                any_bisected = true;
+            }
+        }
+
+        let mut failed_items = 0usize;
+        for (idx, entry) in batch.into_iter().enumerate() {
+            let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
+                message: "land batch terminated without an outcome".into(),
+            }));
+            if res.is_err() {
+                failed_items += 1;
+            }
+            match &res {
+                Ok(outcome) if outcome.reverted_by.is_none() => {
+                    drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
+                }
+                Err(LandError::Conflict { .. }) => {
+                    create_conflict_proposal_best_effort(
+                        &repo,
+                        &key.target_branch,
+                        &entry.req.source_oid,
+                        &entry.req.branch,
+                    );
+                }
+                _ => {}
+            }
+            entry.deliver(res);
+        }
+
+        BatchExecutionSummary {
+            total_items: batch_size,
+            failed_items,
+            bisected: any_bisected,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sub_batch(
+        &self,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        batch: &[Arc<QueueEntry>],
+        mut remaining: Vec<usize>,
+        batch_size: usize,
+        sub_batch_count: usize,
+        touched_by_item: &[HashSet<String>],
+        quarantine_runs: &mut usize,
+        cas_attempts: &mut usize,
+        final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
+    ) -> bool {
+        let key = &lane.key;
         let mut rebuilds = 0usize;
+        let mut bisected = false;
+        let mut bisection_verification_runs = 0usize;
+        let sub_all_indices = remaining.clone();
 
         loop {
             remaining.retain(|&idx| {
@@ -648,7 +806,7 @@ impl LandQueueRegistry {
             }
 
             // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-            let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
+            let ticket_guard = match acquire_batch_ticket(repo, key, batch, &remaining) {
                 Ok(guard) => guard,
                 Err(LandError::Canceled) => {
                     let mut canceled_any = false;
@@ -676,7 +834,7 @@ impl LandQueueRegistry {
                 }
             };
 
-            let tip = match read_target_tip(&repo, &key.target_branch) {
+            let tip = match read_target_tip(repo, &key.target_branch) {
                 Ok(tip) => tip,
                 Err(err) => {
                     drop(ticket_guard);
@@ -687,16 +845,16 @@ impl LandQueueRegistry {
                 }
             };
 
-            quarantine_runs += 1;
+            *quarantine_runs += 1;
             let attempt = self.run_quarantine_attempt(
-                &repo,
+                repo,
                 &key.target_branch,
                 &tip,
-                &batch,
+                batch,
                 &remaining,
                 batch_size,
-                quarantine_runs,
-                cas_attempts,
+                *quarantine_runs,
+                *cas_attempts,
                 false,
             );
 
@@ -719,12 +877,15 @@ impl LandQueueRegistry {
                         &batch[*orig_idx].req,
                         &tip,
                         LandTelemetry {
-                            quarantine_runs,
-                            cas_attempts,
+                            quarantine_runs: *quarantine_runs,
+                            cas_attempts: *cas_attempts,
                             batch_size,
                             batch_members: attempt.members.len(),
                             completed_early: true,
                             solo_fallback: false,
+                            sub_batch_count,
+                            bisection_depth: 0,
+                            bisection_verification_runs,
                         },
                     );
                     if let Ok(ref mut ok) = out {
@@ -743,12 +904,15 @@ impl LandQueueRegistry {
                             &batch[orig_idx].req,
                             &tip,
                             LandTelemetry {
-                                quarantine_runs,
-                                cas_attempts,
+                                quarantine_runs: *quarantine_runs,
+                                cas_attempts: *cas_attempts,
                                 batch_size,
                                 batch_members: 0,
                                 completed_early: false,
                                 solo_fallback: false,
+                                sub_batch_count,
+                                bisection_depth: 0,
+                                bisection_verification_runs,
                             },
                         ));
                     }
@@ -778,10 +942,10 @@ impl LandQueueRegistry {
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
-                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
+                match verify_candidate_in_scratch(repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
                         if report.verified {
@@ -791,19 +955,61 @@ impl LandQueueRegistry {
                     }
                     Err(failure) => {
                         drop(ticket_guard);
+                        if matches!(failure, IntegrateFailure::CandidateFailed { .. })
+                            && attempt.members.len() > 1
+                        {
+                            bisected = true;
+                            bisection_verification_runs += 1;
+                            let dependents = collect_unfinalized_dependents(
+                                &remaining,
+                                &attempt.members,
+                                &attempt.steps,
+                                &finalized_set,
+                                batch,
+                                &tip,
+                                *quarantine_runs,
+                                *cas_attempts,
+                                batch_size,
+                                sub_batch_count,
+                                bisection_verification_runs,
+                                final_outcomes,
+                            );
+                            self.bisect_failed_members(
+                                lane,
+                                repo,
+                                batch,
+                                attempt.members,
+                                batch_size,
+                                sub_batch_count,
+                                touched_by_item,
+                                quarantine_runs,
+                                cas_attempts,
+                                &mut bisection_verification_runs,
+                                final_outcomes,
+                            );
+                            remaining = dependents;
+                            continue;
+                        }
+                        if attempt.members.len() == 1
+                            && matches!(failure, IntegrateFailure::CandidateFailed { .. })
+                        {
+                            record_flaky_paths(lane, &touched_by_item[attempt.members[0]]);
+                        }
                         let err = map_integrate_failure(failure);
                         let next = split_dependents_on_failure(
                             &remaining,
                             &attempt.members,
                             &attempt.steps,
                             &finalized_set,
-                            &batch,
+                            batch,
                             &tip,
                             err,
-                            quarantine_runs,
-                            cas_attempts,
+                            *quarantine_runs,
+                            *cas_attempts,
                             batch_size,
-                            &mut final_outcomes,
+                            sub_batch_count,
+                            bisection_verification_runs,
+                            final_outcomes,
                         );
                         remaining = next;
                         continue;
@@ -811,9 +1017,9 @@ impl LandQueueRegistry {
                 }
             }
 
-            cas_attempts += 1;
+            *cas_attempts += 1;
             let publish = self.publish_attempt(
-                &repo,
+                repo,
                 &key.target_branch,
                 &tip,
                 &attempt.cur_tip,
@@ -830,6 +1036,11 @@ impl LandQueueRegistry {
                     checkout_note,
                     green_ref_note,
                 } => {
+                    if verified_tip.is_some() {
+                        for &member_idx in &attempt.members {
+                            clear_flaky_paths(lane, &touched_by_item[member_idx]);
+                        }
+                    }
                     for (orig_idx, step_res) in attempt.steps {
                         if finalized_set.contains(&orig_idx) {
                             continue;
@@ -838,12 +1049,15 @@ impl LandQueueRegistry {
                             &batch[orig_idx].req,
                             &attempt.cur_tip,
                             LandTelemetry {
-                                quarantine_runs,
-                                cas_attempts,
+                                quarantine_runs: *quarantine_runs,
+                                cas_attempts: *cas_attempts,
                                 batch_size,
                                 batch_members: attempt.members.len(),
                                 completed_early: false,
                                 solo_fallback: false,
+                                sub_batch_count,
+                                bisection_depth: 0,
+                                bisection_verification_runs,
                             },
                         );
                         if let Ok(ref mut ok) = res {
@@ -855,7 +1069,7 @@ impl LandQueueRegistry {
                                 green_ref_note.clone()
                             };
                             flag_unverified(
-                                &repo,
+                                repo,
                                 ok,
                                 verified_tip.is_some(),
                                 attempt.cur_tip != tip,
@@ -886,12 +1100,15 @@ impl LandQueueRegistry {
                                         &batch[orig_idx].req,
                                         &tip,
                                         LandTelemetry {
-                                            quarantine_runs,
-                                            cas_attempts,
+                                            quarantine_runs: *quarantine_runs,
+                                            cas_attempts: *cas_attempts,
                                             batch_size,
                                             batch_members: attempt.members.len(),
                                             completed_early: false,
                                             solo_fallback: false,
+                                            sub_batch_count,
+                                            bisection_depth: 0,
+                                            bisection_verification_runs,
                                         },
                                     ));
                                 }
@@ -910,30 +1127,63 @@ impl LandQueueRegistry {
                 }
                 PublishOutcome::Rejected(reason) => {
                     remaining.retain(|idx| !finalized_set.contains(idx));
-                    if remaining.len() == 1
-                        || !remaining
+                    if attempt.members.len() <= 1
+                        || !attempt
+                            .members
                             .iter()
                             .any(|&i| batch[i].req.allow_solo_hook_fallback)
                     {
-                        for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Rejected {
-                                message: reason.clone(),
-                            }));
-                        }
-                        break;
-                    }
-                    // Sequential solo fallback so each item gets its own hooks/identity attribution.
-                    for idx in remaining.drain(..) {
-                        let solo_res = self.execute_solo_fallback(
-                            key,
-                            &batch[idx].req,
-                            &mut quarantine_runs,
-                            &mut cas_attempts,
+                        let next = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            batch,
+                            &tip,
+                            LandError::Rejected { message: reason },
+                            *quarantine_runs,
+                            *cas_attempts,
                             batch_size,
+                            sub_batch_count,
+                            bisection_verification_runs,
+                            final_outcomes,
                         );
-                        final_outcomes[idx] = Some(solo_res);
+                        remaining = next;
+                        continue;
                     }
-                    break;
+                    bisected = true;
+                    if any_verify {
+                        bisection_verification_runs += 1;
+                    }
+                    let dependents = collect_unfinalized_dependents(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        batch,
+                        &tip,
+                        *quarantine_runs,
+                        *cas_attempts,
+                        batch_size,
+                        sub_batch_count,
+                        bisection_verification_runs,
+                        final_outcomes,
+                    );
+                    self.bisect_failed_members(
+                        lane,
+                        repo,
+                        batch,
+                        attempt.members,
+                        batch_size,
+                        sub_batch_count,
+                        touched_by_item,
+                        quarantine_runs,
+                        cas_attempts,
+                        &mut bisection_verification_runs,
+                        final_outcomes,
+                    );
+                    remaining = dependents;
+                    continue;
                 }
                 PublishOutcome::Failed(err) => {
                     remaining = split_dependents_on_failure(
@@ -941,130 +1191,546 @@ impl LandQueueRegistry {
                         &attempt.members,
                         &attempt.steps,
                         &finalized_set,
-                        &batch,
+                        batch,
                         &tip,
                         err,
-                        quarantine_runs,
-                        cas_attempts,
+                        *quarantine_runs,
+                        *cas_attempts,
                         batch_size,
-                        &mut final_outcomes,
+                        sub_batch_count,
+                        bisection_verification_runs,
+                        final_outcomes,
                     );
                 }
             }
         }
 
-        for (idx, entry) in batch.into_iter().enumerate() {
-            let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
-                message: "land batch terminated without an outcome".into(),
-            }));
-            match &res {
-                Ok(outcome) if outcome.reverted_by.is_none() => {
-                    drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
+        // Propagate the final sub-batch bisection verification run count to all
+        // landed outcomes in this sub-batch so telemetry reflects the full cost.
+        if bisected {
+            for idx in sub_all_indices {
+                if let Some(Ok(ref mut outcome)) = final_outcomes[idx] {
+                    outcome.telemetry.sub_batch_count = sub_batch_count;
+                    outcome.telemetry.bisection_verification_runs = bisection_verification_runs;
                 }
-                Err(LandError::Conflict { .. }) => {
-                    create_conflict_proposal_best_effort(
-                        &repo,
-                        &key.target_branch,
-                        &entry.req.source_oid,
-                        &entry.req.branch,
-                    );
-                }
-                _ => {}
             }
-            entry.deliver(res);
+        }
+
+        bisected
+    }
+
+    /// Iterative `O(log N)` binary-search bisector for failing multi-member
+    /// batches. Runs strictly inside `ObjectQuarantine` and the single pooled
+    /// scratch worktree, publishing every passing half immediately via atomic
+    /// CAS before continuing on the failing half.
+    #[allow(clippy::too_many_arguments)]
+    fn bisect_failed_members(
+        &self,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        batch: &[Arc<QueueEntry>],
+        members: Vec<usize>,
+        batch_size: usize,
+        sub_batch_count: usize,
+        touched_by_item: &[HashSet<String>],
+        quarantine_runs: &mut usize,
+        cas_attempts: &mut usize,
+        bisection_verification_runs: &mut usize,
+        final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
+    ) {
+        struct BisectFrame {
+            indices: Vec<usize>,
+            depth: usize,
+            known_failing: bool,
+        }
+
+        let mut stack: Vec<BisectFrame> = vec![BisectFrame {
+            indices: members,
+            depth: 0,
+            known_failing: true,
+        }];
+
+        while let Some(mut frame) = stack.pop() {
+            frame.indices.retain(|&idx| {
+                if final_outcomes[idx].is_some() {
+                    false
+                } else if batch[idx].is_canceled() {
+                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                    false
+                } else {
+                    true
+                }
+            });
+            if frame.indices.is_empty() {
+                continue;
+            }
+
+            // Leaf: verify/publish this single branch against the current tip.
+            if frame.indices.len() == 1 {
+                let leaf_idx = frame.indices[0];
+                let leaf_depth = frame.depth.max(1);
+                match self.try_land_bisect_subset(
+                    lane,
+                    repo,
+                    batch,
+                    &[leaf_idx],
+                    batch_size,
+                    sub_batch_count,
+                    leaf_depth,
+                    true,
+                    touched_by_item,
+                    quarantine_runs,
+                    cas_attempts,
+                    bisection_verification_runs,
+                    final_outcomes,
+                ) {
+                    BisectSubsetOutcome::Resolved { .. } => {}
+                    BisectSubsetOutcome::BisectableFailure {
+                        err,
+                        is_verify_failure,
+                        ..
+                    } => {
+                        if is_verify_failure {
+                            record_flaky_paths(lane, &touched_by_item[leaf_idx]);
+                        }
+                        if final_outcomes[leaf_idx].is_none() {
+                            final_outcomes[leaf_idx] = Some(Err(err));
+                        }
+                    }
+                    BisectSubsetOutcome::HardFailure { err, .. } => {
+                        if final_outcomes[leaf_idx].is_none() {
+                            final_outcomes[leaf_idx] = Some(Err(err));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Multi-member frame that has not yet been tested against the current tip.
+            if !frame.known_failing {
+                let depth = frame.depth.max(1);
+                match self.try_land_bisect_subset(
+                    lane,
+                    repo,
+                    batch,
+                    &frame.indices,
+                    batch_size,
+                    sub_batch_count,
+                    depth,
+                    false,
+                    touched_by_item,
+                    quarantine_runs,
+                    cas_attempts,
+                    bisection_verification_runs,
+                    final_outcomes,
+                ) {
+                    BisectSubsetOutcome::Resolved { dependents } => {
+                        if !dependents.is_empty() {
+                            stack.push(BisectFrame {
+                                indices: dependents,
+                                depth: frame.depth + 1,
+                                known_failing: false,
+                            });
+                        }
+                    }
+                    BisectSubsetOutcome::BisectableFailure {
+                        failed_members,
+                        dependents,
+                        err,
+                        allow_split,
+                        ..
+                    } => {
+                        if !dependents.is_empty() {
+                            stack.push(BisectFrame {
+                                indices: dependents,
+                                depth: frame.depth + 1,
+                                known_failing: false,
+                            });
+                        }
+                        if failed_members.len() <= 1 || !allow_split {
+                            for idx in failed_members {
+                                if final_outcomes[idx].is_none() {
+                                    final_outcomes[idx] = Some(Err(err.clone()));
+                                }
+                            }
+                        } else {
+                            stack.push(BisectFrame {
+                                indices: failed_members,
+                                depth: frame.depth,
+                                known_failing: true,
+                            });
+                        }
+                    }
+                    BisectSubsetOutcome::HardFailure {
+                        failed_members,
+                        dependents,
+                        err,
+                    } => {
+                        for idx in failed_members {
+                            if final_outcomes[idx].is_none() {
+                                final_outcomes[idx] = Some(Err(err.clone()));
+                            }
+                        }
+                        if !dependents.is_empty() {
+                            stack.push(BisectFrame {
+                                indices: dependents,
+                                depth: frame.depth + 1,
+                                known_failing: false,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // `known_failing == true` and `frame.indices.len() > 1`:
+            // Split into left (`floor(n/2)`) and right (`ceil(n/2)`), test left
+            // immediately, and publish it via atomic CAS if it passes.
+            let mid = frame.indices.len() / 2;
+            let right = frame.indices.split_off(mid);
+            let left = frame.indices;
+            let child_depth = frame.depth + 1;
+            let left_is_leaf = left.len() == 1;
+
+            match self.try_land_bisect_subset(
+                lane,
+                repo,
+                batch,
+                &left,
+                batch_size,
+                sub_batch_count,
+                child_depth,
+                left_is_leaf,
+                touched_by_item,
+                quarantine_runs,
+                cas_attempts,
+                bisection_verification_runs,
+                final_outcomes,
+            ) {
+                BisectSubsetOutcome::Resolved { dependents } => {
+                    // Left passed and published immediately. If right has >1 items,
+                    // we already know (tip + left) + right failed, so skip a
+                    // redundant verification of right and split it directly; if
+                    // right is a leaf (len == 1), popping it verifies it on top of
+                    // the newly landed left (isolating interaction failures).
+                    if !dependents.is_empty() {
+                        stack.push(BisectFrame {
+                            indices: dependents,
+                            depth: child_depth,
+                            known_failing: false,
+                        });
+                    }
+                    let right_known_failing = right.len() > 1;
+                    stack.push(BisectFrame {
+                        indices: right,
+                        depth: child_depth,
+                        known_failing: right_known_failing,
+                    });
+                }
+                BisectSubsetOutcome::BisectableFailure {
+                    failed_members,
+                    dependents,
+                    err,
+                    allow_split,
+                    is_verify_failure,
+                } => {
+                    if failed_members.len() == 1 {
+                        let culprit = failed_members[0];
+                        if is_verify_failure {
+                            record_flaky_paths(lane, &touched_by_item[culprit]);
+                        }
+                        if final_outcomes[culprit].is_none() {
+                            final_outcomes[culprit] = Some(Err(err));
+                        }
+                    } else if !allow_split {
+                        for idx in failed_members {
+                            if final_outcomes[idx].is_none() {
+                                final_outcomes[idx] = Some(Err(err.clone()));
+                            }
+                        }
+                    } else {
+                        stack.push(BisectFrame {
+                            indices: failed_members,
+                            depth: child_depth,
+                            known_failing: true,
+                        });
+                    }
+                    if !dependents.is_empty() {
+                        stack.push(BisectFrame {
+                            indices: dependents,
+                            depth: child_depth,
+                            known_failing: false,
+                        });
+                    }
+                    // Push right on top so healthy right-half branches land
+                    // immediately before recursing deeper into the failing left half.
+                    stack.push(BisectFrame {
+                        indices: right,
+                        depth: child_depth,
+                        known_failing: false,
+                    });
+                }
+                BisectSubsetOutcome::HardFailure {
+                    failed_members,
+                    dependents,
+                    err,
+                } => {
+                    for idx in failed_members {
+                        if final_outcomes[idx].is_none() {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                    }
+                    if !dependents.is_empty() {
+                        stack.push(BisectFrame {
+                            indices: dependents,
+                            depth: child_depth,
+                            known_failing: false,
+                        });
+                    }
+                    stack.push(BisectFrame {
+                        indices: right,
+                        depth: child_depth,
+                        known_failing: false,
+                    });
+                }
+            }
         }
     }
 
-    fn execute_solo_fallback(
+    #[allow(clippy::too_many_arguments)]
+    fn try_land_bisect_subset(
         &self,
-        key: &LaneKey,
-        req: &LandRequest,
+        lane: &Arc<Lane>,
+        repo: &Path,
+        batch: &[Arc<QueueEntry>],
+        subset: &[usize],
+        batch_size: usize,
+        sub_batch_count: usize,
+        bisection_depth: usize,
+        is_solo_leaf: bool,
+        touched_by_item: &[HashSet<String>],
         quarantine_runs: &mut usize,
         cas_attempts: &mut usize,
-        batch_size: usize,
-    ) -> Result<LandOutcome, LandError> {
+        bisection_verification_runs: &mut usize,
+        final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
+    ) -> BisectSubsetOutcome {
+        let key = &lane.key;
+        let mut remaining = subset.to_vec();
         let mut rebuilds = 0usize;
+
         loop {
-            let ticket_guard = acquire_single_ticket(&req.repo, key, req)?;
-            let tip = read_target_tip(&req.repo, &key.target_branch)?;
+            remaining.retain(|&idx| {
+                if final_outcomes[idx].is_some() {
+                    false
+                } else if batch[idx].is_canceled() {
+                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                    false
+                } else {
+                    true
+                }
+            });
+            if remaining.is_empty() {
+                return BisectSubsetOutcome::Resolved {
+                    dependents: Vec::new(),
+                };
+            }
+
+            let ticket_guard = match acquire_batch_ticket(repo, key, batch, &remaining) {
+                Ok(guard) => guard,
+                Err(LandError::Canceled) => {
+                    let mut canceled_any = false;
+                    remaining.retain(|&idx| {
+                        if batch[idx].is_canceled() {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            canceled_any = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !canceled_any {
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    return BisectSubsetOutcome::HardFailure {
+                        failed_members: remaining,
+                        dependents: Vec::new(),
+                        err,
+                    };
+                }
+            };
+
+            let tip = match read_target_tip(repo, &key.target_branch) {
+                Ok(tip) => tip,
+                Err(err) => {
+                    drop(ticket_guard);
+                    return BisectSubsetOutcome::HardFailure {
+                        failed_members: remaining,
+                        dependents: Vec::new(),
+                        err,
+                    };
+                }
+            };
+
             *quarantine_runs += 1;
-            let solo_entries = [Arc::new(QueueEntry {
-                id: 0,
-                req: req.clone(),
-                enqueued: Instant::now(),
-                state: Mutex::new(EntryState::Executing),
-                outcome: Mutex::new(None),
-                done_cv: Condvar::new(),
-            })];
-            let mut attempt = self.run_quarantine_attempt(
-                &req.repo,
+            let mut attempt = match self.run_quarantine_attempt(
+                repo,
                 &key.target_branch,
                 &tip,
-                &solo_entries,
-                &[0],
+                batch,
+                &remaining,
                 batch_size,
                 *quarantine_runs,
                 *cas_attempts,
-                true,
-            )?;
-            let step_res = attempt
-                .steps
-                .pop()
-                .map(|(_, s)| s)
-                .unwrap_or(StepResult::Fail {
-                    err: LandError::Failed {
-                        message: "solo fallback produced no step outcome".into(),
-                    },
-                    tip_independent: true,
-                });
-            if attempt.members.is_empty() {
-                drop(ticket_guard);
-                return step_res.to_result(
-                    req,
-                    &tip,
-                    LandTelemetry {
-                        quarantine_runs: *quarantine_runs,
-                        cas_attempts: *cas_attempts,
-                        batch_size,
-                        batch_members: 0,
-                        completed_early: false,
-                        solo_fallback: true,
-                    },
-                );
+                is_solo_leaf,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    drop(ticket_guard);
+                    return BisectSubsetOutcome::HardFailure {
+                        failed_members: remaining,
+                        dependents: Vec::new(),
+                        err,
+                    };
+                }
+            };
+
+            let mut finalized_set: HashSet<usize> = HashSet::new();
+            for (orig_idx, step_res) in &attempt.steps {
+                if can_complete_early(step_res, attempt.members_empty_at_step(*orig_idx)) {
+                    let mut out = step_res.to_result(
+                        &batch[*orig_idx].req,
+                        &tip,
+                        LandTelemetry {
+                            quarantine_runs: *quarantine_runs,
+                            cas_attempts: *cas_attempts,
+                            batch_size,
+                            batch_members: attempt.members.len(),
+                            completed_early: true,
+                            solo_fallback: is_solo_leaf,
+                            sub_batch_count,
+                            bisection_depth,
+                            bisection_verification_runs: *bisection_verification_runs,
+                        },
+                    );
+                    if let Ok(ref mut ok) = out {
+                        ok.telemetry.completed_early = true;
+                    }
+                    final_outcomes[*orig_idx] = Some(out);
+                    finalized_set.insert(*orig_idx);
+                }
             }
 
-            attempt.quarantine.pack_and_migrate()?;
+            if attempt.members.is_empty() {
+                drop(ticket_guard);
+                for (orig_idx, step_res) in attempt.steps {
+                    if !finalized_set.contains(&orig_idx) {
+                        final_outcomes[orig_idx] = Some(step_res.to_result(
+                            &batch[orig_idx].req,
+                            &tip,
+                            LandTelemetry {
+                                quarantine_runs: *quarantine_runs,
+                                cas_attempts: *cas_attempts,
+                                batch_size,
+                                batch_members: 0,
+                                completed_early: false,
+                                solo_fallback: is_solo_leaf,
+                                sub_batch_count,
+                                bisection_depth,
+                                bisection_verification_runs: *bisection_verification_runs,
+                            },
+                        ));
+                    }
+                }
+                return BisectSubsetOutcome::Resolved {
+                    dependents: Vec::new(),
+                };
+            }
+
+            if let Err(err) = attempt.quarantine.pack_and_migrate() {
+                drop(ticket_guard);
+                let unfinalized: Vec<usize> = remaining
+                    .into_iter()
+                    .filter(|idx| !finalized_set.contains(idx))
+                    .collect();
+                return BisectSubsetOutcome::HardFailure {
+                    failed_members: unfinalized,
+                    dependents: Vec::new(),
+                    err,
+                };
+            }
             drop(attempt.quarantine);
 
-            let mut verified_tip = None;
-            let mut scratch_note = None;
-            if req.verify_in_scratch {
-                let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+            let mut verified_tip: Option<String> = None;
+            let mut scratch_note: Option<String> = None;
+            let any_verify = attempt
+                .members
+                .iter()
+                .any(|&idx| batch[idx].req.verify_in_scratch);
+            if any_verify {
+                *bisection_verification_runs += 1;
+                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
                 let mut verifier =
                     |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                let report = verify_candidate_in_scratch(
-                    &req.repo,
-                    &attempt.cur_tip,
-                    &mut verifier,
-                    &mut gate,
-                )
-                .map_err(map_integrate_failure)?;
-                if report.verified {
-                    verified_tip = Some(attempt.cur_tip.clone());
+                match verify_candidate_in_scratch(repo, &attempt.cur_tip, &mut verifier, &mut gate)
+                {
+                    Ok(report) => {
+                        if report.verified {
+                            verified_tip = Some(attempt.cur_tip.clone());
+                        }
+                        scratch_note = scratch_report_note(report);
+                    }
+                    Err(failure) => {
+                        drop(ticket_guard);
+                        let is_candidate_failed =
+                            matches!(failure, IntegrateFailure::CandidateFailed { .. });
+                        let err = map_integrate_failure(failure);
+                        let dependents = collect_unfinalized_dependents(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            batch,
+                            &tip,
+                            *quarantine_runs,
+                            *cas_attempts,
+                            batch_size,
+                            sub_batch_count,
+                            *bisection_verification_runs,
+                            final_outcomes,
+                        );
+                        if is_candidate_failed {
+                            return BisectSubsetOutcome::BisectableFailure {
+                                failed_members: attempt.members,
+                                dependents,
+                                err,
+                                allow_split: true,
+                                is_verify_failure: true,
+                            };
+                        }
+                        return BisectSubsetOutcome::HardFailure {
+                            failed_members: attempt.members,
+                            dependents,
+                            err,
+                        };
+                    }
                 }
-                scratch_note = scratch_report_note(report);
             }
 
             *cas_attempts += 1;
             let publish = self.publish_attempt(
-                &req.repo,
+                repo,
                 &key.target_branch,
                 &tip,
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
-                1,
+                attempt.members.len(),
                 verified_tip.as_deref(),
-                true,
+                is_solo_leaf,
             );
             drop(ticket_guard);
 
@@ -1074,47 +1740,130 @@ impl LandQueueRegistry {
                     checkout_note,
                     green_ref_note,
                 } => {
-                    let mut res = step_res.to_result(
-                        req,
-                        &attempt.cur_tip,
-                        LandTelemetry {
-                            quarantine_runs: *quarantine_runs,
-                            cas_attempts: *cas_attempts,
-                            batch_size,
-                            batch_members: 1,
-                            completed_early: false,
-                            solo_fallback: true,
-                        },
-                    );
-                    if let Ok(ref mut ok) = res {
-                        ok.checkout_advanced = checkout_advanced;
-                        ok.checkout_note = checkout_note;
-                        ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
-                            &req.repo,
-                            ok,
-                            verified_tip.is_some(),
-                            attempt.cur_tip != tip,
-                        );
+                    if verified_tip.is_some() {
+                        for &member_idx in &attempt.members {
+                            clear_flaky_paths(lane, &touched_by_item[member_idx]);
+                        }
                     }
-                    return res;
+                    for (orig_idx, step_res) in attempt.steps {
+                        if finalized_set.contains(&orig_idx) {
+                            continue;
+                        }
+                        let mut res = step_res.to_result(
+                            &batch[orig_idx].req,
+                            &attempt.cur_tip,
+                            LandTelemetry {
+                                quarantine_runs: *quarantine_runs,
+                                cas_attempts: *cas_attempts,
+                                batch_size,
+                                batch_members: attempt.members.len(),
+                                completed_early: false,
+                                solo_fallback: is_solo_leaf,
+                                sub_batch_count,
+                                bisection_depth,
+                                bisection_verification_runs: *bisection_verification_runs,
+                            },
+                        );
+                        if let Ok(ref mut ok) = res {
+                            ok.checkout_advanced = checkout_advanced;
+                            ok.checkout_note = checkout_note.clone();
+                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                join_notes(green_ref_note.clone(), scratch_note.clone())
+                            } else {
+                                green_ref_note.clone()
+                            };
+                            flag_unverified(
+                                repo,
+                                ok,
+                                verified_tip.is_some(),
+                                attempt.cur_tip != tip,
+                            );
+                        }
+                        final_outcomes[orig_idx] = Some(res);
+                    }
+                    return BisectSubsetOutcome::Resolved {
+                        dependents: Vec::new(),
+                    };
                 }
                 PublishOutcome::LostCas(reason) => {
+                    remaining.retain(|idx| !finalized_set.contains(idx));
                     rebuilds += 1;
                     if rebuilds > self.config.max_rebuilds {
-                        return Err(LandError::CasExhausted {
-                            message: format!(
-                                "solo fallback CAS rebuilds exhausted after {} attempts ({reason})",
-                                self.config.max_rebuilds
-                            ),
-                        });
+                        let dependents = collect_unfinalized_dependents(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            batch,
+                            &tip,
+                            *quarantine_runs,
+                            *cas_attempts,
+                            batch_size,
+                            sub_batch_count,
+                            *bisection_verification_runs,
+                            final_outcomes,
+                        );
+                        return BisectSubsetOutcome::HardFailure {
+                            failed_members: attempt.members,
+                            dependents,
+                            err: LandError::CasExhausted {
+                                message: format!(
+                                    "bisection CAS rebuilds exhausted after {} attempts ({reason})",
+                                    self.config.max_rebuilds
+                                ),
+                            },
+                        };
                     }
                     std::thread::sleep(jittered_cas_backoff(rebuilds));
                 }
                 PublishOutcome::Rejected(reason) => {
-                    return Err(LandError::Rejected { message: reason });
+                    let allow_split = attempt
+                        .members
+                        .iter()
+                        .any(|&i| batch[i].req.allow_solo_hook_fallback);
+                    let dependents = collect_unfinalized_dependents(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        batch,
+                        &tip,
+                        *quarantine_runs,
+                        *cas_attempts,
+                        batch_size,
+                        sub_batch_count,
+                        *bisection_verification_runs,
+                        final_outcomes,
+                    );
+                    return BisectSubsetOutcome::BisectableFailure {
+                        failed_members: attempt.members,
+                        dependents,
+                        err: LandError::Rejected { message: reason },
+                        allow_split,
+                        is_verify_failure: false,
+                    };
                 }
-                PublishOutcome::Failed(err) => return Err(err),
+                PublishOutcome::Failed(err) => {
+                    let dependents = collect_unfinalized_dependents(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        batch,
+                        &tip,
+                        *quarantine_runs,
+                        *cas_attempts,
+                        batch_size,
+                        sub_batch_count,
+                        *bisection_verification_runs,
+                        final_outcomes,
+                    );
+                    return BisectSubsetOutcome::HardFailure {
+                        failed_members: attempt.members,
+                        dependents,
+                        err,
+                    };
+                }
             }
         }
     }
@@ -1563,18 +2312,256 @@ fn can_complete_early(result: &StepResult, members_empty_at_step: bool) -> bool 
     }
 }
 
+enum BisectSubsetOutcome {
+    Resolved {
+        dependents: Vec<usize>,
+    },
+    BisectableFailure {
+        failed_members: Vec<usize>,
+        dependents: Vec<usize>,
+        err: LandError,
+        allow_split: bool,
+        is_verify_failure: bool,
+    },
+    HardFailure {
+        failed_members: Vec<usize>,
+        dependents: Vec<usize>,
+        err: LandError,
+    },
+}
+
+fn record_flaky_paths(lane: &Arc<Lane>, paths: &HashSet<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut flaky = lane
+        .flaky_paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for p in paths {
+        if flaky.len() >= MAX_FLAKY_PATHS_PER_LANE {
+            break;
+        }
+        flaky.insert(p.clone());
+    }
+}
+
+fn clear_flaky_paths(lane: &Arc<Lane>, paths: &HashSet<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut flaky = lane
+        .flaky_paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for p in paths {
+        flaky.remove(p);
+    }
+}
+
+/// Computes touched file sets per queued request (using `hot_files` and
+/// lightweight tree diffs within `CLUSTERING_TIME_BUDGET`) and partitions the
+/// batch into conflict-clustered sub-batches.
+///
+/// Unverified batches with no hot-file tickets or historically flaky paths stay
+/// in a single FIFO sub-batch so pure merge-conflict isolation retains its
+/// 1-quarantine / 1-CAS fast path.
+fn partition_into_sub_batches(
+    repo: &Path,
+    target_branch: &str,
+    batch: &[Arc<QueueEntry>],
+    flaky_paths: &HashSet<String>,
+) -> (Vec<Vec<usize>>, Vec<HashSet<String>>) {
+    let n = batch.len();
+    let mut touched_by_item: Vec<HashSet<String>> = batch
+        .iter()
+        .map(|entry| {
+            entry
+                .req
+                .hot_files
+                .iter()
+                .map(|p| p.trim_start_matches("./").to_string())
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .collect();
+
+    if n <= 1 {
+        return (vec![(0..n).collect()], touched_by_item);
+    }
+
+    let any_verify = batch.iter().any(|e| e.req.verify_in_scratch);
+    let any_hot_or_bw = batch
+        .iter()
+        .any(|e| !e.req.hot_files.is_empty() || e.req.branch_wide_ticket);
+    if !any_verify && !any_hot_or_bw && flaky_paths.is_empty() {
+        return (vec![(0..n).collect()], touched_by_item);
+    }
+
+    let started = Instant::now();
+    let Ok(tip) = read_target_tip(repo, target_branch) else {
+        return (vec![(0..n).collect()], touched_by_item);
+    };
+
+    for (idx, entry) in batch.iter().enumerate() {
+        if started.elapsed() >= CLUSTERING_TIME_BUDGET {
+            // Budget exceeded: fall back to FIFO single batch without delaying landing.
+            return (vec![(0..n).collect()], touched_by_item);
+        }
+        let oid = &entry.req.source_oid;
+        if !is_full_oid(oid) || oid == &tip {
+            continue;
+        }
+        if let Some(paths) = diff_touched_paths_best_effort(repo, &tip, oid) {
+            touched_by_item[idx].extend(paths);
+        }
+    }
+
+    let is_hot: Vec<bool> = batch
+        .iter()
+        .map(|e| !e.req.hot_files.is_empty() || e.req.branch_wide_ticket)
+        .collect();
+    let is_branch_wide: Vec<bool> = batch.iter().map(|e| e.req.branch_wide_ticket).collect();
+
+    let sub_batches =
+        cluster_batch_indices(&touched_by_item, &is_hot, &is_branch_wide, flaky_paths);
+    (sub_batches, touched_by_item)
+}
+
+fn diff_touched_paths_best_effort(repo: &Path, tip: &str, source_oid: &str) -> Option<Vec<String>> {
+    let range = format!("{tip}...{source_oid}");
+    let run = git_captured(repo, &["diff", "--name-only", "-z", &range]).ok()?;
+    if !run.success || run.incomplete.is_some() {
+        return None;
+    }
+    let paths: Vec<String> = run
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| {
+            String::from_utf8_lossy(slice)
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    Some(paths)
+}
+
+/// Union-Find conflict-clustered sub-batch partitioner.
+///
+/// - Disjoint clean items (no path overlap with any other item, no hot-file or
+///   branch-wide ticket, no historically flaky paths) coalesce into a single
+///   fast clean sub-batch executed first in FIFO order.
+/// - Overlapping connected components, hot-file/branch-wide items, and items
+///   touching historically flaky paths are isolated into separate sub-batches
+///   ordered by their earliest FIFO index.
+pub(crate) fn cluster_batch_indices(
+    touched_by_item: &[HashSet<String>],
+    is_hot: &[bool],
+    is_branch_wide: &[bool],
+    flaky_paths: &HashSet<String>,
+) -> Vec<Vec<usize>> {
+    let n = touched_by_item.len();
+    if n <= 1 {
+        return vec![(0..n).collect()];
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    }
+
+    let mut path_owner: HashMap<&str, usize> = HashMap::new();
+    for (idx, paths) in touched_by_item.iter().enumerate() {
+        for path in paths {
+            if let Some(&first) = path_owner.get(path.as_str()) {
+                union(&mut parent, first, idx);
+            } else {
+                path_owner.insert(path.as_str(), idx);
+            }
+        }
+    }
+
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..n {
+        let root = find(&mut parent, idx);
+        components.entry(root).or_default().push(idx);
+    }
+
+    let mut clean_disjoint: Vec<usize> = Vec::new();
+    let mut contended_clusters: Vec<Vec<usize>> = Vec::new();
+    let mut branch_wide_cluster: Vec<usize> = Vec::new();
+
+    let mut sorted_roots: Vec<usize> = components.keys().copied().collect();
+    sorted_roots.sort_unstable();
+
+    for root in sorted_roots {
+        let comp = components.remove(&root).unwrap_or_default();
+        if comp.len() == 1 {
+            let idx = comp[0];
+            let touches_flaky = touched_by_item[idx].iter().any(|p| flaky_paths.contains(p));
+            if is_branch_wide[idx] {
+                branch_wide_cluster.push(idx);
+            } else if is_hot[idx] || touches_flaky {
+                contended_clusters.push(comp);
+            } else {
+                clean_disjoint.push(idx);
+            }
+        } else {
+            contended_clusters.push(comp);
+        }
+    }
+
+    let mut result: Vec<Vec<usize>> = Vec::new();
+    if !clean_disjoint.is_empty() {
+        clean_disjoint.sort_unstable();
+        result.push(clean_disjoint);
+    }
+    for mut cluster in contended_clusters {
+        cluster.sort_unstable();
+        result.push(cluster);
+    }
+    if !branch_wide_cluster.is_empty() {
+        branch_wide_cluster.sort_unstable();
+        result.push(branch_wide_cluster);
+    }
+
+    if result.is_empty() {
+        vec![(0..n).collect()]
+    } else {
+        result
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn split_dependents_on_failure(
+fn collect_unfinalized_dependents(
     remaining: &[usize],
     members: &[usize],
     steps: &[(usize, StepResult)],
     finalized: &HashSet<usize>,
     batch: &[Arc<QueueEntry>],
     tip: &str,
-    err: LandError,
     quarantine_runs: usize,
     cas_attempts: usize,
     batch_size: usize,
+    sub_batch_count: usize,
+    bisection_verification_runs: usize,
     final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
 ) -> Vec<usize> {
     let first_member = members[0];
@@ -1600,6 +2587,61 @@ fn split_dependents_on_failure(
                         batch_members: members.len(),
                         completed_early: false,
                         solo_fallback: false,
+                        sub_batch_count,
+                        bisection_depth: 0,
+                        bisection_verification_runs,
+                    },
+                ));
+            }
+        } else if !member_set.contains(&orig_idx) {
+            dependents.push(orig_idx);
+        }
+    }
+    dependents
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_dependents_on_failure(
+    remaining: &[usize],
+    members: &[usize],
+    steps: &[(usize, StepResult)],
+    finalized: &HashSet<usize>,
+    batch: &[Arc<QueueEntry>],
+    tip: &str,
+    err: LandError,
+    quarantine_runs: usize,
+    cas_attempts: usize,
+    batch_size: usize,
+    sub_batch_count: usize,
+    bisection_verification_runs: usize,
+    final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
+) -> Vec<usize> {
+    let first_member = members[0];
+    let m0_pos = remaining
+        .iter()
+        .position(|&idx| idx == first_member)
+        .unwrap_or(0);
+    let member_set: HashSet<usize> = members.iter().copied().collect();
+    let mut dependents = Vec::new();
+    for (pos, &orig_idx) in remaining.iter().enumerate() {
+        if finalized.contains(&orig_idx) {
+            continue;
+        }
+        if pos < m0_pos {
+            if let Some((_, step_res)) = steps.iter().find(|(id, _)| *id == orig_idx) {
+                final_outcomes[orig_idx] = Some(step_res.to_result(
+                    &batch[orig_idx].req,
+                    tip,
+                    LandTelemetry {
+                        quarantine_runs,
+                        cas_attempts,
+                        batch_size,
+                        batch_members: members.len(),
+                        completed_early: false,
+                        solo_fallback: false,
+                        sub_batch_count,
+                        bisection_depth: 0,
+                        bisection_verification_runs,
                     },
                 ));
             }
@@ -1727,26 +2769,48 @@ fn lane_key(repo: &Path, target_branch: &str) -> LaneKey {
     }
 }
 
-/// AIMD batch sizing rule:
-/// - `took > target`: multiplicative decrease `(current / 2).max(1)`
-/// - `took < target / 2`: `+25%` (min `+1`) up to `hard_cap`
-/// - `[target/2, target]`: hysteresis deadband (keep `current`)
+/// AIMD batch sizing rule incorporating latency, failure rate, and bisection rate:
+/// - `batch_bisected`, `failure_rate >= 0.10`, `bisection_rate >= 0.25`, or
+///   `took > target`: multiplicative decrease `(current / 2).max(1)`
+/// - `took < target / 2` with low failure (`< 0.05`) and bisection (`< 0.10`)
+///   rates: `+25%` (min `+1`) up to `hard_cap`
+/// - Otherwise: hysteresis deadband (keep `current`)
+pub(crate) fn adapt_batch_size_with_health(
+    current: usize,
+    took: Duration,
+    target: Duration,
+    hard_cap: usize,
+    failure_rate: f64,
+    bisection_rate: f64,
+    batch_bisected: bool,
+) -> usize {
+    if target.is_zero() {
+        return current.clamp(1, hard_cap);
+    }
+    if batch_bisected
+        || failure_rate >= HIGH_FAILURE_RATE_THRESHOLD
+        || bisection_rate >= HIGH_BISECTION_RATE_THRESHOLD
+        || took > target
+    {
+        (current / 2).max(1)
+    } else if took < target / 2
+        && failure_rate < CLEAN_FAILURE_RATE_CEILING
+        && bisection_rate < CLEAN_BISECTION_RATE_CEILING
+    {
+        (current + (current / 4).max(1)).min(hard_cap)
+    } else {
+        current.clamp(1, hard_cap)
+    }
+}
+
+/// AIMD batch sizing rule (latency-only shorthand assuming clean health).
 pub(crate) fn adapt_batch_size(
     current: usize,
     took: Duration,
     target: Duration,
     hard_cap: usize,
 ) -> usize {
-    if target.is_zero() {
-        return current.clamp(1, hard_cap);
-    }
-    if took > target {
-        (current / 2).max(1)
-    } else if took < target / 2 {
-        (current + (current / 4).max(1)).min(hard_cap)
-    } else {
-        current.clamp(1, hard_cap)
-    }
+    adapt_batch_size_with_health(current, took, target, hard_cap, 0.0, 0.0, false)
 }
 
 fn jittered_cas_backoff(attempt: usize) -> Duration {
@@ -2852,27 +3916,6 @@ fn acquire_batch_ticket(
     Ok(Some(guard))
 }
 
-fn acquire_single_ticket(
-    repo: &Path,
-    key: &LaneKey,
-    req: &LandRequest,
-) -> Result<Option<LandTicketGuard>, LandError> {
-    if !req.branch_wide_ticket && req.hot_files.is_empty() {
-        return Ok(None);
-    }
-    let store = LandTicketStore::for_repo(repo)?;
-    let guard = store.acquire(
-        repo,
-        &key.target_branch,
-        &req.hot_files,
-        req.branch_wide_ticket,
-        DEFAULT_TICKET_TTL,
-        DEFAULT_TICKET_WAIT_TIMEOUT,
-        req.cancel.as_deref(),
-    )?;
-    Ok(Some(guard))
-}
-
 const TICKETS_SCHEMA_VERSION: i64 = 1;
 
 fn validate_tickets_db_paths(db_path: &Path) -> Result<(), LandError> {
@@ -3146,11 +4189,21 @@ fn submit_inner_with_spawner(
                 .map(|ks| ks.max_size)
                 .unwrap_or(registry.config.initial_max_size)
                 .clamp(1, registry.config.hard_cap);
+            let initial_health = prev_key_state
+                .as_ref()
+                .map(|ks| ks.health)
+                .unwrap_or_default();
+            let initial_flaky = prev_key_state
+                .as_ref()
+                .map(|ks| ks.flaky_paths.clone())
+                .unwrap_or_default();
             let created = Arc::new(Lane {
                 key: key.clone(),
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 max_size: Mutex::new(initial_size),
+                health: Mutex::new(initial_health),
+                flaky_paths: Mutex::new(initial_flaky),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
             (created, prev_key_state, true)
@@ -4517,5 +5570,330 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn bisect_50_branch_batch_with_single_failure_isolates_in_at_most_12_runs() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let bad_idx = 37usize;
+        let mut requests = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let branch = format!("b-{i:02}");
+            let file = format!("f-{i:02}.txt");
+            let content = if i == bad_idx {
+                "BROKEN\n"
+            } else {
+                "healthy\n"
+            };
+            let oid = make_branch_commit(repo, &branch, &file, content, &base);
+            let mut req = LandRequest::new(repo, branch, "main", oid);
+            req.squash = true;
+            req.verify_in_scratch = true;
+            requests.push(req);
+        }
+
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&verify_calls);
+        let bad_file = format!("f-{bad_idx:02}.txt");
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join(&bad_file).is_file() {
+                Err(format!("synthetic test failure on {candidate}"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_secs(2),
+                initial_max_size: 50,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let outcomes = registry.submit_batch(requests);
+        assert_eq!(outcomes.len(), 50);
+
+        let total_verify_calls = verify_calls.load(Ordering::SeqCst);
+        assert!(
+            total_verify_calls <= 12,
+            "50-branch batch with 1 failing branch must isolate in <= 12 scratch verification runs, took {total_verify_calls}"
+        );
+
+        let mut landed_count = 0usize;
+        for (i, res) in outcomes.iter().enumerate() {
+            if i == bad_idx {
+                assert!(
+                    matches!(res, Err(LandError::Failed { .. })),
+                    "bad branch {i} must fail closed, got {res:?}"
+                );
+            } else {
+                let out = res
+                    .as_ref()
+                    .unwrap_or_else(|e| panic!("healthy branch {i} failed: {e}"));
+                landed_count += 1;
+                assert_eq!(out.telemetry.sub_batch_count, 1);
+                assert!(
+                    out.telemetry.bisection_depth >= 1,
+                    "bisected branch {i} must record bisection_depth >= 1"
+                );
+                assert!(
+                    out.telemetry.bisection_verification_runs <= 12
+                        && out.telemetry.bisection_verification_runs >= 1,
+                    "unexpected bisection_verification_runs: {}",
+                    out.telemetry.bisection_verification_runs
+                );
+            }
+        }
+        assert_eq!(landed_count, 49);
+
+        // Verify main tree contains all 49 healthy files and excludes the broken file.
+        let tree_files = git(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        for i in 0..50usize {
+            let file = format!("f-{i:02}.txt");
+            if i == bad_idx {
+                assert!(
+                    !tree_files.contains(&file),
+                    "broken file {file} must not land on main"
+                );
+            } else {
+                assert!(
+                    tree_files.contains(&file),
+                    "healthy file {file} missing from main"
+                );
+            }
+        }
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            "green ref must track verified main tip"
+        );
+    }
+
+    #[test]
+    fn bisect_interaction_failure_lands_first_and_rejects_second_without_loop() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_a = make_branch_commit(repo, "interact-a", "a.txt", "alpha\n", &base);
+        let oid_b = make_branch_commit(repo, "interact-b", "b.txt", "beta\n", &base);
+
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&verify_calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            // Both pass alone, but fail when combined together.
+            if scratch.join("a.txt").is_file() && scratch.join("b.txt").is_file() {
+                Err(format!(
+                    "interaction failure between a and b on {candidate}"
+                ))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_secs(2),
+                initial_max_size: 2,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let mut req_a = LandRequest::new(repo, "interact-a", "main", oid_a);
+        req_a.squash = true;
+        req_a.verify_in_scratch = true;
+        let mut req_b = LandRequest::new(repo, "interact-b", "main", oid_b);
+        req_b.squash = true;
+        req_b.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req_a, req_b]);
+        assert_eq!(outcomes.len(), 2);
+
+        let ok_count = outcomes.iter().filter(|r| r.is_ok()).count();
+        let err_count = outcomes
+            .iter()
+            .filter(|r| matches!(r, Err(LandError::Failed { .. })))
+            .count();
+        assert_eq!(ok_count, 1, "first half must land: {outcomes:?}");
+        assert_eq!(
+            err_count, 1,
+            "second interacting half must be cleanly rejected: {outcomes:?}"
+        );
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            3,
+            "expected 3 verification runs: combined fail, first half pass, second half re-verified on top of first"
+        );
+
+        let tree_files = git(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        assert_ne!(
+            tree_files.contains("a.txt"),
+            tree_files.contains("b.txt"),
+            "exactly one of the interacting branches must be on main"
+        );
+    }
+
+    #[test]
+    fn clustering_partitions_disjoint_and_overlapping_hot_file_branches() {
+        // 1. Direct unit check of Union-Find conflict-clustered sub-batching.
+        let touched: Vec<HashSet<String>> = vec![
+            ["mod_a.rs".to_string()].into_iter().collect(),
+            ["core.rs".to_string()].into_iter().collect(),
+            ["mod_b.rs".to_string()].into_iter().collect(),
+            ["core.rs".to_string(), "util.rs".to_string()]
+                .into_iter()
+                .collect(),
+            ["flaky.rs".to_string()].into_iter().collect(),
+        ];
+        let is_hot = vec![false, true, false, true, false];
+        let is_bw = vec![false; 5];
+        let flaky: HashSet<String> = ["flaky.rs".to_string()].into_iter().collect();
+
+        let clusters = cluster_batch_indices(&touched, &is_hot, &is_bw, &flaky);
+        assert_eq!(
+            clusters,
+            vec![vec![0, 2], vec![1, 3], vec![4]],
+            "disjoint clean items must coalesce first, overlapping hot items group together, flaky items isolate separately"
+        );
+
+        // 2. End-to-end burst: 4 disjoint clean branches + 2 overlapping hot-file branches
+        // where one hot-file branch fails verification. Disjoint branches must land in
+        // their own fast sub-batch without bisection.
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let mut requests = Vec::new();
+        for i in 0..4usize {
+            let branch = format!("clean-{i}");
+            let file = format!("clean_{i}.txt");
+            let oid = make_branch_commit(repo, &branch, &file, "ok\n", &base);
+            let mut req = LandRequest::new(repo, branch, "main", oid);
+            req.squash = true;
+            req.verify_in_scratch = true;
+            requests.push(req);
+        }
+
+        let oid_hot_ok = make_branch_commit(repo, "hot-ok", "hot_ok.txt", "ok\n", &base);
+        let mut req_hot_ok = LandRequest::new(repo, "hot-ok", "main", oid_hot_ok);
+        req_hot_ok.squash = true;
+        req_hot_ok.verify_in_scratch = true;
+        req_hot_ok.hot_files = vec!["shared.txt".into()];
+        requests.push(req_hot_ok);
+
+        let oid_hot_bad = make_branch_commit(repo, "hot-bad", "hot_bad.txt", "broken\n", &base);
+        let mut req_hot_bad = LandRequest::new(repo, "hot-bad", "main", oid_hot_bad);
+        req_hot_bad.squash = true;
+        req_hot_bad.verify_in_scratch = true;
+        req_hot_bad.hot_files = vec!["shared.txt".into()];
+        requests.push(req_hot_bad);
+
+        let verifier: ScratchVerifier = Arc::new(|scratch, candidate| {
+            if scratch.join("hot_bad.txt").is_file() {
+                Err(format!("hot-bad failed verification on {candidate}"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_secs(2),
+                initial_max_size: 6,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let outcomes = registry.submit_batch(requests);
+        assert_eq!(outcomes.len(), 6);
+
+        for (i, res) in outcomes.iter().take(4).enumerate() {
+            let out = res
+                .as_ref()
+                .unwrap_or_else(|e| panic!("disjoint clean branch {i} failed: {e}"));
+            assert!(
+                out.telemetry.sub_batch_count >= 2,
+                "disjoint and hot-file branches must partition into >= 2 sub-batches"
+            );
+            assert_eq!(
+                out.telemetry.bisection_depth, 0,
+                "disjoint clean sub-batch must land without bisection"
+            );
+        }
+
+        let hot_ok = outcomes[4]
+            .as_ref()
+            .expect("healthy hot-file branch must land after bisecting hot sub-batch");
+        assert!(hot_ok.telemetry.sub_batch_count >= 2);
+        assert!(hot_ok.telemetry.bisection_depth >= 1);
+
+        assert!(
+            matches!(outcomes[5], Err(LandError::Failed { .. })),
+            "failing hot-file branch must be rejected: {:?}",
+            outcomes[5]
+        );
+    }
+
+    #[test]
+    fn adaptive_batch_size_shrinks_on_high_failure_rate_and_recovers_on_clean_batches() {
+        let target = DEFAULT_TARGET_LATENCY;
+        let fast = Duration::from_millis(50);
+        let mut health = LaneHealthState::default();
+        let mut max_size = DEFAULT_BATCH_MAX_SIZE;
+
+        // Noisy agent campaign: 20% failure rate with bisection triggers multiplicative decrease.
+        for _ in 0..4 {
+            let summary = BatchExecutionSummary {
+                total_items: 20,
+                failed_items: 4,
+                bisected: true,
+            };
+            health.record_batch(&summary);
+            max_size = adapt_batch_size_with_health(
+                max_size,
+                fast,
+                target,
+                HARD_BATCH_SIZE_CAP,
+                health.failure_rate,
+                health.bisection_rate,
+                summary.bisected,
+            );
+        }
+        assert!(
+            max_size < 10,
+            "high failure/bisection rate must shrink max_size significantly, got {max_size}"
+        );
+
+        // Subsequent clean fast batches decay failure/bisection EWMA and grow max_size back to cap.
+        for _ in 0..30 {
+            let summary = BatchExecutionSummary {
+                total_items: max_size,
+                failed_items: 0,
+                bisected: false,
+            };
+            health.record_batch(&summary);
+            max_size = adapt_batch_size_with_health(
+                max_size,
+                fast,
+                target,
+                HARD_BATCH_SIZE_CAP,
+                health.failure_rate,
+                health.bisection_rate,
+                summary.bisected,
+            );
+        }
+        assert_eq!(
+            max_size, HARD_BATCH_SIZE_CAP,
+            "subsequent clean batches must restore max_size to HARD_BATCH_SIZE_CAP"
+        );
     }
 }
