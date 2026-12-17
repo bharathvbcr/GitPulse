@@ -70,6 +70,8 @@ pub(crate) struct Binders<'tree, 'src> {
     source: &'src str,
     /// Block id → that block's `let`s; see [`BlockLets`].
     blocks: HashMap<usize, BlockLets<'tree>>,
+    /// Lazily computed `[vec_shadowed, format_shadowed]` for the file.
+    shadowed_prelude_macros: Option<[bool; 2]>,
 }
 
 impl<'tree, 'src> Binders<'tree, 'src> {
@@ -77,7 +79,27 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         Self {
             source,
             blocks: HashMap::new(),
+            shadowed_prelude_macros: None,
         }
+    }
+
+    fn prelude_macro_is_shadowed(&mut self, use_node: Node<'tree>, name: &str) -> bool {
+        let idx = match name {
+            "vec" => 0,
+            "format" => 1,
+            _ => return true,
+        };
+        let flags = *self.shadowed_prelude_macros.get_or_insert_with(|| {
+            if !self.source.contains("macro_rules!") && !self.source.contains("use ") {
+                return [false, false];
+            }
+            let mut root = use_node;
+            while let Some(parent) = bounded_parent(root) {
+                root = parent;
+            }
+            file_shadows_prelude_macros(root, self.source)
+        });
+        flags[idx]
     }
 
     /// The nominal type `name` has at `use_node`, when its binder states it.
@@ -94,13 +116,23 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         name: &str,
         scope: Node<'tree>,
     ) -> Option<String> {
-        type_of_local(self, use_node, name, scope, 0).and_then(|ty| {
-            rust_type_name(ty, self.source, 0).or_else(|| {
-                // A `vec![Hidden]` element is written as a value expression,
-                // and a capitalised identifier there names the type.
-                (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+        type_of_local(self, use_node, name, scope, 0)
+            .and_then(|ty| {
+                rust_type_name(ty, self.source, 0).or_else(|| {
+                    // A `vec![Hidden]` element is written as a value expression,
+                    // and a capitalised identifier there names the type.
+                    (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+                })
             })
-        })
+            .or_else(|| {
+                if !is_plain_ident(name) {
+                    return None;
+                }
+                match binder_of(self, use_node, name, scope)? {
+                    Binder::Value(value) => direct_prelude_value_type(self, use_node, value),
+                    _ => None,
+                }
+            })
     }
 
     /// What the binder says about `name` that only the whole corpus can turn
@@ -305,8 +337,106 @@ fn wrapped_value_hint(call: Node, source: &str) -> Option<String> {
     None
 }
 
+/// Whether the file declares a local `macro_rules! vec` / `format` or imports
+/// `vec` / `format` from a non-stdlib path. Bounded to avoid adversarial trees;
+/// if the walk cap is reached, fails closed (`[true, true]`).
+fn file_shadows_prelude_macros(root: Node, source: &str) -> [bool; 2] {
+    let mut flags = [false, false];
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 8192 {
+            return [true, true];
+        }
+        match node.kind() {
+            "macro_definition" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    match get_node_text(name_node, source).trim() {
+                        "vec" => flags[0] = true,
+                        "format" => flags[1] = true,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            "use_declaration" => {
+                let text = get_node_text(node, source);
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let is_stdlib = compact.starts_with("usestd::")
+                    || compact.starts_with("usealloc::")
+                    || compact.starts_with("use::std::")
+                    || compact.starts_with("use::alloc::")
+                    || compact.starts_with("pubusestd::")
+                    || compact.starts_with("pubusealloc::");
+                if !is_stdlib {
+                    let has_ident = |ident: &str| {
+                        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|tok| tok == ident)
+                    };
+                    if has_ident("vec") {
+                        flags[0] = true;
+                    }
+                    if has_ident("format") {
+                        flags[1] = true;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if flags[0] && flags[1] {
+            return flags;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    flags
+}
+
+/// Prelude type of a direct `vec!`, `format!`, or string literal initializer.
+///
+/// Only assigns `Vec` or `String` when the macro is confirmed to originate from
+/// the Rust prelude (`vec!`/`format!` with no local macro or non-stdlib import
+/// shadowing it) or an explicit `std::`/`alloc::` path.
+fn direct_prelude_value_type<'tree>(
+    binders: &mut Binders<'tree, '_>,
+    use_node: Node<'tree>,
+    value: Node<'tree>,
+) -> Option<String> {
+    match value.kind() {
+        "string_literal" | "raw_string_literal" => Some("str".to_string()),
+        "macro_invocation" => {
+            let macro_node = value.child_by_field_name("macro")?;
+            let macro_text = get_node_text(macro_node, binders.source);
+            let compact: String = macro_text.chars().filter(|c| !c.is_whitespace()).collect();
+            match compact.as_str() {
+                "std::vec" | "alloc::vec" | "::std::vec" | "::alloc::vec" => {
+                    Some("Vec".to_string())
+                }
+                "std::format" | "alloc::format" | "::std::format" | "::alloc::format" => {
+                    Some("String".to_string())
+                }
+                "vec" => {
+                    (!binders.prelude_macro_is_shadowed(use_node, "vec")).then(|| "Vec".to_string())
+                }
+                "format" => (!binders.prelude_macro_is_shadowed(use_node, "format"))
+                    .then(|| "String".to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `T::f()` / `T::f()?` for a call written `path::T::f(..)`, and `f()` /
 /// `m::f()` (each optionally under `?`) for a free function's value.
+///
+/// Preserves explicit `std::`/`core::`/`alloc::` crate prefixes on associated
+/// type calls (e.g. `std::process::Command::new()`) so the resolver retains the
+/// stdlib module origin on the originating binding.
 fn associated_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<String> {
     if call.kind() != "call_expression" {
         return None;
@@ -328,17 +458,36 @@ fn associated_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<Str
     if !is_plain_ident(&method) {
         return None;
     }
-    let type_name = path.rsplit("::").next()?.trim();
-    let type_name = type_name.split('<').next()?.trim();
+    let trimmed = path.trim();
+    let normalized = trimmed.strip_prefix("::").unwrap_or(trimmed);
+    let mut segments: Vec<&str> = normalized.split("::").map(str::trim).collect();
+    if segments.last().is_some_and(|seg| seg.starts_with('<')) {
+        segments.pop();
+    }
+    let raw_last = segments.pop()?;
+    let type_name = raw_last.split('<').next()?.trim();
     // A type is capitalised: `T::f()`. Anything else is a module path to a free
     // function (`sub::f()`, `crate::m::f()`), kept whole so the resolver can
     // place the module.
     if type_name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return is_plain_ident(type_name).then(|| format!("{type_name}::{method}(){suffix}"));
+        if !is_plain_ident(type_name) {
+            return None;
+        }
+        if !segments.is_empty()
+            && segments.iter().all(|seg| is_plain_ident(seg))
+            && matches!(segments[0], "std" | "core" | "alloc")
+        {
+            return Some(format!(
+                "{}::{type_name}::{method}(){suffix}",
+                segments.join("::")
+            ));
+        }
+        return Some(format!("{type_name}::{method}(){suffix}"));
     }
-    path.split("::")
+    normalized
+        .split("::")
         .all(is_plain_ident)
-        .then(|| format!("{path}::{method}(){suffix}"))
+        .then(|| format!("{normalized}::{method}(){suffix}"))
 }
 
 /// `|f|k|p` for parameter `p` of a closure that is argument `k` of `f(..)`.

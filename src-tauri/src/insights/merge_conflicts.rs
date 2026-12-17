@@ -78,6 +78,10 @@ pub struct MergeConflicts {
     /// worktree cap: `items` and the counts are a floor, not the whole.
     pub truncated: bool,
     pub items: Vec<PairVerdict>,
+    /// DevMap N-by-N merge-queue plan combining CSR semantic conflicts with
+    /// quarantined `git merge-tree` conflicts as `ExternalConflictPair` inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_queue_plan: Option<devmap_query::MergeQueuePlanReport>,
 }
 
 impl MergeConflicts {
@@ -94,6 +98,7 @@ impl MergeConflicts {
             unknown: 0,
             truncated: false,
             items: Vec::new(),
+            merge_queue_plan: None,
         }
     }
 }
@@ -260,7 +265,119 @@ pub fn merge_conflicts_from_lanes(
             )
         };
     }
+    out.merge_queue_plan = compute_merge_queue_plan(repo, &valid_lanes, &out.items);
     out
+}
+
+fn compute_merge_queue_plan(
+    repo: &Path,
+    valid_lanes: &[&WorktreeInfo],
+    items: &[PairVerdict],
+) -> Option<devmap_query::MergeQueuePlanReport> {
+    let base = default_base(repo).base;
+    let base_ref = base.as_ref().map(|(name, _)| name.clone()).or_else(|| {
+        valid_lanes
+            .iter()
+            .find(|w| w.is_main)
+            .and_then(|w| w.branch.clone().or_else(|| Some(w.head.clone())))
+    });
+    let base_oid = base.as_ref().map(|(_, oid)| oid.as_str()).or_else(|| {
+        valid_lanes
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.head.as_str())
+    });
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut path_to_target: HashMap<&str, String> = HashMap::new();
+
+    for lane in valid_lanes {
+        if base_oid == Some(lane.head.as_str()) {
+            continue;
+        }
+        let candidate = lane
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| lane.head.clone());
+        let id = if seen_targets.contains(&candidate) {
+            lane.head.clone()
+        } else {
+            candidate
+        };
+        if seen_targets.insert(id.clone()) {
+            targets.push(id.clone());
+        }
+        path_to_target.insert(lane.path.as_str(), id);
+    }
+
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut external_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
+    for item in items {
+        if let MergeCandidate::Conflict { paths, .. } = &item.verdict {
+            if let (Some(target_a), Some(target_b)) = (
+                path_to_target.get(item.a_path.as_str()),
+                path_to_target.get(item.b_path.as_str()),
+            ) {
+                if target_a != target_b {
+                    external_conflicts.push(devmap_query::ExternalConflictPair {
+                        target_a: target_a.clone(),
+                        target_b: target_b.clone(),
+                        source: "git_merge_tree".to_string(),
+                        paths: paths.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let db_path = devmap_query::paths::store_path(repo);
+    if !db_path.exists() {
+        return Some(devmap_query::MergeQueuePlanReport::degraded(
+            &targets,
+            base_oid.map(str::to_owned),
+            format!(
+                "DevMap store unavailable at {}; falling back to git merge-tree verdicts",
+                db_path.display()
+            ),
+        ));
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            return Some(devmap_query::MergeQueuePlanReport::degraded(
+                &targets,
+                base_oid.map(str::to_owned),
+                format!("Failed to open DevMap store: {err}"),
+            ));
+        }
+    };
+
+    let opts = devmap_query::MergeQueuePlanOptions {
+        base_ref,
+        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    Some(
+        match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+            Ok(report) => report,
+            Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+                &targets,
+                base_oid.map(str::to_owned),
+                format!("DevMap merge-queue planner error: {err}"),
+            ),
+        },
+    )
 }
 
 fn record_verdict(

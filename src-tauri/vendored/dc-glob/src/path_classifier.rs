@@ -44,9 +44,12 @@ pub fn is_test_file_name(file_name: &str) -> bool {
     let lowered_stem = lowered.split('.').next().unwrap_or(&lowered);
     lowered.starts_with("test_")
         || lowered.starts_with("spec_")
-        || [".test.", ".spec.", "_test.", "_spec.", "-test.", "-spec."]
-            .iter()
-            .any(|infix| lowered.contains(infix))
+        || [
+            ".test.", ".tests.", ".spec.", "_test.", "_tests.", "_spec.", "-test.", "-tests.",
+            "-spec.",
+        ]
+        .iter()
+        .any(|infix| lowered.contains(infix))
         || matches!(lowered_stem, "test" | "tests" | "spec" | "specs")
         || ["Test", "Tests", "Spec", "Specs"]
             .iter()
@@ -136,5 +139,11 @@ mod tests {
         assert!(parse_test_path_rows("\"path\": \"a\"\n").is_err());
         assert!(parse_test_path_rows("\"test\": true\n").is_err());
         assert!(parse_test_path_rows("\"path\": \"a\"\n\"test\": 1\n").is_err());
+    }
+
+    #[test]
+    fn path_classifier_module_is_not_classified_as_a_test_path() {
+        assert!(!is_test_path("rust/dc-glob/src/path_classifier.rs"));
+        assert!(is_test_path("test_foo.py"));
     }
 }

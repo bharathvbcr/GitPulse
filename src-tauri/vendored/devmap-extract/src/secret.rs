@@ -271,4 +271,32 @@ def slack():
         let mut ordinary = serde_json::to_value(crate::extract_file("src/db.py", SOURCE)).unwrap();
         assert!(!withhold_secret_values_json("src/db.py", &mut ordinary));
     }
+
+    #[test]
+    fn an_ordinary_file_redacts_single_line_and_escaped_pem_literals() {
+        let ec_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+        let ec_end = concat!("-----END EC PRIVATE", " KEY-----");
+        let rsa_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let rsa_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body1 = "MHcCAQEEISecretInlinePemBody0123456789abcdef==";
+        let body2 = "MIIEowIBAAKCAQEASecretEscapedPemBody987654321==";
+        let src = format!(
+            "INLINE_KEY = \"{ec_head} {body1} {ec_end}\"\nESCAPED_KEY = \"{rsa_head}\\n{body2}\\n{rsa_end}\\n\"\nPLAIN = \"not-a-secret\"\n"
+        );
+        let extraction = crate::extract_file("config/settings.py", &src);
+        let mut durable = extraction.for_durable_store();
+        durable.source_code = None;
+        let stored = serde_json::to_string(&durable).unwrap();
+        for leaked in [body1, body2, ec_end, rsa_end] {
+            assert!(!stored.contains(leaked), "leaked {leaked} in {stored}");
+        }
+        assert!(
+            extraction
+                .literals
+                .iter()
+                .any(|l| l.value == "not-a-secret"),
+            "ordinary literal should remain intact: {:?}",
+            extraction.literals
+        );
+    }
 }

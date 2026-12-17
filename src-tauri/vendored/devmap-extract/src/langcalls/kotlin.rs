@@ -42,8 +42,12 @@
 //! if a matching symbol exists — it is left unresolved rather than invented.
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
-use super::scope::receiver_from;
-use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind, ScopeReceiver};
+use super::scope::{receiver_from, MAX_CHAIN_SEGMENTS};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ExtractedSymbol, KotlinCallTypeArg, KotlinFnFact,
+    ReceiverChain, ReceiverChainStep, ReceiverChainStepKind, ReferenceKind, ScopeReceiver,
+    SymbolKind, TextRange,
+};
 use crate::treesitter::is_anonymous_callable;
 use tree_sitter::Node;
 
@@ -63,11 +67,12 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
     match node.kind() {
         "call_expression" => {
             let callee = node.named_child(0)?;
-            let (name, receiver) = callee_target(callee, source)?;
+            let (name, receiver, receiver_chain) = callee_target(callee, source)?;
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
+                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -77,7 +82,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
         // the member access `vm.onEvent`, which is not a call and records
         // nothing here.
         "navigation_expression" if has_child_kind(node, "::") => {
-            let count = node.named_child_count();
+            let count = u32::try_from(node.named_child_count()).ok()?;
             if count < 2 {
                 return None;
             }
@@ -90,12 +95,13 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
         // `::helper`: an unbound reference to a function or a constructor.
         "callable_reference" => {
-            let count = node.named_child_count();
+            let count = u32::try_from(node.named_child_count()).ok()?;
             let name = node
                 .named_child(count.checked_sub(1)?)
                 .filter(|name| name.kind() == "identifier")?;
@@ -107,6 +113,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -125,11 +132,13 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
             {
                 return None;
             }
-            let (name, receiver) = callee_target(left.child_by_field_name("left")?, source)?;
+            let (name, receiver, receiver_chain) =
+                callee_target(left.child_by_field_name("left")?, source)?;
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
+                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -158,6 +167,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 receiver: node.named_child(0).and_then(|left| {
                     literal_receiver(left, source).or_else(|| receiver_from(left, source))
                 }),
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -165,27 +175,29 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
     }
 }
 
-/// `(callee name node, receiver)` for whatever stands in a call's callee slot.
+/// `(callee name node, receiver, receiver_chain)` for whatever stands in a
+/// call's callee slot.
 fn callee_target<'tree>(
     mut callee: Node<'tree>,
     source: &str,
-) -> Option<(Node<'tree>, Option<String>)> {
+) -> Option<(Node<'tree>, Option<String>, Option<ReceiverChain>)> {
     // The grammar binds prefix operators inside the callee slot. Unwrap them
     // without spending native stack space on repository-controlled nesting.
     while callee.kind() == "unary_expression" {
         if crate::treesitter::walk_deadline_passed() {
             return None;
         }
-        callee = callee.named_child(callee.named_child_count().checked_sub(1)?)?;
+        callee =
+            callee.named_child(u32::try_from(callee.named_child_count().checked_sub(1)?).ok()?)?;
     }
     match callee.kind() {
-        "identifier" => Some((callee, None)),
+        "identifier" => Some((callee, None, None)),
         // `o.m()`, `a?.b()`, `obj?.deep?.call()`, `x.let { }`, `it.x()`.
         //
         // `?.` is an anonymous token in this grammar, so a safe call and a
         // plain one arrive with the same shape and neither needs its own arm.
         "navigation_expression" => {
-            let count = callee.named_child_count();
+            let count = u32::try_from(callee.named_child_count()).ok()?;
             if count < 2 {
                 return None;
             }
@@ -196,11 +208,13 @@ fn callee_target<'tree>(
             // the bare name instead let same-file resolution bind it to the
             // override itself; refusing it left the base method uncalled.
             if target.kind() == "super_expression" {
-                return Some((name, Some("super".to_string())));
+                return Some((name, Some("super".to_string()), None));
             }
-            let receiver = literal_receiver(target, source)
-                .or_else(|| receiver_of(target, source, "this_expression"));
-            Some((name, receiver))
+            if let Some(lit) = literal_receiver(target, source) {
+                return Some((name, Some(lit), None));
+            }
+            let (receiver, receiver_chain) = kotlin_receiver(target, source);
+            Some((name, receiver, receiver_chain))
         }
         // A trailing lambda applied to a call, or a call of a call. The inner
         // node is visited in its own right and carries the edge.
@@ -211,6 +225,168 @@ fn callee_target<'tree>(
         kind if is_anonymous_callable(kind) || kind == "lambda_literal" => None,
         _ => None,
     }
+}
+
+/// The receiver of a Kotlin navigation call, paired with structured chain
+/// metadata when the target is a chained navigation, method call, or
+/// constructor expression.
+fn kotlin_receiver(target: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
+    if let Some(steps) = collect_kotlin_receiver_chain(target, source) {
+        let is_pure_field_chain = steps.len() >= 2
+            && steps[0].kind == ReceiverChainStepKind::Root
+            && steps[1..]
+                .iter()
+                .all(|step| step.kind == ReceiverChainStepKind::Field);
+        let is_type_qualifier = is_pure_field_chain
+            && steps[0].name != "this"
+            && steps
+                .last()
+                .is_some_and(|last| last.name.starts_with(|c: char| c.is_ascii_uppercase()));
+        if is_type_qualifier {
+            let segments: Vec<String> = steps.into_iter().map(|step| step.name).collect();
+            let receiver = segments.last().cloned();
+            return (receiver, Some(ReceiverChain::type_qualifier(segments)));
+        }
+        let chain = ReceiverChain::value_chain(steps);
+        let receiver = receiver_of(target, source, "this_expression");
+        return (receiver, Some(chain));
+    }
+    (receiver_of(target, source, "this_expression"), None)
+}
+
+/// Collects typed steps of a Kotlin receiver chain (`navigation_expression`,
+/// `call_expression`, constructor calls, leading `this` or `identifier`) in
+/// root-to-leaf order, bounded to [`MAX_CHAIN_SEGMENTS`].
+fn collect_kotlin_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
+    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
+    let mut reversed = Vec::new();
+    for _ in 0..MAX_WALK_ITERATIONS {
+        if reversed.len() >= MAX_CHAIN_SEGMENTS {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_expression" => {
+                if let Some(ty) = literal_receiver(node, source) {
+                    reversed.push(ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Constructor,
+                        name: ty,
+                    });
+                    reversed.reverse();
+                    return Some(reversed);
+                }
+                if node.named_child_count() != 1 {
+                    return None;
+                }
+                node = node.named_child(0)?;
+            }
+            "postfix_expression" if has_child_kind(node, "!!") => {
+                node = node.named_child(0)?;
+            }
+            "navigation_expression" => {
+                if has_child_kind(node, "::") {
+                    return None;
+                }
+                let count = u32::try_from(node.named_child_count()).ok()?;
+                if count < 2 {
+                    return None;
+                }
+                let target = node.named_child(0)?;
+                if target.kind() == "super_expression" {
+                    return None;
+                }
+                let field = node.named_child(count - 1)?;
+                if field.kind() != "identifier" {
+                    return None;
+                }
+                let name = crate::treesitter::get_node_text(field, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Field,
+                    name,
+                });
+                node = target;
+            }
+            "call_expression" => {
+                let callee = node.named_child(0)?;
+                match callee.kind() {
+                    "navigation_expression" => {
+                        if has_child_kind(callee, "::") {
+                            return None;
+                        }
+                        let count = u32::try_from(callee.named_child_count()).ok()?;
+                        if count < 2 {
+                            return None;
+                        }
+                        let target = callee.named_child(0)?;
+                        if target.kind() == "super_expression" {
+                            return None;
+                        }
+                        let method = callee.named_child(count - 1)?;
+                        if method.kind() != "identifier" {
+                            return None;
+                        }
+                        let name = crate::treesitter::get_node_text(method, source);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        reversed.push(ReceiverChainStep {
+                            kind: ReceiverChainStepKind::MethodCall,
+                            name,
+                        });
+                        node = target;
+                    }
+                    "identifier" => {
+                        let name = crate::treesitter::get_node_text(callee, source);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let kind = if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            ReceiverChainStepKind::Constructor
+                        } else {
+                            ReceiverChainStepKind::MethodCall
+                        };
+                        reversed.push(ReceiverChainStep { kind, name });
+                        reversed.reverse();
+                        return Some(reversed);
+                    }
+                    _ => return None,
+                }
+            }
+            "string_literal" | "number_literal" => {
+                let ty = literal_receiver(node, source)?;
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Constructor,
+                    name: ty,
+                });
+                reversed.reverse();
+                return Some(reversed);
+            }
+            "identifier" => {
+                let name = crate::treesitter::get_node_text(node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            "this_expression" => {
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name: "this".to_string(),
+                });
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Whether `node` has a direct child of exactly this kind (an anonymous token).
@@ -244,12 +420,17 @@ fn literal_receiver(node: Node, source: &str) -> Option<String> {
 }
 
 /// Every `x.apply { .. }`, `x.run { .. }` and `with(x) { .. }` lambda in the
-/// file, with the written expression its `this` is.
+/// file, with the written expression its `this` is, alongside the byte spans of
+/// every `lambda_literal` in the file.
 ///
 /// Walked once with an explicit stack: the tree is repository-controlled and a
 /// recursive walk would spend native stack on its depth.
-pub(crate) fn scope_receivers(root: Node, source: &str) -> Vec<ScopeReceiver> {
+pub(crate) fn scope_receivers_and_lambdas(
+    root: Node,
+    source: &str,
+) -> (Vec<ScopeReceiver>, Vec<TextRange>) {
     let mut found = Vec::new();
+    let mut lambdas = Vec::new();
     let mut worklist = vec![root];
     while let Some(node) = worklist.pop() {
         if crate::treesitter::walk_deadline_passed() {
@@ -259,16 +440,358 @@ pub(crate) fn scope_receivers(root: Node, source: &str) -> Vec<ScopeReceiver> {
         if crate::treesitter::in_charged_region(node) {
             continue;
         }
-        if node.kind() == "call_expression" {
-            if let Some(scope) = scope_function_lambda(node, source) {
-                found.push(scope);
+        match node.kind() {
+            "call_expression" => {
+                if let Some(scope) = scope_function_lambda(node, source) {
+                    found.push(scope);
+                }
             }
+            "lambda_literal" => {
+                lambdas.push(TextRange {
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                });
+            }
+            _ => {}
         }
         let mut cursor = node.walk();
         worklist.extend(node.named_children(&mut cursor));
     }
     found.sort_by_key(|scope| (scope.body_start, scope.body_end));
+    lambdas.sort_by_key(|range| (range.start_byte, range.end_byte));
+    (found, lambdas)
+}
+
+/// Extract structured typing facts for Kotlin functions: type-parameter lists
+/// (`fun <reified T> ...`), `Class<T>` parameter bindings, and parameter types
+/// of trailing function-type parameters (`(File) -> T?`).
+pub(crate) fn fn_facts(symbols: &[ExtractedSymbol], root: Node, source: &str) -> Vec<KotlinFnFact> {
+    let mut out = Vec::new();
+    for sym in symbols {
+        if crate::treesitter::walk_deadline_passed() {
+            break;
+        }
+        if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
+            continue;
+        }
+        let start = sym.span.start_byte;
+        let end = sym.span.end_byte;
+        if end <= start || end > source.len() {
+            continue;
+        }
+        let Some(node) = root.descendant_for_byte_range(start, end) else {
+            continue;
+        };
+        if node.kind() != "function_declaration" {
+            continue;
+        }
+        if crate::treesitter::in_charged_region(node) {
+            continue;
+        }
+        let mut type_params = Vec::new();
+        let mut class_type_params = Vec::new();
+        let mut lambda_param_types = Vec::new();
+
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "type_parameters" => {
+                    let mut tp_cur = child.walk();
+                    for tp in child.named_children(&mut tp_cur) {
+                        if tp.kind() == "type_parameter" {
+                            let mut inner = tp.walk();
+                            let found = tp
+                                .named_children(&mut inner)
+                                .find(|n| n.kind() == "identifier");
+                            if let Some(ident) = found {
+                                let name = crate::treesitter::get_node_text(ident, source);
+                                if !name.is_empty() {
+                                    type_params.push(name);
+                                }
+                            }
+                        }
+                    }
+                }
+                "function_value_parameters" => {
+                    let mut p_cur = child.walk();
+                    let params: Vec<Node> = child
+                        .named_children(&mut p_cur)
+                        .filter(|n| n.kind() == "parameter")
+                        .collect();
+                    for (idx, param) in params.iter().enumerate() {
+                        if let Some(ty_node) = kotlin_param_type_node(*param) {
+                            if let Some(tp_name) =
+                                kotlin_class_type_param(ty_node, source, &type_params)
+                            {
+                                class_type_params.push((idx, tp_name));
+                            }
+                        }
+                    }
+                    if let Some(last_param) = params.last() {
+                        if let Some(ty_node) = kotlin_param_type_node(*last_param) {
+                            lambda_param_types = kotlin_function_type_params(ty_node, source);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !type_params.is_empty()
+            || !class_type_params.is_empty()
+            || !lambda_param_types.is_empty()
+        {
+            out.push(KotlinFnFact {
+                symbol: sym.qualified_name.clone(),
+                type_params,
+                class_type_params,
+                lambda_param_types,
+            });
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn kotlin_param_type_node(param: Node) -> Option<Node> {
+    let mut cursor = param.walk();
+    let found = param.named_children(&mut cursor).find(|child| {
+        matches!(
+            child.kind(),
+            "user_type" | "nullable_type" | "function_type" | "parenthesized_type"
+        )
+    });
     found
+}
+
+/// If `ty` is `Class<T>` or `KClass<T>` where `T` is in `type_params`, return `Some(T)`.
+fn kotlin_class_type_param(ty: Node, source: &str, type_params: &[String]) -> Option<String> {
+    let user_ty = if ty.kind() == "nullable_type" {
+        ty.named_child(0)?
+    } else {
+        ty
+    };
+    if user_ty.kind() != "user_type" {
+        return None;
+    }
+    let mut cursor = user_ty.walk();
+    let mut base_name = None;
+    let mut type_args = None;
+    for child in user_ty.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => base_name = Some(crate::treesitter::get_node_text(child, source)),
+            "type_arguments" => type_args = Some(child),
+            _ => {}
+        }
+    }
+    if !matches!(base_name.as_deref(), Some("Class" | "KClass")) {
+        return None;
+    }
+    let args = type_args?;
+    let mut a_cur = args.walk();
+    let projections: Vec<Node> = args
+        .named_children(&mut a_cur)
+        .filter(|n| n.kind() == "type_projection")
+        .collect();
+    if projections.len() != 1 {
+        return None;
+    }
+    let arg_name = kotlin_user_type_bare_name(projections[0], source)?;
+    type_params
+        .iter()
+        .any(|tp| tp == &arg_name)
+        .then_some(arg_name)
+}
+
+/// Extract parameter types from a Kotlin `function_type` like `(File) -> T?`.
+fn kotlin_function_type_params(mut ty: Node, source: &str) -> Vec<Option<String>> {
+    while matches!(ty.kind(), "nullable_type" | "parenthesized_type") {
+        let Some(inner) = ty.named_child(0) else {
+            return Vec::new();
+        };
+        ty = inner;
+    }
+    if ty.kind() != "function_type" {
+        return Vec::new();
+    }
+    let mut cursor = ty.walk();
+    let Some(params_node) = ty
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "function_type_parameters")
+    else {
+        return Vec::new();
+    };
+    let mut p_cur = params_node.walk();
+    let mut out = Vec::new();
+    for child in params_node.named_children(&mut p_cur) {
+        let ty_node = if child.kind() == "parameter" {
+            kotlin_param_type_node(child)
+        } else {
+            Some(child)
+        };
+        out.push(ty_node.and_then(|n| kotlin_user_type_bare_name(n, source)));
+    }
+    out
+}
+
+fn kotlin_user_type_bare_name(node: Node, source: &str) -> Option<String> {
+    let mut current = node;
+    for _ in 0..4 {
+        match current.kind() {
+            "type_projection" | "parenthesized_type" => {
+                let mut cur = current.walk();
+                current = current
+                    .named_children(&mut cur)
+                    .find(|n| n.kind() != "type_projection_modifiers")?;
+            }
+            "user_type" => {
+                let mut cur = current.walk();
+                let name = current
+                    .named_children(&mut cur)
+                    .filter(|n| n.kind() == "identifier")
+                    .last()?;
+                let text = crate::treesitter::get_node_text(name, source);
+                return (!text.is_empty()).then_some(text);
+            }
+            "identifier" => {
+                let text = crate::treesitter::get_node_text(current, source);
+                return (!text.is_empty()).then_some(text);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extract explicit type arguments (`zqMock<ZqRepo>()`) and `T::class.java` /
+/// `T::class` arguments (`zqEntry(ZqRepo::class.java)`) at Kotlin call sites.
+pub(crate) fn call_type_args(root: Node, source: &str) -> Vec<KotlinCallTypeArg> {
+    let mut out = Vec::new();
+    let mut worklist = vec![root];
+    while let Some(node) = worklist.pop() {
+        if crate::treesitter::walk_deadline_passed() {
+            break;
+        }
+        if crate::treesitter::in_charged_region(node) {
+            continue;
+        }
+        match node.kind() {
+            "call_expression" => {
+                let mut type_args = Vec::new();
+                let mut class_arg_types = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "type_arguments" => {
+                            collect_kotlin_type_args(child, source, &mut type_args);
+                        }
+                        "call_suffix" => {
+                            let mut s_cur = child.walk();
+                            for sub in child.named_children(&mut s_cur) {
+                                match sub.kind() {
+                                    "type_arguments" => {
+                                        collect_kotlin_type_args(sub, source, &mut type_args);
+                                    }
+                                    "value_arguments" => {
+                                        collect_kotlin_class_args(
+                                            sub,
+                                            source,
+                                            &mut class_arg_types,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "value_arguments" => {
+                            collect_kotlin_class_args(child, source, &mut class_arg_types);
+                        }
+                        _ => {}
+                    }
+                }
+                if !type_args.is_empty() || !class_arg_types.is_empty() {
+                    out.push(KotlinCallTypeArg {
+                        start_byte: node.start_byte(),
+                        type_args,
+                        class_arg_types,
+                    });
+                }
+            }
+            // `castOrNull<Task>(x)` parsed as `(castOrNull < Task) > (x)`
+            "binary_expression" => {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    if right.kind() == "parenthesized_expression"
+                        && left.kind() == "binary_expression"
+                        && has_child_kind(node, ">")
+                        && has_child_kind(left, "<")
+                    {
+                        if let Some(ty_arg) = left
+                            .child_by_field_name("right")
+                            .and_then(|n| kotlin_user_type_bare_name(n, source))
+                        {
+                            out.push(KotlinCallTypeArg {
+                                start_byte: node.start_byte(),
+                                type_args: vec![ty_arg],
+                                class_arg_types: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        worklist.extend(node.named_children(&mut cursor));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn collect_kotlin_type_args(node: Node, source: &str, out: &mut Vec<String>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "type_projection" {
+            if let Some(name) = kotlin_user_type_bare_name(child, source) {
+                out.push(name);
+            }
+        }
+    }
+}
+
+fn collect_kotlin_class_args(value_args: Node, source: &str, out: &mut Vec<(usize, String)>) {
+    let mut cursor = value_args.walk();
+    for (idx, arg) in value_args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "value_argument")
+        .enumerate()
+    {
+        let mut a_cur = arg.walk();
+        if let Some(expr) = arg.named_children(&mut a_cur).last() {
+            if let Some(class_ty) = kotlin_class_literal_type(expr, source) {
+                out.push((idx, class_ty));
+            }
+        }
+    }
+}
+
+/// Extract `ZqRepo` from `ZqRepo::class.java` or `ZqRepo::class`.
+fn kotlin_class_literal_type(expr: Node, source: &str) -> Option<String> {
+    let text = crate::treesitter::get_node_text(expr, source);
+    let trimmed = text.trim();
+    let prefix = trimmed
+        .strip_suffix("::class.java")
+        .or_else(|| trimmed.strip_suffix("::class"))?
+        .trim();
+    let bare = prefix.rsplit('.').next()?.trim();
+    (!bare.is_empty()
+        && bare.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then(|| bare.to_string())
 }
 
 fn scope_function_lambda(call: Node, source: &str) -> Option<ScopeReceiver> {

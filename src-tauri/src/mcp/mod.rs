@@ -4853,6 +4853,14 @@ fn build_tools() -> Vec<Value> {
                     "after_oid": { "type": ["string", "null"] },
                     "landed_count": { "type": "integer", "minimum": 0 },
                     "failed_count": { "type": "integer", "minimum": 0 },
+                    "merge_queue_plan": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "status": { "type": "string" },
+                            "verified": { "type": "boolean" },
+                            "degraded_reason": { "type": ["string", "null"] }
+                        }
+                    },
                     "outcomes": {
                         "type": "array",
                         "items": {
@@ -4868,6 +4876,16 @@ fn build_tools() -> Vec<Value> {
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
+                                "merge_queue_plan": {
+                                    "type": ["object", "null"],
+                                    "properties": {
+                                        "status": { "type": "string" },
+                                        "verified": { "type": "boolean" },
+                                        "degraded_reason": { "type": ["string", "null"] },
+                                        "batch_index": { "type": ["integer", "null"] },
+                                        "rank": { "type": ["integer", "null"] }
+                                    }
+                                },
                                 "error": { "type": ["string", "null"] }
                             },
                             "required": [
@@ -8007,12 +8025,24 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         requests.push(req);
     }
 
+    let mut batch_plan_summary: Option<Value> = None;
     if !requests.is_empty() {
         let queue_outcomes =
             crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
+            if batch_plan_summary.is_none() {
+                if let Ok(ref landed) = res {
+                    if let Some(ref meta) = landed.telemetry.merge_queue_plan {
+                        batch_plan_summary = Some(json!({
+                            "status": meta.status,
+                            "verified": meta.verified,
+                            "degraded_reason": meta.degraded_reason,
+                        }));
+                    }
+                }
+            }
             outcomes[idx] = Some(match res {
                 Ok(landed) if landed.reverted_by.is_some() => json!({
                     "branch": branch,
@@ -8025,6 +8055,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "branch_deleted": false,
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
+                    "merge_queue_plan": landed.telemetry.merge_queue_plan,
                     "error": format!(
                         "{branch} already landed on {} as {}, but that landing was reverted by {}; worktree and branch were kept.",
                         landed.target_branch,
@@ -8147,6 +8178,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
                         "conflict_paths": [],
+                        "merge_queue_plan": landed.telemetry.merge_queue_plan,
                         "error": note,
                     })
                 }
@@ -8221,6 +8253,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         "after_oid": after_oid,
         "landed_count": landed_count,
         "failed_count": failed_count,
+        "merge_queue_plan": batch_plan_summary,
         "outcomes": final_outcomes,
     }))
 }

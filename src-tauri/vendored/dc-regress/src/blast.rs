@@ -40,11 +40,11 @@ use serde::{Deserialize, Serialize};
 use crate::blob::BlobReader;
 use crate::budget::Budget;
 use crate::change::{
-    changes_between_with_program, ChangeSet, ChangeStatus, ChangedRange, FileChange,
-    WHOLE_FILE_END_LINE,
+    changes_between_with_program, changes_for_commit_with_options, ChangeSet, ChangeStatus,
+    ChangedRange, FileChange, MergeMode, WHOLE_FILE_END_LINE,
 };
 use crate::history;
-use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
+use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCompleteness};
 
 /// How far the inbound walk goes by default.
 ///
@@ -68,8 +68,13 @@ pub const OWNER_COMMIT_CAP: usize = 32;
 /// Wall clock for the whole owner pass across every changed path.
 pub const OWNER_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Bytes of one path's `git log` kept while collecting owners.
+/// Bytes of one chunk's `git log` kept while collecting owners.
 pub const OWNER_OUTPUT_CAP: usize = 256 * 1024;
+
+/// Maximum number of paths passed to a single `git log` invocation when
+/// collecting owners. Keeps subprocess count low while bounding argument list
+/// length and per-chunk commit caps.
+pub const OWNER_PATH_CHUNK_SIZE: usize = 16;
 
 /// A symbol the change landed inside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +122,11 @@ pub enum UnattributedReason {
     /// The file has no post-image lines to intersect: it was deleted, or its
     /// content is binary.
     NoPostImageLines { status: String },
+    /// The file was renamed without content edits. Indexed symbols from the
+    /// new or pre-image path are seeded when available, but pre-image
+    /// importers referencing the old path cannot be verified from a pure
+    /// rename.
+    FileRenamed { from: String },
     /// The spans and the content did not share a basis, so no line could be
     /// placed without inventing the arithmetic.
     BasisMismatch {
@@ -159,6 +169,10 @@ impl UnattributedReason {
             UnattributedReason::NoPostImageLines { status } => {
                 format!("the file is {status} in the post-image, so it has no lines to place")
             }
+            UnattributedReason::FileRenamed { from } => format!(
+                "the file was renamed from {from} without content edits; pre-image importers \
+                 cannot be verified from a pure rename"
+            ),
             UnattributedReason::BasisMismatch {
                 spans_taken_against,
                 lines_built_from,
@@ -188,13 +202,37 @@ pub struct UnattributedChange {
     pub reason: UnattributedReason,
 }
 
+fn default_impacted_confidence() -> f32 {
+    1.0
+}
+
+fn deserialize_confidence<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f32::deserialize(deserializer)?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(serde::de::Error::custom(format!(
+            "confidence must be finite and within 0.0..=1.0, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
 /// A symbol the walk reached from the seeds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImpactedSymbol {
     pub qualified_name: String,
     pub file_path: String,
     /// Inbound call edges from the nearest seed. Zero is a seed itself.
     pub distance: u32,
+    /// Resolution confidence of the inbound path reaching this symbol, in `0.0..=1.0`.
+    /// Defaults to `1.0` when omitted by legacy host-contract-v2 payloads.
+    #[serde(
+        default = "default_impacted_confidence",
+        deserialize_with = "deserialize_confidence"
+    )]
+    pub confidence: f32,
 }
 
 /// A file the walk reached, rolled up from its symbols.
@@ -427,6 +465,56 @@ pub fn blast_bounded<G: CodeGraph>(
     )
 }
 
+/// Run the analysis over a single commit with explicit [`MergeMode`] handling.
+///
+/// With [`MergeMode::FirstParentSummary`], a merge commit is summarized
+/// against its first parent and always marked incomplete via
+/// [`Unavailable::PartialCoverage`].
+pub fn blast_commit_with_options<G: CodeGraph>(
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+) -> BlastReport {
+    blast_commit_bounded(
+        std::ffi::OsStr::new("git"),
+        repo,
+        graph,
+        commit,
+        depth,
+        merge_mode,
+        &Budget::default(),
+    )
+}
+
+#[doc(hidden)]
+pub fn blast_commit_bounded<G: CodeGraph>(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    graph: &G,
+    commit: &str,
+    depth: u32,
+    merge_mode: MergeMode,
+    budget: &Budget,
+) -> BlastReport {
+    let _config = dc_proc::config_scope();
+    let change = match changes_for_commit_with_options(program, repo, commit, merge_mode) {
+        Ok(change) => change,
+        Err(refusal) => {
+            return BlastReport::refused(
+                commit.to_string(),
+                vec![Unavailable::ChangeUnreadable {
+                    reason: refusal.describe(),
+                }],
+            )
+        }
+    };
+    blast_change_inner(
+        program, repo, graph, &change, commit, commit, depth, budget, false,
+    )
+}
+
 /// The analysis proper, over a change set already in hand.
 ///
 /// Split from [`blast`] so the whole of it can be driven from a change set
@@ -506,6 +594,14 @@ fn blast_change_inner<G: CodeGraph>(
     };
     let mut unavailable: Vec<Unavailable> = Vec::new();
     let mut placement = Placement::default();
+
+    if let Some(partial) = &change.partial_coverage {
+        unavailable.push(Unavailable::PartialCoverage {
+            total_files: partial.total_files,
+            included_files: partial.included_files,
+            excluded_paths: partial.excluded_paths.clone(),
+        });
+    }
 
     if change.capped {
         unavailable.push(Unavailable::ChangedFilesCapped {
@@ -603,15 +699,16 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
-    let (reached, walk_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (reached, walk_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.impacted(&seed_names, depth)
     };
-    if walk_incomplete {
+    if let WalkCompleteness::Incomplete { reason } = walk_completeness {
         unavailable.push(Unavailable::ImpactIncomplete {
             depth,
             reached: reached.len(),
+            reason,
         });
     }
 
@@ -619,13 +716,17 @@ fn blast_change_inner<G: CodeGraph>(
     let files = roll_up_files(&impacted, &ordered, &changed_paths);
     let mut modules = roll_up_modules(&files);
 
-    let (tests, tests_incomplete) = if seed_names.is_empty() {
-        (Vec::new(), false)
+    let (tests, tests_completeness) = if seed_names.is_empty() {
+        (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.affected_tests(&seed_names, depth)
     };
-    if tests_incomplete {
-        unavailable.push(Unavailable::AffectedTestsIncomplete { found: tests.len() });
+    let tests_incomplete = tests_completeness.is_incomplete();
+    if let WalkCompleteness::Incomplete { reason } = tests_completeness {
+        unavailable.push(Unavailable::AffectedTestsIncomplete {
+            found: tests.len(),
+            reason,
+        });
     }
 
     annotate_test_signals(
@@ -693,9 +794,14 @@ fn place_file<G: CodeGraph>(
     } = out;
     // A file with no post-image lines cannot be intersected with anything. Its
     // ranges are empty by construction, so there is nothing to mark
-    // unattributed either — but the file is still reported as changed, and
-    // saying why it contributed no seeds is the point.
+    // unattributed either — but for a deleted file we still seed any symbols
+    // the graph still holds for that path so callers and affected tests are
+    // surfaced, and we record why no post-image lines could be placed.
     if matches!(file.status, ChangeStatus::Deleted | ChangeStatus::Binary) {
+        if matches!(file.status, ChangeStatus::Deleted) {
+            let (symbols, _) = graph.symbols_in(&file.path);
+            seed_file_symbols(seeds, symbols, None, true);
+        }
         unattributed.push(UnattributedChange {
             path: file.path.clone(),
             start_line: 0,
@@ -722,9 +828,30 @@ fn place_file<G: CodeGraph>(
         return;
     }
     if file.ranges.is_empty() {
-        // A mode-only change, or a rename with no edits. Nothing changed
-        // inside the content, so there is nothing to place and nothing
-        // missing.
+        if let Some(old_path) = &file.renamed_from {
+            let (new_symbols, new_basis) = graph.symbols_in(&file.path);
+            if !new_symbols.is_empty() {
+                let line_index = blobs
+                    .read(until, &file.path)
+                    .ok()
+                    .filter(|resolved| new_basis.comparable_with(&resolved.identity))
+                    .map(|resolved| LineIndex::new(&resolved.content));
+                seed_file_symbols(seeds, new_symbols, line_index.as_ref(), false);
+            }
+            let (old_symbols, _) = graph.symbols_in(old_path);
+            seed_file_symbols(seeds, old_symbols, None, false);
+            unattributed.push(UnattributedChange {
+                path: file.path.clone(),
+                start_line: 0,
+                end_line: 0,
+                reason: UnattributedReason::FileRenamed {
+                    from: old_path.clone(),
+                },
+            });
+            return;
+        }
+        // A mode-only change with no rename. Nothing changed inside the
+        // content, so there is nothing to place and nothing missing.
         return;
     }
 
@@ -876,6 +1003,39 @@ fn place_file<G: CodeGraph>(
     }
 }
 
+/// Seed all indexed symbols from a deleted or pure-renamed file.
+fn seed_file_symbols(
+    seeds: &mut BTreeMap<String, SeedSymbol>,
+    symbols: Vec<GraphSymbol>,
+    line_index: Option<&LineIndex>,
+    deletion_only: bool,
+) {
+    for symbol in symbols {
+        let (start_line, end_line) = match line_index {
+            Some(index) => {
+                let span = Span {
+                    start_byte: symbol.span_start,
+                    end_byte: symbol.span_end,
+                };
+                let (start, end) = index.line_range(&span);
+                let end = if end < start { start } else { end };
+                (start, end)
+            }
+            None => (0, 0),
+        };
+        seeds
+            .entry(symbol.qualified_name.clone())
+            .or_insert_with(|| SeedSymbol {
+                qualified_name: symbol.qualified_name,
+                file_path: symbol.file_path,
+                start_line,
+                end_line,
+                changed_lines: 0,
+                deletion_only,
+            });
+    }
+}
+
 /// One past the newline count is the phantom final line a span ending at EOF
 /// lands on — the same convention `join` documents, so a symbol that ends at
 /// EOF is not judged to be past the end of its own file.
@@ -986,27 +1146,38 @@ fn push_all(
 /// A seed is at distance zero and is already reported in `seeds`; repeating it
 /// here would double every count a reader takes from `impacted`.
 fn roll_up_symbols(reached: Vec<ConeEntry>, seeds: &BTreeSet<&str>) -> Vec<ImpactedSymbol> {
-    let mut nearest: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    let mut nearest: BTreeMap<String, (String, u32, f32)> = BTreeMap::new();
     for entry in reached {
         if seeds.contains(entry.qualified_name.as_str()) {
             continue;
         }
+        let confidence = if entry.confidence.is_finite() {
+            entry.confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         nearest
             .entry(entry.qualified_name)
             .and_modify(|held| {
                 if entry.distance < held.1 {
                     held.1 = entry.distance;
+                    held.2 = confidence;
+                } else if entry.distance == held.1 && confidence > held.2 {
+                    held.2 = confidence;
                 }
             })
-            .or_insert((entry.file_path, entry.distance));
+            .or_insert((entry.file_path, entry.distance, confidence));
     }
     let mut out: Vec<ImpactedSymbol> = nearest
         .into_iter()
-        .map(|(qualified_name, (file_path, distance))| ImpactedSymbol {
-            qualified_name,
-            file_path,
-            distance,
-        })
+        .map(
+            |(qualified_name, (file_path, distance, confidence))| ImpactedSymbol {
+                qualified_name,
+                file_path,
+                distance,
+                confidence,
+            },
+        )
         .collect();
     out.sort_by(|a, b| {
         a.distance
@@ -1223,7 +1394,7 @@ pub fn owners_for_paths_with_program(
     let mut empty_author = false;
     let mut examined = 0usize;
 
-    for path in paths {
+    for chunk in paths.chunks(OWNER_PATH_CHUNK_SIZE) {
         let remaining = deadline.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             unavailable.push(Unavailable::OwnersUnavailable {
@@ -1235,18 +1406,26 @@ pub fn owners_for_paths_with_program(
             break;
         }
 
-        let max_count = format!("--max-count={commit_cap}");
-        let what = format!("git log -- {path}");
+        let chunk_cap = commit_cap.saturating_mul(chunk.len());
+        let max_count = format!("--max-count={chunk_cap}");
+        let what = if chunk.len() == 1 {
+            format!("git log -- {}", chunk[0])
+        } else {
+            format!("git log -- {} (+{} path(s))", chunk[0], chunk.len() - 1)
+        };
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["log", &max_count, "--format=%an%x00%ae", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
         match history::run_git_with_deadline(
             program,
             repo,
-            &["log", &max_count, "--format=%an%x00%ae", "--", path],
+            &args,
             &what,
             OWNER_OUTPUT_CAP,
             remaining,
         ) {
             Ok(captured) => {
-                examined += 1;
+                examined += chunk.len();
                 for line in captured.stdout_lossy().lines() {
                     let line = line.trim_end_matches('\r');
                     if line.is_empty() {
@@ -1276,12 +1455,12 @@ pub fn owners_for_paths_with_program(
                 unavailable.push(Unavailable::OwnersUnavailable {
                     reason: refusal.describe(),
                 });
-                // A spawn failure means every later path will fail the same
+                // A spawn failure means every later chunk will fail the same
                 // way; stop rather than fill the ledger with duplicates.
                 if matches!(refusal, history::HistoryRefusal::GitUnavailable { .. }) {
                     break;
                 }
-                examined += 1;
+                examined += chunk.len();
             }
         }
     }
@@ -1356,10 +1535,57 @@ mod tests {
     }
 
     fn reached(name: &str, file: &str, distance: u32) -> ConeEntry {
+        reached_with_confidence(name, file, distance, 1.0)
+    }
+
+    fn reached_with_confidence(
+        name: &str,
+        file: &str,
+        distance: u32,
+        confidence: f32,
+    ) -> ConeEntry {
         ConeEntry {
             qualified_name: name.into(),
             file_path: file.into(),
             distance,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn impacted_symbol_carries_per_row_confidence_and_rejects_missing_or_out_of_range() {
+        let rolled = roll_up_symbols(
+            vec![
+                reached_with_confidence("b.rs::caller", "b.rs", 1, 0.45),
+                reached_with_confidence("b.rs::caller", "b.rs", 1, 0.85),
+                reached_with_confidence("c.rs::weak", "c.rs", 1, 0.4),
+            ],
+            &BTreeSet::new(),
+        );
+        assert_eq!(rolled.len(), 2);
+        assert!((rolled[0].confidence - 0.85).abs() < 1e-6);
+        assert!((rolled[1].confidence - 0.4).abs() < 1e-6);
+
+        let wire = serde_json::to_string(&rolled[0]).expect("serialize ImpactedSymbol");
+        let parsed: ImpactedSymbol =
+            serde_json::from_str(&wire).expect("deserialize valid ImpactedSymbol");
+        assert!((parsed.confidence - 0.85).abs() < 1e-6);
+
+        // Omitted confidence defaults to 1.0 for host-contract-v2 compatibility.
+        let omitted = r#"{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1}"#;
+        let parsed_omitted: ImpactedSymbol =
+            serde_json::from_str(omitted).expect("omitted confidence defaults to 1.0");
+        assert!((parsed_omitted.confidence - 1.0).abs() < 1e-6);
+
+        // Out-of-range and null confidence values must fail deserialization.
+        for bad in ["-0.1", "1.1", "null"] {
+            let raw = format!(
+                r#"{{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1,"confidence":{bad}}}"#
+            );
+            assert!(
+                serde_json::from_str::<ImpactedSymbol>(&raw).is_err(),
+                "expected confidence {bad} to fail deserialization"
+            );
         }
     }
 

@@ -142,6 +142,16 @@ impl LandRequest {
     }
 }
 
+/// Summary metadata from `devmap_query::plan_merge_queue` for a multi-branch batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MergeQueuePlanMeta {
+    pub status: String,
+    pub verified: bool,
+    pub degraded_reason: Option<String>,
+    pub batch_index: Option<usize>,
+    pub rank: Option<usize>,
+}
+
 /// Per-submission telemetry describing how a landing was processed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LandTelemetry {
@@ -151,6 +161,7 @@ pub struct LandTelemetry {
     pub batch_members: usize,
     pub completed_early: bool,
     pub solo_fallback: bool,
+    pub merge_queue_plan: Option<MergeQueuePlanMeta>,
 }
 
 /// Successful outcome of a [`LandRequest`].
@@ -627,172 +638,329 @@ impl LandQueueRegistry {
         }
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
-        let mut remaining: Vec<usize> = (0..batch_size).collect();
+        let (planned_batches, plan_meta) = if batch_size >= 2 {
+            plan_land_batch(&repo, &key.target_branch, &batch)
+        } else {
+            (vec![(0..batch_size).collect()], vec![None; batch_size])
+        };
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
-        let mut rebuilds = 0usize;
 
-        loop {
-            remaining.retain(|&idx| {
-                if batch[idx].is_canceled() {
-                    final_outcomes[idx] = Some(Err(LandError::Canceled));
-                    false
-                } else {
-                    true
+        for mut remaining in planned_batches {
+            let mut rebuilds = 0usize;
+            loop {
+                remaining.retain(|&idx| {
+                    if batch[idx].is_canceled() {
+                        final_outcomes[idx] = Some(Err(LandError::Canceled));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if remaining.is_empty() {
+                    break;
                 }
-            });
-            if remaining.is_empty() {
-                break;
-            }
 
-            // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-            let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
-                Ok(guard) => guard,
-                Err(LandError::Canceled) => {
-                    let mut canceled_any = false;
-                    remaining.retain(|&idx| {
-                        if batch[idx].is_canceled() {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
-                            canceled_any = true;
-                            false
-                        } else {
-                            true
+                // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
+                let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
+                    Ok(guard) => guard,
+                    Err(LandError::Canceled) => {
+                        let mut canceled_any = false;
+                        remaining.retain(|&idx| {
+                            if batch[idx].is_canceled() {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                canceled_any = true;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !canceled_any {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            }
                         }
-                    });
-                    if !canceled_any {
+                        continue;
+                    }
+                    Err(err) => {
                         for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            final_outcomes[idx] = Some(Err(err.clone()));
                         }
+                        break;
                     }
-                    continue;
-                }
-                Err(err) => {
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
+                };
+
+                let tip = match read_target_tip(&repo, &key.target_branch) {
+                    Ok(tip) => tip,
+                    Err(err) => {
+                        drop(ticket_guard);
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                        break;
                     }
-                    break;
-                }
-            };
+                };
 
-            let tip = match read_target_tip(&repo, &key.target_branch) {
-                Ok(tip) => tip,
-                Err(err) => {
-                    drop(ticket_guard);
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
+                quarantine_runs += 1;
+                let attempt = self.run_quarantine_attempt(
+                    &repo,
+                    &key.target_branch,
+                    &tip,
+                    &batch,
+                    &remaining,
+                    batch_size,
+                    quarantine_runs,
+                    cas_attempts,
+                    false,
+                );
+
+                let mut attempt = match attempt {
+                    Ok(a) => a,
+                    Err(err) => {
+                        drop(ticket_guard);
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                        break;
                     }
-                    break;
-                }
-            };
+                };
 
-            quarantine_runs += 1;
-            let attempt = self.run_quarantine_attempt(
-                &repo,
-                &key.target_branch,
-                &tip,
-                &batch,
-                &remaining,
-                batch_size,
-                quarantine_runs,
-                cas_attempts,
-                false,
-            );
-
-            let mut attempt = match attempt {
-                Ok(a) => a,
-                Err(err) => {
-                    drop(ticket_guard);
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                    break;
-                }
-            };
-
-            // Deliver any items that passed CompleteEarly safety during the attempt.
-            let mut finalized_set: HashSet<usize> = HashSet::new();
-            for (orig_idx, step_res) in &attempt.steps {
-                if can_complete_early(step_res, attempt.members_empty_at_step(*orig_idx)) {
-                    let mut out = step_res.to_result(
-                        &batch[*orig_idx].req,
-                        &tip,
-                        LandTelemetry {
-                            quarantine_runs,
-                            cas_attempts,
-                            batch_size,
-                            batch_members: attempt.members.len(),
-                            completed_early: true,
-                            solo_fallback: false,
-                        },
-                    );
-                    if let Ok(ref mut ok) = out {
-                        ok.telemetry.completed_early = true;
-                    }
-                    final_outcomes[*orig_idx] = Some(out);
-                    finalized_set.insert(*orig_idx);
-                }
-            }
-
-            if attempt.members.is_empty() {
-                drop(ticket_guard);
-                for (orig_idx, step_res) in attempt.steps {
-                    if !finalized_set.contains(&orig_idx) {
-                        final_outcomes[orig_idx] = Some(step_res.to_result(
-                            &batch[orig_idx].req,
+                // Deliver any items that passed CompleteEarly safety during the attempt.
+                let mut finalized_set: HashSet<usize> = HashSet::new();
+                for (orig_idx, step_res) in &attempt.steps {
+                    if can_complete_early(step_res, attempt.members_empty_at_step(*orig_idx)) {
+                        let mut out = step_res.to_result(
+                            &batch[*orig_idx].req,
                             &tip,
                             LandTelemetry {
                                 quarantine_runs,
                                 cas_attempts,
                                 batch_size,
-                                batch_members: 0,
-                                completed_early: false,
+                                batch_members: attempt.members.len(),
+                                completed_early: true,
                                 solo_fallback: false,
+                                merge_queue_plan: None,
                             },
-                        ));
-                    }
-                }
-                break;
-            }
-
-            // Pack quarantined objects once (unless pure fast-forward left 0 loose objects).
-            if let Err(err) = attempt.quarantine.pack_and_migrate() {
-                drop(ticket_guard);
-                for idx in remaining.drain(..) {
-                    if !finalized_set.contains(&idx) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                }
-                break;
-            }
-            drop(attempt.quarantine);
-
-            // verify_in_scratch runs the scratch verifier (CI:local by default)
-            // against the candidate and fails closed; only a candidate the
-            // verifier passed is a verified tip. Any cold fallback is reported.
-            let mut verified_tip: Option<String> = None;
-            let mut scratch_note: Option<String> = None;
-            let any_verify = attempt
-                .members
-                .iter()
-                .any(|&idx| batch[idx].req.verify_in_scratch);
-            if any_verify {
-                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-                let mut verifier =
-                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
-                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
-                {
-                    Ok(report) => {
-                        if report.verified {
-                            verified_tip = Some(attempt.cur_tip.clone());
+                        );
+                        if let Ok(ref mut ok) = out {
+                            ok.telemetry.completed_early = true;
                         }
-                        scratch_note = scratch_report_note(report);
+                        final_outcomes[*orig_idx] = Some(out);
+                        finalized_set.insert(*orig_idx);
                     }
-                    Err(failure) => {
-                        drop(ticket_guard);
-                        let err = map_integrate_failure(failure);
-                        let next = split_dependents_on_failure(
+                }
+
+                if attempt.members.is_empty() {
+                    drop(ticket_guard);
+                    for (orig_idx, step_res) in attempt.steps {
+                        if !finalized_set.contains(&orig_idx) {
+                            final_outcomes[orig_idx] = Some(step_res.to_result(
+                                &batch[orig_idx].req,
+                                &tip,
+                                LandTelemetry {
+                                    quarantine_runs,
+                                    cas_attempts,
+                                    batch_size,
+                                    batch_members: 0,
+                                    completed_early: false,
+                                    solo_fallback: false,
+                                    merge_queue_plan: None,
+                                },
+                            ));
+                        }
+                    }
+                    break;
+                }
+
+                // Pack quarantined objects once (unless pure fast-forward left 0 loose objects).
+                if let Err(err) = attempt.quarantine.pack_and_migrate() {
+                    drop(ticket_guard);
+                    for idx in remaining.drain(..) {
+                        if !finalized_set.contains(&idx) {
+                            final_outcomes[idx] = Some(Err(err.clone()));
+                        }
+                    }
+                    break;
+                }
+                drop(attempt.quarantine);
+
+                // verify_in_scratch runs the scratch verifier (CI:local by default)
+                // against the candidate and fails closed; only a candidate the
+                // verifier passed is a verified tip. Any cold fallback is reported.
+                let mut verified_tip: Option<String> = None;
+                let mut scratch_note: Option<String> = None;
+                let any_verify = attempt
+                    .members
+                    .iter()
+                    .any(|&idx| batch[idx].req.verify_in_scratch);
+                if any_verify {
+                    let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                    let mut verifier =
+                        |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                    match verify_candidate_in_scratch(
+                        &repo,
+                        &attempt.cur_tip,
+                        &mut verifier,
+                        &mut gate,
+                    ) {
+                        Ok(report) => {
+                            if report.verified {
+                                verified_tip = Some(attempt.cur_tip.clone());
+                            }
+                            scratch_note = scratch_report_note(report);
+                        }
+                        Err(failure) => {
+                            drop(ticket_guard);
+                            let err = map_integrate_failure(failure);
+                            let next = split_dependents_on_failure(
+                                &remaining,
+                                &attempt.members,
+                                &attempt.steps,
+                                &finalized_set,
+                                &batch,
+                                &tip,
+                                err,
+                                quarantine_runs,
+                                cas_attempts,
+                                batch_size,
+                                &mut final_outcomes,
+                            );
+                            remaining = next;
+                            continue;
+                        }
+                    }
+                }
+
+                cas_attempts += 1;
+                let publish = self.publish_attempt(
+                    &repo,
+                    &key.target_branch,
+                    &tip,
+                    &attempt.cur_tip,
+                    &attempt.recorded_identities,
+                    attempt.members.len(),
+                    verified_tip.as_deref(),
+                    false,
+                );
+                drop(ticket_guard);
+
+                match publish {
+                    PublishOutcome::Applied {
+                        checkout_advanced,
+                        checkout_note,
+                        green_ref_note,
+                    } => {
+                        for (orig_idx, step_res) in attempt.steps {
+                            if finalized_set.contains(&orig_idx) {
+                                continue;
+                            }
+                            let mut res = step_res.to_result(
+                                &batch[orig_idx].req,
+                                &attempt.cur_tip,
+                                LandTelemetry {
+                                    quarantine_runs,
+                                    cas_attempts,
+                                    batch_size,
+                                    batch_members: attempt.members.len(),
+                                    completed_early: false,
+                                    solo_fallback: false,
+                                    merge_queue_plan: None,
+                                },
+                            );
+                            if let Ok(ref mut ok) = res {
+                                ok.checkout_advanced = checkout_advanced;
+                                ok.checkout_note = checkout_note.clone();
+                                ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                    join_notes(green_ref_note.clone(), scratch_note.clone())
+                                } else {
+                                    green_ref_note.clone()
+                                };
+                                flag_unverified(
+                                    &repo,
+                                    ok,
+                                    verified_tip.is_some(),
+                                    attempt.cur_tip != tip,
+                                );
+                            }
+                            final_outcomes[orig_idx] = Some(res);
+                        }
+                        break;
+                    }
+                    PublishOutcome::LostCas(reason) => {
+                        remaining.retain(|idx| !finalized_set.contains(idx));
+                        rebuilds += 1;
+                        if rebuilds > self.config.max_rebuilds {
+                            let first_member = attempt.members[0];
+                            let m0_pos = remaining
+                                .iter()
+                                .position(|&idx| idx == first_member)
+                                .unwrap_or(0);
+                            for (pos, &orig_idx) in remaining.iter().enumerate() {
+                                if pos < m0_pos {
+                                    if let Some(step_res) = attempt
+                                        .steps
+                                        .iter()
+                                        .find(|(id, _)| *id == orig_idx)
+                                        .map(|(_, s)| s)
+                                    {
+                                        final_outcomes[orig_idx] = Some(step_res.to_result(
+                                            &batch[orig_idx].req,
+                                            &tip,
+                                            LandTelemetry {
+                                                quarantine_runs,
+                                                cas_attempts,
+                                                batch_size,
+                                                batch_members: attempt.members.len(),
+                                                completed_early: false,
+                                                solo_fallback: false,
+                                                merge_queue_plan: None,
+                                            },
+                                        ));
+                                    }
+                                } else {
+                                    final_outcomes[orig_idx] = Some(Err(LandError::CasExhausted {
+                                        message: format!(
+                                            "CAS rebuilds exhausted after {} attempts ({reason})",
+                                            self.config.max_rebuilds
+                                        ),
+                                    }));
+                                }
+                            }
+                            break;
+                        }
+                        std::thread::sleep(jittered_cas_backoff(rebuilds));
+                    }
+                    PublishOutcome::Rejected(reason) => {
+                        remaining.retain(|idx| !finalized_set.contains(idx));
+                        if remaining.len() == 1
+                            || !remaining
+                                .iter()
+                                .any(|&i| batch[i].req.allow_solo_hook_fallback)
+                        {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::Rejected {
+                                    message: reason.clone(),
+                                }));
+                            }
+                            break;
+                        }
+                        // Sequential solo fallback so each item gets its own hooks/identity attribution.
+                        for idx in remaining.drain(..) {
+                            let solo_res = self.execute_solo_fallback(
+                                key,
+                                &batch[idx].req,
+                                &mut quarantine_runs,
+                                &mut cas_attempts,
+                                batch_size,
+                            );
+                            final_outcomes[idx] = Some(solo_res);
+                        }
+                        break;
+                    }
+                    PublishOutcome::Failed(err) => {
+                        remaining = split_dependents_on_failure(
                             &remaining,
                             &attempt.members,
                             &attempt.steps,
@@ -805,158 +973,20 @@ impl LandQueueRegistry {
                             batch_size,
                             &mut final_outcomes,
                         );
-                        remaining = next;
-                        continue;
                     }
-                }
-            }
-
-            cas_attempts += 1;
-            let publish = self.publish_attempt(
-                &repo,
-                &key.target_branch,
-                &tip,
-                &attempt.cur_tip,
-                &attempt.recorded_identities,
-                attempt.members.len(),
-                verified_tip.as_deref(),
-                false,
-            );
-            drop(ticket_guard);
-
-            match publish {
-                PublishOutcome::Applied {
-                    checkout_advanced,
-                    checkout_note,
-                    green_ref_note,
-                } => {
-                    for (orig_idx, step_res) in attempt.steps {
-                        if finalized_set.contains(&orig_idx) {
-                            continue;
-                        }
-                        let mut res = step_res.to_result(
-                            &batch[orig_idx].req,
-                            &attempt.cur_tip,
-                            LandTelemetry {
-                                quarantine_runs,
-                                cas_attempts,
-                                batch_size,
-                                batch_members: attempt.members.len(),
-                                completed_early: false,
-                                solo_fallback: false,
-                            },
-                        );
-                        if let Ok(ref mut ok) = res {
-                            ok.checkout_advanced = checkout_advanced;
-                            ok.checkout_note = checkout_note.clone();
-                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
-                                join_notes(green_ref_note.clone(), scratch_note.clone())
-                            } else {
-                                green_ref_note.clone()
-                            };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
-                        }
-                        final_outcomes[orig_idx] = Some(res);
-                    }
-                    break;
-                }
-                PublishOutcome::LostCas(reason) => {
-                    remaining.retain(|idx| !finalized_set.contains(idx));
-                    rebuilds += 1;
-                    if rebuilds > self.config.max_rebuilds {
-                        let first_member = attempt.members[0];
-                        let m0_pos = remaining
-                            .iter()
-                            .position(|&idx| idx == first_member)
-                            .unwrap_or(0);
-                        for (pos, &orig_idx) in remaining.iter().enumerate() {
-                            if pos < m0_pos {
-                                if let Some(step_res) = attempt
-                                    .steps
-                                    .iter()
-                                    .find(|(id, _)| *id == orig_idx)
-                                    .map(|(_, s)| s)
-                                {
-                                    final_outcomes[orig_idx] = Some(step_res.to_result(
-                                        &batch[orig_idx].req,
-                                        &tip,
-                                        LandTelemetry {
-                                            quarantine_runs,
-                                            cas_attempts,
-                                            batch_size,
-                                            batch_members: attempt.members.len(),
-                                            completed_early: false,
-                                            solo_fallback: false,
-                                        },
-                                    ));
-                                }
-                            } else {
-                                final_outcomes[orig_idx] = Some(Err(LandError::CasExhausted {
-                                    message: format!(
-                                        "CAS rebuilds exhausted after {} attempts ({reason})",
-                                        self.config.max_rebuilds
-                                    ),
-                                }));
-                            }
-                        }
-                        break;
-                    }
-                    std::thread::sleep(jittered_cas_backoff(rebuilds));
-                }
-                PublishOutcome::Rejected(reason) => {
-                    remaining.retain(|idx| !finalized_set.contains(idx));
-                    if remaining.len() == 1
-                        || !remaining
-                            .iter()
-                            .any(|&i| batch[i].req.allow_solo_hook_fallback)
-                    {
-                        for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Rejected {
-                                message: reason.clone(),
-                            }));
-                        }
-                        break;
-                    }
-                    // Sequential solo fallback so each item gets its own hooks/identity attribution.
-                    for idx in remaining.drain(..) {
-                        let solo_res = self.execute_solo_fallback(
-                            key,
-                            &batch[idx].req,
-                            &mut quarantine_runs,
-                            &mut cas_attempts,
-                            batch_size,
-                        );
-                        final_outcomes[idx] = Some(solo_res);
-                    }
-                    break;
-                }
-                PublishOutcome::Failed(err) => {
-                    remaining = split_dependents_on_failure(
-                        &remaining,
-                        &attempt.members,
-                        &attempt.steps,
-                        &finalized_set,
-                        &batch,
-                        &tip,
-                        err,
-                        quarantine_runs,
-                        cas_attempts,
-                        batch_size,
-                        &mut final_outcomes,
-                    );
                 }
             }
         }
 
         for (idx, entry) in batch.into_iter().enumerate() {
-            let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
+            let mut res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
+            if let Ok(ref mut ok) = res {
+                if ok.telemetry.merge_queue_plan.is_none() {
+                    ok.telemetry.merge_queue_plan = plan_meta[idx].clone();
+                }
+            }
             match &res {
                 Ok(outcome) if outcome.reverted_by.is_none() => {
                     drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
@@ -1029,6 +1059,7 @@ impl LandQueueRegistry {
                         batch_members: 0,
                         completed_early: false,
                         solo_fallback: true,
+                        merge_queue_plan: None,
                     },
                 );
             }
@@ -1084,6 +1115,7 @@ impl LandQueueRegistry {
                             batch_members: 1,
                             completed_early: false,
                             solo_fallback: true,
+                            merge_queue_plan: None,
                         },
                     );
                     if let Ok(ref mut ok) = res {
@@ -1600,6 +1632,7 @@ fn split_dependents_on_failure(
                         batch_members: members.len(),
                         completed_early: false,
                         solo_fallback: false,
+                        merge_queue_plan: None,
                     },
                 ));
             }
@@ -1610,6 +1643,155 @@ fn split_dependents_on_failure(
         }
     }
     dependents
+}
+
+/// Plans a multi-branch batch (`batch.len() >= 2`) using `devmap_query::plan_merge_queue`.
+///
+/// Returns `(ordered_compatible_batches, per_index_metadata)`. When the DevMap store or CSR
+/// sidecar is unavailable or planning degrades, falls back to a single FIFO batch while
+/// preserving explicit `degraded_reason` metadata. Never bypasses `verify_in_scratch`.
+fn plan_land_batch(
+    repo: &Path,
+    target_branch: &str,
+    batch: &[Arc<QueueEntry>],
+) -> (Vec<Vec<usize>>, Vec<Option<MergeQueuePlanMeta>>) {
+    let batch_size = batch.len();
+    let mut seen_branches: HashSet<&str> = HashSet::with_capacity(batch_size);
+    let branches_unique = batch
+        .iter()
+        .all(|e| !e.req.branch.trim().is_empty() && seen_branches.insert(e.req.branch.trim()));
+
+    let mut target_ids: Vec<String> = Vec::with_capacity(batch_size);
+    let mut target_to_indices: HashMap<String, Vec<usize>> = HashMap::with_capacity(batch_size);
+    let mut opts = devmap_query::MergeQueuePlanOptions {
+        base_ref: Some(target_branch.to_string()),
+        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        budget_ms: devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    for (idx, entry) in batch.iter().enumerate() {
+        let id = if branches_unique {
+            entry.req.branch.trim().to_string()
+        } else {
+            entry.req.source_oid.clone()
+        };
+        if !entry.req.hot_files.is_empty() {
+            opts.hot_files
+                .entry(id.clone())
+                .or_default()
+                .extend(entry.req.hot_files.iter().cloned());
+        }
+        target_to_indices.entry(id.clone()).or_default().push(idx);
+        target_ids.push(id);
+    }
+
+    let db_path = devmap_query::paths::store_path(repo);
+    let report = if !db_path.exists() {
+        devmap_query::MergeQueuePlanReport::degraded(
+            &target_ids,
+            None,
+            format!(
+                "DevMap store unavailable at {}; falling back to FIFO ordering",
+                db_path.display()
+            ),
+        )
+    } else {
+        match devmap_store::Store::open_read_only(&db_path) {
+            Ok(store) => match devmap_query::plan_merge_queue(repo, &store, &target_ids, &opts) {
+                Ok(rep) => rep,
+                Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+                    &target_ids,
+                    None,
+                    format!("DevMap merge-queue planner error: {err}"),
+                ),
+            },
+            Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+                &target_ids,
+                None,
+                format!("Failed to open DevMap store: {err}"),
+            ),
+        }
+    };
+
+    let risk_by_target: HashMap<&str, &devmap_query::MergeQueueTargetRisk> = report
+        .targets
+        .iter()
+        .map(|t| (t.target.as_str(), t))
+        .collect();
+
+    let per_index_meta: Vec<Option<MergeQueuePlanMeta>> = target_ids
+        .iter()
+        .map(|id| {
+            let risk = risk_by_target.get(id.as_str()).copied();
+            Some(MergeQueuePlanMeta {
+                status: report.status.clone(),
+                verified: report.verified,
+                degraded_reason: report.degraded_reason.clone(),
+                batch_index: risk.map(|r| r.batch_index),
+                rank: risk.map(|r| r.rank),
+            })
+        })
+        .collect();
+
+    if !report.verified || report.status == "degraded" {
+        return (vec![(0..batch_size).collect()], per_index_meta);
+    }
+
+    let rank_by_target: HashMap<&str, usize> = report
+        .recommended_order
+        .iter()
+        .enumerate()
+        .map(|(pos, t)| (t.as_str(), pos))
+        .collect();
+
+    let mut ordered_batches: Vec<Vec<usize>> = Vec::new();
+    let mut placed: HashSet<usize> = HashSet::with_capacity(batch_size);
+
+    for compat in &report.compatible_batches {
+        let mut targets_sorted: Vec<&str> = compat.targets.iter().map(String::as_str).collect();
+        targets_sorted.sort_by_key(|t| rank_by_target.get(t).copied().unwrap_or(usize::MAX));
+        let mut sub_batch = Vec::new();
+        for t in targets_sorted {
+            if let Some(indices) = target_to_indices.get(t) {
+                for &orig_idx in indices {
+                    if placed.insert(orig_idx) {
+                        sub_batch.push(orig_idx);
+                    }
+                }
+            }
+        }
+        if !sub_batch.is_empty() {
+            ordered_batches.push(sub_batch);
+        }
+    }
+
+    // Preserve any unplaced indices (e.g., if batch exceeded MAX_MERGE_QUEUE_TARGETS)
+    // in recommended_order then FIFO order so no request is ever dropped.
+    let mut leftover = Vec::new();
+    for t in &report.recommended_order {
+        if let Some(indices) = target_to_indices.get(t) {
+            for &orig_idx in indices {
+                if placed.insert(orig_idx) {
+                    leftover.push(orig_idx);
+                }
+            }
+        }
+    }
+    for orig_idx in 0..batch_size {
+        if placed.insert(orig_idx) {
+            leftover.push(orig_idx);
+        }
+    }
+    if !leftover.is_empty() {
+        ordered_batches.push(leftover);
+    }
+
+    if ordered_batches.is_empty() {
+        ordered_batches.push((0..batch_size).collect());
+    }
+
+    (ordered_batches, per_index_meta)
 }
 
 /// Checks the candidate out in scratch and runs `verifier` against it. A
@@ -4517,5 +4699,321 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    fn seed_devmap_store_with_csr(
+        repo: &Path,
+        head_sha: &str,
+        files: &[(&str, &str, usize)],
+        edges: &[(i64, i64, &str, &str)],
+    ) {
+        let canon = repo.canonicalize().unwrap();
+        let db = devmap_query::paths::store_path(&canon);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        let root_str = canon.to_string_lossy().into_owned();
+        let conn = Connection::open(&db).unwrap();
+        let analysis_json = serde_json::json!({
+            "total_files": files.len(),
+            "total_symbols": files.len(),
+            "total_edges": edges.len(),
+            "dead_symbols": [],
+            "communities": [],
+            "status": "Ok",
+            "unresolved_calls": 0
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (head_sha, &analysis_json, &root_str),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+
+        for (idx, (path, sym, span_end)) in files.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": *path,
+                "language": "rust",
+                "content_hash": id as u64,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": *sym,
+                    "qualified_name": format!("{path}::{sym}"),
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": *span_end },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    id,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            let qname = format!("{path}::{sym}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, *sym, &qname, *span_end as i64),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (id << 24, *sym, &qname, *path),
+            )
+            .unwrap();
+        }
+
+        for (edge_idx, (src_fid, dst_fid, src_sym, dst_sym)) in edges.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO edge_rows
+                   (edge_id, source_file_id, target_file_id,
+                    source_symbol, target_symbol, edge_kind, confidence,
+                    valid_from, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 1, NULL)",
+                (edge_idx as i64, *src_fid, *dst_fid, *src_sym, *dst_sym),
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+    }
+
+    #[test]
+    fn plan_merge_queue_reorders_high_risk_behind_low_risk_compatible_branches() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let base_files = [
+            ("src/core.rs", "pub fn core_fn() -> i32 { 1 }\n"),
+            ("src/dep1.rs", "pub fn dep1_fn() -> i32 { core_fn() }\n"),
+            ("src/dep2.rs", "pub fn dep2_fn() -> i32 { core_fn() }\n"),
+            ("src/dep3.rs", "pub fn dep3_fn() -> i32 { core_fn() }\n"),
+            ("src/leaf_a.rs", "pub fn leaf_a_fn() -> i32 { 10 }\n"),
+            ("src/leaf_b.rs", "pub fn leaf_b_fn() -> i32 { 20 }\n"),
+        ];
+        for (path, content) in &base_files {
+            let full = repo.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, content).unwrap();
+        }
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed source files"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Seed DevMap store + CSR sidecar where dep1/dep2/dep3 all call core_fn.
+        seed_devmap_store_with_csr(
+            repo,
+            &base,
+            &[
+                ("src/core.rs", "core_fn", base_files[0].1.len()),
+                ("src/dep1.rs", "dep1_fn", base_files[1].1.len()),
+                ("src/dep2.rs", "dep2_fn", base_files[2].1.len()),
+                ("src/dep3.rs", "dep3_fn", base_files[3].1.len()),
+                ("src/leaf_a.rs", "leaf_a_fn", base_files[4].1.len()),
+                ("src/leaf_b.rs", "leaf_b_fn", base_files[5].1.len()),
+            ],
+            &[
+                (2, 1, "dep1_fn", "core_fn"),
+                (3, 1, "dep2_fn", "core_fn"),
+                (4, 1, "dep3_fn", "core_fn"),
+            ],
+        );
+
+        let oid_high = make_branch_commit(
+            repo,
+            "high-risk",
+            "src/core.rs",
+            "pub fn core_fn() -> i32 { 99 }\n",
+            &base,
+        );
+        let oid_low_a = make_branch_commit(
+            repo,
+            "low-a",
+            "src/leaf_a.rs",
+            "pub fn leaf_a_fn() -> i32 { 11 }\n",
+            &base,
+        );
+        let oid_low_b = make_branch_commit(
+            repo,
+            "low-b",
+            "src/leaf_b.rs",
+            "pub fn leaf_b_fn() -> i32 { 22 }\n",
+            &base,
+        );
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+            window: Duration::from_millis(80),
+            ..LandQueueConfig::default()
+        }));
+
+        // Submit the high-risk branch FIRST (FIFO would land high-risk first).
+        let mut req_high = LandRequest::new(repo, "high-risk", "main", &oid_high);
+        req_high.hot_files = vec!["src/core.rs".to_string()];
+        let req_low_a = LandRequest::new(repo, "low-a", "main", &oid_low_a);
+        let req_low_b = LandRequest::new(repo, "low-b", "main", &oid_low_b);
+
+        let outcomes = registry.submit_batch(vec![req_high, req_low_a, req_low_b]);
+        assert_eq!(outcomes.len(), 3);
+
+        // Outcomes are returned in original caller order.
+        let out_high = outcomes[0].as_ref().expect("high-risk should land");
+        let out_low_a = outcomes[1].as_ref().expect("low-a should land");
+        let out_low_b = outcomes[2].as_ref().expect("low-b should land");
+        assert_eq!(out_high.branch, "high-risk");
+        assert_eq!(out_low_a.branch, "low-a");
+        assert_eq!(out_low_b.branch, "low-b");
+
+        let meta_high = out_high
+            .telemetry
+            .merge_queue_plan
+            .as_ref()
+            .expect("high-risk plan meta");
+        let meta_low_a = out_low_a
+            .telemetry
+            .merge_queue_plan
+            .as_ref()
+            .expect("low-a plan meta");
+        let meta_low_b = out_low_b
+            .telemetry
+            .merge_queue_plan
+            .as_ref()
+            .expect("low-b plan meta");
+
+        assert!(meta_high.verified, "{meta_high:?}");
+        assert_eq!(meta_high.status, "clean");
+        assert!(
+            meta_low_a.rank.unwrap() < meta_high.rank.unwrap()
+                && meta_low_b.rank.unwrap() < meta_high.rank.unwrap(),
+            "low-risk branches must rank ahead of high-risk: high={meta_high:?}, low_a={meta_low_a:?}, low_b={meta_low_b:?}"
+        );
+
+        // Verify actual commit order on refs/heads/main: low-risk branches landed before high-risk.
+        let log = git(
+            repo,
+            &[
+                "log",
+                "--first-parent",
+                "--reverse",
+                "--format=%s",
+                &format!("{base}..refs/heads/main"),
+            ],
+        );
+        let subjects: Vec<&str> = log.lines().collect();
+        let pos_high = subjects
+            .iter()
+            .position(|s| s.contains("high-risk"))
+            .unwrap_or_else(|| panic!("high-risk missing from log: {subjects:?}"));
+        let pos_low_a = subjects
+            .iter()
+            .position(|s| s.contains("low-a"))
+            .unwrap_or_else(|| panic!("low-a missing from log: {subjects:?}"));
+        let pos_low_b = subjects
+            .iter()
+            .position(|s| s.contains("low-b"))
+            .unwrap_or_else(|| panic!("low-b missing from log: {subjects:?}"));
+        assert!(
+            pos_low_a < pos_high && pos_low_b < pos_high,
+            "high-risk branch must be reordered behind lower-risk branches; log={subjects:?}"
+        );
+    }
+
+    #[test]
+    fn degraded_devmap_plan_fails_closed_when_verify_in_scratch_and_reports_reason_on_fifo_fallback(
+    ) {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "deg-a", "a.txt", "a\n", &base);
+        let oid_b = make_branch_commit(repo, "deg-b", "b.txt", "b\n", &base);
+
+        // Part 1: No DevMap store/CSR + verify_in_scratch=true with default verifier (no CI manifests)
+        // must fail closed and leave refs/heads/main untouched.
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+            window: Duration::from_millis(80),
+            ..LandQueueConfig::default()
+        }));
+        let mut req_a = LandRequest::new(repo, "deg-a", "main", &oid_a);
+        req_a.verify_in_scratch = true;
+        let mut req_b = LandRequest::new(repo, "deg-b", "main", &oid_b);
+        req_b.verify_in_scratch = true;
+
+        let verified_outcomes = registry.submit_batch(vec![req_a, req_b]);
+        assert_eq!(verified_outcomes.len(), 2);
+        assert!(
+            verified_outcomes
+                .iter()
+                .all(|o| matches!(o, Err(LandError::Failed { .. }))),
+            "degraded DevMap plan must never bypass verify_in_scratch fail-closed: {verified_outcomes:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "target branch must not advance when verify_in_scratch fails closed"
+        );
+
+        // Part 2: Advisory mode (verify_in_scratch=false) falls back to FIFO and reports degraded_reason.
+        let req_a_adv = LandRequest::new(repo, "deg-a", "main", &oid_a);
+        let req_b_adv = LandRequest::new(repo, "deg-b", "main", &oid_b);
+        let adv_outcomes = registry.submit_batch(vec![req_a_adv, req_b_adv]);
+        assert_eq!(adv_outcomes.len(), 2);
+        for outcome in &adv_outcomes {
+            let ok = outcome
+                .as_ref()
+                .expect("advisory FIFO fallback should land clean branches");
+            let meta = ok
+                .telemetry
+                .merge_queue_plan
+                .as_ref()
+                .expect("degraded plan metadata must be recorded");
+            assert_eq!(meta.status, "degraded");
+            assert!(!meta.verified);
+            assert!(
+                meta.degraded_reason
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty()),
+                "degraded_reason must be populated: {meta:?}"
+            );
+        }
     }
 }

@@ -693,14 +693,171 @@ pub fn go_runtime_entry_reason(
 /// its language is built by, so a library nested inside an application keeps
 /// its own verdict.
 pub fn module_manifest_family(path: &str) -> Option<&'static str> {
-    match path.rsplit('/').next().unwrap_or(path) {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    match filename {
         "package.json" => Some("js"),
         "build.gradle" | "build.gradle.kts" => Some("gradle"),
         "Cargo.toml" => Some("cargo"),
         "Package.swift" => Some("swiftpm"),
         "project.pbxproj" => Some("xcode"),
+        "pyproject.toml" => Some("python"),
+        "CMakeLists.txt" => Some("cmake"),
+        _ if filename.ends_with(".csproj") && filename.len() > ".csproj".len() => Some("csproj"),
         _ => None,
     }
+}
+
+/// Returns true when a `pyproject.toml` table declares a Python application
+/// package with no published library entry points or build-backend distribution.
+fn pyproject_is_private_app(source: &str) -> bool {
+    let Ok(manifest) = source.parse::<toml::Table>() else {
+        return false;
+    };
+    let has_project = manifest
+        .get("project")
+        .and_then(toml::Value::as_table)
+        .is_some();
+    let has_poetry = manifest
+        .get("tool")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("poetry"))
+        .and_then(toml::Value::as_table)
+        .is_some();
+    if !has_project && !has_poetry {
+        return false;
+    }
+    // A `[build-system]` builds a distributable wheel/sdist that external
+    // consumers can install and import as a library.
+    if manifest.contains_key("build-system") {
+        return false;
+    }
+    if let Some(project) = manifest.get("project").and_then(toml::Value::as_table) {
+        if project.contains_key("entry-points") {
+            return false;
+        }
+    }
+    if let Some(tool) = manifest.get("tool").and_then(toml::Value::as_table) {
+        if tool.contains_key("setuptools")
+            || tool.contains_key("flit")
+            || tool.contains_key("maturin")
+        {
+            return false;
+        }
+        if tool
+            .get("hatch")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|h| h.contains_key("build"))
+        {
+            return false;
+        }
+        if tool
+            .get("pdm")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|p| p.contains_key("build"))
+        {
+            return false;
+        }
+        if let Some(poetry) = tool.get("poetry").and_then(toml::Value::as_table) {
+            if poetry.contains_key("packages") || poetry.contains_key("plugins") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns true when a `CMakeLists.txt` has balanced parentheses and declares
+/// at least one `add_executable(...)` target and zero `add_library(...)` targets.
+fn cmake_is_executable_only(source: &str) -> bool {
+    let mut stripped = String::with_capacity(source.len());
+    let mut depth: i32 = 0;
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        for ch in code.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        stripped.push_str(code);
+        stripped.push('\n');
+    }
+    if depth != 0 {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let has_call = |name: &str| -> bool {
+        let bytes = lower.as_bytes();
+        let needle = name.as_bytes();
+        let mut i = 0;
+        while i + needle.len() < bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let before_ok =
+                    i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if before_ok {
+                    let after = lower[i + needle.len()..].trim_start();
+                    if after.starts_with('(') {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    };
+    has_call("add_executable") && !has_call("add_library")
+}
+
+/// Returns true when a `.csproj` XML manifest declares `<OutputType>Exe</OutputType>`
+/// or `<OutputType>WinExe</OutputType>`, with no `Library` output type and not packable.
+fn csproj_is_executable_only(source: &str) -> bool {
+    // Strip XML comments, failing closed on an unclosed comment.
+    let mut cleaned = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            return false;
+        };
+        rest = &after[end + 3..];
+    }
+    cleaned.push_str(rest);
+
+    if !cleaned.contains("<Project") || !cleaned.contains("</Project>") {
+        return false;
+    }
+
+    let extract_tag_values = |tag: &str| -> Option<Vec<String>> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut values = Vec::new();
+        let mut cursor = cleaned.as_str();
+        while let Some(idx) = cursor.find(&open) {
+            let after_open = &cursor[idx + open.len()..];
+            let end = after_open.find(&close)?;
+            values.push(after_open[..end].trim().to_ascii_lowercase());
+            cursor = &after_open[end + close.len()..];
+        }
+        Some(values)
+    };
+
+    let Some(output_types) = extract_tag_values("OutputType") else {
+        return false;
+    };
+    let Some(packable) = extract_tag_values("IsPackable") else {
+        return false;
+    };
+    if packable.iter().any(|v| v == "true") {
+        return false;
+    }
+    !output_types.is_empty() && output_types.iter().all(|v| v == "exe" || v == "winexe")
 }
 
 /// Why the package or module this manifest roots has no consumer outside the
@@ -718,6 +875,13 @@ pub fn module_manifest_family(path: &str) -> Option<&'static str> {
 ///   A `[workspace]`-only root has no `[package]` and proves nothing.
 ///   `publish = false` is deliberately *not* proof: a path or git dependency
 ///   from another repository links an unpublished crate just as well.
+/// * A `pyproject.toml` with `[project]` or `[tool.poetry]` and no
+///   `[build-system]` or published library entry points is an application.
+/// * A `CMakeLists.txt` with `add_executable(...)` and no `add_library(...)`
+///   builds only executables.
+/// * A `.csproj` with `<OutputType>Exe</OutputType>` or `WinExe` (and no
+///   `Library` output or `<IsPackable>true</IsPackable>`) builds only an
+///   executable.
 ///
 /// A manifest this cannot parse is answered `None`: widening on no evidence is
 /// the one direction this must not err in.
@@ -752,6 +916,18 @@ pub fn module_private_scope_reason(path: &str, source: &str) -> Option<&'static 
                  nothing links against a binary",
             )
         }
+        "python" => pyproject_is_private_app(source).then_some(
+            "its pyproject.toml declares no published library build system or entry points, so \
+             nothing outside the corpus can import it",
+        ),
+        "cmake" => cmake_is_executable_only(source).then_some(
+            "its CMakeLists.txt declares only executable targets (`add_executable` with no \
+             `add_library`), so nothing links against it",
+        ),
+        "csproj" => csproj_is_executable_only(source).then_some(
+            "its .csproj sets OutputType to Exe/WinExe with no Library output, so nothing \
+             links against it",
+        ),
         _ => None,
     }
 }
@@ -2446,6 +2622,45 @@ mod tests {
         assert!(module_private_scope_reason("App.xcodeproj/project.pbxproj", "{}").is_none());
         // A Swift package proves privacy per target, never for the package.
         assert!(module_private_scope_reason("Package.swift", "let p = 1").is_none());
+
+        // Python: pyproject.toml with [project] and no build-system or library entry points.
+        let py_app = "[project]\nname = \"internal-app\"\nversion = \"0.1.0\"\n";
+        let py_lib = "[project]\nname = \"lib\"\n\n[build-system]\nrequires = [\"hatchling\"]\n";
+        let py_ep = "[project]\nname = \"plug\"\n\n[project.entry-points.demo]\na = \"m:f\"\n";
+        let py_tool_only = "[tool.ruff]\nline-length = 100\n";
+        let py_bad = "[project\nname = ";
+        assert!(module_private_scope_reason("svc/pyproject.toml", py_app).is_some());
+        assert!(module_private_scope_reason("lib/pyproject.toml", py_lib).is_none());
+        assert!(module_private_scope_reason("plug/pyproject.toml", py_ep).is_none());
+        assert!(module_private_scope_reason("pyproject.toml", py_tool_only).is_none());
+        assert!(module_private_scope_reason("pyproject.toml", py_bad).is_none());
+
+        // CMake: executable-only CMakeLists.txt (add_executable and no add_library).
+        let cmake_exe =
+            "cmake_minimum_required(VERSION 3.20)\nproject(app)\nadd_executable(app main.cpp)\n";
+        let cmake_lib = "cmake_minimum_required(VERSION 3.20)\nadd_library(core STATIC core.c)\n";
+        let cmake_mixed = "add_executable(app main.cpp)\nadd_library(core STATIC core.cpp)\n";
+        let cmake_commented_lib = "# add_library(old STATIC old.c)\nadd_executable(app main.c)\n";
+        let cmake_malformed = "add_executable(app main.c\n";
+        assert!(module_private_scope_reason("app/CMakeLists.txt", cmake_exe).is_some());
+        assert!(module_private_scope_reason("app/CMakeLists.txt", cmake_commented_lib).is_some());
+        assert!(module_private_scope_reason("lib/CMakeLists.txt", cmake_lib).is_none());
+        assert!(module_private_scope_reason("mix/CMakeLists.txt", cmake_mixed).is_none());
+        assert!(module_private_scope_reason("bad/CMakeLists.txt", cmake_malformed).is_none());
+
+        // C#: .csproj with OutputType Exe or WinExe, not Library or IsPackable=true.
+        let cs_exe = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>";
+        let cs_winexe = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup></Project>";
+        let cs_lib = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>";
+        let cs_default = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>";
+        let cs_packable = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><IsPackable>true</IsPackable></PropertyGroup></Project>";
+        let cs_bad = "<Project><PropertyGroup><OutputType>Exe";
+        assert!(module_private_scope_reason("App/App.csproj", cs_exe).is_some());
+        assert!(module_private_scope_reason("Gui/Gui.csproj", cs_winexe).is_some());
+        assert!(module_private_scope_reason("Lib/Lib.csproj", cs_lib).is_none());
+        assert!(module_private_scope_reason("Lib/Default.csproj", cs_default).is_none());
+        assert!(module_private_scope_reason("Pack/Pack.csproj", cs_packable).is_none());
+        assert!(module_private_scope_reason("Bad/Bad.csproj", cs_bad).is_none());
     }
 
     #[test]
