@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Reproducible benchmark harness for topological supernode coarsening
- * (`research-graph-coarsening`) vs flat `LaneSolver` across GitPulse, Manvi,
+ * (`research-graph-coarsening`) vs flat `LaneSolver` across Waylode, Manvi,
  * and DevCouncil.
  *
  * Usage:
@@ -69,7 +69,7 @@ function parseArgs(argv) {
   if (repos.length === 0) {
     const parentDir = path.dirname(REPO_ROOT);
     const defaults = [
-      ["GitPulse", REPO_ROOT],
+      ["Waylode", REPO_ROOT],
       ["Manvi", path.join(parentDir, "Manvi")],
       ["DevCouncil", path.join(parentDir, "DevCouncil")],
     ];
@@ -186,7 +186,7 @@ function buildMarkdownReport(results, meta) {
   // still clips lanes past 4,096 px.
   let decision = "adopt";
   let decisionReason =
-    "All success metrics and refutation gates passed across GitPulse, Manvi, and DevCouncil.";
+    "All success metrics and refutation gates passed across Waylode, Manvi, and DevCouncil.";
   if (!allAncestryConserved || minAnyReduction < 35 || maxExcessOverNoise > 50) {
     decision = "drop";
     decisionReason =
@@ -228,12 +228,12 @@ function buildMarkdownReport(results, meta) {
 - **Feature Flag**: Cargo feature \`research-graph-coarsening\` (off by default) + runtime env var \`WAYLODE_RESEARCH_GRAPH_COARSENING=1\`
 - **Reproducible Command**: \`node scripts/bench-graph-coarsening.mjs --trials ${meta.trials} --window ${meta.windowLimit} --write-report\`
 - **Host / Toolchain**: ${meta.platform}, \`${meta.rustcVersion}\`, release optimization (\`-O\`), \`n = ${meta.trials}\` interleaved trials (2 warmup rounds)
-- **Measured Commits**: GitPulse \`${meta.commits.GitPulse ?? "n/a"}\`, Manvi \`${meta.commits.Manvi ?? "n/a"}\`, DevCouncil \`${meta.commits.DevCouncil ?? "n/a"}\`
+- **Measured Commits**: Waylode \`${meta.commits.Waylode ?? "n/a"}\`, Manvi \`${meta.commits.Manvi ?? "n/a"}\`, DevCouncil \`${meta.commits.DevCouncil ?? "n/a"}\`
 
 ## 1. Hypothesis and Refutation Criteria
 
 ### Hypothesis
-Feature-gated topological supernode coarsening — combining **Context-Preserving Squash Merge (CSM)** bubbles (Kim et al., Githru, IEEE TVCG 2021) with maximal undecorated **linear commit chain** collapsing under **GrouseFlocks** edge/connectivity conservation invariants (Archambault et al., IEEE TVCG 2008) — reduces rendered rows by at least 50% on \`HEAD\` (and >= 35% on \`--all\`) and reduces peak active lane width across GitPulse, Manvi, and DevCouncil below the \`4,096 px\` canvas ceiling (\`MAX_GRAPH_CONTENT_WIDTH\`), with 100% ancestry conservation and median latency overhead <= 25 ms per 5,000-commit window.
+Feature-gated topological supernode coarsening — combining **Context-Preserving Squash Merge (CSM)** bubbles (Kim et al., Githru, IEEE TVCG 2021) with maximal undecorated **linear commit chain** collapsing under **GrouseFlocks** edge/connectivity conservation invariants (Archambault et al., IEEE TVCG 2008) — reduces rendered rows by at least 50% on \`HEAD\` (and >= 35% on \`--all\`) and reduces peak active lane width across Waylode, Manvi, and DevCouncil below the \`4,096 px\` canvas ceiling (\`MAX_GRAPH_CONTENT_WIDTH\`), with 100% ancestry conservation and median latency overhead <= 25 ms per 5,000-commit window.
 
 ### Refutation Gates
 Mark the study \`drop\` or \`iterate\` if any of the following occur:

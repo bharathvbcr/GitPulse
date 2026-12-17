@@ -5,12 +5,12 @@
 - **Feature Flag**: Cargo feature `research-graph-coarsening` (off by default) + runtime env var `WAYLODE_RESEARCH_GRAPH_COARSENING=1`
 - **Reproducible Command**: `node scripts/bench-graph-coarsening.mjs --trials 15 --window 5000 --write-report`
 - **Host / Toolchain**: linux/x64 (4 vCPU), `rustc 1.100.1 (20ddd0171 2026-11-25)`, release optimization (`-O`), `n = 15` interleaved trials (2 warmup rounds)
-- **Measured Commits**: GitPulse `719d9c429c`, Manvi `d995ce9371`, DevCouncil `b717f575cf`
+- **Measured Commits**: Waylode `719d9c429c`, Manvi `d995ce9371`, DevCouncil `b717f575cf`
 
 ## 1. Hypothesis and Refutation Criteria
 
 ### Hypothesis
-Feature-gated topological supernode coarsening — combining **Context-Preserving Squash Merge (CSM)** bubbles (Kim et al., Githru, IEEE TVCG 2021) with maximal undecorated **linear commit chain** collapsing under **GrouseFlocks** edge/connectivity conservation invariants (Archambault et al., IEEE TVCG 2008) — reduces rendered rows by at least 50% on `HEAD` (and >= 35% on `--all`) and reduces peak active lane width across GitPulse, Manvi, and DevCouncil below the `4,096 px` canvas ceiling (`MAX_GRAPH_CONTENT_WIDTH`), with 100% ancestry conservation and median latency overhead <= 25 ms per 5,000-commit window.
+Feature-gated topological supernode coarsening — combining **Context-Preserving Squash Merge (CSM)** bubbles (Kim et al., Githru, IEEE TVCG 2021) with maximal undecorated **linear commit chain** collapsing under **GrouseFlocks** edge/connectivity conservation invariants (Archambault et al., IEEE TVCG 2008) — reduces rendered rows by at least 50% on `HEAD` (and >= 35% on `--all`) and reduces peak active lane width across Waylode, Manvi, and DevCouncil below the `4,096 px` canvas ceiling (`MAX_GRAPH_CONTENT_WIDTH`), with 100% ancestry conservation and median latency overhead <= 25 ms per 5,000-commit window.
 
 ### Refutation Gates
 Mark the study `drop` or `iterate` if any of the following occur:
@@ -41,8 +41,8 @@ Mark the study `drop` or `iterate` if any of the following occur:
 
 | Repository | Scope | Raw Rows | Coarsened Rows | Row Reduction | CSM Supernodes | Linear Supernodes | Ancestry Conservation |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| GitPulse | `head` | 5,000 | 1,172 | **76.6%** | 597 | 216 | 100% pass |
-| GitPulse | `all` | 5,000 | 990 | **80.2%** | 430 | 194 | 100% pass |
+| Waylode | `head` | 5,000 | 1,172 | **76.6%** | 597 | 216 | 100% pass |
+| Waylode | `all` | 5,000 | 990 | **80.2%** | 430 | 194 | 100% pass |
 | Manvi | `head` | 3,177 | 527 | **83.4%** | 252 | 86 | 100% pass |
 | Manvi | `all` | 3,329 | 656 | **80.3%** | 252 | 97 | 100% pass |
 | DevCouncil | `head` | 4,528 | 827 | **81.7%** | 421 | 156 | 100% pass |
@@ -54,8 +54,8 @@ Spacious density uses `laneWidth = 30 px`, `originX = 20 px`, `nodeRadius = 5 px
 
 | Repository | Scope | Flat Peak Lanes | Coarsened Peak Lanes | Lane Reduction | Flat Width (Spacious) | Coarsened Width (Spacious) | Coarsened Width (Compact) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GitPulse | `head` | 49 | 10 | **79.6%** | 1485 px (fits) | 315 px (fits) | 193.5 px (fits) |
-| GitPulse | `all` | 49 | 48 | **2.0%** | 1485 px (fits) | 1455 px (fits) | 877.5 px (fits) |
+| Waylode | `head` | 49 | 10 | **79.6%** | 1485 px (fits) | 315 px (fits) | 193.5 px (fits) |
+| Waylode | `all` | 49 | 48 | **2.0%** | 1485 px (fits) | 1455 px (fits) | 877.5 px (fits) |
 | Manvi | `head` | 194 | 111 | **42.8%** | 5835 px (clips) | 3345 px (fits) | 2011.5 px (fits) |
 | Manvi | `all` | 195 | 112 | **42.6%** | 5865 px (clips) | 3375 px (fits) | 2029.5 px (fits) |
 | DevCouncil | `head` | 184 | 33 | **82.1%** | 5535 px (clips) | 1005 px (fits) | 607.5 px (fits) |
@@ -67,8 +67,8 @@ Each interleaved trial measures `flat_A`, `coarsen + LaneSolver`, and `flat_B`. 
 
 | Repository | Scope | Flat `LaneSolver` ms (IQR) | Coarsen Only ms (IQR) | Coarsen + Solve ms (IQR) | Median Delta ms (IQR) | Noise Floor ms (IQR) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| GitPulse | `head` | 5.33 (0.73) | 8.88 (0.27) | 10.01 (0.47) | **+4.83** (0.62) | 0.69 (0.86) |
-| GitPulse | `all` | 5.24 (0.70) | 8.69 (0.41) | 9.63 (0.47) | **+4.45** (0.44) | 0.57 (0.72) |
+| Waylode | `head` | 5.33 (0.73) | 8.88 (0.27) | 10.01 (0.47) | **+4.83** (0.62) | 0.69 (0.86) |
+| Waylode | `all` | 5.24 (0.70) | 8.69 (0.41) | 9.63 (0.47) | **+4.45** (0.44) | 0.57 (0.72) |
 | Manvi | `head` | 3.61 (0.22) | 7.86 (0.11) | 8.46 (0.14) | **+4.83** (0.32) | 0.26 (0.22) |
 | Manvi | `all` | 4.14 (0.60) | 8.92 (0.95) | 9.75 (1.02) | **+5.56** (0.35) | 0.38 (0.54) |
 | DevCouncil | `head` | 4.77 (0.58) | 8.63 (0.41) | 9.47 (0.43) | **+4.58** (0.20) | 0.33 (0.53) |
