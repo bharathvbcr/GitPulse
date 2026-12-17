@@ -20,7 +20,7 @@ use crate::engine::git_reader::BlameLine;
 use crate::engine::provenance::VerificationNote;
 use crate::ipc_error::CommandError;
 use attribution::{
-    project_commit_attribution, read_attribution_note, resolve_commit_tree_oid,
+    project_commit_attribution, read_attribution_note, resolve_commit_oid, resolve_commit_tree_oid,
     write_attribution_note, HunkAttributionNote,
 };
 use dsse::{
@@ -111,13 +111,14 @@ pub fn attribute_commit(
 ) -> Result<HunkAttributionNote, CommandError> {
     require_enabled()?;
     let repo = validate_repo_git_safe(repo_path)?;
-    let note = project_commit_attribution(&repo, commit_sha)?;
-    write_attribution_note(&repo, commit_sha, &note)?;
+    let resolved_sha = resolve_commit_oid(&repo, commit_sha)?;
+    let note = project_commit_attribution(&repo, &resolved_sha)?;
+    write_attribution_note(&repo, &resolved_sha, &note)?;
     Ok(note)
 }
 
 /// Emits a tree-bound DSSE `in-toto` v1 verification attestation for `commit_sha`,
-/// submits a privacy-preserving `hashedrekord` entry to Rekor (with graceful
+/// submits a privacy-preserving digest-only entry to Rekor (with graceful
 /// offline fallback), and stores the bundle under `refs/notes/waylode/attestation`.
 /// Double-gated.
 #[allow(clippy::too_many_arguments)]
@@ -132,15 +133,16 @@ pub fn attest_commit(
 ) -> Result<AttestationBundle, CommandError> {
     require_enabled()?;
     let repo = validate_repo_git_safe(repo_path)?;
-    let tree_oid = resolve_commit_tree_oid(&repo, commit_sha)?;
+    let resolved_sha = resolve_commit_oid(&repo, commit_sha)?;
+    let tree_oid = resolve_commit_tree_oid(&repo, &resolved_sha)?;
 
-    let hunk_attribution_digest = read_attribution_note(&repo, commit_sha)?
+    let hunk_attribution_digest = read_attribution_note(&repo, &resolved_sha)?
         .map(|n| n.digest_hex())
         .transpose()?;
 
     let statement = build_verification_statement(
         note,
-        commit_sha,
+        &resolved_sha,
         &tree_oid,
         signing_mode,
         oidc,
@@ -166,7 +168,7 @@ pub fn attest_commit(
     )
     .map_err(CommandError::from)?;
 
-    write_attestation_bundle(&repo, commit_sha, &bundle)?;
+    write_attestation_bundle(&repo, &resolved_sha, &bundle)?;
     Ok(bundle)
 }
 
@@ -179,11 +181,12 @@ pub fn verify_commit(
 ) -> Result<VerificationOutcome, CommandError> {
     require_enabled()?;
     let repo = validate_repo_git_safe(repo_path)?;
-    let tree_oid = resolve_commit_tree_oid(&repo, commit_sha)?;
-    let Some(bundle) = read_attestation_bundle(&repo, commit_sha)? else {
+    let resolved_sha = resolve_commit_oid(&repo, commit_sha)?;
+    let tree_oid = resolve_commit_tree_oid(&repo, &resolved_sha)?;
+    let Some(bundle) = read_attestation_bundle(&repo, &resolved_sha)? else {
         return Ok(VerificationOutcome::Invalid {
             reason: format!(
-                "no attestation bundle found under {ATTESTATION_NOTES_REF} for {commit_sha}"
+                "no attestation bundle found under {ATTESTATION_NOTES_REF} for {resolved_sha}"
             ),
         });
     };
@@ -195,30 +198,95 @@ pub fn verify_commit(
     ))
 }
 
+/// Origin-commit coordinates `(path, line_no)` extracted from `git blame --porcelain`
+/// so provenance lookup tracks shifted lines and renames accurately without
+/// changing the serialized [`BlameLine`] IPC shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameOrigin {
+    pub path: String,
+    pub line_no: usize,
+}
+
 /// Enriches `BlameLine` rows in-place with hunk attribution (`refs/notes/waylode/attribution`)
 /// and offline-verified attestation status (`refs/notes/waylode/attestation`).
 ///
+/// Uses `origins` (porcelain original file path and original line number) when
+/// provided so lines shifted by later edits or moved by renames still resolve
+/// against their origin commit's attribution note. Enforces `max_budget_bytes`
+/// *before* cloning session IDs or status strings onto lines to prevent memory
+/// amplification from oversized notes.
+///
 /// No-op when `WAYLODE_RESEARCH_PROVENANCE=1` is not set.
-pub fn enrich_blame_lines(repo: &Path, file_path: &str, lines: &mut [BlameLine]) {
+pub fn enrich_blame_lines(
+    repo: &Path,
+    fallback_path: &str,
+    origins: Option<&[BlameOrigin]>,
+    lines: &mut [BlameLine],
+    max_budget_bytes: usize,
+) -> Result<(), CommandError> {
     if !is_enabled() {
-        return;
+        return Ok(());
     }
 
     let mut attr_cache: HashMap<String, Option<HunkAttributionNote>> = HashMap::new();
     let mut attest_cache: HashMap<String, (String, Option<u64>)> = HashMap::new();
+    let mut cumulative_bytes: usize = 2;
 
-    for line in lines.iter_mut() {
+    for (idx, line) in lines.iter_mut().enumerate() {
+        // Account for base serialized BlameLine footprint first.
+        let base_line_bytes = line
+            .commit_id
+            .len()
+            .saturating_add(line.author_name.len())
+            .saturating_add(line.author_email.len())
+            .saturating_add(line.content.len())
+            .saturating_add(128);
+        cumulative_bytes = cumulative_bytes.saturating_add(base_line_bytes);
+        if cumulative_bytes > max_budget_bytes {
+            return Err(format!(
+                "Blame unavailable: exceeded {} MB of blame payload",
+                max_budget_bytes / (1024 * 1024)
+            )
+            .into());
+        }
+
         if line.commit_id.chars().all(|c| c == '0') {
             continue;
         }
         let commit_sha = line.commit_id.clone();
 
+        let (lookup_path, lookup_line) = origins
+            .and_then(|o| o.get(idx))
+            .map(|origin| {
+                let p = if origin.path.is_empty() {
+                    fallback_path
+                } else {
+                    origin.path.as_str()
+                };
+                (p, origin.line_no)
+            })
+            .unwrap_or((fallback_path, line.line_no));
+
         let attr_note = attr_cache
             .entry(commit_sha.clone())
             .or_insert_with(|| read_attribution_note(repo, &commit_sha).ok().flatten());
         if let Some(note) = attr_note {
-            if let Some(hunk) = note.attribution_for_line(file_path, line.line_no) {
-                line.provenance_actor = Some(hunk.actor.as_str().to_string());
+            if let Some(hunk) = note.attribution_for_line(lookup_path, lookup_line) {
+                let actor_str = hunk.actor.as_str();
+                let added_attr_bytes = actor_str.len().saturating_add(24).saturating_add(
+                    hunk.session_id
+                        .as_ref()
+                        .map_or(0, |s| s.len().saturating_add(30)),
+                );
+                cumulative_bytes = cumulative_bytes.saturating_add(added_attr_bytes);
+                if cumulative_bytes > max_budget_bytes {
+                    return Err(format!(
+                        "Blame unavailable: provenance enrichment exceeded {} MB budget",
+                        max_budget_bytes / (1024 * 1024)
+                    )
+                    .into());
+                }
+                line.provenance_actor = Some(actor_str.to_string());
                 line.provenance_session_id = hunk.session_id.clone();
             }
         }
@@ -249,7 +317,22 @@ pub fn enrich_blame_lines(repo: &Path, file_path: &str, lines: &mut [BlameLine])
                 }
             });
 
+        let added_attest_bytes = status_label
+            .len()
+            .saturating_add(28)
+            .saturating_add(if log_index.is_some() { 36 } else { 0 });
+        cumulative_bytes = cumulative_bytes.saturating_add(added_attest_bytes);
+        if cumulative_bytes > max_budget_bytes {
+            return Err(format!(
+                "Blame unavailable: provenance enrichment exceeded {} MB budget",
+                max_budget_bytes / (1024 * 1024)
+            )
+            .into());
+        }
+
         line.attestation_status = Some(status_label.clone());
         line.rekor_log_index = *log_index;
     }
+
+    Ok(())
 }

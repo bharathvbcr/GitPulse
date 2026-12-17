@@ -23,7 +23,7 @@ use super::dsse::{
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -134,12 +134,26 @@ impl Default for RekorConfig {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum VerificationOutcome {
     /// DSSE signature, `in-toto` tree_oid subject, Rekor entry hash binding,
-    /// timestamp consistency, checkpoint root, and RFC 6962 inclusion proof all passed.
+    /// authenticated SET (`integratedTime`/`logIndex`/`body`), authenticated
+    /// checkpoint signature against a pinned trusted log key, timestamp
+    /// consistency, and RFC 6962 inclusion proof all passed.
     VerifiedAnchored {
         verdict: String,
         tree_oid: String,
         log_index: u64,
         integrated_time: i64,
+        checked_by: String,
+    },
+    /// DSSE signature, `in-toto` tree_oid subject, Rekor entry hash binding,
+    /// timestamp skew, checkpoint root/size, and RFC 6962 inclusion proof are
+    /// internally consistent, but no pinned Sigstore trusted log key was
+    /// supplied to authenticate the Rekor checkpoint signature or
+    /// `signedEntryTimestamp` (`require_rekor == false`).
+    UnauthenticatedRekorProof {
+        verdict: String,
+        tree_oid: String,
+        unverified_log_index: u64,
+        unverified_integrated_time: i64,
         checked_by: String,
     },
     /// DSSE signature and `in-toto` tree_oid subject passed, but no Rekor
@@ -162,6 +176,7 @@ impl VerificationOutcome {
     pub fn status_label(&self) -> &'static str {
         match self {
             Self::VerifiedAnchored { .. } => "verified_anchored",
+            Self::UnauthenticatedRekorProof { .. } => "unauthenticated_rekor_proof",
             Self::UnanchoredLocalOnly { .. } => "unanchored_local_only",
             Self::Invalid { .. } => "invalid",
         }
@@ -305,10 +320,28 @@ pub fn build_hashedrekord_request(
     }
 }
 
+/// Parses, validates, and sanitizes a Rekor base URL.
+///
+/// Rejects embedded URL credentials (`userinfo`) so secrets can never be
+/// persisted into Git notes or printed in JSON receipts, and strips any query
+/// or fragment components.
+pub fn validate_and_sanitize_rekor_url(raw_url: &str) -> Result<Url, String> {
+    let mut url = Url::parse(raw_url).map_err(|e| format!("invalid Rekor URL: {e}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "refusing Rekor URL containing embedded credentials (userinfo is not supported)"
+                .to_string(),
+        );
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
 /// Validates and builds the `reqwest` HTTP client using Waylode's existing
 /// `rustls` ring provider configuration.
-fn build_rekor_http_client(cfg: &RekorConfig) -> Result<(reqwest::Client, Url), String> {
-    let base = Url::parse(&cfg.base_url).map_err(|e| format!("invalid Rekor URL: {e}"))?;
+fn build_rekor_http_client(cfg: &RekorConfig) -> Result<(reqwest::Client, Url, String), String> {
+    let base = validate_and_sanitize_rekor_url(&cfg.base_url)?;
     let is_loopback = matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
     match base.scheme() {
         "https" => {}
@@ -345,10 +378,11 @@ fn build_rekor_http_client(cfg: &RekorConfig) -> Result<(reqwest::Client, Url), 
     let client = builder
         .build()
         .map_err(|e| format!("failed to build Rekor HTTP client: {e}"))?;
-    Ok((client, entries_url))
+    let sanitized_base = base.as_str().trim_end_matches('/').to_string();
+    Ok((client, entries_url, sanitized_base))
 }
 
-/// Submits a `hashedrekord` entry to Rekor, returning the resulting
+/// Submits a `dsse` digest-only entry to Rekor, returning the resulting
 /// [`RekorEntryBundle`] or an error string.
 pub fn submit_to_rekor(
     envelope_bytes: &[u8],
@@ -358,7 +392,7 @@ pub fn submit_to_rekor(
     if cfg.offline {
         return Err("offline mode enabled".to_string());
     }
-    let (client, url) = build_rekor_http_client(cfg)?;
+    let (client, url, sanitized_base) = build_rekor_http_client(cfg)?;
     let req_body = build_hashedrekord_request(envelope_bytes, signing_key);
     let body_json =
         serde_json::to_vec(&req_body).map_err(|e| format!("serialize hashedrekord: {e}"))?;
@@ -385,7 +419,7 @@ pub fn submit_to_rekor(
                 preview
             ));
         }
-        parse_rekor_response(&cfg.base_url, &text)
+        parse_rekor_response(&sanitized_base, &text)
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -401,6 +435,10 @@ pub fn submit_to_rekor(
 
 /// Parses a Rekor `/api/v1/log/entries` JSON response map (`{ "<uuid>": { ... } }`).
 pub fn parse_rekor_response(rekor_url: &str, body: &str) -> Result<RekorEntryBundle, String> {
+    let sanitized_url = validate_and_sanitize_rekor_url(rekor_url)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
     let entries: BTreeMap<String, RekorWireEntry> =
         serde_json::from_str(body).map_err(|e| format!("invalid Rekor JSON response: {e}"))?;
     let (entry_uuid, entry) = entries
@@ -414,7 +452,7 @@ pub fn parse_rekor_response(rekor_url: &str, body: &str) -> Result<RekorEntryBun
         .inclusion_proof
         .ok_or_else(|| "Rekor entry missing inclusionProof".to_string())?;
     Ok(RekorEntryBundle {
-        rekor_url: rekor_url.to_string(),
+        rekor_url: sanitized_url,
         entry_uuid,
         log_id: entry.log_id,
         log_index: entry.log_index,
@@ -427,7 +465,8 @@ pub fn parse_rekor_response(rekor_url: &str, body: &str) -> Result<RekorEntryBun
 
 /// Creates an [`AttestationBundle`], attempting Rekor anchoring and gracefully
 /// degrading to [`AttestationStatus::UnanchoredLocalOnly`] if Rekor is
-/// unreachable, times out, or fails.
+/// unreachable, times out, fails, or returns an entry whose proof or digest
+/// binding fails validation.
 pub fn create_attestation_bundle(
     envelope: DsseEnvelope,
     public_key_pem: String,
@@ -439,16 +478,37 @@ pub fn create_attestation_bundle(
     let envelope_sha256 = sha256_hex(&envelope_bytes);
 
     match submit_to_rekor(&envelope_bytes, signing_key, cfg) {
-        Ok(rekor) => Ok(AttestationBundle {
-            schema_version: 1,
-            status: AttestationStatus::Anchored,
-            dsse: envelope,
-            public_key_pem,
-            envelope_sha256,
-            created_at,
-            rekor: Some(rekor),
-            anchor_error: None,
-        }),
+        Ok(rekor) => {
+            match verify_rekor_entry_consistency(
+                &rekor,
+                &envelope_sha256,
+                created_at,
+                DEFAULT_MAX_TIMESTAMP_SKEW_SECS,
+            ) {
+                Ok(()) => Ok(AttestationBundle {
+                    schema_version: 1,
+                    status: AttestationStatus::Anchored,
+                    dsse: envelope,
+                    public_key_pem,
+                    envelope_sha256,
+                    created_at,
+                    rekor: Some(rekor),
+                    anchor_error: None,
+                }),
+                Err(validation_err) => Ok(AttestationBundle {
+                    schema_version: 1,
+                    status: AttestationStatus::UnanchoredLocalOnly,
+                    dsse: envelope,
+                    public_key_pem,
+                    envelope_sha256,
+                    created_at,
+                    rekor: None,
+                    anchor_error: Some(format!(
+                        "Rekor response failed validation: {validation_err}"
+                    )),
+                }),
+            }
+        }
         Err(err) => Ok(AttestationBundle {
             schema_version: 1,
             status: AttestationStatus::UnanchoredLocalOnly,
@@ -571,24 +631,224 @@ pub fn verify_checkpoint_matches_proof(proof: &RekorInclusionProof) -> Result<()
     Ok(())
 }
 
-/// Verifies an [`AttestationBundle`] offline against `expected_tree_oid`.
+/// Canonical JSON payload covered by Rekor's `signedEntryTimestamp` (SET):
+/// `{"body":"...","integratedTime":...,"logID":"...","logIndex":...}`.
+pub fn canonical_rekor_set_payload(rekor: &RekorEntryBundle) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct SetPayload<'a> {
+        body: &'a str,
+        #[serde(rename = "integratedTime")]
+        integrated_time: i64,
+        #[serde(rename = "logID")]
+        log_id: &'a str,
+        #[serde(rename = "logIndex")]
+        log_index: u64,
+    }
+    serde_json::to_vec(&SetPayload {
+        body: &rekor.body_b64,
+        integrated_time: rekor.integrated_time,
+        log_id: &rekor.log_id,
+        log_index: rekor.log_index,
+    })
+    .map_err(|e| format!("failed to serialize canonical SET payload: {e}"))
+}
+
+/// Verifies a signed-note Rekor checkpoint Ed25519 signature against
+/// `trusted_log_key`.
+pub fn verify_checkpoint_signature(
+    checkpoint: &str,
+    trusted_log_key: &VerifyingKey,
+) -> Result<(), String> {
+    let (body, sigs_section) = checkpoint
+        .split_once("\n\n")
+        .ok_or_else(|| "Rekor checkpoint missing signature separator".to_string())?;
+    let note_body = format!("{body}\n");
+
+    for line in sigs_section.lines() {
+        let Some(rest) = line.strip_prefix("— ") else {
+            continue;
+        };
+        let Some((_, sig_b64)) = rest.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(raw) = B64.decode(sig_b64.trim().as_bytes()) else {
+            continue;
+        };
+        // Signed-note signature format: 4-byte key hash hint + 64-byte Ed25519 signature.
+        if raw.len() != 68 {
+            continue;
+        }
+        let Ok(sig_bytes): Result<[u8; 64], _> = raw[4..68].try_into() else {
+            continue;
+        };
+        let sig = Signature::from_bytes(&sig_bytes);
+        if trusted_log_key.verify(note_body.as_bytes(), &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("Rekor checkpoint signature failed verification against trusted log key".to_string())
+}
+
+/// Verifies Rekor's `signedEntryTimestamp` (SET) Ed25519 signature over the
+/// canonical `{body, integratedTime, logID, logIndex}` payload against
+/// `trusted_log_key`.
+pub fn verify_signed_entry_timestamp(
+    rekor: &RekorEntryBundle,
+    trusted_log_key: &VerifyingKey,
+) -> Result<(), String> {
+    let set_b64 = rekor
+        .signed_entry_timestamp_b64
+        .as_deref()
+        .ok_or_else(|| "Rekor entry missing signedEntryTimestamp".to_string())?;
+    let sig_vec = B64
+        .decode(set_b64.as_bytes())
+        .map_err(|e| format!("invalid signedEntryTimestamp base64: {e}"))?;
+    let sig_bytes: [u8; 64] = sig_vec.try_into().map_err(|_| {
+        "signedEntryTimestamp must be a 64-byte Ed25519 signature for this trusted key".to_string()
+    })?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let payload = canonical_rekor_set_payload(rekor)?;
+    trusted_log_key
+        .verify(&payload, &sig)
+        .map_err(|_| "Rekor signedEntryTimestamp signature failed verification".to_string())
+}
+
+/// Validates internal consistency of a [`RekorEntryBundle`]:
+/// - `rekor.log_index >= rekor.inclusion_proof.log_index` (in sharded Rekor
+///   trees `log_index` is the global virtual index while `inclusion_proof.log_index`
+///   is the shard-local leaf index; SET verification binds `rekor.log_index`)
+/// - `rekor.body_b64` matches `actual_envelope_sha256`
+/// - `|verified_at - rekor.integrated_time| <= max_skew_secs`
+/// - Checkpoint tree size and root hash match `inclusion_proof`
+/// - RFC 6962 Merkle inclusion proof hashes `body_bytes` to `inclusion_proof.root_hash`
+fn verify_rekor_entry_consistency(
+    rekor: &RekorEntryBundle,
+    actual_envelope_sha256: &str,
+    verified_at: i64,
+    max_skew_secs: i64,
+) -> Result<(), String> {
+    if rekor.log_index < rekor.inclusion_proof.log_index {
+        return Err(format!(
+            "Rekor entry virtual log_index ({}) cannot be less than shard inclusion proof log_index ({})",
+            rekor.log_index, rekor.inclusion_proof.log_index
+        ));
+    }
+
+    let body_bytes = B64
+        .decode(rekor.body_b64.as_bytes())
+        .map_err(|e| format!("invalid Rekor body base64: {e}"))?;
+    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| format!("Rekor entry body is not valid JSON: {e}"))?;
+    let kind = body_json
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "dsse" => {
+            let expected_payload_bytes = digest_only_payload_bytes(actual_envelope_sha256);
+            let expected_payload_sha256 = sha256_hex(&expected_payload_bytes);
+            // Live Rekor stores canonicalized `spec.payloadHash.value` = sha256(payload);
+            // local mock servers may echo `spec.proposedContent.envelope`.
+            let payload_hash_match = body_json
+                .pointer("/spec/payloadHash/value")
+                .and_then(serde_json::Value::as_str)
+                .map(|h| h.to_lowercase() == expected_payload_sha256);
+            let proposed_envelope_match = body_json
+                .pointer("/spec/proposedContent/envelope")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|env_str| serde_json::from_str::<serde_json::Value>(env_str).ok())
+                .and_then(|env_val| {
+                    env_val
+                        .get("payload")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .and_then(|p_b64| B64.decode(p_b64.as_bytes()).ok())
+                .map(|raw| raw == expected_payload_bytes);
+
+            if payload_hash_match != Some(true) && proposed_envelope_match != Some(true) {
+                return Err(format!(
+                    "Rekor dsse entry payload does not match DSSE envelope digest ({actual_envelope_sha256})"
+                ));
+            }
+        }
+        "hashedrekord" => {
+            let parsed_entry: HashedRekordRequest = serde_json::from_value(body_json)
+                .map_err(|e| format!("invalid hashedrekord entry JSON: {e}"))?;
+            let expected_rekord_hash = match parsed_entry.spec.data.hash.algorithm.as_str() {
+                "sha512" => hex_encode(&sha2::Sha512::digest(actual_envelope_sha256.as_bytes())),
+                "sha256" => actual_envelope_sha256.to_string(),
+                other => return Err(format!("unsupported Rekor hash algorithm: {other}")),
+            };
+            if parsed_entry.spec.data.hash.value.to_lowercase() != expected_rekord_hash {
+                return Err(format!(
+                    "Rekor entry hash ({}) does not match DSSE envelope digest ({})",
+                    parsed_entry.spec.data.hash.value, expected_rekord_hash
+                ));
+            }
+        }
+        other => return Err(format!("unexpected Rekor entry kind: {other}")),
+    }
+
+    let skew = (verified_at - rekor.integrated_time).abs();
+    if skew > max_skew_secs {
+        return Err(format!(
+            "timestamp mismatch (possible backdating): verified_at={} vs Rekor integrated_time={} (skew={}s > max={}s)",
+            verified_at, rekor.integrated_time, skew, max_skew_secs
+        ));
+    }
+
+    verify_checkpoint_matches_proof(&rekor.inclusion_proof)?;
+
+    verify_rfc6962_inclusion_proof(
+        &body_bytes,
+        rekor.inclusion_proof.log_index,
+        rekor.inclusion_proof.tree_size,
+        &rekor.inclusion_proof.hashes,
+        &rekor.inclusion_proof.root_hash,
+    )?;
+
+    Ok(())
+}
+
+/// Verifies an [`AttestationBundle`] offline against `expected_tree_oid` without
+/// a pinned Rekor trusted log key.
 ///
-/// Checks:
-/// 1. DSSE envelope Ed25519 signature, PAE, `in-toto` v1 structure, and
-///    `subject[0].digest.gitTree == expected_tree_oid`.
-/// 2. `bundle.envelope_sha256 == SHA256(canonical_dsse_bytes)`.
-/// 3. If anchored (or `require_rekor == true`):
-///    - Presence of `rekor` bundle (fails closed if missing when `require_rekor == true`).
-///    - `rekor.body_b64` decodes to a `hashedrekord` whose `spec.data.hash.value`
-///      equals `SHA256(canonical_dsse_bytes)`.
-///    - Timestamp consistency: `|statement.predicate.verified_at - rekor.integrated_time| <= max_skew_secs`.
-///    - Checkpoint tree size and root hash match `inclusion_proof`.
-///    - RFC 6962 Merkle inclusion proof hashes `body_bytes` to `inclusion_proof.root_hash`.
+/// Because Study 004 defers Sigstore TUF `trusted_root.json` key pinning, strict
+/// verification (`require_rekor == true`) fails closed until a trusted log key
+/// is provided via [`verify_attestation_bundle_with_log_key`], and non-strict
+/// verification reports internally consistent Rekor proofs as
+/// [`VerificationOutcome::UnauthenticatedRekorProof`].
 pub fn verify_attestation_bundle(
     bundle: &AttestationBundle,
     expected_tree_oid: &str,
     require_rekor: bool,
     max_skew_secs: i64,
+) -> VerificationOutcome {
+    verify_attestation_bundle_with_log_key(
+        bundle,
+        expected_tree_oid,
+        require_rekor,
+        max_skew_secs,
+        None,
+    )
+}
+
+/// Verifies an [`AttestationBundle`] offline against `expected_tree_oid`,
+/// optionally authenticating Rekor's checkpoint signature and
+/// `signedEntryTimestamp` (SET) against `trusted_log_key`.
+///
+/// [`VerificationOutcome::VerifiedAnchored`] is returned ONLY when
+/// `trusted_log_key` is supplied and authenticates both the checkpoint and the
+/// SET (binding `body`, `integrated_time`, `log_id`, and `log_index`) in
+/// addition to DSSE/in-toto, digest binding, timestamp skew, and RFC 6962
+/// inclusion proof checks.
+pub fn verify_attestation_bundle_with_log_key(
+    bundle: &AttestationBundle,
+    expected_tree_oid: &str,
+    require_rekor: bool,
+    max_skew_secs: i64,
+    trusted_log_key: Option<&VerifyingKey>,
 ) -> VerificationOutcome {
     let statement: InTotoStatement =
         match verify_dsse_in_toto(&bundle.dsse, &bundle.public_key_pem, expected_tree_oid) {
@@ -636,126 +896,48 @@ pub fn verify_attestation_bundle(
             reason: "bundle marked unanchored_local_only but carries a Rekor proof".to_string(),
         },
         (AttestationStatus::Anchored, Some(rekor)) => {
-            let body_bytes = match B64.decode(rekor.body_b64.as_bytes()) {
-                Ok(b) => b,
-                Err(e) => {
-                    return VerificationOutcome::Invalid {
-                        reason: format!("invalid Rekor body base64: {e}"),
-                    };
+            if let Some(log_vk) = trusted_log_key {
+                // Authenticate SET (binding body, integratedTime, logID, logIndex)
+                // and checkpoint signature BEFORE trusting integrated_time or log_index.
+                if let Err(e) = verify_signed_entry_timestamp(rekor, log_vk) {
+                    return VerificationOutcome::Invalid { reason: e };
                 }
-            };
-
-            let body_json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    return VerificationOutcome::Invalid {
-                        reason: format!("Rekor entry body is not valid JSON: {e}"),
-                    };
-                }
-            };
-            let kind = body_json
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            match kind {
-                "dsse" => {
-                    let expected_payload_bytes = digest_only_payload_bytes(&actual_envelope_sha256);
-                    let expected_payload_sha256 = sha256_hex(&expected_payload_bytes);
-                    // Live Rekor stores canonicalized `spec.payloadHash.value` = sha256(payload);
-                    // local mock servers may echo `spec.proposedContent.envelope`.
-                    let payload_hash_match = body_json
-                        .pointer("/spec/payloadHash/value")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|h| h.to_lowercase() == expected_payload_sha256);
-                    let proposed_envelope_match = body_json
-                        .pointer("/spec/proposedContent/envelope")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|env_str| serde_json::from_str::<serde_json::Value>(env_str).ok())
-                        .and_then(|env_val| {
-                            env_val
-                                .get("payload")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .and_then(|p_b64| B64.decode(p_b64.as_bytes()).ok())
-                        .map(|raw| raw == expected_payload_bytes);
-
-                    if payload_hash_match != Some(true) && proposed_envelope_match != Some(true) {
-                        return VerificationOutcome::Invalid {
-                            reason: format!(
-                                "Rekor dsse entry payload does not match DSSE envelope digest ({actual_envelope_sha256})"
-                            ),
-                        };
-                    }
-                }
-                "hashedrekord" => {
-                    let parsed_entry: HashedRekordRequest = match serde_json::from_value(body_json)
-                    {
-                        Ok(e) => e,
-                        Err(e) => {
-                            return VerificationOutcome::Invalid {
-                                reason: format!("invalid hashedrekord entry JSON: {e}"),
-                            };
-                        }
-                    };
-                    let expected_rekord_hash = match parsed_entry.spec.data.hash.algorithm.as_str()
-                    {
-                        "sha512" => {
-                            hex_encode(&sha2::Sha512::digest(actual_envelope_sha256.as_bytes()))
-                        }
-                        "sha256" => actual_envelope_sha256.clone(),
-                        other => {
-                            return VerificationOutcome::Invalid {
-                                reason: format!("unsupported Rekor hash algorithm: {other}"),
-                            };
-                        }
-                    };
-                    if parsed_entry.spec.data.hash.value.to_lowercase() != expected_rekord_hash {
-                        return VerificationOutcome::Invalid {
-                            reason: format!(
-                                "Rekor entry hash ({}) does not match DSSE envelope digest ({})",
-                                parsed_entry.spec.data.hash.value, expected_rekord_hash
-                            ),
-                        };
-                    }
-                }
-                other => {
-                    return VerificationOutcome::Invalid {
-                        reason: format!("unexpected Rekor entry kind: {other}"),
-                    };
+                if let Err(e) =
+                    verify_checkpoint_signature(&rekor.inclusion_proof.checkpoint, log_vk)
+                {
+                    return VerificationOutcome::Invalid { reason: e };
                 }
             }
 
-            let skew = (statement.predicate.verified_at - rekor.integrated_time).abs();
-            if skew > max_skew_secs {
-                return VerificationOutcome::Invalid {
-                    reason: format!(
-                        "timestamp mismatch (possible backdating): verified_at={} vs Rekor integrated_time={} (skew={}s > max={}s)",
-                        statement.predicate.verified_at, rekor.integrated_time, skew, max_skew_secs
-                    ),
-                };
-            }
-
-            if let Err(e) = verify_checkpoint_matches_proof(&rekor.inclusion_proof) {
-                return VerificationOutcome::Invalid { reason: e };
-            }
-
-            if let Err(e) = verify_rfc6962_inclusion_proof(
-                &body_bytes,
-                rekor.inclusion_proof.log_index,
-                rekor.inclusion_proof.tree_size,
-                &rekor.inclusion_proof.hashes,
-                &rekor.inclusion_proof.root_hash,
+            if let Err(e) = verify_rekor_entry_consistency(
+                rekor,
+                &actual_envelope_sha256,
+                statement.predicate.verified_at,
+                max_skew_secs,
             ) {
                 return VerificationOutcome::Invalid { reason: e };
             }
 
-            VerificationOutcome::VerifiedAnchored {
-                verdict: statement.predicate.verdict,
-                tree_oid: statement.predicate.tree_oid,
-                log_index: rekor.log_index,
-                integrated_time: rekor.integrated_time,
-                checked_by: statement.predicate.checked_by,
+            if trusted_log_key.is_some() {
+                VerificationOutcome::VerifiedAnchored {
+                    verdict: statement.predicate.verdict,
+                    tree_oid: statement.predicate.tree_oid,
+                    log_index: rekor.log_index,
+                    integrated_time: rekor.integrated_time,
+                    checked_by: statement.predicate.checked_by,
+                }
+            } else if require_rekor {
+                VerificationOutcome::Invalid {
+                    reason: "strict Rekor verification requires a pinned trusted log key to authenticate checkpoint and signedEntryTimestamp (deferred in Study 004)".to_string(),
+                }
+            } else {
+                VerificationOutcome::UnauthenticatedRekorProof {
+                    verdict: statement.predicate.verdict,
+                    tree_oid: statement.predicate.tree_oid,
+                    unverified_log_index: rekor.log_index,
+                    unverified_integrated_time: rekor.integrated_time,
+                    checked_by: statement.predicate.checked_by,
+                }
             }
         }
     }

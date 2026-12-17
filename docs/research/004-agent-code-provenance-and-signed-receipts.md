@@ -40,8 +40,8 @@ Following `TrajMark` (Zeng et al., arXiv:2609.10416) and Waylode owner decision 
 2. **Tree-Bound DSSE `in-toto` v1 + Rekor Attestations (`refs/notes/waylode/attestation`)** — `src-tauri/src/engine/research_provenance/{dsse,rekor}.rs`:
    - Wraps `VerificationNote` in an `in-toto` v1 statement (`https://in-toto.io/Statement/v1`) whose `subject[0].digest["gitTree"]` equals the commit's exact `tree_oid` (never patch-id), signed inside a standard DSSE v1 PAE envelope using automated ephemeral Ed25519 keys (or OIDC-annotated ephemeral keys) to eliminate manual key-management friction.
    - **Privacy Protection**: Submits a Rekor `dsse` v0.0.1 entry wrapping **only** `{"sha256":"<canonical_dsse_envelope_sha256>"}` plus pure Ed25519 signature and SPKI PEM public key. Zero source code, file paths, commit messages, or prompts are ever transmitted to Rekor. *(Note: live probing against `rekor.sigstage.dev` revealed that Rekor's `hashedrekord` v0.0.1 rejects SHA-256 for Ed25519 keys and requires RFC 8032 `Ed25519ph` SHA-512; using Rekor's `dsse` v0.0.1 over the opaque SHA-256 digest preserves pure Ed25519 compatibility with zero new dependencies and identical privacy guarantees.)*
-   - **Offline Resilience**: Enforces strict HTTP connect/request timeouts. If Rekor is unreachable, times out, or returns an error, `attest_commit` persists the locally signed DSSE `in-toto` bundle marked `status: "unanchored_local_only"` and never blocks `git commit`.
-   - **Offline Verification**: `waylode-provenance verify` validates DSSE signature, PAE, `in-toto` v1 schema, `tree_oid` subject binding, Rekor entry digest binding, timestamp skew (`<= 300s` vs `integratedTime`), checkpoint tree size/root consistency, and the RFC 6962 Merkle inclusion proof completely offline from the stored note bundle, failing closed when `--require-rekor` is set.
+   - **Offline Resilience**: Enforces strict HTTP connect/request timeouts. If Rekor is unreachable, times out, or returns an error, `attest_commit` persists the locally signed DSSE `in-toto` bundle marked `status: "unanchored_local_only"` and returns without error (projected to avoid blocking `git commit` if integrated on the commit path).
+   - **Offline Verification**: `waylode-provenance verify` validates DSSE signature, PAE, `in-toto` v1 schema, `tree_oid` subject binding, Rekor entry digest binding, `log_index` consistency, timestamp skew (`<= 300s` vs `integratedTime`), checkpoint tree size/root consistency, and the RFC 6962 Merkle inclusion proof completely offline from the stored note bundle. Because Study 004 defers Sigstore TUF `trusted_root.json` key pinning, unpinned proofs are reported as `unauthenticated_rekor_proof` in non-strict mode and fail closed when `--require-rekor` is set; full `verified_anchored` requires a pinned trusted log key that authenticates both the checkpoint signature and `signedEntryTimestamp` (SET).
 3. **Blame Overlay Extension** — `src-tauri/src/engine/git_reader.rs` & `src/lib/files/types.ts`:
    - Extends `BlameLine` behind `#[cfg(feature = "research-code-provenance")]` with optional `provenance_actor`, `provenance_session_id`, `attestation_status`, and `rekor_log_index` fields, populated only when `WAYLODE_RESEARCH_PROVENANCE=1` is active.
 
@@ -53,9 +53,9 @@ Using the flag-gated benchmark harness (`WAYLODE_RESEARCH_PROVENANCE=1 waylode-p
 - **Commit noise floor**: plain `git commit` latency.
 - **Unsigned `VerificationNote` JSON**: `refs/notes/gitpulse/verification` write + read.
 - **Local Ed25519 DSSE `in-toto` receipt**: sign + write (offline, no Rekor).
-- **Full DSSE `in-toto` + live Rekor**: ephemeral sign + HTTPS Rekor submission + write + offline RFC 6962 verification.
-- **Offline fault injection**: unreachable loopback port (`ECONNREFUSED`) verifying graceful `unanchored_local_only` degradation.
-- **Rewrite-resilient hunk attribution**: precision and recall across mixed human+agent commits, cherry-pick/rebase, squash, and fresh clones vs commit-only reflog attribution.
+- **Full DSSE `in-toto` + live Rekor (post-commit)**: standalone `attest_commit` (ephemeral sign + HTTPS Rekor submission + note write) followed by offline RFC 6962 verification, compared against the plain `git commit` noise floor.
+- **Offline fault injection (post-commit)**: standalone `attest_commit` against an unreachable loopback port (`ECONNREFUSED`) verifying graceful `unanchored_local_only` degradation without error.
+- **Rewrite-resilient hunk attribution**: precision and recall across mixed human+agent commits, cherry-pick/rebase, squash, and fresh clones; the commit-only reflog column in Section 4.3 is an analytical (unmeasured) baseline rather than a live execution of `ledger/attribution.rs`.
 - **Tamper-injection suite**: 7 adversarial mutations (`tree_oid_mismatch`, `forged_key_substitution`, `altered_verdict`, `backdated_timestamp`, `corrupted_merkle_root`, `truncated_merkle_proof`, `unanchored_rejected_when_rekor_required`).
 
 ---
@@ -70,14 +70,14 @@ Using the flag-gated benchmark harness (`WAYLODE_RESEARCH_PROVENANCE=1 waylode-p
 | **Unsigned `VerificationNote` JSON** | 11.93 / 12.23 / 0.33 | 11.84 / 12.08 / 0.08 | 11.82 / 13.65 / 1.12 |
 | **Local Ed25519 DSSE `in-toto`** | 39.08 / 41.35 / 1.56 | 30.47 / 32.13 / 1.49 | 292.50 / 343.62 / 297.47 |
 | **Live Rekor DSSE submit (total)** | 363.31 / 422.43 / 43.59 | 350.13 / 380.75 / 52.75 | 526.11 / 3,319.31 / 47.67 |
-| **Rekor delta above noise floor** | **+339.45 ms** (10/10 ok) | **+331.56 ms** (10/10 ok) | **+501.98 ms** (8/10 ok) |
+| **Post-commit Rekor delta vs. commit noise floor** | **+339.45 ms** (10/10 ok) | **+331.56 ms** (10/10 ok) | **+501.98 ms** (8/10 ok) |
 | **Offline RFC 6962 verification** | 40.30 / 41.03 / 0.62 | 33.71 / 34.53 / 0.66 | 91.40 / 142.37 / 50.62 |
 | **Offline fallback (`ECONNREFUSED`)** | 63.89 / 68.25 (10/10 ok) | 53.37 / 59.10 (10/10 ok) | 368.02 / 417.79 (10/10 ok) |
 
-**Key Latency Observations:**
-1. On `GitPulse` and `Manvi`, median live Rekor anchoring adds **+331.6 ms to +339.5 ms** above the commit noise floor (within the 500 ms threshold), with 10/10 successful inclusions and ~34–40 ms offline verification.
-2. On `DevCouncil`, however, synchronous `attest_commit` hit **+501.98 ms median delta** (marginally tripping the 500 ms refutation threshold) and **3,319 ms p95** with 2/10 transient staging timeouts that cleanly degraded to `unanchored_local_only`. Two factors drove this: (a) `DevCouncil`'s larger repository tree caused `validate_repo_git_safe` inert-trust scanning to add ~250 ms per CLI invocation (visible even in the local Ed25519 and offline fallback rows), and (b) public Rekor tail latency spikes to > 3 s on transient network hiccups.
-3. Offline fault injection succeeded **30/30 (100%)** across all three repositories: zero commits failed or stalled, and every unanchored bundle was cleanly marked `unanchored_local_only` and rejected when `--require-rekor` was enabled.
+**Key Latency Observations (Post-Commit Standalone Timings vs. Commit Noise Floor):**
+1. On `GitPulse` and `Manvi`, standalone post-commit `attest_commit` with live Rekor anchoring was **+331.6 ms to +339.5 ms** above the plain `git commit` noise floor (within the 500 ms threshold), with 10/10 successful inclusions and ~34–40 ms offline verification.
+2. On `DevCouncil`, standalone post-commit `attest_commit` reached **+501.98 ms median delta** vs. the commit noise floor (projected to trip the 500 ms refutation threshold if run synchronously on the commit path) and **3,319 ms p95** with 2/10 transient staging timeouts that cleanly degraded to `unanchored_local_only`. Two factors drove this: (a) `DevCouncil`'s larger repository tree caused `validate_repo_git_safe` inert-trust scanning to add ~250 ms per CLI invocation (visible even in the local Ed25519 and offline fallback rows), and (b) public Rekor tail latency spikes to > 3 s on transient network hiccups.
+3. Post-commit offline fault injection succeeded **30/30 (100%)** across all three repositories: `attest_commit` returned without error, every unanchored bundle was cleanly marked `unanchored_local_only` and rejected when `--require-rekor` was enabled (projected to avoid stalling an integrated commit hook).
 
 ### 4.2 Note / Bundle Size Comparison
 
@@ -92,12 +92,12 @@ At ~3.4 KB per verified commit (compressible by Git packfiles), Rekor bundles ar
 
 ### 4.3 Rewrite-Resilient Hunk Attribution Precision & Recall
 
-| Scenario | Precision | Recall | Commit-Only Reflog Recall (`attribution.rs`) |
-| :--- | ---: | ---: | ---: |
-| Mixed human + agent commit (`GitPulse`, `Manvi`, `DevCouncil`) | **100.0%** | **100.0%** | 0.0% (`no_ingested_session_command`) |
-| Cherry-pick / rebase (after deleting turn-checkpoint refs) | **100.0%** | **100.0%** | 0.0% (new SHA, no reflog match) |
-| Squash commit (combining agent + follow-up human edits) | **100.0%** | **100.0%** | 0.0% (no hunk separation) |
-| Fresh clone with fetched `refs/notes/waylode/attribution` | **100.0%** | **100.0%** | 0.0% (`no_reflog_entry`) |
+| Scenario | Precision | Recall | Commit-Only Reflog Baseline (`attribution.rs`, unmeasured / analytical) |
+| :--- | ---: | ---: | :--- |
+| Mixed human + agent commit (`GitPulse`, `Manvi`, `DevCouncil`) | **100.0%** | **100.0%** | Expected 0% (no hunk separation; `attribution.rs` not invoked in harness) |
+| Cherry-pick / rebase (after deleting turn-checkpoint refs) | **100.0%** | **100.0%** | Expected 0% (rewritten SHA has no prior reflog match; unmeasured) |
+| Squash commit (combining agent + follow-up human edits) | **100.0%** | **100.0%** | Expected 0% (commit-level only, no hunk separation; unmeasured) |
+| Fresh clone with fetched `refs/notes/waylode/attribution` | **100.0%** | **100.0%** | Expected 0% (fresh clone has no local reflog history; unmeasured) |
 
 Splitting mixed contiguous diff hunks into maximal homogeneous sub-hunks proved essential: an initial hunk-majority heuristic scored only 57.1–66.7% precision when human lines were appended immediately after agent lines in the same diff hunk. Per-line classification followed by contiguous sub-hunk grouping raised precision to **100.0%** while maintaining **100.0%** recall across all four rewrite scenarios, far exceeding the 85% target.
 
@@ -123,9 +123,10 @@ Splitting mixed contiguous diff hunks into maximal homogeneous sub-hunks proved 
 | **Survives clones / rewrites (attribution)** | No (0%) | No | Yes (with `waylode/attribution`) | Yes (with `waylode/attribution`) |
 | **Mixed human + agent hunk separation** | No | No | Yes (100% P/R) | Yes (100% P/R) |
 | **Tree-bound integrity (owner decision 10)** | N/A | Weak (unsigned) | Strong (signed `tree_oid`) | Strong (signed `tree_oid`) |
-| **Cross-org non-repudiation & public timestamp** | No | No | No (local key trust only) | **Yes** (Rekor Merkle log) |
-| **Tamper / backdating detection** | 0% | 0% | Detects payload/tree tamper; cannot stop key-holder backdating | **100%** (blocks key-holder backdating) |
-| **Commit-path latency overhead** | 0 ms | ~12 ms | ~30–39 ms | +332–502 ms med, **>3 s p95** |
+| **Public transparency-log timestamp** | No | No | No (local key trust only) | **Yes** (Rekor Merkle log; checkpoint/SET auth requires pinned TUF root per §6.3) |
+| **Cross-org signer identity / non-repudiation** | No | No | No (self-supplied key) | **Unverified in Study 004** (self-supplied key; requires Fulcio OIDC cert + TUF trusted-root validation per §6.3) |
+| **Tamper / backdating detection** | 0% | 0% | Detects payload/tree tamper; cannot stop key-holder backdating | **100%** (blocks key-holder backdating once log key is pinned) |
+| **Post-commit latency vs. commit noise floor** | 0 ms | ~12 ms | ~30–39 ms | +332–502 ms med, **>3 s p95** (projected commit-path impact if synchronous) |
 | **Offline capability** | Full | Full | Full | Graceful degrade (`unanchored_local_only`) |
 | **New Cargo dependencies** | 0 | 0 | **0** | **0** |
 
@@ -136,7 +137,7 @@ Splitting mixed contiguous diff hunks into maximal homogeneous sub-hunks proved 
 We recommend **`iterate`** rather than immediate default-build adoption or abandonment:
 
 1. **Why not `drop`:** The prototype proved that DSSE `in-toto` v1 + Sigstore Rekor transparency log anchoring works in Waylode with **zero new crate dependencies**, **zero privacy leakage** (digest-only Rekor entries), **100% tamper detection**, **100% graceful offline fallback**, and **100% precision/recall** for rewrite-resilient hunk attribution across clones, rebases, squashes, and cherry-picks.
-2. **Why not immediate `adopt`:** Synchronous Rekor submission on the interactive commit path tripped the 500 ms refutation criterion on `DevCouncil` (+501.98 ms median) and exhibited a **3,319 ms p95 tail** during transient staging hiccups. Blocking `git commit` on external WAN round-trips degrades developer flow.
+2. **Why not immediate `adopt`:** Standalone post-commit Rekor submission compared against the commit noise floor reached +501.98 ms median on `DevCouncil` (projected to trip the 500 ms refutation criterion if executed synchronously on the commit path) and exhibited a **3,319 ms p95 tail** during transient staging hiccups. Blocking `git commit` on external WAN round-trips would degrade developer flow.
 3. **Concrete Next Iteration Path to Graduation:**
    - **Split sync vs. async:** Emit local Ed25519 DSSE `in-toto` receipts and `refs/notes/waylode/attribution` synchronously (~30–39 ms), and move Rekor log anchoring to an asynchronous background worker (`wayloded`) or pre-push hook that upgrades `unanchored_local_only` notes to `anchored` before commits leave the developer's machine.
    - **Cache inert-trust probes** per repository session to eliminate the ~250 ms `validate_repo_git_safe` overhead observed on large repositories like `DevCouncil`.

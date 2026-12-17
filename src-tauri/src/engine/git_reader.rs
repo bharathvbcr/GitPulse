@@ -1573,8 +1573,14 @@ impl GitReader {
         }
         #[cfg(feature = "research-code-provenance")]
         let lines = {
-            let mut parsed = parse_blame_porcelain(&stdout, false)?;
-            crate::engine::research_provenance::enrich_blame_lines(&repo, file_path, &mut parsed);
+            let (mut parsed, origins) = parse_blame_porcelain_with_origins(&stdout, false)?;
+            crate::engine::research_provenance::enrich_blame_lines(
+                &repo,
+                file_path,
+                Some(&origins),
+                &mut parsed,
+                budget::MAX_BLAME_BYTES,
+            )?;
             parsed
         };
         #[cfg(not(feature = "research-code-provenance"))]
@@ -6561,8 +6567,14 @@ fn blame_at_revision(
     }
     #[cfg(feature = "research-code-provenance")]
     let lines = {
-        let mut parsed = parse_blame_porcelain(&stdout, false)?;
-        crate::engine::research_provenance::enrich_blame_lines(repo, file_path, &mut parsed);
+        let (mut parsed, origins) = parse_blame_porcelain_with_origins(&stdout, false)?;
+        crate::engine::research_provenance::enrich_blame_lines(
+            repo,
+            file_path,
+            Some(&origins),
+            &mut parsed,
+            budget::MAX_BLAME_BYTES,
+        )?;
         parsed
     };
     #[cfg(not(feature = "research-code-provenance"))]
@@ -6698,6 +6710,9 @@ struct BlameCommit {
     time: Option<i64>,
     /// `previous` as the commit's first `filename` block gave it.
     previous: Option<(String, String)>,
+    /// `filename` as the commit's first `filename` block gave it.
+    #[cfg(feature = "research-code-provenance")]
+    filename: Option<String>,
     /// A `filename` line has been seen for this commit.
     pathed: bool,
 }
@@ -6710,6 +6725,12 @@ struct BlameGroup {
     /// the group's `filename` block restated (a commit that touched more than
     /// one path restates `previous` and `filename` per group).
     previous: Option<(String, String)>,
+    /// Origin filename for this group (tracks renames for provenance lookup).
+    #[cfg(feature = "research-code-provenance")]
+    filename: Option<String>,
+    /// Origin-commit line number for the current content line in this group.
+    #[cfg(feature = "research-code-provenance")]
+    orig_line: usize,
 }
 
 fn malformed_blame(why: &str) -> CommandError {
@@ -6732,7 +6753,43 @@ fn malformed_blame(why: &str) -> CommandError {
 /// `cut_short` is for output the caller already knows was cut at a cap or a
 /// deadline: the unfinished tail is dropped and the complete lines before it
 /// are returned (the caller marks its own result as a lower bound).
+#[cfg(feature = "research-code-provenance")]
+fn parse_blame_porcelain_with_origins(
+    stdout: &str,
+    cut_short: bool,
+) -> Result<
+    (
+        Vec<BlameLine>,
+        Vec<crate::engine::research_provenance::BlameOrigin>,
+    ),
+    CommandError,
+> {
+    parse_blame_porcelain_inner(stdout, cut_short)
+}
+
 fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>, CommandError> {
+    #[cfg(feature = "research-code-provenance")]
+    {
+        parse_blame_porcelain_inner(stdout, cut_short).map(|(lines, _)| lines)
+    }
+    #[cfg(not(feature = "research-code-provenance"))]
+    {
+        parse_blame_porcelain_inner(stdout, cut_short)
+    }
+}
+
+#[cfg(feature = "research-code-provenance")]
+type BlameParseOutput = (
+    Vec<BlameLine>,
+    Vec<crate::engine::research_provenance::BlameOrigin>,
+);
+#[cfg(not(feature = "research-code-provenance"))]
+type BlameParseOutput = Vec<BlameLine>;
+
+fn parse_blame_porcelain_inner(
+    stdout: &str,
+    cut_short: bool,
+) -> Result<BlameParseOutput, CommandError> {
     let text = if cut_short {
         stdout.rfind('\n').map_or("", |end| &stdout[..=end])
     } else if stdout.is_empty() || stdout.ends_with('\n') {
@@ -6742,6 +6799,8 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
     };
     let mut commits: HashMap<String, BlameCommit> = HashMap::new();
     let mut blame_lines: Vec<BlameLine> = Vec::new();
+    #[cfg(feature = "research-code-provenance")]
+    let mut origins: Vec<crate::engine::research_provenance::BlameOrigin> = Vec::new();
     let mut group: Option<BlameGroup> = None;
     let mut awaiting_content = false;
     let mut block_previous: Option<(String, String)> = None;
@@ -6768,6 +6827,11 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 Some((oid, path)) => (Some(oid.clone()), Some(path.clone())),
                 None => (None, None),
             };
+            #[cfg(feature = "research-code-provenance")]
+            origins.push(crate::engine::research_provenance::BlameOrigin {
+                path: open.filename.clone().unwrap_or_default(),
+                line_no: open.orig_line,
+            });
             blame_lines.push(BlameLine {
                 line_no: blame_lines.len() + 1,
                 commit_id: open.oid.clone(),
@@ -6793,11 +6857,13 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
             }
             let number = |field: Option<&str>| field.and_then(|f| f.parse::<usize>().ok());
             let mut fields = line.split_whitespace().skip(1);
-            let (Some(_original), Some(final_line)) =
+            let (Some(original_line), Some(final_line)) =
                 (number(fields.next()), number(fields.next()))
             else {
                 return Err(malformed_blame("a header has no line numbers"));
             };
+            #[cfg(not(feature = "research-code-provenance"))]
+            let _ = original_line;
             let count = fields.next();
             if fields.next().is_some() || count.is_some_and(|c| number(Some(c)).is_none()) {
                 return Err(malformed_blame("a header has extra fields"));
@@ -6817,16 +6883,26 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                         oid: oid.to_string(),
                         left: lines,
                         previous: commit.previous.clone(),
+                        #[cfg(feature = "research-code-provenance")]
+                        filename: commit.filename.clone(),
+                        #[cfg(feature = "research-code-provenance")]
+                        orig_line: original_line,
                     });
                     block_previous = None;
                 }
                 None => {
-                    if !group
-                        .as_ref()
-                        .is_some_and(|open| open.left > 0 && open.oid == oid)
-                    {
+                    let Some(open) = group
+                        .as_mut()
+                        .filter(|open| open.left > 0 && open.oid == oid)
+                    else {
                         return Err(malformed_blame("a line belongs to no open group"));
+                    };
+                    #[cfg(feature = "research-code-provenance")]
+                    {
+                        open.orig_line = original_line;
                     }
+                    #[cfg(not(feature = "research-code-provenance"))]
+                    let _ = open;
                 }
             }
             awaiting_content = true;
@@ -6846,14 +6922,32 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 commit.time = Some(time.parse().unwrap_or(0));
             } else if let Some(rest) = line.strip_prefix("previous ") {
                 block_previous = parse_blame_previous(rest, oid_len);
-            } else if line.starts_with("filename ") {
+            } else if let Some(raw_filename) = line.strip_prefix("filename ") {
                 // `previous` precedes `filename` in a block, and a block that
                 // names a path restates it for this group even when absent.
+                #[cfg(feature = "research-code-provenance")]
+                let parsed_filename = if raw_filename.starts_with('"') {
+                    unquote_c_style(raw_filename)
+                } else if raw_filename.is_empty() {
+                    None
+                } else {
+                    Some(raw_filename.to_string())
+                };
+                #[cfg(not(feature = "research-code-provenance"))]
+                let _ = raw_filename;
                 if !commit.pathed {
                     commit.pathed = true;
                     commit.previous = block_previous.clone();
+                    #[cfg(feature = "research-code-provenance")]
+                    {
+                        commit.filename = parsed_filename.clone();
+                    }
                 }
                 open.previous = block_previous.take();
+                #[cfg(feature = "research-code-provenance")]
+                {
+                    open.filename = parsed_filename;
+                }
             }
             // committer*, summary, boundary, ignored, unblamable: not carried.
         }
@@ -6861,7 +6955,14 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
     if !cut_short && (awaiting_content || group.is_some_and(|open| open.left > 0)) {
         return Err(malformed_blame("the output ends inside a group"));
     }
-    Ok(blame_lines)
+    #[cfg(feature = "research-code-provenance")]
+    {
+        Ok((blame_lines, origins))
+    }
+    #[cfg(not(feature = "research-code-provenance"))]
+    {
+        Ok(blame_lines)
+    }
 }
 
 /// Parses the `<oid> <path>` tail of a porcelain `previous` line. The oid must

@@ -5,10 +5,15 @@
 //! builds. Exits non-zero immediately unless `WAYLODE_RESEARCH_PROVENANCE=1`
 //! is set in the environment.
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::engine::provenance::VerificationNote;
@@ -16,12 +21,13 @@ use waylode_lib::engine::research_provenance::attribution::{
     project_commit_attribution, write_attribution_note, ActorKind,
 };
 use waylode_lib::engine::research_provenance::dsse::{
-    build_verification_statement, generate_ephemeral_signing_key, sign_statement, OidcIdentity,
-    SigningMode,
+    build_verification_statement, generate_ephemeral_signing_key, hex_encode, sha256_hex,
+    sign_statement, OidcIdentity, SigningMode,
 };
 use waylode_lib::engine::research_provenance::rekor::{
-    verify_attestation_bundle, AttestationBundle, AttestationStatus, RekorConfig,
-    DEFAULT_MAX_TIMESTAMP_SKEW_SECS, STAGING_REKOR_URL,
+    build_hashedrekord_request, canonical_dsse_bytes, rfc6962_leaf_hash, verify_attestation_bundle,
+    AttestationBundle, AttestationStatus, RekorConfig, RekorEntryBundle, RekorInclusionProof,
+    VerificationOutcome, DEFAULT_MAX_TIMESTAMP_SKEW_SECS, STAGING_REKOR_URL,
 };
 use waylode_lib::engine::research_provenance::{
     attest_commit, attribute_commit, read_attestation_bundle, require_enabled, verify_commit,
@@ -116,8 +122,14 @@ fn cmd_attribute(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_attest(args: &[String]) -> Result<ExitCode, String> {
     let repo = flag_value(args, "--repo").ok_or("missing --repo")?;
     let commit = flag_value(args, "--commit").ok_or("missing --commit")?;
-    let verdict = flag_value(args, "--verdict").unwrap_or_else(|| "passed".to_string());
-    let checked_by = flag_value(args, "--checked-by").unwrap_or_else(|| "waylode-cli".to_string());
+    let verdict = flag_value(args, "--verdict")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or("missing or empty --verdict")?;
+    let checked_by = flag_value(args, "--checked-by")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or("missing or empty --checked-by")?;
     let offline = has_flag(args, "--offline");
     let allow_loopback = has_flag(args, "--allow-loopback-http");
     let mode_str = flag_value(args, "--signing-mode").unwrap_or_else(|| "ephemeral".to_string());
@@ -238,7 +250,7 @@ struct AttributionEval {
     false_negatives: usize,
     precision: f64,
     recall: f64,
-    reflog_baseline_recall: f64,
+    reflog_baseline_note: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -257,12 +269,137 @@ struct RepoBenchReport {
     rekor_online_submit: LatencyStats,
     rekor_online_successes: usize,
     rekor_online_delta_median_ms: f64,
-    offline_verify: LatencyStats,
+    offline_verify_rekor_proof: LatencyStats,
+    offline_verify_local_only: LatencyStats,
+    offline_verify_invalid_count: usize,
     offline_fallback_refused: LatencyStats,
     offline_fallback_succeeded: usize,
     sizes_bytes: SizeComparison,
     attribution_eval: Vec<AttributionEval>,
     tamper_suite: Vec<TamperResult>,
+}
+
+/// Atomically acquired exclusive temporary directory with RAII cleanup on
+/// every exit path (including errors and panics).
+struct ExclusiveTempDir {
+    path: PathBuf,
+}
+
+impl ExclusiveTempDir {
+    fn create_in(parent: &Path, prefix: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..1024u64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("{prefix}-{pid}-{nanos}-{seq}-{attempt}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create exclusive dir {}: {e}", candidate.display())),
+            }
+        }
+        Err(format!(
+            "failed to allocate exclusive temp dir under {}",
+            parent.display()
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ExclusiveTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Exclusively created fixture directory inside a disposable clone so an
+/// untrusted repository cannot redirect fixture writes via tracked symlinks.
+struct ConfinedFixtureDir {
+    rel_dir: String,
+    abs_dir: PathBuf,
+}
+
+impl ConfinedFixtureDir {
+    fn create_in(repo: &Path) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..1024u64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let rel_dir = format!(".study004-fixtures-{pid}-{nanos}-{seq}-{attempt}");
+            let abs_dir = repo.join(&rel_dir);
+            match std::fs::create_dir(&abs_dir) {
+                Ok(()) => return Ok(Self { rel_dir, abs_dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "create confined fixture dir {}: {e}",
+                        abs_dir.display()
+                    ))
+                }
+            }
+        }
+        Err("failed to allocate confined fixture directory in clone".to_string())
+    }
+
+    fn rel_path(&self, file_name: &str) -> String {
+        format!("{}/{file_name}", self.rel_dir)
+    }
+
+    /// Writes `content` to a fixture file inside the confined directory.
+    /// When `create_new` is true, uses `O_CREAT | O_EXCL` (`create_new(true)`).
+    /// When overwriting an existing fixture, verifies via `symlink_metadata`
+    /// that neither the directory nor the target leaf is a symlink.
+    fn write_file(
+        &self,
+        file_name: &str,
+        content: &str,
+        create_new: bool,
+    ) -> Result<String, String> {
+        if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+            return Err(format!("invalid fixture file name: {file_name}"));
+        }
+        let dir_meta = std::fs::symlink_metadata(&self.abs_dir)
+            .map_err(|e| format!("stat fixture dir: {e}"))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err("fixture directory is not a real directory".to_string());
+        }
+        let abs = self.abs_dir.join(file_name);
+        let mut file = if create_new {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&abs)
+                .map_err(|e| format!("create fixture {}: {e}", abs.display()))?
+        } else {
+            let meta = std::fs::symlink_metadata(&abs)
+                .map_err(|e| format!("stat fixture {}: {e}", abs.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to write non-regular fixture path {}",
+                    abs.display()
+                ));
+            }
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&abs)
+                .map_err(|e| format!("open fixture {}: {e}", abs.display()))?
+        };
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("write fixture {}: {e}", abs.display()))?;
+        Ok(self.rel_path(file_name))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -363,13 +500,13 @@ fn bench_single_repo(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let base_tmp = bench_parent.join(format!(".study004-bench-{}-{}", repo_name, now_unix_secs()));
-    let _ = std::fs::remove_dir_all(&base_tmp);
-    std::fs::create_dir_all(&base_tmp).map_err(|e| e.to_string())?;
+    let workspace =
+        ExclusiveTempDir::create_in(&bench_parent, &format!(".study004-bench-{repo_name}"))?;
+    let base_tmp = workspace.path();
 
     let clone_dir = base_tmp.join("clone");
     run_git_ok(
-        &base_tmp,
+        base_tmp,
         &[
             "clone",
             "--local",
@@ -381,6 +518,7 @@ fn bench_single_repo(
     run_git_ok(&clone_dir, &["config", "user.name", "Study004 Bench"])?;
     run_git_ok(&clone_dir, &["config", "user.email", "bench@waylode.dev"])?;
 
+    let fixtures = ConfinedFixtureDir::create_in(&clone_dir)?;
     let clone_str = clone_dir.to_str().ok_or("non-utf8")?.to_string();
     let local_key = generate_ephemeral_signing_key().map_err(|e| e.into_message())?;
 
@@ -388,7 +526,9 @@ fn bench_single_repo(
     let mut unsigned_ms = Vec::with_capacity(runs);
     let mut local_dsse_ms = Vec::with_capacity(runs);
     let mut rekor_ms = Vec::with_capacity(runs);
-    let mut verify_ms = Vec::with_capacity(runs);
+    let mut verify_rekor_ms = Vec::with_capacity(runs);
+    let mut verify_local_ms = Vec::with_capacity(runs);
+    let mut verify_invalid_count = 0usize;
     let mut offline_refused_ms = Vec::with_capacity(runs);
 
     let mut rekor_successes = 0usize;
@@ -423,10 +563,12 @@ fn bench_single_repo(
     };
 
     for i in 0..runs {
-        let bench_file = clone_dir.join(".study004_bench.txt");
-        std::fs::write(&bench_file, format!("bench run {i} repo {repo_name}\n"))
-            .map_err(|e| e.to_string())?;
-        run_git_ok(&clone_dir, &["add", ".study004_bench.txt"])?;
+        let bench_rel = fixtures.write_file(
+            "bench.txt",
+            &format!("bench run {i} repo {repo_name}\n"),
+            i == 0,
+        )?;
+        run_git_ok(&clone_dir, &["add", &bench_rel])?;
 
         let t0 = Instant::now();
         run_git_ok(&clone_dir, &["commit", "-m", &format!("bench run {i}")])?;
@@ -487,7 +629,9 @@ fn bench_single_repo(
             .map(|v| v.len())
             .unwrap_or(0);
 
-        // 3. Offline fault injection (unreachable Rekor)
+        // 3. Offline fault injection (unreachable Rekor): verify saved fallback
+        // passes local verification and fails closed in strict mode BEFORE
+        // the online run overwrites the note.
         let t_f = Instant::now();
         let fallback_bundle = attest_commit(
             &clone_str,
@@ -500,13 +644,22 @@ fn bench_single_repo(
         )
         .map_err(|e| e.into_message())?;
         offline_refused_ms.push(t_f.elapsed().as_secs_f64() * 1000.0);
+        let fallback_local =
+            verify_commit(&clone_str, &sha, false).map_err(|e| e.into_message())?;
+        let fallback_strict =
+            verify_commit(&clone_str, &sha, true).map_err(|e| e.into_message())?;
         if fallback_bundle.status == AttestationStatus::UnanchoredLocalOnly
             && fallback_bundle.anchor_error.is_some()
+            && matches!(
+                fallback_local,
+                VerificationOutcome::UnanchoredLocalOnly { .. }
+            )
+            && matches!(fallback_strict, VerificationOutcome::Invalid { .. })
         {
             offline_fallbacks += 1;
         }
 
-        // 4. Online Rekor submission + offline verification
+        // 4. Online Rekor submission + offline verification (count verified outcomes only)
         let t_r = Instant::now();
         let rekor_bundle = attest_commit(
             &clone_str,
@@ -520,33 +673,38 @@ fn bench_single_repo(
         .map_err(|e| e.into_message())?;
         rekor_ms.push(t_r.elapsed().as_secs_f64() * 1000.0);
 
-        if rekor_bundle.status == AttestationStatus::Anchored {
-            rekor_successes += 1;
-            rekor_bundle_size = serde_json::to_vec(&rekor_bundle)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            last_anchored_sha = Some(sha.clone());
-        }
-
         let t_v = Instant::now();
-        let _ = verify_commit(
-            &clone_str,
-            &sha,
-            rekor_bundle.status == AttestationStatus::Anchored,
-        )
-        .map_err(|e| e.into_message())?;
-        verify_ms.push(t_v.elapsed().as_secs_f64() * 1000.0);
+        let outcome = verify_commit(&clone_str, &sha, false).map_err(|e| e.into_message())?;
+        let v_ms = t_v.elapsed().as_secs_f64() * 1000.0;
+        match outcome {
+            VerificationOutcome::VerifiedAnchored { .. }
+            | VerificationOutcome::UnauthenticatedRekorProof { .. } => {
+                rekor_successes += 1;
+                rekor_bundle_size = serde_json::to_vec(&rekor_bundle)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                last_anchored_sha = Some(sha.clone());
+                verify_rekor_ms.push(v_ms);
+            }
+            VerificationOutcome::UnanchoredLocalOnly { .. } => {
+                verify_local_ms.push(v_ms);
+            }
+            VerificationOutcome::Invalid { .. } => {
+                verify_invalid_count += 1;
+            }
+        }
     }
 
     // 5. Rewrite-resilient hunk attribution evaluation (mixed commit, clone, rebase, squash, cherry-pick)
-    let (attribution_eval, attribution_note_bytes) = eval_rewrite_attribution(&clone_dir)?;
+    let (attribution_eval, attribution_note_bytes) =
+        eval_rewrite_attribution(&clone_dir, &fixtures)?;
 
     // 6. Tamper-injection suite
     let tamper_sha = last_anchored_sha
         .unwrap_or_else(|| run_git_ok(&clone_dir, &["rev-parse", "HEAD"]).unwrap_or_default());
     let tamper_suite = run_tamper_suite(&clone_dir, &tamper_sha)?;
 
-    let _ = std::fs::remove_dir_all(&base_tmp);
+    drop(workspace);
 
     let commit_stats = compute_stats(&commit_ms);
     let rekor_stats = compute_stats(&rekor_ms);
@@ -560,7 +718,9 @@ fn bench_single_repo(
         rekor_online_submit: rekor_stats,
         rekor_online_successes: rekor_successes,
         rekor_online_delta_median_ms: delta,
-        offline_verify: compute_stats(&verify_ms),
+        offline_verify_rekor_proof: compute_stats(&verify_rekor_ms),
+        offline_verify_local_only: compute_stats(&verify_local_ms),
+        offline_verify_invalid_count: verify_invalid_count,
         offline_fallback_refused: compute_stats(&offline_refused_ms),
         offline_fallback_succeeded: offline_fallbacks,
         sizes_bytes: SizeComparison {
@@ -574,18 +734,19 @@ fn bench_single_repo(
     })
 }
 
-fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize), String> {
+fn eval_rewrite_attribution(
+    repo: &Path,
+    fixtures: &ConfinedFixtureDir,
+) -> Result<(Vec<AttributionEval>, usize), String> {
     let base_sha = run_git_ok(repo, &["rev-parse", "HEAD"])?;
-    let file_rel = ".study004_attr_eval.rs";
-    let file_abs = repo.join(file_rel);
 
-    // Seed base file with human lines.
-    std::fs::write(
-        &file_abs,
+    // Seed base file with human lines inside the confined fixture directory.
+    let file_rel = fixtures.write_file(
+        "attr_eval.rs",
         "fn base_a() -> i32 { 1 }\nfn base_b() -> i32 { 2 }\n",
-    )
-    .map_err(|e| e.to_string())?;
-    run_git_ok(repo, &["add", file_rel])?;
+        true,
+    )?;
+    run_git_ok(repo, &["add", &file_rel])?;
     run_git_ok(repo, &["commit", "-m", "seed attr eval file"])?;
     let seed_sha = run_git_ok(repo, &["rev-parse", "HEAD"])?;
 
@@ -605,8 +766,8 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         "fn base_a() -> i32 {{ 1 }}\n{}\n{}\nfn base_b() -> i32 {{ 2 }}\n{}\n{}\n",
         agent_lines[0], agent_lines[1], agent_lines[2], agent_lines[3]
     );
-    std::fs::write(&file_abs, &cp_content).map_err(|e| e.to_string())?;
-    run_git_ok(repo, &["add", file_rel])?;
+    fixtures.write_file("attr_eval.rs", &cp_content, false)?;
+    run_git_ok(repo, &["add", &file_rel])?;
     let cp_tree = run_git_ok(repo, &["write-tree"])?;
     let cp_commit = run_git_ok(
         repo,
@@ -638,8 +799,8 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         human_lines[0],
         human_lines[1]
     );
-    std::fs::write(&file_abs, &mixed_content).map_err(|e| e.to_string())?;
-    run_git_ok(repo, &["add", file_rel])?;
+    fixtures.write_file("attr_eval.rs", &mixed_content, false)?;
+    run_git_ok(repo, &["add", &file_rel])?;
     run_git_ok(repo, &["commit", "-m", "mixed agent+human commit"])?;
     let mixed_sha = run_git_ok(repo, &["rev-parse", "HEAD"])?;
 
@@ -654,17 +815,16 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         "mixed_human_agent_commit",
         repo,
         &mixed_sha,
-        file_rel,
+        &file_rel,
         &agent_lines,
         &human_lines,
-        0.0, // reflog attribution has no hunk separation (human-committed -> no_ingested_session_command)
+        "unmeasured analytical baseline (reflog attribution has no sub-hunk separation)",
     )?);
 
     // Scenario 2: Rebase onto a new unrelated commit (changes commit SHA).
     run_git_ok(repo, &["checkout", "-b", "rebase-target", &seed_sha])?;
-    std::fs::write(repo.join(".study004_other.txt"), "upstream change\n")
-        .map_err(|e| e.to_string())?;
-    run_git_ok(repo, &["add", ".study004_other.txt"])?;
+    let other_rel = fixtures.write_file("other.txt", "upstream change\n", true)?;
+    run_git_ok(repo, &["add", &other_rel])?;
     run_git_ok(repo, &["commit", "-m", "upstream commit"])?;
     run_git_ok(repo, &["cherry-pick", &mixed_sha])?;
     let cherry_sha = run_git_ok(repo, &["rev-parse", "HEAD"])?;
@@ -684,19 +844,19 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         "cherry_pick_and_rebase",
         repo,
         &cherry_sha,
-        file_rel,
+        &file_rel,
         &agent_lines,
         &human_lines,
-        0.0,
+        "unmeasured analytical baseline (rewritten SHA has no prior reflog match)",
     )?);
 
     // Scenario 3: Squash (two commits squashed into one).
-    std::fs::write(
-        &file_abs,
-        format!("{mixed_content}fn human_followup() -> i32 {{ 203 }}\n"),
-    )
-    .map_err(|e| e.to_string())?;
-    run_git_ok(repo, &["add", file_rel])?;
+    fixtures.write_file(
+        "attr_eval.rs",
+        &format!("{mixed_content}fn human_followup() -> i32 {{ 203 }}\n"),
+        false,
+    )?;
+    run_git_ok(repo, &["add", &file_rel])?;
     run_git_ok(repo, &["commit", "-m", "followup human edit"])?;
     run_git_ok(repo, &["reset", "--soft", "HEAD~2"])?;
     run_git_ok(repo, &["commit", "-m", "squashed commit"])?;
@@ -713,17 +873,17 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         "squash_commit",
         repo,
         &squash_sha,
-        file_rel,
+        &file_rel,
         &agent_lines,
         &human_with_followup,
-        0.0,
+        "unmeasured analytical baseline (commit-level only; no hunk separation)",
     )?);
 
     // Scenario 4: Clone (fresh clone fetches refs/notes/waylode/attribution; zero reflog).
-    let clone2 = repo.parent().ok_or("no parent")?.join("clone-verify");
-    let _ = std::fs::remove_dir_all(&clone2);
+    let clone2_ws = ExclusiveTempDir::create_in(repo.parent().ok_or("no parent")?, "clone-verify")?;
+    let clone2 = clone2_ws.path().join("repo");
     run_git_ok(
-        repo.parent().ok_or("no parent")?,
+        clone2_ws.path(),
         &[
             "clone",
             "--local",
@@ -743,10 +903,10 @@ fn eval_rewrite_attribution(repo: &Path) -> Result<(Vec<AttributionEval>, usize)
         "fresh_clone_with_notes",
         &clone2,
         &squash_sha,
-        file_rel,
+        &file_rel,
         &agent_lines,
         &human_with_followup,
-        0.0, // reflog is empty on fresh clone -> no_reflog_entry
+        "unmeasured analytical baseline (fresh clone has empty reflog)",
     )?);
 
     let _ = run_git_ok(repo, &["checkout", &base_sha]);
@@ -760,7 +920,7 @@ fn score_attribution(
     file_rel: &str,
     expected_agent_lines: &[&str],
     expected_human_lines: &[&str],
-    reflog_baseline_recall: f64,
+    reflog_baseline_note: &str,
 ) -> Result<AttributionEval, String> {
     let lines =
         GitReader::get_file_blame(repo.to_str().ok_or("non-utf8")?, file_rel, Some(commit_sha))
@@ -804,7 +964,7 @@ fn score_attribution(
         false_negatives: fn_count,
         precision,
         recall,
-        reflog_baseline_recall,
+        reflog_baseline_note: reflog_baseline_note.to_string(),
     })
 }
 
@@ -815,6 +975,20 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
     else {
         return Err("missing base attestation bundle for tamper suite".to_string());
     };
+
+    // Verify the unmodified control receipt first; if the control is already
+    // invalid, fail the suite instead of crediting spurious tamper detections.
+    let control_outcome = verify_attestation_bundle(
+        &base_bundle,
+        &tree_oid,
+        false,
+        DEFAULT_MAX_TIMESTAMP_SKEW_SECS,
+    );
+    if !control_outcome.is_valid() {
+        return Err(format!(
+            "tamper suite control receipt failed verification: {control_outcome:?}"
+        ));
+    }
 
     let mut results = Vec::new();
     let check_case =
@@ -857,15 +1031,9 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
 
     // 3. Altered verdict in DSSE payload without re-signing
     let mut altered_verdict = base_bundle.clone();
-    if let Ok(raw) = base64::Engine::decode(
-        &base64::engine::general_purpose::STANDARD,
-        &altered_verdict.dsse.payload,
-    ) {
+    if let Ok(raw) = B64.decode(&altered_verdict.dsse.payload) {
         let tampered = String::from_utf8_lossy(&raw).replace("passed", "failed");
-        altered_verdict.dsse.payload = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            tampered.as_bytes(),
-        );
+        altered_verdict.dsse.payload = B64.encode(tampered.as_bytes());
     }
     results.push(check_case(
         "altered_verdict",
@@ -874,19 +1042,52 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
         false,
     ));
 
-    // 4. Backdated timestamp (re-signed with rogue/attacker key claiming verified_at = 1_000_000 vs Rekor integrated_time)
     if let Some(rekor) = &base_bundle.rekor {
-        let mut backdated_bundle = base_bundle.clone();
+        // 4a. Envelope substitution (re-signed statement attached to original Rekor entry)
+        let mut substituted_bundle = base_bundle.clone();
         let attacker_key = SigningKey::from_bytes(&[0x99; 32]);
-        let backdated_note = VerificationNote {
+        let substituted_note = VerificationNote {
             verdict: "passed".to_string(),
-            verified_at: rekor.integrated_time - 86_400,
+            verified_at: rekor.integrated_time,
             checked_by: "attacker".to_string(),
             task_id: None,
             details: None,
             tree_oid: None,
         };
-        let stmt = build_verification_statement(
+        let sub_stmt = build_verification_statement(
+            &substituted_note,
+            commit_sha,
+            &tree_oid,
+            SigningMode::EphemeralEd25519,
+            None,
+            None,
+        );
+        let (sub_env, sub_pem) =
+            sign_statement(&sub_stmt, &attacker_key).map_err(|e| e.into_message())?;
+        substituted_bundle.dsse = sub_env;
+        substituted_bundle.public_key_pem = sub_pem;
+        substituted_bundle.envelope_sha256 =
+            sha256_hex(&canonical_dsse_bytes(&substituted_bundle.dsse)?);
+        results.push(check_case(
+            "envelope_substitution",
+            &substituted_bundle,
+            &tree_oid,
+            false,
+        ));
+
+        // 4b. Backdated timestamp with matching Rekor entry digest & valid Merkle
+        // proof so verification actually reaches the timestamp skew check.
+        let backdated_key = SigningKey::from_bytes(&[0x98; 32]);
+        let integrated_ts = rekor.integrated_time;
+        let backdated_note = VerificationNote {
+            verdict: "passed".to_string(),
+            verified_at: integrated_ts - 86_400,
+            checked_by: "attacker".to_string(),
+            task_id: None,
+            details: None,
+            tree_oid: None,
+        };
+        let bd_stmt = build_verification_statement(
             &backdated_note,
             commit_sha,
             &tree_oid,
@@ -894,21 +1095,57 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
             None,
             None,
         );
-        let (env, pem) = sign_statement(&stmt, &attacker_key).map_err(|e| e.into_message())?;
-        backdated_bundle.dsse = env;
-        backdated_bundle.public_key_pem = pem;
-        backdated_bundle.envelope_sha256 =
-            waylode_lib::engine::research_provenance::dsse::sha256_hex(
-                &waylode_lib::engine::research_provenance::rekor::canonical_dsse_bytes(
-                    &backdated_bundle.dsse,
-                )?,
-            );
-        results.push(check_case(
-            "backdated_timestamp",
-            &backdated_bundle,
+        let (bd_env, bd_pem) =
+            sign_statement(&bd_stmt, &backdated_key).map_err(|e| e.into_message())?;
+        let bd_env_bytes = canonical_dsse_bytes(&bd_env)?;
+        let bd_env_sha = sha256_hex(&bd_env_bytes);
+        let bd_rekor_req = build_hashedrekord_request(&bd_env_bytes, &backdated_key);
+        let bd_body_bytes = serde_json::to_vec(&bd_rekor_req).map_err(|e| e.to_string())?;
+        let bd_root = rfc6962_leaf_hash(&bd_body_bytes);
+        let bd_checkpoint = format!(
+            "rekor.bench.local - 1\n1\n{}\n\n— rekor.bench.local AAAA\n",
+            B64.encode(bd_root)
+        );
+        let bd_bundle = AttestationBundle {
+            schema_version: 1,
+            status: AttestationStatus::Anchored,
+            dsse: bd_env,
+            public_key_pem: bd_pem,
+            envelope_sha256: bd_env_sha,
+            created_at: backdated_note.verified_at,
+            rekor: Some(RekorEntryBundle {
+                rekor_url: rekor.rekor_url.clone(),
+                entry_uuid: "0".repeat(64),
+                log_id: rekor.log_id.clone(),
+                log_index: 0,
+                integrated_time: integrated_ts,
+                body_b64: B64.encode(&bd_body_bytes),
+                signed_entry_timestamp_b64: None,
+                inclusion_proof: RekorInclusionProof {
+                    log_index: 0,
+                    root_hash: hex_encode(&bd_root),
+                    tree_size: 1,
+                    hashes: Vec::new(),
+                    checkpoint: bd_checkpoint,
+                },
+            }),
+            anchor_error: None,
+        };
+        let bd_outcome = verify_attestation_bundle(
+            &bd_bundle,
             &tree_oid,
-            true,
-        ));
+            false,
+            DEFAULT_MAX_TIMESTAMP_SKEW_SECS,
+        );
+        let bd_detected = matches!(
+            &bd_outcome,
+            VerificationOutcome::Invalid { reason } if reason.contains("timestamp mismatch")
+        );
+        results.push(TamperResult {
+            case: "backdated_timestamp".to_string(),
+            detected: bd_detected,
+            detail: format!("{bd_outcome:?}"),
+        });
 
         // 5. Corrupted Merkle inclusion proof root hash
         let mut bad_root = base_bundle.clone();
@@ -919,7 +1156,7 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
             "corrupted_merkle_root",
             &bad_root,
             &tree_oid,
-            true,
+            false,
         ));
 
         // 6. Truncated Merkle inclusion proof
@@ -935,7 +1172,7 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
             "truncated_merkle_proof",
             &trunc_proof,
             &tree_oid,
-            true,
+            false,
         ));
     }
 
@@ -950,7 +1187,20 @@ fn run_tamper_suite(repo: &Path, commit_sha: &str) -> Result<Vec<TamperResult>, 
         true,
     ));
 
-    // Also confirm writing a tampered bundle into git notes is rejected by verify_commit
-    let _ = write_attestation_bundle(repo, commit_sha, &base_bundle);
+    // 8. Git-note round trip: store tampered bundle, verify_commit rejects it,
+    // then restore original bundle and re-verify the control.
+    let repo_str = repo.to_str().ok_or("non-utf8 repo path")?;
+    write_attestation_bundle(repo, commit_sha, &altered_verdict).map_err(|e| e.into_message())?;
+    let note_tamper_outcome =
+        verify_commit(repo_str, commit_sha, false).map_err(|e| e.into_message())?;
+    write_attestation_bundle(repo, commit_sha, &base_bundle).map_err(|e| e.into_message())?;
+    let restored_outcome =
+        verify_commit(repo_str, commit_sha, false).map_err(|e| e.into_message())?;
+    results.push(TamperResult {
+        case: "git_note_tamper_round_trip".to_string(),
+        detected: !note_tamper_outcome.is_valid() && restored_outcome.is_valid(),
+        detail: format!("tampered={note_tamper_outcome:?}; restored={restored_outcome:?}"),
+    });
+
     Ok(results)
 }

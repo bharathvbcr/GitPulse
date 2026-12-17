@@ -204,17 +204,21 @@ fn parse_hunk_new_start(header: &str) -> Option<usize> {
 struct TurnCheckpointInfo {
     ref_name: String,
     commit_oid: String,
+    parent_oid: Option<String>,
+    committer_time: i64,
     session_id: String,
 }
 
-/// Enumerates all `refs/gitpulse/turns/*` checkpoints in `repo` (newest first).
+/// Enumerates all `refs/gitpulse/turns/*` checkpoints in `repo` (oldest first)
+/// with parent OID and committer timestamp so successive snapshots sharing a
+/// base commit can be diffed incrementally.
 fn list_all_turn_checkpoints(repo: &Path) -> Result<Vec<TurnCheckpointInfo>, CommandError> {
     let run = git_captured(
         repo,
         &[
             "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname)\t%(objectname)",
+            "--sort=committerdate",
+            "--format=%(refname)\t%(objectname)\t%(parent)\t%(committerdate:unix)",
             TURN_REF_PREFIX,
         ],
     )?;
@@ -224,13 +228,23 @@ fn list_all_turn_checkpoints(repo: &Path) -> Result<Vec<TurnCheckpointInfo>, Com
     let stdout = String::from_utf8_lossy(&run.stdout);
     let mut out = Vec::new();
     for line in stdout.lines() {
-        let mut parts = line.splitn(2, '\t');
+        let mut parts = line.splitn(4, '\t');
         let Some(ref_name) = parts.next() else {
             continue;
         };
         let Some(commit_oid) = parts.next() else {
             continue;
         };
+        let parent_raw = parts.next().unwrap_or("").trim();
+        let parent_oid = parent_raw
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let committer_time = parts
+            .next()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
         if ref_name.is_empty() || commit_oid.is_empty() {
             continue;
         }
@@ -240,6 +254,8 @@ fn list_all_turn_checkpoints(repo: &Path) -> Result<Vec<TurnCheckpointInfo>, Com
         out.push(TurnCheckpointInfo {
             ref_name: ref_name.to_string(),
             commit_oid: commit_oid.to_string(),
+            parent_oid,
+            committer_time,
             session_id,
         });
     }
@@ -298,6 +314,24 @@ pub(crate) fn commit_added_hunks(
     )))
 }
 
+/// Resolves any revision expression (e.g. `HEAD`, branch, tag, short SHA) to
+/// an immutable full commit OID.
+pub fn resolve_commit_oid(repo: &Path, rev: &str) -> Result<String, CommandError> {
+    if rev.starts_with('-') {
+        return Err("refusing option-like commit revision".into());
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let run = git_captured(repo, &["rev-parse", "--verify", &spec])?;
+    if !run.success {
+        return Err(format!(
+            "cannot resolve commit OID for {rev}: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
+}
+
 /// Resolves the `tree_oid` of `commit_sha`.
 pub fn resolve_commit_tree_oid(repo: &Path, commit_sha: &str) -> Result<String, CommandError> {
     if commit_sha.starts_with('-') {
@@ -315,72 +349,235 @@ pub fn resolve_commit_tree_oid(repo: &Path, commit_sha: &str) -> Result<String, 
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
 }
 
+/// Diffs two specific commits (`from_oid..to_oid`) and returns added hunks.
+fn diff_between_commits(
+    repo: &Path,
+    from_oid: &str,
+    to_oid: &str,
+) -> Result<Vec<DiffHunk>, CommandError> {
+    let run = git_captured(
+        repo,
+        &[
+            "diff-tree",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-commit-id",
+            from_oid,
+            to_oid,
+        ],
+    )?;
+    if !run.success {
+        return Err(format!(
+            "git diff-tree {from_oid} {to_oid} failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(parse_unified_zero_added_hunks(&String::from_utf8_lossy(
+        &run.stdout,
+    )))
+}
+
+/// Detects renamed files (`new_path -> old_path`) introduced by `commit_sha`
+/// so attribution lookup can follow renames without unconstrained cross-file
+/// single-line matching.
+fn commit_rename_map(repo: &Path, commit_sha: &str) -> HashMap<String, String> {
+    let mut renames = HashMap::new();
+    let Ok(run) = git_captured(
+        repo,
+        &[
+            "diff-tree",
+            "--root",
+            "-M",
+            "--name-status",
+            "--no-commit-id",
+            "-r",
+            commit_sha,
+        ],
+    ) else {
+        return renames;
+    };
+    if !run.success {
+        return renames;
+    }
+    for line in String::from_utf8_lossy(&run.stdout).lines() {
+        let mut parts = line.split('\t');
+        let Some(status) = parts.next() else {
+            continue;
+        };
+        if status.starts_with('R') {
+            if let (Some(old_path), Some(new_path)) = (parts.next(), parts.next()) {
+                renames.insert(new_path.to_string(), old_path.to_string());
+            }
+        }
+    }
+    renames
+}
+
+/// Attribution match recorded in the lookup indices.
+#[derive(Debug, Clone)]
+enum LineOwner {
+    Agent {
+        session_id: String,
+        checkpoint_ref: Option<String>,
+    },
+    /// Multiple sessions produced indistinguishable snapshots at the same
+    /// timestamp; ownership cannot be reliably assigned to a single session.
+    Ambiguous,
+}
+
 /// Projects `turn_checkpoint` snapshots (and any prior rewrite-resilient
 /// attribution notes in `refs/notes/waylode/attribution`) onto the hunks added
 /// by `commit_sha`.
 ///
 /// Each added line fingerprint is matched against:
-/// 1. Turn checkpoints under `refs/gitpulse/turns/*` (primary source of truth).
+/// 1. Turn checkpoints under `refs/gitpulse/turns/*` (primary source of truth),
+///    diffed incrementally in chronological order per base parent commit so a
+///    later session's snapshot does not steal lines created by an earlier
+///    session.
 /// 2. Existing notes under `refs/notes/waylode/attribution` (enables
 ///    rewrite-resilient carry-over across clones, rebases, squashes, and
 ///    cherry-picks even when local turn checkpoint refs are no longer present).
+///
+/// Cross-path matches require corroborating evidence (a Git-detected rename or
+/// a matching multi-line hunk fingerprint with >= 2 non-empty lines) so common
+/// single lines like `}` in unrelated files are never misattributed.
 pub fn project_commit_attribution(
     repo: &Path,
     commit_sha: &str,
 ) -> Result<HunkAttributionNote, CommandError> {
-    let tree_oid = resolve_commit_tree_oid(repo, commit_sha)?;
-    let commit_hunks = commit_added_hunks(repo, commit_sha)?;
+    let resolved_sha = resolve_commit_oid(repo, commit_sha)?;
+    let tree_oid = resolve_commit_tree_oid(repo, &resolved_sha)?;
+    let commit_hunks = commit_added_hunks(repo, &resolved_sha)?;
+    let rename_map = commit_rename_map(repo, &resolved_sha);
 
-    // Map normalized line fingerprint -> (session_id, checkpoint_ref)
-    let mut line_index: HashMap<String, (String, Option<String>)> = HashMap::new();
-    // Secondary index: (path, line_fp) for higher precision when identical short lines exist.
-    let mut path_line_index: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
+    // Primary index: (path, normalized_line_fp) -> owner
+    let mut path_line_index: HashMap<(String, String), LineOwner> = HashMap::new();
+    // Corroborated cross-path index: multi-line hunk_fingerprint (>= 2 non-empty lines) -> owner
+    let mut multi_line_hunk_index: HashMap<String, LineOwner> = HashMap::new();
 
-    // 1. Index existing attribution notes (rewrite-resilient carry-over for clones/rebases/squashes).
+    // 1. Index turn_checkpoint snapshots first (primary source of truth).
+    // Group checkpoints by parent commit and process chronologically so
+    // successive snapshots on the same HEAD parent are diffed incrementally.
+    let checkpoints = list_all_turn_checkpoints(repo)?;
+    let mut by_parent: BTreeMap<String, Vec<TurnCheckpointInfo>> = BTreeMap::new();
+    for cp in checkpoints {
+        let key = cp.parent_oid.clone().unwrap_or_default();
+        by_parent.entry(key).or_default().push(cp);
+    }
+
+    for (_parent_key, mut group) in by_parent {
+        group.sort_by(|a, b| {
+            a.committer_time
+                .cmp(&b.committer_time)
+                .then_with(|| a.ref_name.cmp(&b.ref_name))
+        });
+
+        let mut prev_oid: Option<String> = None;
+        let mut prev_time: Option<i64> = None;
+        let mut prev_session: Option<String> = None;
+
+        for cp in &group {
+            // If two different sessions share the exact same parent and
+            // committer timestamp, we cannot distinguish which wrote shared
+            // lines first: diff both against their parent and mark collisions
+            // as Ambiguous.
+            let same_ts_diff_session = prev_time == Some(cp.committer_time)
+                && prev_session.as_deref() != Some(cp.session_id.as_str());
+
+            let cp_hunks = if same_ts_diff_session {
+                commit_added_hunks(repo, &cp.commit_oid)
+            } else if let Some(prev) = &prev_oid {
+                diff_between_commits(repo, prev, &cp.commit_oid)
+                    .or_else(|_| commit_added_hunks(repo, &cp.commit_oid))
+            } else {
+                commit_added_hunks(repo, &cp.commit_oid)
+            };
+
+            let Ok(hunks) = cp_hunks else {
+                continue;
+            };
+
+            for h in hunks {
+                let mut non_empty_count = 0usize;
+                for line in &h.lines {
+                    let norm = normalize_line(line);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    non_empty_count += 1;
+                    let fp = sha256_hex(norm.as_bytes());
+                    let key = (h.path.clone(), fp);
+                    match path_line_index.get_mut(&key) {
+                        None => {
+                            path_line_index.insert(
+                                key,
+                                LineOwner::Agent {
+                                    session_id: cp.session_id.clone(),
+                                    checkpoint_ref: Some(cp.ref_name.clone()),
+                                },
+                            );
+                        }
+                        Some(existing) if same_ts_diff_session => {
+                            if let LineOwner::Agent { session_id, .. } = existing {
+                                if session_id != &cp.session_id {
+                                    *existing = LineOwner::Ambiguous;
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            // Earliest checkpoint keeps ownership.
+                        }
+                    }
+                }
+                if non_empty_count >= 2 {
+                    let hfp = hunk_fingerprint(&h.lines);
+                    multi_line_hunk_index
+                        .entry(hfp)
+                        .or_insert_with(|| LineOwner::Agent {
+                            session_id: cp.session_id.clone(),
+                            checkpoint_ref: Some(cp.ref_name.clone()),
+                        });
+                }
+            }
+
+            prev_oid = Some(cp.commit_oid.clone());
+            prev_time = Some(cp.committer_time);
+            prev_session = Some(cp.session_id.clone());
+        }
+    }
+
+    // 2. Index existing attribution notes (rewrite-resilient carry-over for
+    // clones/rebases/squashes; does not overwrite turn-checkpoint entries).
     for prior in list_existing_attribution_notes(repo)? {
-        if prior.commit_sha == commit_sha {
+        if prior.commit_sha == resolved_sha {
             continue;
         }
         for file in prior.files {
             for hunk in file.hunks {
                 if hunk.actor == ActorKind::Agent {
                     if let Some(session_id) = hunk.session_id {
+                        let non_empty_fps = hunk.line_fingerprints.len();
                         for fp in hunk.line_fingerprints {
                             path_line_index
-                                .entry((file.path.clone(), fp.clone()))
-                                .or_insert_with(|| {
-                                    (session_id.clone(), hunk.checkpoint_ref.clone())
+                                .entry((file.path.clone(), fp))
+                                .or_insert_with(|| LineOwner::Agent {
+                                    session_id: session_id.clone(),
+                                    checkpoint_ref: hunk.checkpoint_ref.clone(),
                                 });
-                            line_index.entry(fp).or_insert_with(|| {
-                                (session_id.clone(), hunk.checkpoint_ref.clone())
-                            });
+                        }
+                        if non_empty_fps >= 2 {
+                            multi_line_hunk_index
+                                .entry(hunk.hunk_fingerprint)
+                                .or_insert_with(|| LineOwner::Agent {
+                                    session_id: session_id.clone(),
+                                    checkpoint_ref: hunk.checkpoint_ref.clone(),
+                                });
                         }
                     }
                 }
-            }
-        }
-    }
-
-    // 2. Index turn_checkpoint snapshots (takes precedence over carried notes).
-    let checkpoints = list_all_turn_checkpoints(repo)?;
-    for cp in &checkpoints {
-        let cp_hunks = match commit_added_hunks(repo, &cp.commit_oid) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-        for h in cp_hunks {
-            for line in &h.lines {
-                let norm = normalize_line(line);
-                if norm.is_empty() {
-                    continue;
-                }
-                let fp = sha256_hex(norm.as_bytes());
-                path_line_index
-                    .entry((h.path.clone(), fp.clone()))
-                    .or_insert_with(|| (cp.session_id.clone(), Some(cp.ref_name.clone())));
-                line_index
-                    .entry(fp)
-                    .or_insert_with(|| (cp.session_id.clone(), Some(cp.ref_name.clone())));
             }
         }
     }
@@ -399,24 +596,59 @@ pub fn project_commit_attribution(
             matched: bool,
         }
 
+        let rename_old_path = rename_map.get(&h.path);
+        let non_empty_in_hunk = h
+            .lines
+            .iter()
+            .filter(|l| !normalize_line(l).is_empty())
+            .count();
+        let corroborated_hunk_owner = if non_empty_in_hunk >= 2 {
+            multi_line_hunk_index.get(&hunk_fingerprint(&h.lines))
+        } else {
+            None
+        };
+
         let mut classified: Vec<LineClass> = Vec::with_capacity(h.lines.len());
         for line in &h.lines {
             let norm = normalize_line(line);
             let fp = sha256_hex(norm.as_bytes());
             if !norm.is_empty() {
-                if let Some((sid, cp_ref)) = path_line_index
+                let owner = path_line_index
                     .get(&(h.path.clone(), fp.clone()))
-                    .or_else(|| line_index.get(&fp))
-                {
-                    classified.push(LineClass {
-                        line: line.clone(),
-                        fp,
-                        actor: ActorKind::Agent,
-                        session_id: Some(sid.clone()),
-                        checkpoint_ref: cp_ref.clone(),
-                        matched: true,
-                    });
-                    continue;
+                    .or_else(|| {
+                        rename_old_path
+                            .and_then(|old| path_line_index.get(&(old.clone(), fp.clone())))
+                    })
+                    .or(corroborated_hunk_owner);
+
+                if let Some(found) = owner {
+                    match found {
+                        LineOwner::Agent {
+                            session_id,
+                            checkpoint_ref,
+                        } => {
+                            classified.push(LineClass {
+                                line: line.clone(),
+                                fp,
+                                actor: ActorKind::Agent,
+                                session_id: Some(session_id.clone()),
+                                checkpoint_ref: checkpoint_ref.clone(),
+                                matched: true,
+                            });
+                            continue;
+                        }
+                        LineOwner::Ambiguous => {
+                            classified.push(LineClass {
+                                line: line.clone(),
+                                fp,
+                                actor: ActorKind::Unknown,
+                                session_id: None,
+                                checkpoint_ref: None,
+                                matched: false,
+                            });
+                            continue;
+                        }
+                    }
                 }
             }
             classified.push(LineClass {
@@ -477,7 +709,7 @@ pub fn project_commit_attribution(
 
     Ok(HunkAttributionNote {
         schema_version: 1,
-        commit_sha: commit_sha.to_string(),
+        commit_sha: resolved_sha,
         tree_oid,
         files,
     })
