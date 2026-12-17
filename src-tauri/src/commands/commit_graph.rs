@@ -260,6 +260,17 @@ pub fn assemble_commit_graph(
         }
     }
 
+    #[cfg(feature = "research-graph-coarsening")]
+    if crate::graph::coarsen::is_runtime_enabled() {
+        let coarsened = crate::graph::coarsen::coarsen_graph(
+            &raw_commits,
+            &refs,
+            &hint,
+            &crate::graph::coarsen::CoarsenOptions::default(),
+        );
+        raw_commits = coarsened.commits;
+    }
+
     let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.

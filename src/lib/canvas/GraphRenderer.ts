@@ -45,6 +45,35 @@ export interface VisualCommitRow {
   is_mainline?: boolean;
 }
 
+/**
+ * Kind of collapsed topological supernode produced by the feature-gated
+ * research coarsening pass (`research-graph-coarsening`).
+ */
+export type SupernodeKind = "linear_chain" | "squash_merge_bubble";
+
+/**
+ * Metadata for a collapsed supernode row. Ignored by `GraphRenderer` unless
+ * `RenderOptions.coarseningEnabled` is explicitly `true`.
+ */
+export interface SupernodeMeta {
+  id: string;
+  kind: SupernodeKind;
+  head_id: string;
+  tail_id: string;
+  commit_count: number;
+  oldest_timestamp: number;
+  newest_timestamp: number;
+  merge_commit_id?: string | null;
+  branch_label?: string | null;
+}
+
+/** Hit result returned by {@link GraphRenderer.getSupernodeAtPoint}. */
+export interface SupernodeHit {
+  row: VisualCommitRow;
+  supernode: SupernodeMeta;
+  expanded: boolean;
+}
+
 export interface GraphRenderConfig {
   rowHeight: number;
   laneWidth: number;
@@ -208,6 +237,17 @@ export interface RenderOptions {
    * Default false — direct renders draw every edge themselves.
    */
   skipLongConnectors?: boolean;
+  /**
+   * Enables feature-gated topological supernode rendering and hit-testing.
+   * Default `false`: when omitted or false, rendering and hit-testing follow
+   * the unmodified flat commit path with zero behavioral change.
+   */
+  coarseningEnabled?: boolean;
+  /**
+   * Map from supernode row ID (`head_id`) to its {@link SupernodeMeta}.
+   * Consulted only when {@link RenderOptions.coarseningEnabled} is `true`.
+   */
+  supernodes?: ReadonlyMap<string, SupernodeMeta>;
 }
 
 /** Outer radius of the hover/selection ring at a given animation strength. */
@@ -488,6 +528,11 @@ export class GraphRenderer {
   private config: GraphRenderConfig;
   /** Avatar disc metrics; follows the active density so compact rows shrink. */
   private avatarStyle: AvatarStyle = AVATAR_STYLES.spacious;
+  /**
+   * Supernode IDs currently expanded in place by interactive drill-down.
+   * Unused unless `RenderOptions.coarseningEnabled` is `true`.
+   */
+  private expandedSupernodes = new Set<string>();
 
   constructor(config: Partial<GraphRenderConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
@@ -510,6 +555,86 @@ export class GraphRenderer {
   /** The avatar metrics matching the current density (exposed for hit-testing parity). */
   public getAvatarStyle(): AvatarStyle {
     return { ...this.avatarStyle };
+  }
+
+  /** Returns `true` when `supernodeId` is currently expanded in place. */
+  public isSupernodeExpanded(supernodeId: string): boolean {
+    return this.expandedSupernodes.has(supernodeId);
+  }
+
+  /** Expands one supernode in place; returns `true` if its state changed. */
+  public expandSupernode(supernodeId: string): boolean {
+    if (this.expandedSupernodes.has(supernodeId)) return false;
+    this.expandedSupernodes.add(supernodeId);
+    return true;
+  }
+
+  /** Collapses one supernode back to its compact row; returns `true` if its state changed. */
+  public collapseSupernode(supernodeId: string): boolean {
+    return this.expandedSupernodes.delete(supernodeId);
+  }
+
+  /**
+   * Toggles one supernode's expanded state in place.
+   * Returns `true` if the supernode is now expanded, `false` if collapsed.
+   */
+  public toggleSupernode(supernodeId: string): boolean {
+    if (this.expandedSupernodes.has(supernodeId)) {
+      this.expandedSupernodes.delete(supernodeId);
+      return false;
+    }
+    this.expandedSupernodes.add(supernodeId);
+    return true;
+  }
+
+  /** Returns the current set of expanded supernode IDs. */
+  public getExpandedSupernodes(): ReadonlySet<string> {
+    return this.expandedSupernodes;
+  }
+
+  /** Collapses all expanded supernodes. */
+  public clearExpandedSupernodes(): void {
+    this.expandedSupernodes.clear();
+  }
+
+  /**
+   * Returns the supernode under canvas point `(x, y)` when research coarsening
+   * is enabled, or `null` when disabled or no supernode covers the point.
+   */
+  public getSupernodeAtPoint(
+    x: number,
+    y: number,
+    rows: VisualCommitRow[],
+    startIndex: number,
+    endIndex: number,
+    scrollOffset: number = 0,
+    options?: Pick<RenderOptions, "coarseningEnabled" | "supernodes">,
+  ): SupernodeHit | null {
+    if (!options?.coarseningEnabled || !options.supernodes || options.supernodes.size === 0) {
+      return null;
+    }
+    const { rowHeight, mergeNodeRadius } = this.config;
+    if (!rows || rows.length === 0 || rowHeight <= 0) return null;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const lo = Math.max(0, startIndex);
+    const limit = Math.min(rows.length, Math.max(endIndex, startIndex));
+    const idx = Math.floor((y + scrollOffset) / rowHeight);
+    if (!Number.isFinite(idx) || idx < lo || idx >= limit) return null;
+
+    const row = rows[idx];
+    const supernode = options.supernodes.get(row.id);
+    if (!supernode) return null;
+
+    const nodeX = this.getLaneX(row.lane);
+    const halfPillW = Math.max(mergeNodeRadius + 7, 13);
+    if (Math.abs(x - nodeX) <= halfPillW) {
+      return {
+        row,
+        supernode,
+        expanded: this.expandedSupernodes.has(supernode.id),
+      };
+    }
+    return null;
   }
 
 
@@ -904,7 +1029,15 @@ export class GraphRenderer {
 
       if (options.emphasisOnly) continue;
 
-      this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+      const supernode =
+        options.coarseningEnabled && options.supernodes
+          ? options.supernodes.get(row.id)
+          : undefined;
+      if (supernode && !this.expandedSupernodes.has(supernode.id)) {
+        this.paintSupernodeBadge(ctx, supernode, x, y, color, theme);
+      } else {
+        this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+      }
     }
     // 4. Author avatars. A dedicated column right of the lanes: the caller
     //    owns its X (it sizes the gutter), rows align by node Y, so authorship
@@ -1149,6 +1282,71 @@ export class GraphRenderer {
       ctx.arc(x, y, r + 2, 0, Math.PI * 2);
       ctx.stroke();
     }
+
+    ctx.lineWidth = lineWidth;
+  }
+
+  /**
+   * Compact capsule badge for a collapsed topological supernode (linear chain
+   * or CSM merge bubble). Drawn only when `RenderOptions.coarseningEnabled` is
+   * `true` so default rendering is never mutated.
+   */
+  private paintSupernodeBadge(
+    ctx: CanvasRenderingContext2D,
+    supernode: SupernodeMeta,
+    x: number,
+    y: number,
+    color: string,
+    theme: GraphTheme,
+  ): void {
+    const { mergeNodeRadius, lineWidth } = this.config;
+    const isCsm = supernode.kind === "squash_merge_bubble";
+    const label = isCsm ? `+${supernode.commit_count}` : `${supernode.commit_count}`;
+    const halfH = Math.max(6, mergeNodeRadius + 1);
+    const halfW = Math.max(halfH + 4, 5 + label.length * 3.5);
+    const left = x - halfW;
+    const top = y - halfH;
+    const width = halfW * 2;
+    const height = halfH * 2;
+    const r = halfH;
+
+    // Punch a capsule cutout so lanes passing behind the pill stay separated.
+    this.knockOut(ctx, theme, () => {
+      ctx.beginPath();
+      ctx.arc(left + r, y, r + 2, Math.PI / 2, (Math.PI * 3) / 2);
+      ctx.arc(left + width - r, y, r + 2, -Math.PI / 2, Math.PI / 2);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    ctx.fillStyle = color;
+    ctx.strokeStyle = theme.nodeStroke;
+    ctx.lineWidth = isCsm ? 2 : 1.5;
+    ctx.beginPath();
+    ctx.arc(left + r, y, r, Math.PI / 2, (Math.PI * 3) / 2);
+    ctx.arc(left + width - r, y, r, -Math.PI / 2, Math.PI / 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Inner ring cue for CSM merge bubbles so they read distinctly from linear runs.
+    if (isCsm) {
+      ctx.strokeStyle = theme.head;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(left + r, y, Math.max(1.5, r - 2), Math.PI / 2, (Math.PI * 3) / 2);
+      ctx.arc(left + width - r, y, Math.max(1.5, r - 2), -Math.PI / 2, Math.PI / 2);
+      ctx.closePath();
+      ctx.stroke();
+    }
+
+    const fontPx = Math.max(8, Math.round(height * 0.62));
+    const family = theme.fontFamily ?? "ui-sans-serif, system-ui, -apple-system, sans-serif";
+    ctx.fillStyle = theme.head;
+    ctx.font = `700 ${fontPx}px ${family}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x, top + halfH + 0.5);
 
     ctx.lineWidth = lineWidth;
   }

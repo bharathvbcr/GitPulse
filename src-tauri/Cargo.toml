@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Research prototype: topological supernode coarsening (linear chains +
+# Githru-style Context-Preserving Squash Merge bubbles). Off by default so
+# shipped builds compile with zero overhead or schema changes.
+research-graph-coarsening = []
 
 [lib]
 name = "waylode_lib"
