@@ -41,6 +41,7 @@
     Search,
     ShieldAlert,
     SquareTerminal,
+    Users,
     X,
   } from "@lucide/svelte";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
@@ -48,6 +49,7 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
+  import TeamSpacePanel from "./TeamSpacePanel.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -131,7 +133,7 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  let activeView = $state<"plane" | "inbox" | "team">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
@@ -809,6 +811,17 @@
             </span>
           {/if}
         </button>
+        <button
+          type="button"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "team"}
+          aria-pressed={activeView === "team"}
+          onclick={() => (activeView = "team")}
+          data-testid="agents-view-mode-team"
+        >
+          <Users size={12} />
+          <span>Team Space</span>
+        </button>
       </div>
         <button
           type="button"
@@ -1042,6 +1055,10 @@
         focusSeq={inboxFocusSeq}
         onopenTask={openInboxTask}
       />
+    </div>
+  {:else if activeView === "team"}
+    <div class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col" data-testid="agents-team-container">
+      <TeamSpacePanel repoPath={activeRepoPath} />
     </div>
   {:else}
     {#if noteGroups.length > 0}

@@ -1416,6 +1416,37 @@ where
     }))
 }
 
+/// Opt-in gate for Team Space management and Git-native Space backlogs.
+///
+/// Off by default so single-user local Git operations and workbench boards
+/// never require Space configuration, orphan refs, or cloud relay access.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSpaceSettings {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl TeamSpaceSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_team_space<'de, D>(deserializer: D) -> Result<TeamSpaceSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable team_space block, Team Space stays off: {error}"
+        );
+        TeamSpaceSettings::default()
+    }))
+}
+
 /// Whether merging an agent attempt's commits needs a recorded review
 /// (`docs/AGENT_OUTPUT_REVIEW.md`): a host-wide default, and a per-repository
 /// override keyed by the repository's canonical common Git directory, so every
@@ -2061,6 +2092,14 @@ pub struct ToolConfig {
         skip_serializing_if = "TurnCheckpointSettings::is_default"
     )]
     pub turn_checkpoints: TurnCheckpointSettings,
+    /// Opt-in Team Space gate for Space roster management and Git-native
+    /// orphan-ref backlogs. Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_team_space",
+        skip_serializing_if = "TeamSpaceSettings::is_default"
+    )]
+    pub team_space: TeamSpaceSettings,
     /// How heavy builds are leased (`sysload::lease`): only the fields that
     /// differ from their default are stored, at the top level so an older
     /// build keeps the key.
@@ -2234,6 +2273,7 @@ impl Default for ToolConfig {
             host_load_profile: crate::sysload::ProfileChoice::Auto,
             host_load_disk_guard: crate::sysload::DiskGuard::default(),
             turn_checkpoints: TurnCheckpointSettings::default(),
+            team_space: TeamSpaceSettings::default(),
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
             host_load_sessions: HostLoadSessions::default(),
@@ -4231,6 +4271,28 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.turn_checkpoints = next;
+        Ok(())
+    })
+}
+
+/// The stored opt-in Team Space gate. Any read failure defaults to off so
+/// unreadable config can never enable Team Space surfaces.
+pub fn team_space_settings() -> TeamSpaceSettings {
+    load().map(|cfg| cfg.team_space).unwrap_or_default()
+}
+
+/// [`team_space_settings`] read from `tools.json` in `dir`, for tests and
+/// callers that hold an explicit config directory.
+pub fn team_space_settings_in(dir: &Path) -> TeamSpaceSettings {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.team_space)
+        .unwrap_or_default()
+}
+
+/// Persists the opt-in Team Space gate in `tools.json`.
+pub fn set_team_space_settings(next: TeamSpaceSettings) -> Result<(), String> {
+    update(|cfg| {
+        cfg.team_space = next;
         Ok(())
     })
 }

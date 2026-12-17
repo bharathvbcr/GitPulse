@@ -98,6 +98,7 @@ pub mod syntax;
 pub mod sysload;
 pub mod task_source;
 pub mod tasks;
+pub mod team;
 pub mod teardown;
 pub mod terminal;
 #[cfg(test)]
@@ -1146,6 +1147,33 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            cmd_team_status,
+            cmd_team_set_enabled,
+            cmd_team_list_spaces,
+            cmd_team_list_space_members,
+            cmd_team_attach_repository,
+            cmd_team_detach_repository,
+            cmd_team_refresh,
+            cmd_team_pause_space,
+            cmd_team_resume_space,
+            cmd_team_list_members,
+            cmd_team_invite_member,
+            cmd_team_remove_member,
+            cmd_team_list_space_roster,
+            cmd_team_set_member_role,
+            cmd_team_create_space,
+            cmd_team_create_invite,
+            cmd_team_join_space,
+            cmd_team_backlog_list,
+            cmd_team_backlog_upsert_task,
+            cmd_team_backlog_tombstone_task,
+            cmd_team_backlog_task_history,
+            cmd_team_backlog_merge_ref,
+            cmd_team_backlog_resolve_merge,
+            cmd_team_backlog_push,
+            cmd_team_backlog_fetch,
+            cmd_team_backlog_bind_local_branch,
+            cmd_team_backlog_unbind_local_branch,
         ])
         .build(context())
         .expect("error while building Waylode")
