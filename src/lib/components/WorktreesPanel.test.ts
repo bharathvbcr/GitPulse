@@ -37,7 +37,7 @@ describe("WorktreesPanel", () => {
 
 describe("WorktreesPanel agent worktree affordances", () => {
   it("exposes lock, unlock, and prune commands", () => {
-    expect(source).toContain("repoStore.lockWorktree(wt.path, target, true)");
+    expect(source).toContain("repoStore.lockWorktree(wt.path, target, true, trimmedReason)");
     expect(source).toContain("repoStore.unlockWorktree(wt.path, target, true)");
     // Prune, cache sync, lock and unlock are repoStore mutations: the store owns
     // the command (repoStore.test.ts) and the contract test keeps the panel from sending it.
@@ -454,5 +454,63 @@ describe("WorktreesPanel fork lane flow", () => {
       expect(block).toContain("forkConfirmPath = null;");
       expect(block).toContain("forkingPath = null;");
     }
+  });
+});
+
+describe("WorktreesPanel checkout modes and lock reasons", () => {
+  it("offers New branch, Existing branch, and Detached HEAD modes with distinct submit payloads", () => {
+    expect(source).toContain('data-testid="worktree-checkout-mode"');
+    expect(source).toContain('data-testid="worktree-mode-{id}"');
+    expect(source).toContain('["new-branch", "New branch"');
+    expect(source).toContain('["existing-branch", "Existing branch"');
+    expect(source).toContain('["detached", "Detached HEAD"');
+    expect(source).toContain('data-testid="worktree-existing-branch-select"');
+    expect(source).toContain("const branchesStore = repoStore.branches;");
+    expect(source).toContain("$branchesStore.filter((b) => !b.is_remote && !checkedOut.has(b.name))");
+    expect(source).not.toContain("No branch name creates a detached checkout.");
+    expect(source).toContain('data-testid="worktree-mode-helper"');
+
+    const createFn = source.slice(source.indexOf("async function create"), source.indexOf("function removeArmTitle"));
+    expect(createFn).toContain('if (mode === "new-branch" && !branch) return;');
+    expect(createFn).toContain('if (mode === "existing-branch" && !existingBranch) return;');
+    expect(createFn).toContain('newBranch: mode === "new-branch" ? branch : null,');
+    expect(createFn).toContain('startPoint: mode === "existing-branch" ? existingBranch : base || null,');
+    expect(createFn).toContain('detach: mode === "detached",');
+  });
+
+  it("provides an optional inline lock-reason form, keeps unlock one click, and clears on tab switch", () => {
+    expect(source).toContain('data-testid="worktree-lock-reason-form"');
+    expect(source).toContain('data-testid="worktree-lock-reason-input"');
+    expect(source).toContain('data-testid="worktree-lock-confirm"');
+    const clickFn = source.slice(source.indexOf("function onLockButtonClick"), source.indexOf("async function toggleLock"));
+    expect(clickFn).toContain("if (wt.is_locked) {");
+    expect(clickFn).toContain("void toggleLock(wt);");
+
+    const effect = source.slice(
+      source.indexOf("const generation = $derived($repoStore.generation);"),
+      source.indexOf("async function load"),
+    );
+    const reset = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    );
+    for (const block of [effect, reset]) {
+      expect(block).toContain("lockPromptPath = null;");
+      expect(block).toContain('lockReasonInput = "";');
+    }
+    expect(reset).toContain('addMode = "new-branch";');
+    expect(reset).toContain('selectedBranch = "";');
+  });
+
+  it("surfaces lock_reason and prunable_reason in row tooltips and status badges", () => {
+    const titleFn = source.slice(source.indexOf("function reasonLabel"), source.indexOf("let liveRuns"));
+    expect(titleFn).toContain('return reason ? `${kind}: ${reason}` : kind;');
+    expect(titleFn).toContain('reasonLabel("Locked", wt.lock_reason)');
+    expect(titleFn).toContain('reasonLabel("Prunable", wt.prunable_reason)');
+    expect(source).toContain("title={worktreeRowTitle(wt)}");
+    expect(source).toContain('data-testid="worktree-locked-badge"');
+    expect(source).toContain('data-testid="worktree-prunable-badge"');
+    expect(source).toContain('data-testid="worktree-lock-reason-badge"');
+    expect(source).toContain('data-testid="worktree-prunable-reason-badge"');
   });
 });

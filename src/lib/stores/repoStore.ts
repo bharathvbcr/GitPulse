@@ -1104,12 +1104,17 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       targetPath: string,
       target?: MutationTarget | null,
       handled: boolean = false,
+      reason?: string | null,
     ) =>
       runMutating(
         "worktree-lock",
         targetPath,
         (path) =>
-          invokeFn("cmd_lock_worktree", { repoPath: path, targetPath, reason: null }),
+          invokeFn("cmd_lock_worktree", {
+            repoPath: path,
+            targetPath,
+            reason: reason?.trim() || null,
+          }),
         { target, expected: handled ? () => true : undefined },
       ),
     unlockWorktree: async (

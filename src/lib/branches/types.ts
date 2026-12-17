@@ -256,6 +256,10 @@ export interface WorktreeInfo {
   is_main: boolean;
   is_locked: boolean;
   is_prunable: boolean;
+  /** Optional lock reason reported by `git worktree list --porcelain -z`. */
+  lock_reason?: string;
+  /** Optional prunable reason reported by `git worktree list --porcelain -z`. */
+  prunable_reason?: string;
   dirty_files: number | null;
   diff_stat: WorktreeDiffStat | null;
   main_divergence: WorktreeDivergence | null;

@@ -92,10 +92,20 @@
   let error = $state<string | null>(null);
   let isCreating = $state(false);
   let removingPath = $state<string | null>(null);
+  type AddWorktreeMode = "new-branch" | "existing-branch" | "detached";
+  const ADD_MODES: readonly (readonly [AddWorktreeMode, string, string])[] = [
+    ["new-branch", "New branch", "Creates a new branch from start point or HEAD."],
+    ["existing-branch", "Existing branch", "Checks out an unused existing local branch."],
+    ["detached", "Detached HEAD", "Creates a detached HEAD at start point or HEAD."],
+  ];
   let showAddForm = $state(false);
+  let addMode = $state<AddWorktreeMode>("new-branch");
   let newPath = $state("");
   let newBranch = $state("");
+  let selectedBranch = $state("");
   let startPoint = $state("");
+  let lockPromptPath = $state<string | null>(null);
+  let lockReasonInput = $state("");
   let cowCaches = $state(true);
   // The new worktree's DevMap index: a copy-on-write clone of the main
   // checkout's, then built for this worktree's own tree. The zero-copy pointer
@@ -181,6 +191,51 @@
     dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
+  const branchesStore = repoStore.branches;
+  const availableExistingBranches = $derived.by(() => {
+    const checkedOut = new Set<string>();
+    for (const wt of worktrees) if (wt.branch) checkedOut.add(wt.branch);
+    return $branchesStore.filter((b) => !b.is_remote && !checkedOut.has(b.name));
+  });
+  const canSubmitAdd = $derived(
+    Boolean(newPath.trim()) &&
+      (addMode === "new-branch"
+        ? Boolean(newBranch.trim())
+        : addMode === "existing-branch"
+          ? Boolean(selectedBranch.trim())
+          : true),
+  );
+
+  function selectAddMode(mode: AddWorktreeMode) {
+    addMode = mode;
+    if (
+      mode === "existing-branch" &&
+      (!selectedBranch || !availableExistingBranches.some((b) => b.name === selectedBranch))
+    ) {
+      selectedBranch = availableExistingBranches[0]?.name ?? "";
+    }
+  }
+
+  function clearLockPrompt() {
+    lockPromptPath = null;
+    lockReasonInput = "";
+  }
+
+  function reasonLabel(kind: "Locked" | "Prunable", reason?: string): string {
+    return reason ? `${kind}: ${reason}` : kind;
+  }
+
+  function worktreeRowTitle(wt: WorktreeInfo): string {
+    return [
+      wt.path,
+      `${wt.branch ?? "detached"} · ${wt.dirty_files === null ? (wt.scan_note ?? "not scanned") : `${wt.dirty_files} change(s)`}`,
+      wt.dirty_files !== null && wt.scan_note,
+      wt.is_locked && reasonLabel("Locked", wt.lock_reason),
+      wt.is_prunable && reasonLabel("Prunable", wt.prunable_reason),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
   /**
    * Live task attempts, read once per load when this repository has a
    * GitPulse task worktree (the host's own attempt worktrees), so its row can say
@@ -224,6 +279,8 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      lockPromptPath = null;
+      lockReasonInput = "";
     };
   });
 
@@ -253,9 +310,13 @@
       isLoading = path !== null;
       isCreating = false;
       showAddForm = false;
+      addMode = "new-branch";
       newPath = "";
       newBranch = "";
+      selectedBranch = "";
       startPoint = "";
+      lockPromptPath = null;
+      lockReasonInput = "";
       cowCaches = true;
       seedDevmap = true;
       zeroCopyDevmap = false;
@@ -437,19 +498,33 @@
     else toastStore.error(`${what}: ${message}`);
   }
 
-  async function toggleLock(wt: WorktreeInfo) {
+  function onLockButtonClick(wt: WorktreeInfo) {
+    if (wt.is_locked) {
+      void toggleLock(wt);
+      return;
+    }
+    if (lockPromptPath === wt.path) clearLockPrompt();
+    else {
+      lockPromptPath = wt.path;
+      lockReasonInput = "";
+    }
+  }
+
+  async function toggleLock(wt: WorktreeInfo, reason?: string) {
     const target = repoStore.captureTarget();
     if (!target || locking.has(wt.path)) return;
     const epoch = tabScope.epoch;
+    const trimmedReason = reason?.trim() || null;
     locking.add(wt.path);
     try {
       const outcome = wt.is_locked
         ? await repoStore.unlockWorktree(wt.path, target, true)
-        : await repoStore.lockWorktree(wt.path, target, true);
+        : await repoStore.lockWorktree(wt.path, target, true, trimmedReason);
       if (!outcome.ok) return showFailure(outcome, wt.is_locked ? "Couldn't unlock the worktree" : "Couldn't lock the worktree", epoch);
       // `load()` reads the ACTIVE repository; after a switch that is not the
       // one this lock was for, and the new one has just loaded itself.
       if (!tabScope.isCurrent(epoch)) return;
+      if (lockPromptPath === wt.path) clearLockPrompt();
       await load();
     } finally {
       locking.delete(wt.path);
@@ -471,14 +546,18 @@
 
   async function create() {
     const target = repoStore.captureTarget();
+    const mode = addMode;
     const targetPath = newPath.trim();
     const branch = newBranch.trim();
+    const existingBranch = selectedBranch.trim();
     const base = startPoint.trim();
     const sparsePaths = sparsePathsInput
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
     if (!target || !targetPath) return;
+    if (mode === "new-branch" && !branch) return;
+    if (mode === "existing-branch" && !existingBranch) return;
     const epoch = tabScope.epoch;
     isCreating = true;
     error = null;
@@ -486,9 +565,9 @@
       const outcome = await repoStore.addWorktree(
         {
           targetPath,
-          newBranch: branch || null,
-          startPoint: base || null,
-          detach: !branch,
+          newBranch: mode === "new-branch" ? branch : null,
+          startPoint: mode === "existing-branch" ? existingBranch : base || null,
+          detach: mode === "detached",
           cowCaches,
           runHooks,
           seedDevmap,
@@ -503,8 +582,10 @@
       // while the reader still knows which worktree they just made.
       for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
       if (!repoStore.targetIsActive(target)) return;
+      addMode = "new-branch";
       newPath = "";
       newBranch = "";
+      selectedBranch = "";
       startPoint = "";
       sparsePathsInput = "";
       showAddForm = false;
@@ -1023,29 +1104,73 @@
         void create();
       }}
     >
+      <div
+        class="grid grid-cols-3 gap-1 rounded-xl bg-surface p-0.5"
+        role="radiogroup"
+        aria-label="Worktree checkout mode"
+        data-testid="worktree-checkout-mode"
+      >
+        {#each ADD_MODES as [id, label] (id)}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={addMode === id}
+            data-testid="worktree-mode-{id}"
+            onclick={() => selectAddMode(id)}
+            class="rounded-lg px-1.5 py-1 text-micro font-medium transition-colors {addMode === id ? 'bg-accent/15 text-accent' : 'text-textMuted hover:text-textPrimary'}"
+          >{label}</button>
+        {/each}
+      </div>
       <input
         bind:value={newPath}
         placeholder="/absolute/path for the worktree"
         required
         class="gp-field w-full font-mono"
       />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
+      {#if addMode === "new-branch"}
+        <div class="flex gap-1.5">
+          <input
+            bind:value={newBranch}
+            placeholder="new branch name"
+            required
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+          <input
+            bind:value={startPoint}
+            placeholder="start point"
+            class="gp-field flex-1 min-w-0 font-mono"
+          />
+        </div>
+        <LazyView
+          load={loadBranchNameSuggestion}
+          name="branch name suggestions"
+          props={{ onUse: (name: string) => (newBranch = name) }}
         />
+      {:else if addMode === "existing-branch"}
+        <select
+          bind:value={selectedBranch}
+          aria-label="Existing local branch"
+          data-testid="worktree-existing-branch-select"
+          disabled={availableExistingBranches.length === 0}
+          class="gp-select w-full font-mono"
+        >
+          {#if availableExistingBranches.length === 0}
+            <option value="">No available local branches</option>
+          {:else}
+            <option value="">Select a local branch…</option>
+            {#each availableExistingBranches as b (b.name)}
+              <option value={b.name}>{b.name}</option>
+            {/each}
+          {/if}
+        </select>
+      {:else}
         <input
           bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
+          placeholder="start point (optional, defaults to HEAD)"
+          aria-label="Start point"
+          class="gp-field w-full font-mono"
         />
-      </div>
-      <LazyView
-        load={loadBranchNameSuggestion}
-        name="branch name suggestions"
-        props={{ onUse: (name: string) => (newBranch = name) }}
-      />
+      {/if}
       <input
         bind:value={sparsePathsInput}
         placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
@@ -1092,9 +1217,11 @@
           {/if}
         </div>
       {/if}
-      <div class="flex items-center justify-between">
-        <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
-        <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-micro text-textMuted" data-testid="worktree-mode-helper">
+          {ADD_MODES.find(([id]) => id === addMode)?.[2]}
+        </span>
+        <button type="submit" disabled={isCreating || !canSubmitAdd} class="gp-btn shrink-0" data-variant="primary" data-size="sm">
           {isCreating ? "Adding…" : "Add"}
         </button>
       </div>
@@ -1252,17 +1379,21 @@
           <button
             class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
             onclick={() => open(wt)}
-            title="{wt.path}\n{wt.branch ?? 'detached'} · {wt.dirty_files === null ? (wt.scan_note ?? 'not scanned') : wt.dirty_files + ' change(s)'}{wt.dirty_files !== null && wt.scan_note ? '\n' + wt.scan_note : ''}"
+            title={worktreeRowTitle(wt)}
           >
             <span class="truncate text-meta font-medium text-textPrimary">{wt.name}</span>
             <!-- Glyphs only, never text: the two marks small enough to share
                  line one without taking back what the name just gained. -->
             <span class="ml-auto flex items-center gap-1 shrink-0">
               {#if wt.is_locked}
-                <Lock size={10} class="text-textMuted" />
+                <span class="inline-flex items-center" title={reasonLabel("Locked", wt.lock_reason)} data-testid="worktree-locked-badge">
+                  <Lock size={10} class="text-textMuted" />
+                </span>
               {/if}
               {#if wt.is_prunable}
-                <AlertTriangle size={10} class="text-warn" />
+                <span class="inline-flex items-center" title={reasonLabel("Prunable", wt.prunable_reason)} data-testid="worktree-prunable-badge">
+                  <AlertTriangle size={10} class="text-warn" />
+                </span>
               {/if}
             </span>
           </button>
@@ -1312,10 +1443,10 @@
                 <RefreshCw size={10} />
               </button>
               <button
-                onclick={() => void toggleLock(wt)}
-                title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
+                onclick={() => onLockButtonClick(wt)}
+                title={wt.is_locked ? (wt.lock_reason ? `Unlock this worktree (${wt.lock_reason})` : "Unlock this worktree") : "Lock this worktree"}
                 aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent {lockPromptPath === wt.path ? 'text-accent' : ''}"
               >
                 {#if wt.is_locked}
                   <Unlock size={11} />
@@ -1456,6 +1587,39 @@
                 </span>
               {/if}
             </div>
+          {/if}
+
+          {#if wt.lock_reason || wt.prunable_reason}
+            <div class="flex flex-wrap gap-1 pt-0.5 min-w-0">
+              {#if wt.lock_reason}
+                <span class="gp-chip shrink-0 max-w-full truncate" data-tone="neutral" data-kind="count" data-testid="worktree-lock-reason-badge" title={reasonLabel("Locked", wt.lock_reason)}>{wt.lock_reason}</span>
+              {/if}
+              {#if wt.prunable_reason}
+                <span class="gp-chip shrink-0 max-w-full truncate" data-tone="warn" data-kind="count" data-testid="worktree-prunable-reason-badge" title={reasonLabel("Prunable", wt.prunable_reason)}>{wt.prunable_reason}</span>
+              {/if}
+            </div>
+          {/if}
+
+          {#if lockPromptPath === wt.path && !wt.is_locked}
+            <form
+              class="flex items-center gap-1 pt-1"
+              data-testid="worktree-lock-reason-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                void toggleLock(wt, lockReasonInput);
+              }}
+            >
+              <input
+                bind:value={lockReasonInput}
+                placeholder="Lock reason (optional)"
+                aria-label="Lock reason for {wt.name}"
+                data-testid="worktree-lock-reason-input"
+                class="gp-field flex-1 min-w-0 text-micro"
+                onkeydown={(e) => { if (e.key === "Escape") clearLockPrompt(); }}
+              />
+              <button type="submit" class="gp-btn shrink-0" data-variant="primary" data-size="sm" data-testid="worktree-lock-confirm">Lock</button>
+              <button type="button" class="gp-btn shrink-0" data-variant="ghost" data-size="sm" onclick={clearLockPrompt}>Cancel</button>
+            </form>
           {/if}
 
           {#if mergeConfirmPath === wt.path}

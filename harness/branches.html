@@ -592,7 +592,7 @@ if(params.has("check")) {
     const wtButton=label=>[...wtHost.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")===label||b.textContent.trim()===label);
     const formBox=label=>[...wtHost.querySelectorAll("form label")].find(l=>l.textContent.includes(label))?.querySelector('input[type="checkbox"]');
     const consent=()=>wtHost.querySelector('[data-testid="worktree-hooks-consent"]');
-    const submitWorktree=async path=>{const field=wtHost.querySelector('form input[placeholder="/absolute/path for the worktree"]');field.value=path;field.dispatchEvent(new Event("input",{bubbles:true}));await settle();field.form.requestSubmit();await waitFor(()=>wtCreates.length&&wtCreates.at(-1).targetPath===path);};
+    const submitWorktree=async (path,branch="fixture-wt")=>{const field=wtHost.querySelector('form input[placeholder="/absolute/path for the worktree"]');field.value=path;field.dispatchEvent(new Event("input",{bubbles:true}));const branchField=wtHost.querySelector('form input[placeholder="new branch name"]');if(branchField){branchField.value=branch;branchField.dispatchEvent(new Event("input",{bubbles:true}));}await settle();field.form.requestSubmit();await waitFor(()=>wtCreates.length&&wtCreates.at(-1).targetPath===path);};
     wtButton("Create worktree").click();await settle();
     check("a new worktree starts with hooks off and build-cache sharing on, and no consent box",
       formBox("Run repository hooks")?.checked===false&&formBox("Share build caches")?.checked===true&&!consent());

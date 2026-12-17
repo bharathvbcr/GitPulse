@@ -692,6 +692,14 @@ pub struct WorktreeInfo {
     pub is_main: bool,
     pub is_locked: bool,
     pub is_prunable: bool,
+    /// Optional lock reason reported by `git worktree list --porcelain -z`,
+    /// absent when unlocked or locked without a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    /// Optional prunable reason reported by `git worktree list --porcelain -z`,
+    /// absent when not prunable or prunable without a reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prunable_reason: Option<String>,
     /// Working-tree change count from `git status`; `None` when not
     /// scanned — `scan_note` says why.
     pub dirty_files: Option<usize>,
@@ -795,6 +803,8 @@ pub(crate) struct ParsedWorktree {
     pub(crate) is_detached: bool,
     pub(crate) is_locked: bool,
     pub(crate) is_prunable: bool,
+    pub(crate) lock_reason: Option<String>,
+    pub(crate) prunable_reason: Option<String>,
 }
 
 /// Every worktree of `repo`, from `git worktree list --porcelain -z`.
@@ -862,8 +872,16 @@ fn parse_worktree_porcelain_z(raw: &str) -> Vec<ParsedWorktree> {
             "branch" => entry.branch = Some(value.trim_prefix("refs/heads/").to_string()),
             "detached" => entry.is_detached = true,
             "bare" => entry.is_bare = true,
-            "locked" => entry.is_locked = true,
-            "prunable" => entry.is_prunable = true,
+            "locked" => {
+                entry.is_locked = true;
+                let trimmed = value.trim();
+                entry.lock_reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "prunable" => {
+                entry.is_prunable = true;
+                let trimmed = value.trim();
+                entry.prunable_reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
             _ => {}
         }
     }
@@ -3173,6 +3191,8 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         is_detached: entry.is_detached,
         is_locked: entry.is_locked,
         is_prunable: entry.is_prunable,
+        lock_reason: entry.lock_reason,
+        prunable_reason: entry.prunable_reason,
     }
 }
 
@@ -10687,17 +10707,36 @@ worktree /repos/locked-one
 HEAD abc
 branch refs/heads/wip
 locked reason why
-prunable
+prunable gitdir file points to non-existent location
 some-future-field whatever
+
+worktree /repos/bare-flags
+HEAD def
+branch refs/heads/stale
+locked
+prunable
 
 ";
         let parsed = parse_worktree_porcelain(raw);
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert!(parsed[0].is_bare);
         assert!(!parsed[0].is_detached);
+        assert_eq!(parsed[0].lock_reason, None);
+        assert_eq!(parsed[0].prunable_reason, None);
+
         assert!(parsed[1].is_locked);
         assert!(parsed[1].is_prunable);
+        assert_eq!(parsed[1].lock_reason.as_deref(), Some("reason why"));
+        assert_eq!(
+            parsed[1].prunable_reason.as_deref(),
+            Some("gitdir file points to non-existent location")
+        );
         assert_eq!(parsed[1].branch.as_deref(), Some("wip"));
+
+        assert!(parsed[2].is_locked);
+        assert!(parsed[2].is_prunable);
+        assert_eq!(parsed[2].lock_reason, None);
+        assert_eq!(parsed[2].prunable_reason, None);
     }
 
     #[test]
@@ -10771,6 +10810,27 @@ some-future-field whatever
         );
         let plain = add_worktree_argv("/tmp/wt3", None, None, false);
         assert_eq!(plain, vec!["git", "worktree", "add", "/tmp/wt3"]);
+    }
+
+    #[test]
+    fn test_add_worktree_argv_existing_branch_omits_b_and_detach() {
+        let argv = add_worktree_argv_configured(
+            "/tmp/wt-existing",
+            None,
+            Some("existing-branch"),
+            false,
+            false,
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "git",
+                "worktree",
+                "add",
+                "/tmp/wt-existing",
+                "existing-branch"
+            ]
+        );
     }
 
     #[test]
@@ -10849,27 +10909,42 @@ some-future-field whatever
         let created_canon = Path::new(&created)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(&created));
-        assert!(
-            listed.iter().any(|w| {
+        let locked_entry = listed
+            .iter()
+            .find(|w| {
                 let listed_canon = Path::new(&w.path)
                     .canonicalize()
                     .unwrap_or_else(|_| PathBuf::from(&w.path));
-                listed_canon == created_canon && w.is_locked
-            }),
-            "locked worktree missing: created={created}, listed={listed:?}"
-        );
+                listed_canon == created_canon
+            })
+            .unwrap_or_else(|| {
+                panic!("locked worktree missing: created={created}, listed={listed:?}")
+            });
+        assert!(locked_entry.is_locked);
+        assert_eq!(locked_entry.lock_reason.as_deref(), Some("agent hold"));
+        let locked_json =
+            serde_json::to_value(locked_entry).expect("serialize locked WorktreeInfo");
+        assert_eq!(locked_json["lock_reason"], "agent hold");
+        assert!(locked_json.get("prunable_reason").is_none());
 
         unlock_worktree(main.path().to_str().unwrap(), created.as_str()).expect("unlock");
         let listed = list_worktrees(main.path().to_str().unwrap()).expect("list unlocked");
-        assert!(
-            listed.iter().any(|w| {
+        let unlocked_entry = listed
+            .iter()
+            .find(|w| {
                 let listed_canon = Path::new(&w.path)
                     .canonicalize()
                     .unwrap_or_else(|_| PathBuf::from(&w.path));
-                listed_canon == created_canon && !w.is_locked
-            }),
-            "unlocked worktree missing: created={created}, listed={listed:?}"
-        );
+                listed_canon == created_canon
+            })
+            .unwrap_or_else(|| {
+                panic!("unlocked worktree missing: created={created}, listed={listed:?}")
+            });
+        assert!(!unlocked_entry.is_locked);
+        assert_eq!(unlocked_entry.lock_reason, None);
+        let unlocked_json =
+            serde_json::to_value(unlocked_entry).expect("serialize unlocked WorktreeInfo");
+        assert!(unlocked_json.get("lock_reason").is_none());
 
         // Delete the worktree directory out of band; prune must drop the stale
         // administrative entry.

@@ -51,7 +51,7 @@ describe("BranchNameSuggestion", () => {
 
 describe("WorktreesPanel hosts the suggestion beside the new-branch field", () => {
   it("places it after the branch and start-point inputs and fills the branch field", () => {
-    const branchField = worktrees.indexOf('placeholder="new branch (optional)"');
+    const branchField = worktrees.indexOf('placeholder="new branch name"');
     // Mounted through LazyView (its own chunk, out of the entry bundle), with
     // the same callback filling the branch field.
     const suggestion = worktrees.indexOf("load={loadBranchNameSuggestion}");

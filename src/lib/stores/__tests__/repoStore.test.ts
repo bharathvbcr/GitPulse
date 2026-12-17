@@ -5361,6 +5361,22 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     expect(action.mock.calls.every(([entry]) => entry.repoPath === "/r/a" && entry.ok === true)).toBe(true);
   });
 
+  it("lockWorktree forwards a trimmed reason and defaults blank or omitted reasons to null", async () => {
+    const { store } = makeStore(makeInvoke({
+      cmd_lock_worktree: record("cmd_lock_worktree"),
+    }));
+    await store.openRepo("/r/a");
+    const a = store.captureTarget()!;
+    expect((await store.lockWorktree("/w", a, true, "  agent hold  ")).ok).toBe(true);
+    expect((await store.lockWorktree("/w", a, true, "   ")).ok).toBe(true);
+    expect((await store.lockWorktree("/w", a, true)).ok).toBe(true);
+    expect(sent).toEqual([
+      { cmd: "cmd_lock_worktree", args: { repoPath: "/r/a", targetPath: "/w", reason: "agent hold" } },
+      { cmd: "cmd_lock_worktree", args: { repoPath: "/r/a", targetPath: "/w", reason: null } },
+      { cmd: "cmd_lock_worktree", args: { repoPath: "/r/a", targetPath: "/w", reason: null } },
+    ]);
+  });
+
   it("a worktree command for a repository whose tab is gone is refused and nothing is sent", async () => {
     const { store } = makeStore(makeInvoke({
       cmd_remove_worktree: record("cmd_remove_worktree"),
