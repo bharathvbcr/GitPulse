@@ -1,3 +1,5 @@
+#[cfg(feature = "research-graph-coarsening")]
+pub mod coarsening;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;

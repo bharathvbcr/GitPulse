@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Research prototype: DevMap/directory module-aware hierarchical commit-graph coarsening.
+# Off by default; runtime execution also requires WAYLODE_RESEARCH_GRAPH_COARSENING=1.
+research-graph-coarsening = []
 
 [lib]
 name = "waylode_lib"
@@ -512,6 +515,12 @@ harness = false
 test = false
 
 [[bench]]
+name = "graph_coarsening"
+required-features = ["research-graph-coarsening"]
+harness = false
+test = false
+
+[[bench]]
 name = "graph_window"
 required-features = ["gui"]
 harness = false
@@ -677,4 +686,8 @@ required-features = ["gui"]
 [[test]]
 name = "terminal_session_survival"
 required-features = ["gui"]
+
+[[test]]
+name = "graph_coarsening"
+required-features = ["research-graph-coarsening"]
 
