@@ -27,6 +27,11 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Off-by-default research prototype for Study 004 (DSSE in-toto + Sigstore Rekor
+# provenance attestations and rewrite-resilient hunk attribution). Double-gated
+# at runtime behind WAYLODE_RESEARCH_PROVENANCE=1. Keeps default = ["gui"] and
+# headless (--no-default-features) builds completely unaffected.
+research-code-provenance = []
 
 [lib]
 name = "waylode_lib"
@@ -67,6 +72,11 @@ path = "src/bin/waylode-hook.rs"
 [[bin]]
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
+
+[[bin]]
+name = "waylode-provenance"
+path = "src/bin/waylode-provenance.rs"
+required-features = ["research-code-provenance"]
 
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
@@ -677,4 +687,8 @@ required-features = ["gui"]
 [[test]]
 name = "terminal_session_survival"
 required-features = ["gui"]
+
+[[test]]
+name = "research_provenance"
+required-features = ["research-code-provenance"]
 

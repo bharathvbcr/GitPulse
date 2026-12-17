@@ -211,6 +211,22 @@ pub struct BlameLine {
     /// path across a rename. Present exactly when `previous_commit` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_path: Option<String>,
+    /// Study 004 feature-gated hunk provenance actor (`"agent"`, `"human"`, `"unknown"`).
+    #[cfg(feature = "research-code-provenance")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_actor: Option<String>,
+    /// Study 004 feature-gated agent session id for attributed hunks.
+    #[cfg(feature = "research-code-provenance")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_session_id: Option<String>,
+    /// Study 004 feature-gated offline attestation verification status.
+    #[cfg(feature = "research-code-provenance")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_status: Option<String>,
+    /// Study 004 feature-gated Sigstore Rekor log index when anchored.
+    #[cfg(feature = "research-code-provenance")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekor_log_index: Option<u64>,
 }
 
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
@@ -1555,7 +1571,15 @@ impl GitReader {
         if let Some(reason) = incomplete {
             return Err(format!("Blame unavailable: {}", reason.describe()).into());
         }
-        bound_blame_payload(parse_blame_porcelain(&stdout, false)?)
+        #[cfg(feature = "research-code-provenance")]
+        let lines = {
+            let mut parsed = parse_blame_porcelain(&stdout, false)?;
+            crate::engine::research_provenance::enrich_blame_lines(&repo, file_path, &mut parsed);
+            parsed
+        };
+        #[cfg(not(feature = "research-code-provenance"))]
+        let lines = parse_blame_porcelain(&stdout, false)?;
+        bound_blame_payload(lines)
     }
 
     /// Lists every path the file explorer may show: tracked files plus
@@ -6535,7 +6559,15 @@ fn blame_at_revision(
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
-    bound_blame_payload(parse_blame_porcelain(&stdout, false)?)
+    #[cfg(feature = "research-code-provenance")]
+    let lines = {
+        let mut parsed = parse_blame_porcelain(&stdout, false)?;
+        crate::engine::research_provenance::enrich_blame_lines(repo, file_path, &mut parsed);
+        parsed
+    };
+    #[cfg(not(feature = "research-code-provenance"))]
+    let lines = parse_blame_porcelain(&stdout, false)?;
+    bound_blame_payload(lines)
 }
 
 /// A new file has content but no committed author. Preserve every line while
@@ -6581,6 +6613,14 @@ fn uncommitted_file_blame(repo: &Path, path: &Path) -> Result<Vec<BlameLine>, Co
             content: content.into(),
             previous_commit: None,
             previous_path: None,
+            #[cfg(feature = "research-code-provenance")]
+            provenance_actor: None,
+            #[cfg(feature = "research-code-provenance")]
+            provenance_session_id: None,
+            #[cfg(feature = "research-code-provenance")]
+            attestation_status: None,
+            #[cfg(feature = "research-code-provenance")]
+            rekor_log_index: None,
         };
         payload_bytes += blame_wire_bytes(&line)?;
         if payload_bytes > budget::MAX_BLAME_BYTES {
@@ -6737,6 +6777,14 @@ fn parse_blame_porcelain(stdout: &str, cut_short: bool) -> Result<Vec<BlameLine>
                 content: content.to_string(),
                 previous_commit,
                 previous_path,
+                #[cfg(feature = "research-code-provenance")]
+                provenance_actor: None,
+                #[cfg(feature = "research-code-provenance")]
+                provenance_session_id: None,
+                #[cfg(feature = "research-code-provenance")]
+                attestation_status: None,
+                #[cfg(feature = "research-code-provenance")]
+                rekor_log_index: None,
             });
             open.left -= 1;
         } else if let Some(oid) = blame_header_oid(line, oid_len) {
@@ -11877,6 +11925,14 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     content: content.to_string(),
                     previous_commit,
                     previous_path,
+                    #[cfg(feature = "research-code-provenance")]
+                    provenance_actor: None,
+                    #[cfg(feature = "research-code-provenance")]
+                    provenance_session_id: None,
+                    #[cfg(feature = "research-code-provenance")]
+                    attestation_status: None,
+                    #[cfg(feature = "research-code-provenance")]
+                    rekor_log_index: None,
                 });
             } else if let Some(author) = line.strip_prefix("author ") {
                 current_author = author.to_string();

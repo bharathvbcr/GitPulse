@@ -20,6 +20,14 @@ export interface BlameLine {
   previous_commit?: string;
   /** The file's path in `previous_commit` (differs across a rename). */
   previous_path?: string;
+  /** Study 004 feature-gated hunk provenance actor ("agent" | "human" | "unknown"). */
+  provenance_actor?: string;
+  /** Study 004 feature-gated agent session id for attributed hunks. */
+  provenance_session_id?: string;
+  /** Study 004 feature-gated offline attestation status ("verified_anchored" | "unanchored_local_only" | "invalid" | "absent"). */
+  attestation_status?: string;
+  /** Study 004 feature-gated Sigstore Rekor transparency log index when anchored. */
+  rekor_log_index?: number;
 }
 
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */

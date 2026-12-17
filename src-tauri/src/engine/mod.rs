@@ -28,6 +28,8 @@ pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
+#[cfg(feature = "research-code-provenance")]
+pub mod research_provenance;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
