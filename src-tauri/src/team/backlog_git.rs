@@ -79,6 +79,7 @@ pub fn resolve_ref_oid(repo: &Path, ref_name: &str) -> Result<Option<String>, St
 }
 
 /// Reads a single blob from `<commit_oid>:<path>`, or `Ok(None)` if absent.
+/// Returns `Err` if output was truncated/incomplete.
 pub fn read_blob_at(repo: &Path, commit_oid: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
     let spec = format!("{commit_oid}:{path}");
     let run =
@@ -86,7 +87,32 @@ pub fn read_blob_at(repo: &Path, commit_oid: &str, path: &str) -> Result<Option<
     if !run.success {
         return Ok(None);
     }
+    if run.incomplete.is_some() {
+        return Err(format!(
+            "Incomplete blob output reading '{path}' at {commit_oid}"
+        ));
+    }
     Ok(Some(run.stdout))
+}
+
+/// Reads a listed blob from `<commit_oid>:<path>`, failing if `cat-file` fails
+/// or returns incomplete output.
+fn read_blob_required(repo: &Path, commit_oid: &str, path: &str) -> Result<Vec<u8>, String> {
+    let spec = format!("{commit_oid}:{path}");
+    let run =
+        git_captured(repo, &["cat-file", "-p", &spec]).map_err(|e| e.message().to_string())?;
+    if !run.success {
+        return Err(format!(
+            "Failed to read listed blob '{path}' at {commit_oid}: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
+    }
+    if run.incomplete.is_some() {
+        return Err(format!(
+            "Incomplete blob output reading listed entry '{path}' at {commit_oid}"
+        ));
+    }
+    Ok(run.stdout)
 }
 
 /// Snapshot of all structured files in a Space backlog commit tree.
@@ -97,6 +123,7 @@ pub struct BacklogTreeSnapshot {
 }
 
 /// Reads `manifest/roster.json` and every `tasks/*.json` from `commit_oid`.
+/// Fails closed if `ls-tree` or any listed blob read fails or is truncated.
 pub fn read_tree_snapshot(repo: &Path, commit_oid: &str) -> Result<BacklogTreeSnapshot, String> {
     let ls = git_captured(repo, &["ls-tree", "-r", "--name-only", commit_oid])
         .map_err(|e| e.message().to_string())?;
@@ -106,31 +133,64 @@ pub fn read_tree_snapshot(repo: &Path, commit_oid: &str) -> Result<BacklogTreeSn
             String::from_utf8_lossy(&ls.stderr).trim()
         ));
     }
+    if ls.incomplete.is_some() {
+        return Err(format!(
+            "Incomplete ls-tree output while inspecting backlog tree {commit_oid}"
+        ));
+    }
     let mut snapshot = BacklogTreeSnapshot::default();
     let stdout = String::from_utf8_lossy(&ls.stdout);
     for line in stdout.lines() {
         let rel = line.trim();
         if rel == ROSTER_MANIFEST_PATH {
-            if let Some(bytes) = read_blob_at(repo, commit_oid, rel)? {
-                let manifest: SignedRosterManifest = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("Malformed roster manifest at {commit_oid}: {e}"))?;
-                snapshot.roster = Some(manifest);
-            }
+            let bytes = read_blob_required(repo, commit_oid, rel)?;
+            let manifest: SignedRosterManifest = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Malformed roster manifest at {commit_oid}: {e}"))?;
+            snapshot.roster = Some(manifest);
         } else if let Some(rest) = rel.strip_prefix("tasks/") {
             if let Some(uid) = rest.strip_suffix(".json") {
                 if is_valid_id(uid) {
-                    if let Some(bytes) = read_blob_at(repo, commit_oid, rel)? {
-                        let task: SpaceTaskRecord =
-                            serde_json::from_slice(&bytes).map_err(|e| {
-                                format!("Malformed task file '{rel}' at {commit_oid}: {e}")
-                            })?;
-                        snapshot.tasks.insert(uid.to_string(), task);
-                    }
+                    let bytes = read_blob_required(repo, commit_oid, rel)?;
+                    let task: SpaceTaskRecord = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("Malformed task file '{rel}' at {commit_oid}: {e}"))?;
+                    snapshot.tasks.insert(uid.to_string(), task);
                 }
             }
         }
     }
     Ok(snapshot)
+}
+
+/// Validates that every task and roster manifest in `snapshot` belongs to
+/// `space_id`, matches its tree key, and passes strict schema validation.
+pub fn validate_backlog_snapshot(
+    space_id: &str,
+    snapshot: &BacklogTreeSnapshot,
+) -> Result<(), String> {
+    if let Some(roster) = &snapshot.roster {
+        if roster.space_id != space_id {
+            return Err(format!(
+                "Incoming roster manifest space_id '{}' does not match Space '{space_id}'",
+                roster.space_id
+            ));
+        }
+    }
+    for (uid, task) in &snapshot.tasks {
+        if task.space_id != space_id {
+            return Err(format!(
+                "Incoming task '{uid}' has space_id '{}' which does not match Space '{space_id}'",
+                task.space_id
+            ));
+        }
+        if task.task_uid != *uid {
+            return Err(format!(
+                "Incoming task file 'tasks/{uid}.json' has mismatched task_uid '{}'",
+                task.task_uid
+            ));
+        }
+        validate_task_record(task)?;
+    }
+    Ok(())
 }
 
 /// Writes raw bytes as a Git blob via `git hash-object -w --stdin`.
@@ -448,10 +508,15 @@ pub fn merge_backlog_refs(
     actor_email: &str,
     now_iso: &str,
     resolutions: Option<&[SpaceBacklogFieldResolution]>,
+    expected_ours_oid: Option<&str>,
 ) -> Result<SpaceBacklogMergeResult, String> {
     let ref_name = backlog_ref_name(space_id)?;
+    // Validate the incoming snapshot before advancing or adopting any ref.
+    let theirs_snap = read_tree_snapshot(repo, theirs_oid)?;
+    validate_backlog_snapshot(space_id, &theirs_snap)?;
+
     let Some(ours_oid) = resolve_ref_oid(repo, &ref_name)? else {
-        // Local ref does not exist yet: adopt theirs directly via CAS.
+        // Local ref does not exist yet: adopt validated theirs directly via CAS.
         let cas_zero = absent_oid_for_len(theirs_oid.len());
         let upd = git_captured(
             repo,
@@ -513,13 +578,19 @@ pub fn merge_backlog_refs(
         });
     }
 
+    // If the caller submitted resolutions reviewed against an older local tip,
+    // do not apply those stale choices — return a fresh conflict preview instead.
+    let active_resolutions = match (resolutions, expected_ours_oid) {
+        (Some(_), Some(expected)) if expected != ours_oid => None,
+        (res, _) => res,
+    };
+
     let base_oid = merge_base(repo, &ours_oid, theirs_oid)?;
     let base_snap = match base_oid.as_deref() {
         Some(b) => read_tree_snapshot(repo, b)?,
         None => BacklogTreeSnapshot::default(),
     };
     let ours_snap = read_tree_snapshot(repo, &ours_oid)?;
-    let theirs_snap = read_tree_snapshot(repo, theirs_oid)?;
 
     // Merge signed roster manifest: accept higher verified version.
     let merged_roster = match (&ours_snap.roster, &theirs_snap.roster) {
@@ -573,7 +644,7 @@ pub fn merge_backlog_refs(
                     validate_task_record(&outcome.merged)?;
                     merged_tasks.insert(uid.clone(), outcome.merged);
                     auto_merged_tasks.push(uid);
-                } else if let Some(res) = resolutions {
+                } else if let Some(res) = active_resolutions {
                     let resolved = apply_field_resolutions(&outcome, ov, tv, res)?;
                     validate_task_record(&resolved)?;
                     merged_tasks.insert(uid.clone(), resolved);

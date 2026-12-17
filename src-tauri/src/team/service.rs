@@ -14,7 +14,9 @@ use super::backlog_git::{
 use super::backlog_schema::{apply_tombstone, build_task_record};
 use super::enforce::{self, Paths};
 use super::roster::{
+    decode_and_verify_signed_invite, encode_signed_invite, parse_invite_input,
     sign_roster_manifest, validate_assignee_against_roster, verify_roster_manifest,
+    SignedInvitePayload, SIGNED_INVITE_PREFIX,
 };
 use super::state::{
     self, decode_verifying_key, encode_verifying_key, format_unix_rfc3339, is_valid_account,
@@ -34,26 +36,38 @@ use crate::engine::git_cli::validate_repo_git_safe;
 use crate::tool_config::{self, TeamSpaceSettings};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const DEFAULT_INVITE_TTL_SECS: u64 = 7 * 86_400;
 const MAX_INVITE_TTL_SECS: u64 = 30 * 86_400;
+
+/// Process-wide registry of per-config-dir locks so concurrent `TeamService`
+/// instances (including `pause_space` and `backlog_push`) serialize on the
+/// same synchronization boundary instead of racing on `team-state.json`.
+fn lock_for_config_dir(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 /// Coordinates Team Space state, signed roster manifests, kill switch, and
 /// Git-native Space backlogs within a config directory.
 pub struct TeamService {
     config_dir: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl TeamService {
     /// Creates a `TeamService` rooted at an explicit directory (used in tests
     /// and by [`Self::global`]).
     pub fn in_dir(config_dir: PathBuf) -> Self {
-        Self {
-            config_dir,
-            lock: Mutex::new(()),
-        }
+        let lock = lock_for_config_dir(&config_dir);
+        Self { config_dir, lock }
     }
 
     /// Resolves the per-user Waylode config directory for Team Space state.
@@ -309,14 +323,35 @@ impl TeamService {
             .clamp(60, MAX_INVITE_TTL_SECS);
         let now = unix_now_secs();
         let expires_at = now + ttl as i64;
-        let code = format!("inv_{}", random_hex(10)?);
+        let invite_id = format!("inv_{}", random_hex(10)?);
         let pub_b64 = encode_verifying_key(&signing_key.verifying_key());
         let fp = verifying_key_fingerprint(&signing_key.verifying_key());
+        let space_name = st
+            .spaces
+            .get(space_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| space_id.to_string());
+
+        let token = encode_signed_invite(
+            &SignedInvitePayload {
+                v: 1,
+                id: invite_id.clone(),
+                space_id: space_id.to_string(),
+                space_name,
+                role: SpaceRole::Developer.as_str().to_string(),
+                target_account: None,
+                created_by: account.clone(),
+                admin_public_key_b64: pub_b64.clone(),
+                created_at: now,
+                expires_at,
+            },
+            &signing_key,
+        )?;
 
         st.invites.insert(
-            code.clone(),
+            invite_id,
             InviteRecord {
-                code: code.clone(),
+                code: token.clone(),
                 space_id: space_id.to_string(),
                 role: SpaceRole::Developer.as_str().to_string(),
                 target_account: None,
@@ -330,51 +365,106 @@ impl TeamService {
         );
         self.save_state_unlocked(&st)?;
 
-        let invite_uri = format!("waylode://space/join?code={code}&admin_fp={fp}");
+        let invite_uri = format!("waylode://space/join?code={token}&admin_fp={fp}");
         Ok(TeamSpaceInviteBundle {
             space_id: space_id.to_string(),
-            code,
+            code: token,
             expires_at: Some(format_unix_rfc3339(expires_at)),
             admin_fingerprint: Some(fp),
             invite_uri: Some(invite_uri),
         })
     }
 
-    /// Joins a Team Space using an invite code. When `admin_fp` is provided,
-    /// verifies the admin's Ed25519 identity fingerprint and pins the verified
-    /// admin public key in `team-state.json`.
+    /// Joins a Team Space using an invite code, signed offline token (`wli1.`),
+    /// or full `waylode://space/join?code=...&admin_fp=...` URI. When `admin_fp`
+    /// is provided, verifies the admin's Ed25519 identity fingerprint and pins
+    /// the verified admin public key in `team-state.json`.
     pub fn join_space(
         &self,
         code: &str,
         admin_fp: Option<&str>,
     ) -> Result<TeamSpaceJoinResult, String> {
         self.require_enabled()?;
-        let trimmed_code = code.trim();
-        if trimmed_code.is_empty() {
+        let (parsed_code, parsed_fp) = parse_invite_input(code, admin_fp);
+        if parsed_code.is_empty() {
             return Err("Invite code must not be empty".to_string());
         }
         let _guard = self.lock.lock().map_err(|_| "TeamService lock poisoned")?;
         let mut st = self.load_state_unlocked()?;
         let (signing_key, account, login, _) = self.ensure_local_identity_unlocked(&mut st)?;
 
-        let invite = st
-            .invites
-            .get(trimmed_code)
-            .cloned()
-            .ok_or_else(|| "Invite code not found or invalid".to_string())?;
-        if invite.consumed {
-            return Err("Invite code has already been used".to_string());
-        }
-        if unix_now_secs() > invite.expires_at {
-            return Err("Invite code has expired".to_string());
-        }
+        let (
+            invite_key,
+            space_id,
+            space_name,
+            role,
+            target_account,
+            created_by,
+            admin_public_key_b64,
+            computed_fp,
+            created_at,
+            expires_at,
+        ) = if parsed_code.starts_with(SIGNED_INVITE_PREFIX) {
+            let (payload, fp) = decode_and_verify_signed_invite(&parsed_code)?;
+            if st
+                .invites
+                .get(&payload.id)
+                .is_some_and(|existing| existing.consumed)
+            {
+                return Err("Invite code has already been used".to_string());
+            }
+            if unix_now_secs() > payload.expires_at {
+                return Err("Invite code has expired".to_string());
+            }
+            (
+                payload.id,
+                payload.space_id,
+                payload.space_name,
+                payload.role,
+                payload.target_account,
+                payload.created_by,
+                payload.admin_public_key_b64,
+                fp,
+                payload.created_at,
+                payload.expires_at,
+            )
+        } else {
+            let invite = st
+                .invites
+                .get(&parsed_code)
+                .cloned()
+                .ok_or_else(|| "Invite code not found or invalid".to_string())?;
+            if invite.consumed {
+                return Err("Invite code has already been used".to_string());
+            }
+            if unix_now_secs() > invite.expires_at {
+                return Err("Invite code has expired".to_string());
+            }
+            let admin_key = decode_verifying_key(&invite.admin_public_key_b64)?;
+            let fp = verifying_key_fingerprint(&admin_key);
+            if fp != invite.admin_fingerprint {
+                return Err("Invite admin public key does not match its fingerprint".to_string());
+            }
+            let s_name = st
+                .spaces
+                .get(&invite.space_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| invite.space_id.clone());
+            (
+                parsed_code.clone(),
+                invite.space_id,
+                s_name,
+                invite.role,
+                invite.target_account,
+                invite.created_by,
+                invite.admin_public_key_b64,
+                fp,
+                invite.created_at,
+                invite.expires_at,
+            )
+        };
 
-        let admin_key = decode_verifying_key(&invite.admin_public_key_b64)?;
-        let computed_fp = verifying_key_fingerprint(&admin_key);
-        if computed_fp != invite.admin_fingerprint {
-            return Err("Invite admin public key does not match its fingerprint".to_string());
-        }
-        if let Some(expected_fp) = admin_fp.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(expected_fp) = parsed_fp.as_deref() {
             if !expected_fp.eq_ignore_ascii_case(&computed_fp) {
                 return Err(
                     "Admin identity fingerprint mismatch: refusing to join untrusted Space"
@@ -383,27 +473,24 @@ impl TeamService {
             }
         }
 
-        let space_id = invite.space_id.clone();
         let rec = st
             .spaces
             .entry(space_id.clone())
             .or_insert_with(|| SpaceRecord {
-                name: space_id.clone(),
+                name: space_name.clone(),
                 ..SpaceRecord::default()
             });
-        rec.pinned_identities.insert(
-            invite.created_by.clone(),
-            invite.admin_public_key_b64.clone(),
-        );
+        rec.pinned_identities
+            .insert(created_by.clone(), admin_public_key_b64.clone());
 
-        let member_account = invite.target_account.clone().unwrap_or(account);
+        let member_account = target_account.clone().unwrap_or(account);
         if !rec.members.contains_key(&member_account) {
             rec.members.insert(
                 member_account.clone(),
                 RosterMember {
                     account: member_account,
                     login,
-                    role: invite.role.clone(),
+                    role: role.clone(),
                     public_key_b64: Some(encode_verifying_key(&signing_key.verifying_key())),
                     joined_at: iso_now_utc(),
                 },
@@ -411,18 +498,30 @@ impl TeamService {
             rec.roster_version = rec.roster_version.saturating_add(1).max(1);
         }
         if rec.local_role.is_none() {
-            rec.local_role = Some(invite.role.clone());
+            rec.local_role = Some(role.clone());
         }
 
         let out_space = to_team_space(&space_id, rec);
-        if let Some(inv_mut) = st.invites.get_mut(trimmed_code) {
-            inv_mut.consumed = true;
-        }
+        st.invites.insert(
+            invite_key,
+            InviteRecord {
+                code: parsed_code,
+                space_id,
+                role,
+                target_account,
+                created_by: created_by.clone(),
+                admin_public_key_b64,
+                admin_fingerprint: computed_fp.clone(),
+                created_at,
+                expires_at,
+                consumed: true,
+            },
+        );
         self.save_state_unlocked(&st)?;
 
         Ok(TeamSpaceJoinResult {
             space: out_space,
-            pinned_admin_account: Some(invite.created_by),
+            pinned_admin_account: Some(created_by),
             pinned_admin_fingerprint: Some(computed_fp),
         })
     }
@@ -570,14 +669,30 @@ impl TeamService {
         );
         rec.roster_version = rec.roster_version.saturating_add(1);
 
-        let code = format!("inv_{}", random_hex(8)?);
+        let space_name = rec.name.clone();
+        let invite_id = format!("inv_{}", random_hex(8)?);
         let expires_at = now + DEFAULT_INVITE_TTL_SECS as i64;
         let pub_b64 = encode_verifying_key(&signing_key.verifying_key());
         let fp = verifying_key_fingerprint(&signing_key.verifying_key());
+        let token = encode_signed_invite(
+            &SignedInvitePayload {
+                v: 1,
+                id: invite_id.clone(),
+                space_id: space_id.to_string(),
+                space_name,
+                role: parsed_role.as_str().to_string(),
+                target_account: Some(target_clean.to_string()),
+                created_by: local_account.clone(),
+                admin_public_key_b64: pub_b64.clone(),
+                created_at: now,
+                expires_at,
+            },
+            &signing_key,
+        )?;
         st.invites.insert(
-            code.clone(),
+            invite_id,
             InviteRecord {
-                code: code.clone(),
+                code: token.clone(),
                 space_id: space_id.to_string(),
                 role: parsed_role.as_str().to_string(),
                 target_account: Some(target_clean.to_string()),
@@ -595,7 +710,7 @@ impl TeamService {
         Ok(TeamSpaceInvite {
             space_id: space_id.to_string(),
             account: Some(target_clean.to_string()),
-            code: Some(code),
+            code: Some(token),
             role: parsed_role.as_str().to_string(),
             expires_at: Some(format_unix_rfc3339(expires_at)),
         })
@@ -995,15 +1110,17 @@ impl TeamService {
             },
         )?;
 
-        // Refresh isolated cache.
-        let cache = SpaceBacklogCache::open_in(&self.config_dir)?;
-        let _ = cache.sync_and_list(
-            &canonical,
-            &repo_key,
-            space_id,
-            &rec.pinned_identities,
-            true,
-        )?;
+        // Refresh isolated cache; Git commit is already durable so a transient
+        // cache error should not fail the operation or trigger duplicate retries.
+        if let Ok(cache) = SpaceBacklogCache::open_in(&self.config_dir) {
+            let _ = cache.sync_and_list(
+                &canonical,
+                &repo_key,
+                space_id,
+                &rec.pinned_identities,
+                true,
+            );
+        }
 
         Ok(record)
     }
@@ -1031,6 +1148,7 @@ impl TeamService {
             .get(space_id)
             .ok_or_else(|| format!("Space '{space_id}' not found"))?
             .clone();
+        Self::require_backlog_edit_role(&rec)?;
 
         let ref_name = backlog_ref_name(space_id)?;
         let current_oid = resolve_ref_oid(&canonical, &ref_name)?
@@ -1078,14 +1196,15 @@ impl TeamService {
             },
         )?;
 
-        let cache = SpaceBacklogCache::open_in(&self.config_dir)?;
-        let _ = cache.sync_and_list(
-            &canonical,
-            &repo_key,
-            space_id,
-            &rec.pinned_identities,
-            true,
-        )?;
+        if let Ok(cache) = SpaceBacklogCache::open_in(&self.config_dir) {
+            let _ = cache.sync_and_list(
+                &canonical,
+                &repo_key,
+                space_id,
+                &rec.pinned_identities,
+                true,
+            );
+        }
         Ok(updated)
     }
 
@@ -1110,6 +1229,7 @@ impl TeamService {
         space_id: &str,
         theirs_ref_or_oid: &str,
         resolutions: Option<Vec<SpaceBacklogFieldResolution>>,
+        expected_ours_oid: Option<&str>,
     ) -> Result<SpaceBacklogMergeResult, String> {
         self.require_enabled()?;
         let canonical = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
@@ -1126,6 +1246,7 @@ impl TeamService {
             .get(space_id)
             .ok_or_else(|| format!("Space '{space_id}' not found"))?
             .clone();
+        Self::require_backlog_edit_role(&rec)?;
 
         let (author_name, author_email) =
             self.verified_commit_author(&canonical, &local_account, &local_login);
@@ -1140,24 +1261,28 @@ impl TeamService {
             &author_email,
             &now_iso,
             resolutions.as_deref(),
+            expected_ours_oid,
         )?;
 
         if result.merged {
-            let cache = SpaceBacklogCache::open_in(&self.config_dir)?;
-            let _ = cache.sync_and_list(
-                &canonical,
-                &repo_key,
-                space_id,
-                &rec.pinned_identities,
-                true,
-            )?;
+            if let Ok(cache) = SpaceBacklogCache::open_in(&self.config_dir) {
+                let _ = cache.sync_and_list(
+                    &canonical,
+                    &repo_key,
+                    space_id,
+                    &rec.pinned_identities,
+                    true,
+                );
+            }
         }
         Ok(result)
     }
 
     /// Pushes `refs/waylode/space/<space_id>/backlog` to a Git remote.
-    /// **Fails closed** when the Space kill switch is paused or local state is
-    /// unusable.
+    /// **Fails closed** when the Space kill switch is paused, local state is
+    /// unusable, or the local role is read-only. Serialized under the same
+    /// config-dir lock as `pause_space` so a confirmed pause blocks subsequent
+    /// push startup.
     pub fn backlog_push(
         &self,
         repo_path: &str,
@@ -1165,11 +1290,18 @@ impl TeamService {
         remote: Option<&str>,
     ) -> Result<SpaceBacklogSyncResult, String> {
         self.require_enabled()?;
+        let _guard = self.lock.lock().map_err(|_| "TeamService lock poisoned")?;
         let paths = Paths::from_config_dir(Some(&self.config_dir));
         let verdict = enforce::check_space(&paths, space_id);
         if let Some(reason) = enforce::refusal(&verdict) {
             return Err(reason);
         }
+        let st = self.load_state_unlocked()?;
+        let rec = st
+            .spaces
+            .get(space_id)
+            .ok_or_else(|| format!("Space '{space_id}' not found"))?;
+        Self::require_backlog_edit_role(rec)?;
 
         let canonical = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
         let remote_name = remote.unwrap_or("origin").trim();
@@ -1215,7 +1347,7 @@ impl TeamService {
             });
         };
 
-        let merge = self.backlog_merge_ref(repo_path, space_id, &theirs_oid, None)?;
+        let merge = self.backlog_merge_ref(repo_path, space_id, &theirs_oid, None, None)?;
         let status = if merge.merged {
             if merge.fast_forward {
                 "fast_forward"
@@ -1272,6 +1404,21 @@ impl TeamService {
     }
 
     // ── Internal helpers ─────────────────────────────────────────────────────
+
+    fn require_backlog_edit_role(rec: &SpaceRecord) -> Result<(), String> {
+        let role = rec
+            .local_role
+            .as_deref()
+            .and_then(SpaceRole::parse)
+            .unwrap_or(SpaceRole::Developer);
+        if !role.can_edit_backlog() {
+            return Err(format!(
+                "Role '{}' is read-only and cannot modify Space backlog tasks",
+                role.as_str()
+            ));
+        }
+        Ok(())
+    }
 
     fn require_admin_role(&self, st: &TeamState, space_id: &str) -> Result<(), String> {
         let rec = st
@@ -1341,7 +1488,14 @@ impl TeamService {
                 continue;
             };
             let mut snapshot = match current_oid.as_deref() {
-                Some(oid) => read_tree_snapshot(repo, oid).unwrap_or_default(),
+                Some(oid) => {
+                    // Never substitute an empty snapshot when an existing ref
+                    // cannot be read — doing so would drop all existing tasks.
+                    let Ok(existing) = read_tree_snapshot(repo, oid) else {
+                        continue;
+                    };
+                    existing
+                }
                 None => BacklogTreeSnapshot::default(),
             };
             snapshot.roster = Some(manifest.clone());

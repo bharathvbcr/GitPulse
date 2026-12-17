@@ -222,12 +222,14 @@ export async function teamBacklogResolveMerge(
   spaceId: string,
   theirsRef: string,
   resolutions: SpaceBacklogFieldResolution[],
+  expectedOursOid?: string | null,
 ): Promise<SpaceBacklogMergeResult> {
   return invoke<SpaceBacklogMergeResult>("cmd_team_backlog_resolve_merge", {
     repoPath,
     spaceId,
     theirsRef,
     resolutions,
+    expectedOursOid: expectedOursOid ?? null,
   });
 }
 

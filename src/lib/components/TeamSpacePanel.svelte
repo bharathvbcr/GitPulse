@@ -60,6 +60,7 @@
     SpaceTaskRelation,
     TeamSpace,
     TeamSpaceDeviceMember,
+    TeamSpaceInvite,
     TeamSpaceInviteBundle,
     TeamSpaceMember,
     TeamSpaceRoster,
@@ -94,6 +95,7 @@
   let deviceMembers = $state<TeamSpaceDeviceMember[]>([]);
   let inviteAccount = $state("");
   let inviteRole = $state("developer");
+  let lastMemberInvite = $state<TeamSpaceInvite | null>(null);
 
   // Backlog state
   let backlog = $state<SpaceBacklogListResult | null>(null);
@@ -115,8 +117,8 @@
   let editTaskUid = $state<string | null>(null);
   let editTitle = $state("");
   let editDescription = $state("");
-  let editKind = $state("task");
-  let editStatus = $state("todo");
+  let editKind = $state("feature");
+  let editStatus = $state("backlog");
   let editPriority = $state(2);
   let editAssignee = $state("");
   let editDueDate = $state("");
@@ -134,17 +136,16 @@
 
   const ROLES = ["owner", "admin", "approver", "developer", "auditor"] as const;
   const KINDS = [
-    { value: "task", label: "Task" },
-    { value: "bug", label: "Bug" },
     { value: "feature", label: "Feature" },
+    { value: "bug", label: "Bug" },
     { value: "chore", label: "Chore" },
-    { value: "spike", label: "Spike" },
+    { value: "research", label: "Research" },
   ] as const;
   const STATUSES = [
-    { value: "todo", label: "To do" },
+    { value: "backlog", label: "Backlog" },
+    { value: "ready", label: "Ready" },
     { value: "in_progress", label: "In progress" },
-    { value: "in_review", label: "In review" },
-    { value: "blocked", label: "Blocked" },
+    { value: "review", label: "In review" },
     { value: "done", label: "Done" },
   ] as const;
   const RELATION_KINDS = [
@@ -251,7 +252,14 @@
 
   $effect(() => {
     void repoPath;
+    pendingMerge = null;
     void refreshAll();
+  });
+
+  $effect(() => {
+    void selectedSpaceId;
+    pendingMerge = null;
+    lastMemberInvite = null;
   });
 
   async function handleToggleEnabled(next: boolean) {
@@ -349,10 +357,11 @@
     try {
       if (isPaused) {
         await teamResumeSpace(selectedSpaceId);
-        infoMessage = "Space resumed.";
+        infoMessage = "Space resumed on this machine.";
       } else {
         await teamPauseSpace(selectedSpaceId, pauseReason.trim() || "Paused by admin");
-        infoMessage = "Space paused. Backlog pushes now fail closed.";
+        infoMessage =
+          "Space paused on this machine. Local backlog pushes now fail closed; enforce remote Git permissions separately to block other installations.";
       }
       pauseReason = "";
       await refreshAll(true);
@@ -460,6 +469,7 @@
         selectedSpaceId,
         pendingMerge.theirs_oid,
         resolutions,
+        pendingMerge.ours_oid,
       );
       if (res.merged) {
         pendingMerge = null;
@@ -468,6 +478,8 @@
       } else {
         pendingMerge = res;
         initConflictChoices(res);
+        infoMessage =
+          "Local backlog changed since preview; review the refreshed conflicts before committing.";
       }
     } catch (err) {
       errorMessage = formatError(err);
@@ -481,8 +493,8 @@
     editTaskUid = null;
     editTitle = "";
     editDescription = "";
-    editKind = "task";
-    editStatus = "todo";
+    editKind = "feature";
+    editStatus = "backlog";
     editPriority = 2;
     editAssignee = "";
     editDueDate = "";
@@ -648,9 +660,10 @@
     busyMessage = "Inviting member…";
     errorMessage = null;
     try {
-      await teamInviteMember(selectedSpaceId, inviteAccount.trim(), inviteRole);
+      const invited = await teamInviteMember(selectedSpaceId, inviteAccount.trim(), inviteRole);
+      lastMemberInvite = invited;
       inviteAccount = "";
-      infoMessage = "Member added to signed Space roster.";
+      infoMessage = `Member added to signed Space roster with a targeted ${invited.role} invite.`;
       await refreshSpaceData();
     } catch (err) {
       errorMessage = formatError(err);
@@ -1552,6 +1565,29 @@
               <span>Add member</span>
             </button>
           </div>
+
+          {#if lastMemberInvite && lastMemberInvite.space_id === selectedSpaceId}
+            <div
+              class="team-subcard p-2.5 flex flex-col gap-1 text-xs"
+              data-testid="team-roster-targeted-invite"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-medium">
+                  Targeted invite for {lastMemberInvite.account ?? "member"} ({lastMemberInvite.role})
+                </span>
+                <span class="opacity-70">Space: <code>{lastMemberInvite.space_id}</code></span>
+              </div>
+              {#if lastMemberInvite.code}
+                <div class="break-all">
+                  <span class="opacity-75">Invite token: </span>
+                  <code>{lastMemberInvite.code}</code>
+                </div>
+              {/if}
+              {#if lastMemberInvite.expires_at}
+                <div class="opacity-70">Expires: {lastMemberInvite.expires_at}</div>
+              {/if}
+            </div>
+          {/if}
 
           <div class="flex flex-col gap-1.5">
             {#each members as member (member.account)}

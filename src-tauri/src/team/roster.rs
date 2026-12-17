@@ -6,16 +6,20 @@
 //! manifest signature against pinned admin identity keys before trusting
 //! assignees.
 
-use super::state::{decode_verifying_key, encode_verifying_key, verifying_key_fingerprint};
+use super::state::{
+    decode_verifying_key, encode_verifying_key, is_valid_id, verifying_key_fingerprint,
+};
 use super::types::{RosterMember, SignedRosterManifest, SpaceRole};
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const ROSTER_SCHEMA_VERSION: u32 = 1;
 const ROSTER_SIGN_DOMAIN: &[u8] = b"waylode-space-roster-v1\0";
+const INVITE_SIGN_DOMAIN: &[u8] = b"waylode-space-invite-v1\0";
+pub const SIGNED_INVITE_PREFIX: &str = "wli1.";
 
 #[derive(Serialize)]
 struct CanonicalRosterPayload<'a> {
@@ -243,4 +247,120 @@ pub fn validate_assignee_against_roster(
             "Assignee '{target}' is not a verified member of Space '{expected_space_id}'"
         ))
     }
+}
+
+/// Self-contained payload carried inside an offline `wli1.` invite token so a
+/// separate Waylode installation can verify and join a Space without a relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedInvitePayload {
+    pub v: u32,
+    pub id: String,
+    pub space_id: String,
+    pub space_name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account: Option<String>,
+    pub created_by: String,
+    pub admin_public_key_b64: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Signs and encodes a [`SignedInvitePayload`] as `wli1.<payload_b64u>.<sig_b64u>`.
+pub fn encode_signed_invite(
+    payload: &SignedInvitePayload,
+    signing_key: &SigningKey,
+) -> Result<String, String> {
+    let json = serde_json::to_vec(payload)
+        .map_err(|e| format!("failed to serialize invite payload: {e}"))?;
+    let mut msg = Vec::with_capacity(INVITE_SIGN_DOMAIN.len() + json.len());
+    msg.extend_from_slice(INVITE_SIGN_DOMAIN);
+    msg.extend_from_slice(&json);
+    let sig: Signature = signing_key.sign(&msg);
+    Ok(format!(
+        "{SIGNED_INVITE_PREFIX}{}.{}",
+        URL_SAFE_NO_PAD.encode(&json),
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    ))
+}
+
+/// Decodes and cryptographically verifies a `wli1.<payload>.<sig>` offline
+/// invite token, returning the verified payload and the admin's SHA-256 key
+/// fingerprint.
+pub fn decode_and_verify_signed_invite(
+    token: &str,
+) -> Result<(SignedInvitePayload, String), String> {
+    let rest = token
+        .strip_prefix(SIGNED_INVITE_PREFIX)
+        .ok_or_else(|| "Not a signed offline invite token".to_string())?;
+    let (payload_b64, sig_b64) = rest
+        .split_once('.')
+        .ok_or_else(|| "Malformed signed invite token".to_string())?;
+    if sig_b64.contains('.') {
+        return Err("Malformed signed invite token".to_string());
+    }
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "Invalid base64 payload in signed invite token".to_string())?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "Invalid base64 signature in signed invite token".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "Invalid Ed25519 signature length in invite token".to_string())?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    let payload: SignedInvitePayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("Malformed invite token payload: {e}"))?;
+    if payload.v != 1 {
+        return Err(format!("Unsupported invite token version {}", payload.v));
+    }
+    if !is_valid_id(&payload.space_id) {
+        return Err("Invite token contains an invalid space_id".to_string());
+    }
+    if SpaceRole::parse(&payload.role).is_none() {
+        return Err(format!(
+            "Invite token contains an invalid role '{}'",
+            payload.role
+        ));
+    }
+
+    let admin_key = decode_verifying_key(&payload.admin_public_key_b64)?;
+    let mut msg = Vec::with_capacity(INVITE_SIGN_DOMAIN.len() + payload_bytes.len());
+    msg.extend_from_slice(INVITE_SIGN_DOMAIN);
+    msg.extend_from_slice(&payload_bytes);
+    admin_key
+        .verify(&msg, &signature)
+        .map_err(|_| "Invite token Ed25519 signature verification failed".to_string())?;
+
+    let computed_fp = verifying_key_fingerprint(&admin_key);
+    Ok((payload, computed_fp))
+}
+
+/// Extracts `(code, admin_fp)` whether the caller pasted a raw invite code or a
+/// full `waylode://space/join?code=...&admin_fp=...` URI.
+pub fn parse_invite_input(
+    raw_code: &str,
+    explicit_admin_fp: Option<&str>,
+) -> (String, Option<String>) {
+    let trimmed = raw_code.trim();
+    let mut parsed_code = trimmed.to_string();
+    let mut parsed_fp = explicit_admin_fp
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if trimmed.starts_with("waylode://") {
+        if let Ok(url) = url::Url::parse(trimmed) {
+            for (k, v) in url.query_pairs() {
+                if k == "code" && !v.trim().is_empty() {
+                    parsed_code = v.trim().to_string();
+                } else if k == "admin_fp" && parsed_fp.is_none() && !v.trim().is_empty() {
+                    parsed_fp = Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    (parsed_code, parsed_fp)
 }

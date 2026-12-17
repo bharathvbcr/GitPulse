@@ -506,6 +506,7 @@ fn git_orphan_ref_three_way_merge_and_kill_switch_push_fail_closed() {
         "alice@example.com",
         &iso_now_utc(),
         None,
+        None,
     )
     .expect("merge");
     // Without common ancestor, priority (0 vs 1) and due_date (2026-12-31 vs 2027-02-01) conflict safely instead of silently overwriting!
@@ -539,4 +540,128 @@ fn git_orphan_ref_three_way_merge_and_kill_switch_push_fail_closed() {
             .unwrap()
             .verifying_key(),
     );
+}
+
+#[test]
+fn cross_machine_signed_invite_and_readonly_role_and_snapshot_validation() {
+    // 1. Cross-machine join: Machine A mints an invite, Machine B (completely
+    //    separate config dir) joins using only the signed token + fingerprint.
+    let admin_cfg = tempfile::tempdir().expect("admin_cfg");
+    let peer_cfg = tempfile::tempdir().expect("peer_cfg");
+    enable_team_space_in(admin_cfg.path());
+    enable_team_space_in(peer_cfg.path());
+    let admin_svc = TeamService::in_dir(admin_cfg.path().to_path_buf());
+    let peer_svc = TeamService::in_dir(peer_cfg.path().to_path_buf());
+
+    let space = admin_svc
+        .create_space("CrossMachine", false)
+        .expect("create space");
+    let bundle = admin_svc
+        .create_invite(&space.space_id, Some(3600))
+        .expect("mint invite");
+    let fp = bundle.admin_fingerprint.as_deref().expect("fp");
+
+    // Wrong fingerprint fails closed on Machine B.
+    assert!(peer_svc
+        .join_space(
+            &bundle.code,
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+        )
+        .is_err());
+
+    // Valid token + fingerprint succeeds on Machine B without shared state.
+    let joined = peer_svc
+        .join_space(&bundle.code, Some(fp))
+        .expect("cross-machine join");
+    assert_eq!(joined.space.space_id, space.space_id);
+    assert_eq!(joined.space.name, "CrossMachine");
+
+    // Replay of the same token on Machine B is rejected.
+    assert!(peer_svc.join_space(&bundle.code, Some(fp)).is_err());
+
+    // 2. Targeted read-only (auditor) invite enforced across upsert, tombstone,
+    //    merge, and push.
+    let auditor_cfg = tempfile::tempdir().expect("auditor_cfg");
+    enable_team_space_in(auditor_cfg.path());
+    let auditor_svc = TeamService::in_dir(auditor_cfg.path().to_path_buf());
+    let targeted = admin_svc
+        .invite_member(&space.space_id, "auditor_1", Some("auditor"))
+        .expect("invite auditor");
+    let auditor_token = targeted.code.as_deref().expect("targeted token");
+    let auditor_join = auditor_svc
+        .join_space(auditor_token, Some(fp))
+        .expect("auditor join");
+    assert_eq!(auditor_join.space.role, "auditor");
+
+    let repo_dir = init_temp_repo();
+    let repo_str = repo_dir.path().to_string_lossy().into_owned();
+    let created = admin_svc
+        .backlog_upsert_task(&repo_str, &space.space_id, sample_input("Admin task"))
+        .expect("admin upsert");
+
+    assert!(auditor_svc
+        .backlog_tombstone_task(
+            &repo_str,
+            &space.space_id,
+            &created.task_uid,
+            "archived",
+            None
+        )
+        .is_err());
+    assert!(auditor_svc
+        .backlog_merge_ref(&repo_str, &space.space_id, "HEAD", None, None)
+        .is_err());
+    assert!(auditor_svc
+        .backlog_push(&repo_str, &space.space_id, Some("origin"))
+        .is_err());
+
+    // 3. Stale expected_ours_oid returns fresh conflicts instead of applying stale choices.
+    let ref_name = backlog_ref_name(&space.space_id).expect("ref");
+    let ours_oid_1 = resolve_ref_oid(repo_dir.path(), &ref_name)
+        .expect("oid")
+        .expect("exists");
+    let mut theirs_snap = read_tree_snapshot(repo_dir.path(), &ours_oid_1).expect("read");
+    theirs_snap.tasks.get_mut(&created.task_uid).unwrap().title = "Peer title".to_string();
+    let theirs_ref = format!("refs/waylode/space/{}/remote/peer", space.space_id);
+    let theirs_oid = commit_backlog_snapshot(
+        repo_dir.path(),
+        &theirs_ref,
+        &theirs_snap,
+        None,
+        None,
+        &CommitMetadata {
+            space_id: &space.space_id,
+            action: "update",
+            task_uid: Some(&created.task_uid),
+            subject: "Peer edit",
+            author_name: "Peer",
+            author_email: "peer@example.com",
+            roster_account: "peer",
+        },
+    )
+    .expect("commit theirs");
+
+    // Advance ours locally so ours_oid_1 is now stale.
+    let mut updated_input = sample_input("Updated local title");
+    updated_input.task_uid = Some(created.task_uid.clone());
+    admin_svc
+        .backlog_upsert_task(&repo_str, &space.space_id, updated_input)
+        .expect("advance ours");
+
+    let stale_res = admin_svc
+        .backlog_merge_ref(
+            &repo_str,
+            &space.space_id,
+            &theirs_oid,
+            Some(vec![SpaceBacklogFieldResolution {
+                task_uid: created.task_uid.clone(),
+                field: "title".to_string(),
+                choice: "ours".to_string(),
+                custom_json: None,
+            }]),
+            Some(&ours_oid_1),
+        )
+        .expect("stale expected_ours_oid returns fresh preview");
+    assert!(!stale_res.merged);
+    assert!(!stale_res.conflicts.is_empty());
 }

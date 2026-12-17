@@ -326,7 +326,7 @@ pub async fn cmd_team_backlog_merge_ref(
 ) -> Result<SpaceBacklogMergeResult, IpcError> {
     off_thread(move || {
         TeamService::global()
-            .and_then(|s| s.backlog_merge_ref(&repo_path, &space_id, &theirs_ref, None))
+            .and_then(|s| s.backlog_merge_ref(&repo_path, &space_id, &theirs_ref, None, None))
             .map_err(Into::into)
     })
     .await
@@ -339,11 +339,18 @@ pub async fn cmd_team_backlog_resolve_merge(
     space_id: String,
     theirs_ref: String,
     resolutions: Vec<SpaceBacklogFieldResolution>,
+    expected_ours_oid: Option<String>,
 ) -> Result<SpaceBacklogMergeResult, IpcError> {
     off_thread(move || {
         TeamService::global()
             .and_then(|s| {
-                s.backlog_merge_ref(&repo_path, &space_id, &theirs_ref, Some(resolutions))
+                s.backlog_merge_ref(
+                    &repo_path,
+                    &space_id,
+                    &theirs_ref,
+                    Some(resolutions),
+                    expected_ours_oid.as_deref(),
+                )
             })
             .map_err(Into::into)
     })
