@@ -218,11 +218,10 @@ fn cmd_blame(args: &[String]) -> Result<ExitCode, String> {
     } else {
         for l in &lines {
             println!(
-                "{:>4} {} actor={} session={} attest={} rekor={:?} | {}",
+                "{:>4} {} actor={} attest={} rekor={:?} | {}",
                 l.line_no,
                 &l.commit_id[..l.commit_id.len().min(8)],
                 l.provenance_actor.as_deref().unwrap_or("-"),
-                l.provenance_session_id.as_deref().unwrap_or("-"),
                 l.attestation_status.as_deref().unwrap_or("-"),
                 l.rekor_log_index,
                 l.content
