@@ -138,20 +138,28 @@ pub async fn cmd_pull(
     remote: Option<String>,
     branch: Option<String>,
     rebase: Option<bool>,
+    ff_only: Option<bool>,
+    autostash: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // A pull merges or rebases into the working tree, which is what the
-        // write gate exists to protect. The judged argv is the one
-        // GitWriter::pull runs: both come from pull_argv.
+        // write gate exists to protect. Judged argv is the executed argv:
+        // GitWriter::plan_pull is the single planner, and GitWriter::pull_planned
+        // runs that same vec.
+        crate::engine::process::mark_user_action(&repo_path);
+        let args = GitWriter::plan_pull(
+            &repo_path,
+            remote.as_deref(),
+            branch.as_deref(),
+            rebase,
+            ff_only,
+            autostash,
+        )?;
         let argv: Vec<&str> = std::iter::once("git")
-            .chain(GitWriter::pull_argv(
-                remote.as_deref(),
-                branch.as_deref(),
-                rebase,
-            ))
+            .chain(args.iter().map(String::as_str))
             .collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::pull(&repo_path, remote.as_deref(), branch.as_deref(), rebase)?;
+        let output = GitWriter::pull_planned(&repo_path, &args)?;
         Ok(Guarded { policy, output })
     })
     .await

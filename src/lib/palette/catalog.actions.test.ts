@@ -61,10 +61,28 @@ describe("palette commands that hand off to the stores and views", () => {
     expect(open).toHaveBeenCalledWith(true);
   });
 
-  it("pulls with rebase against the repository the palette was built for", async () => {
+  it("pulls with default, ff-only, rebase, and autostash strategies against the repository the palette was built for", async () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
-    await find(ready(), "pull-rebase").action();
-    expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+    const state = ready();
+    const target = { tabId: "tab-1", path: "/repo" };
+
+    const defaultPull = find(state, "pull");
+    expect(defaultPull.label).toBe("Pull (default)");
+    await defaultPull.action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target);
+
+    const ffOnly = find(state, "pull-ff-only");
+    expect(ffOnly.label).toBe("Pull (fast-forward only)");
+    await ffOnly.action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target, { ffOnly: true });
+
+    await find(state, "pull-rebase").action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, true, target);
+
+    const autostash = find(state, "pull-autostash");
+    expect(autostash.label).toBe("Pull (autostash)");
+    await autostash.action();
+    expect(pull).toHaveBeenLastCalledWith(undefined, undefined, undefined, target, { autostash: true });
   });
 
   it("drives each repository-group command through the store", async () => {

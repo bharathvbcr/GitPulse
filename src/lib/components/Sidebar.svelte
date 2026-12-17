@@ -61,6 +61,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
+  import SidebarPushMenu from "./SidebarPushMenu.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
   import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
@@ -435,6 +436,7 @@
   );
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
+  let isDiverged = $derived(aheadCount > 0 && behindCount > 0);
 
   let query = $derived(fileFilter.trim().toLowerCase());
   let isFiltering = $derived(query.length > 0);
@@ -692,12 +694,19 @@
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
             onclick={() => void repoStore.push()}
             disabled={$repoStore.isLoading}
-            title="Push to upstream"
+            title={isDiverged ? `Push to upstream (branch diverged: ↑${aheadCount} ↓${behindCount})` : "Push to upstream"}
             aria-label="Push to upstream"
           >
             <ArrowUpFromLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Push</span>
           </button>
+          <SidebarPushMenu
+            disabled={$repoStore.isLoading}
+            {isDiverged}
+            {aheadCount}
+            {behindCount}
+            align="right"
+          />
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -1052,11 +1061,19 @@
           class="gp-icon-btn hover:text-accent"
           onclick={() => void repoStore.push()}
           disabled={$repoStore.isLoading}
-          title="Push to upstream"
+          title={isDiverged ? `Push to upstream (branch diverged: ↑${aheadCount} ↓${behindCount})` : "Push to upstream"}
           aria-label="Push to upstream"
         >
           <ArrowUpFromLine size={14} />
         </button>
+        <SidebarPushMenu
+          compact={true}
+          disabled={$repoStore.isLoading}
+          {isDiverged}
+          {aheadCount}
+          {behindCount}
+          align="left"
+        />
       {/if}
     </div>
 {/snippet}

@@ -1255,11 +1255,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
+      options?: { ffOnly?: boolean; autostash?: boolean },
     ) =>
       runMutating(
-        rebase ? "pull-rebase" : "pull",
+        rebase
+          ? "pull-rebase"
+          : options?.ffOnly
+            ? "pull-ff-only"
+            : options?.autostash
+              ? "pull-autostash"
+              : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
+        (path) =>
+          invokeFn("cmd_pull", {
+            repoPath: path,
+            remote,
+            branch,
+            rebase,
+            ...(options?.ffOnly !== undefined ? { ffOnly: options.ffOnly } : {}),
+            ...(options?.autostash !== undefined ? { autostash: options.autostash } : {}),
+          }),
         { target },
       ),
     pullRebaseConfig: async (): Promise<string | null> => {

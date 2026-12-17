@@ -470,3 +470,39 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
   });
 });
+
+describe("SidebarPushMenu pull strategies and push remote selection", () => {
+  const pushMenuSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "SidebarPushMenu.svelte"),
+    "utf8",
+  );
+
+  it("mounts the push split-menu trigger in Sidebar whenever a repository is open and passes diverged state", () => {
+    expect(source).toContain('import SidebarPushMenu from "./SidebarPushMenu.svelte"');
+    expect(source).toContain("let isDiverged = $derived(aheadCount > 0 && behindCount > 0);");
+    expect((source.match(/<SidebarPushMenu/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect(source).toContain("{isDiverged}");
+  });
+
+  it("exposes fast-forward only, merge, rebase, and autostash pull strategies", () => {
+    expect(pushMenuSource).toContain("Pull (fast-forward only)");
+    expect(pushMenuSource).toContain("{ ffOnly: true }");
+    expect(pushMenuSource).toContain("Pull (merge)");
+    expect(pushMenuSource).toContain("repoStore.pull(undefined, undefined, false)");
+    expect(pushMenuSource).toContain("Pull (rebase)");
+    expect(pushMenuSource).toContain("repoStore.pull(undefined, undefined, true)");
+    expect(pushMenuSource).toContain("Pull (autostash)");
+    expect(pushMenuSource).toContain("{ autostash: true }");
+  });
+
+  it("loads remotes via listRemotes, renders per-remote Push actions when multiple remotes exist, and handles empty/error fallback", () => {
+    expect(pushMenuSource).toContain("repoStore.listRemotes()");
+    expect(pushMenuSource).toContain("remotes.length > 1");
+    expect(pushMenuSource).toContain("Push to {remote.name}");
+    expect(pushMenuSource).toContain("repoStore.push(remote.name)");
+    expect(pushMenuSource).toContain("Push to upstream");
+    expect(pushMenuSource).toContain("No remotes configured");
+    expect(pushMenuSource).toContain("Remotes unavailable");
+    expect(pushMenuSource).toContain('data-diverged={isDiverged ? "true" : undefined}');
+  });
+});

@@ -3210,27 +3210,58 @@ Unset the local override with `git config --local --unset-all user.name` and \
         outcome
     }
 
-    /// Git's arguments (no program) for a pull. Shared by the gate and
+    /// Git's arguments (no program) for a pull. Shared by the planner and
     /// [`Self::pull`]. `rebase`: `Some(true)` rebases local commits onto the
     /// upstream, `Some(false)` merges, `None` leaves it to `pull.rebase`.
-    /// A branch is only named after a remote; git reads a lone word as the
-    /// remote, so a branch without one is dropped rather than misread.
+    /// `ff_only`: `Some(true)` passes `--ff-only` and is mutually exclusive with
+    /// an explicit `rebase` (`Some(true)` or `Some(false)`). `autostash`:
+    /// `Some(true)` passes `--autostash`. Flags are always emitted before
+    /// positional arguments; a branch is only named after a remote so git never
+    /// misreads a lone branch name as a remote.
     pub fn pull_argv<'a>(
         remote: Option<&'a str>,
         branch: Option<&'a str>,
         rebase: Option<bool>,
-    ) -> Vec<&'a str> {
+        ff_only: Option<bool>,
+        autostash: Option<bool>,
+    ) -> Result<Vec<&'a str>, CommandError> {
+        let ff_only = ff_only.unwrap_or(false);
+        let autostash = autostash.unwrap_or(false);
+        if ff_only && rebase.is_some() {
+            return Err("Cannot combine --ff-only with --rebase or --no-rebase.".into());
+        }
         let mut argv = vec!["pull"];
+        if ff_only {
+            argv.push("--ff-only");
+        }
         match rebase {
             Some(true) => argv.push("--rebase"),
             Some(false) => argv.push("--no-rebase"),
             None => {}
         }
+        if autostash {
+            argv.push("--autostash");
+        }
         if let Some(remote) = remote {
             argv.push(remote);
             argv.extend(branch);
         }
-        argv
+        Ok(argv)
+    }
+
+    /// Arguments after `git` for a pull. The command gate judges this exact
+    /// argv; [`Self::pull_planned`] executes it so the gate and runner never
+    /// diverge across pull flags or non-HEAD fast-forward fetches.
+    pub fn plan_pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+        ff_only: Option<bool>,
+        autostash: Option<bool>,
+    ) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        plan_pull_argv(&repo, remote, branch, rebase, ff_only, autostash)
     }
 
     pub fn pull(
@@ -3238,22 +3269,120 @@ Unset the local override with `git config --local --unset-all user.name` and \
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
+        ff_only: Option<bool>,
+        autostash: Option<bool>,
     ) -> Result<String, CommandError> {
+        let args = Self::plan_pull(repo_path, remote, branch, rebase, ff_only, autostash)?;
+        Self::pull_planned(repo_path, &args)
+    }
+
+    /// Runs a previously planned `pull` (or non-HEAD fast-forward `fetch`) argv.
+    /// Refuses unknown flags, duplicate flags, `--ff-only` combined with
+    /// `--rebase`/`--no-rebase`, flags placed after positional arguments, and
+    /// unconfigured remotes so a caller cannot smuggle arbitrary flags past the
+    /// command-gate contract.
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if let Some(remote) = remote {
-            crate::engine::remotes::require_configured(&repo, remote)?;
+        match args.first().map(String::as_str) {
+            Some("pull") => {
+                let mut saw_positional = false;
+                let mut has_rebase = false;
+                let mut has_ff_only = false;
+                let mut has_autostash = false;
+                let mut positionals: Vec<&str> = Vec::new();
+                for arg in args.iter().skip(1) {
+                    if arg.starts_with('-') {
+                        if saw_positional {
+                            return Err(format!(
+                                "Pull flag {arg} must appear before positional arguments."
+                            )
+                            .into());
+                        }
+                        match arg.as_str() {
+                            "--rebase" | "--no-rebase" => {
+                                if std::mem::replace(&mut has_rebase, true) {
+                                    return Err(format!("Duplicate pull flag {arg}.").into());
+                                }
+                                if has_ff_only {
+                                    return Err(
+                                        "Cannot combine --ff-only with --rebase or --no-rebase."
+                                            .into(),
+                                    );
+                                }
+                            }
+                            "--ff-only" => {
+                                if std::mem::replace(&mut has_ff_only, true) {
+                                    return Err("Duplicate pull flag --ff-only.".into());
+                                }
+                                if has_rebase {
+                                    return Err(
+                                        "Cannot combine --ff-only with --rebase or --no-rebase."
+                                            .into(),
+                                    );
+                                }
+                            }
+                            "--autostash" => {
+                                if std::mem::replace(&mut has_autostash, true) {
+                                    return Err("Duplicate pull flag --autostash.".into());
+                                }
+                            }
+                            _ => {
+                                return Err(format!("Unsupported pull flag {arg}.").into());
+                            }
+                        }
+                    } else {
+                        saw_positional = true;
+                        validate_agent_ref_name(arg)?;
+                        positionals.push(arg.as_str());
+                    }
+                }
+                if positionals.len() > 2 {
+                    return Err("Too many positional arguments for pull.".into());
+                }
+                let _repo_lock = repo_mutation_lock(&repo);
+                let _guard = _repo_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(remote) = positionals.first().copied() {
+                    crate::engine::remotes::require_configured(&repo, remote)?;
+                }
+                // A pull that does not fast-forward records a merge or replays local
+                // commits, and either one writes the configured identity.
+                Self::refuse_fixture_identity(&repo, false)?;
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_text_network(&repo, &refs)
+            }
+            Some("fetch") => {
+                if args.len() != 3 {
+                    return Err(
+                        "internal: planned non-HEAD pull fetch must be `fetch <remote> <src>:<dst>`"
+                            .into(),
+                    );
+                }
+                let remote = args[1].as_str();
+                let refspec = args[2].as_str();
+                validate_agent_ref_name(remote)?;
+                if refspec.starts_with('+') {
+                    return Err("Refusing forced refspec on non-HEAD fast-forward pull.".into());
+                }
+                let Some((src, dst)) = refspec.split_once(':') else {
+                    return Err("Invalid refspec for non-HEAD pull fetch.".into());
+                };
+                if dst.contains(':') {
+                    return Err("Invalid refspec for non-HEAD pull fetch.".into());
+                }
+                validate_short_ref_name(src)?;
+                validate_short_ref_name(dst)?;
+                let _repo_lock = repo_mutation_lock(&repo);
+                let _guard = _repo_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::engine::remotes::require_configured(&repo, remote)?;
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                git_text_network(&repo, &refs)
+            }
+            _ => Err("internal: planned pull argv must start with pull or fetch".into()),
         }
-        for name in remote.into_iter().chain(branch) {
-            validate_agent_ref_name(name)?;
-        }
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -5012,6 +5141,61 @@ fn validate_push_branch(name: &str) -> Result<(), CommandError> {
         .into());
     }
     Ok(())
+}
+
+fn plan_pull_argv(
+    repo: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    rebase: Option<bool>,
+    ff_only: Option<bool>,
+    autostash: Option<bool>,
+) -> Result<Vec<String>, CommandError> {
+    if ff_only.unwrap_or(false) && rebase.is_some() {
+        return Err("Cannot combine --ff-only with --rebase or --no-rebase.".into());
+    }
+    if let Some(remote) = remote {
+        crate::engine::remotes::require_configured(repo, remote)?;
+        validate_agent_ref_name(remote)?;
+    }
+    if let Some(branch) = branch {
+        validate_agent_ref_name(branch)?;
+    }
+
+    // Non-HEAD branch fast-forward fetch: when a specific local branch is named
+    // and it is not currently checked out, `git fetch <remote> <src>:<dst>`
+    // fast-forwards that ref without touching the working tree.
+    if let Some(target_branch) = branch {
+        let head = read_head_branch(repo)?;
+        if head.as_deref() != Some(target_branch) && remote.is_none() {
+            if autostash.unwrap_or(false) {
+                return Err(
+                    "Cannot use --autostash when pulling a non-HEAD branch (fetch does not touch the working tree)."
+                        .into(),
+                );
+            }
+            validate_short_ref_name(target_branch)?;
+            let remote_key = format!("branch.{target_branch}.remote");
+            let resolved_remote = config_get_exact(repo, &remote_key)?.ok_or_else(|| {
+                format!("Branch '{target_branch}' has no configured remote to pull from.")
+            })?;
+            crate::engine::remotes::require_configured(repo, &resolved_remote)?;
+            validate_agent_ref_name(&resolved_remote)?;
+            let merge_key = format!("branch.{target_branch}.merge");
+            let upstream_branch = config_get_exact(repo, &merge_key)?
+                .map(|raw| raw.strip_prefix("refs/heads/").unwrap_or(&raw).to_string())
+                .unwrap_or_else(|| target_branch.to_string());
+            validate_short_ref_name(&upstream_branch)?;
+            return Ok(vec![
+                "fetch".to_string(),
+                resolved_remote,
+                format!("{upstream_branch}:{target_branch}"),
+            ]);
+        }
+    }
+
+    let argv = GitWriter::pull_argv(remote, branch, rebase, ff_only, autostash)?;
+    Ok(argv.into_iter().map(String::from).collect())
 }
 
 fn plan_push_argv(
@@ -7473,6 +7657,8 @@ mod tests {
             Some("origin"),
             Some("main"),
             None,
+            None,
+            None,
         )
         .expect_err("pull must refuse the fixture identity");
         assert!(
@@ -9677,7 +9863,7 @@ mod tests {
                 (
                     "pull",
                     forced("pull", &|| {
-                        GitWriter::pull(&path, Some(target), Some("main"), None)
+                        GitWriter::pull(&path, Some(target), Some("main"), None, None, None)
                     }),
                 ),
                 (
@@ -11037,19 +11223,234 @@ mod tests {
 
     #[test]
     fn pull_argv_names_the_rebase_choice_and_never_a_branch_without_a_remote() {
-        assert_eq!(GitWriter::pull_argv(None, None, None), ["pull"]);
         assert_eq!(
-            GitWriter::pull_argv(None, None, Some(true)),
+            GitWriter::pull_argv(None, None, None, None, None).unwrap(),
+            ["pull"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(None, None, Some(true), None, None).unwrap(),
             ["pull", "--rebase"]
         );
         assert_eq!(
-            GitWriter::pull_argv(Some("origin"), Some("main"), Some(false)),
+            GitWriter::pull_argv(Some("origin"), Some("main"), Some(false), None, None).unwrap(),
             ["pull", "--no-rebase", "origin", "main"]
         );
         assert_eq!(
-            GitWriter::pull_argv(None, Some("main"), None),
+            GitWriter::pull_argv(None, Some("main"), None, None, None).unwrap(),
             ["pull"],
             "git would read a lone branch as a remote"
+        );
+    }
+
+    #[test]
+    fn pull_argv_and_plan_pull_support_ff_only_and_autostash_and_reject_conflicts() {
+        assert_eq!(
+            GitWriter::pull_argv(Some("origin"), Some("main"), None, Some(true), None).unwrap(),
+            ["pull", "--ff-only", "origin", "main"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(Some("origin"), Some("main"), None, None, Some(true)).unwrap(),
+            ["pull", "--autostash", "origin", "main"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(Some("origin"), Some("main"), None, Some(true), Some(true))
+                .unwrap(),
+            ["pull", "--ff-only", "--autostash", "origin", "main"]
+        );
+        assert_eq!(
+            GitWriter::pull_argv(Some("origin"), Some("main"), Some(true), None, Some(true))
+                .unwrap(),
+            ["pull", "--rebase", "--autostash", "origin", "main"]
+        );
+
+        let err_rebase = GitWriter::pull_argv(None, None, Some(true), Some(true), None)
+            .expect_err("--ff-only and --rebase must be mutually exclusive");
+        assert!(err_rebase.message().contains("--ff-only"));
+
+        let err_no_rebase = GitWriter::pull_argv(None, None, Some(false), Some(true), None)
+            .expect_err("--ff-only and --no-rebase must be mutually exclusive");
+        assert!(err_no_rebase.message().contains("--ff-only"));
+    }
+
+    #[test]
+    fn pull_planned_validates_flags_duplicates_and_positioning() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+
+        // Mutual exclusion rejected in pull_planned
+        let err = GitWriter::pull_planned(
+            &path,
+            &["pull".into(), "--ff-only".into(), "--rebase".into()],
+        )
+        .expect_err("must reject --ff-only with --rebase");
+        assert!(err.message().contains("--ff-only"));
+
+        let err = GitWriter::pull_planned(
+            &path,
+            &["pull".into(), "--no-rebase".into(), "--ff-only".into()],
+        )
+        .expect_err("must reject --no-rebase with --ff-only");
+        assert!(err.message().contains("--ff-only"));
+
+        // Duplicate flags rejected
+        let err = GitWriter::pull_planned(
+            &path,
+            &["pull".into(), "--ff-only".into(), "--ff-only".into()],
+        )
+        .expect_err("must reject duplicate --ff-only");
+        assert!(err.message().contains("Duplicate"));
+
+        let err = GitWriter::pull_planned(
+            &path,
+            &["pull".into(), "--autostash".into(), "--autostash".into()],
+        )
+        .expect_err("must reject duplicate --autostash");
+        assert!(err.message().contains("Duplicate"));
+
+        // Flags after positionals rejected
+        let err =
+            GitWriter::pull_planned(&path, &["pull".into(), "origin".into(), "--ff-only".into()])
+                .expect_err("must reject flag after positional argument");
+        assert!(err.message().contains("before positional"));
+
+        let err = GitWriter::pull_planned(
+            &path,
+            &["pull".into(), "origin".into(), "--autostash".into()],
+        )
+        .expect_err("must reject --autostash after positional argument");
+        assert!(err.message().contains("before positional"));
+
+        // Unknown flags rejected
+        let err = GitWriter::pull_planned(&path, &["pull".into(), "--force".into()])
+            .expect_err("must reject unknown pull flag");
+        assert!(err.message().contains("Unsupported"));
+    }
+
+    #[test]
+    fn pull_planned_accepts_ff_only_and_autostash_and_non_head_fetch_rejects_autostash() {
+        // Set up a fast-forwardable clone with a dirty tracked file to exercise
+        // `--ff-only` + `--autostash` end to end.
+        let seed = init_repo_with_commit();
+        let origin = tempfile::TempDir::new().unwrap();
+        git_ok(
+            origin.path(),
+            &["clone", "-q", "--bare", &repo_path(&seed), "."],
+        );
+        let local = tempfile::TempDir::new().unwrap();
+        git_ok(
+            local.path(),
+            &["clone", "-q", &origin.path().to_string_lossy(), "."],
+        );
+        configure_identity(local.path());
+        crate::test_support::trust_repo(local.path());
+
+        let other = tempfile::TempDir::new().unwrap();
+        git_ok(
+            other.path(),
+            &["clone", "-q", &origin.path().to_string_lossy(), "."],
+        );
+        configure_identity(other.path());
+        std::fs::write(other.path().join("upstream.txt"), "from upstream\n").unwrap();
+        git_ok(other.path(), &["add", "upstream.txt"]);
+        git_ok(other.path(), &["commit", "-q", "-m", "upstream"]);
+        git_ok(other.path(), &["push", "-q", "origin", "HEAD"]);
+
+        // Dirty a tracked file in local, then pull with --ff-only --autostash.
+        std::fs::write(local.path().join("README.md"), "local dirty\n").unwrap();
+        let planned =
+            GitWriter::plan_pull(&repo_path(&local), None, None, None, Some(true), Some(true))
+                .unwrap();
+        assert_eq!(planned, ["pull", "--ff-only", "--autostash"]);
+        GitWriter::pull_planned(&repo_path(&local), &planned).unwrap();
+        assert!(local.path().join("upstream.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(local.path().join("README.md")).unwrap(),
+            "local dirty\n"
+        );
+
+        // Non-HEAD branch pull uses fast-forward fetch and rejects --autostash.
+        let main_branch = git_text(local.path(), &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(local.path(), &["checkout", "-q", "-b", "feature"]);
+        let non_head_err = GitWriter::plan_pull(
+            &repo_path(&local),
+            None,
+            Some(&main_branch),
+            None,
+            Some(true),
+            Some(true),
+        )
+        .expect_err("non-HEAD fetch must reject --autostash");
+        assert!(non_head_err.message().contains("--autostash"));
+
+        let non_head_plan = GitWriter::plan_pull(
+            &repo_path(&local),
+            None,
+            Some(&main_branch),
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            non_head_plan,
+            vec![
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("{main_branch}:{main_branch}")
+            ]
+        );
+    }
+
+    #[test]
+    fn pull_plan_and_list_remotes_repeated_timing_smoke() {
+        let dir = init_repo_with_commit();
+        git_ok(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://example.com/upstream.git",
+            ],
+        );
+        git_ok(
+            dir.path(),
+            &["remote", "add", "fork", "https://example.com/fork.git"],
+        );
+        let path = repo_path(&dir);
+
+        let mut plan_ms = Vec::with_capacity(5);
+        let mut list_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let planned = GitWriter::plan_pull(
+                &path,
+                Some("upstream"),
+                Some("main"),
+                None,
+                Some(true),
+                Some(true),
+            )
+            .unwrap();
+            assert_eq!(
+                planned,
+                ["pull", "--ff-only", "--autostash", "upstream", "main"]
+            );
+            plan_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            let remotes = crate::engine::remotes::list(&path).unwrap();
+            assert_eq!(remotes.remotes.len(), 2);
+            list_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        plan_ms.sort_by(|a, b| a.total_cmp(b));
+        list_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "timing(5x): plan_pull median={:.3}ms range=[{:.3}, {:.3}]ms | list_remotes median={:.3}ms range=[{:.3}, {:.3}]ms",
+            plan_ms[2], plan_ms[0], plan_ms[4], list_ms[2], list_ms[0], list_ms[4]
         );
     }
 
@@ -11094,7 +11495,7 @@ mod tests {
             GitWriter::pull_rebase_config(&repo_path(&local)).unwrap(),
             None
         );
-        GitWriter::pull(&repo_path(&local), None, None, Some(true)).unwrap();
+        GitWriter::pull(&repo_path(&local), None, None, Some(true), None, None).unwrap();
         assert_eq!(parents_of_head(&local), 1, "rebased, not merged");
         let log = git_text(local.path(), &["log", "--format=%s", "-3"]).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["mine", "theirs", "init"]);

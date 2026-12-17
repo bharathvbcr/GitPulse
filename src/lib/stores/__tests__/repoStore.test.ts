@@ -5735,3 +5735,39 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("repoStore.pull strategy options", () => {
+  it("forwards ffOnly and autostash to cmd_pull only when specified", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_pull: async (_cmd, args) => {
+          calls.push((args ?? {}) as Record<string, unknown>);
+          return "ok" as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+
+    await store.pull();
+    await store.pull(undefined, undefined, true);
+    await store.pull(undefined, undefined, undefined, undefined, { ffOnly: true });
+    await store.pull("upstream", "main", undefined, undefined, { autostash: true });
+    await store.pull(undefined, undefined, undefined, undefined, { ffOnly: true, autostash: true });
+
+    expect(calls).toEqual([
+      { repoPath: "/r/a", remote: undefined, branch: undefined, rebase: undefined },
+      { repoPath: "/r/a", remote: undefined, branch: undefined, rebase: true },
+      { repoPath: "/r/a", remote: undefined, branch: undefined, rebase: undefined, ffOnly: true },
+      { repoPath: "/r/a", remote: "upstream", branch: "main", rebase: undefined, autostash: true },
+      {
+        repoPath: "/r/a",
+        remote: undefined,
+        branch: undefined,
+        rebase: undefined,
+        ffOnly: true,
+        autostash: true,
+      },
+    ]);
+  });
+});
