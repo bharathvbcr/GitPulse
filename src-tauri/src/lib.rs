@@ -1159,3 +1159,93 @@ pub fn run() {
             desktop::handle_run_event(app, &event);
         });
 }
+
+#[cfg(test)]
+pub(crate) fn read_locked_crate_file(crate_name: &str, rel_path: &str) -> String {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(manifest_dir.join("Cargo.lock"))
+        .expect("read src-tauri/Cargo.lock");
+    let mut in_pkg = false;
+    let mut source: Option<&str> = None;
+    for line in lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            if in_pkg {
+                break;
+            }
+            continue;
+        }
+        if trimmed == format!("name = \"{crate_name}\"") {
+            in_pkg = true;
+            continue;
+        }
+        if in_pkg {
+            if let Some(rest) = trimmed
+                .strip_prefix("source = \"")
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                source = Some(rest);
+            }
+        }
+    }
+    let source = source.unwrap_or_else(|| panic!("Cargo.lock has no source for {crate_name}"));
+    let commit = source
+        .rsplit_once('#')
+        .map(|(_, hash)| hash)
+        .unwrap_or_else(|| panic!("Cargo.lock source for {crate_name} has no commit hash"));
+    let short = &commit[..commit.len().min(7)];
+    let is_markdev = crate_name.starts_with("markdev-");
+    let repo_prefix = if is_markdev {
+        "markdev-"
+    } else {
+        "devcouncil-"
+    };
+    let subdir = if is_markdev {
+        std::path::PathBuf::from("core")
+            .join("crates")
+            .join(crate_name)
+    } else {
+        std::path::PathBuf::from("rust").join(crate_name)
+    };
+    let mut homes: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(h) = std::env::var("CARGO_HOME") {
+        if !h.is_empty() {
+            homes.push(std::path::PathBuf::from(h));
+        }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.is_empty() {
+            homes.push(std::path::PathBuf::from(h).join(".cargo"));
+        }
+    }
+    if let Ok(h) = std::env::var("USERPROFILE") {
+        if !h.is_empty() {
+            homes.push(std::path::PathBuf::from(h).join(".cargo"));
+        }
+    }
+    homes.push(std::path::PathBuf::from("/opt/cargo"));
+    for home in homes {
+        let checkouts = home.join("git").join("checkouts");
+        let Ok(entries) = std::fs::read_dir(&checkouts) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.to_ascii_lowercase().starts_with(repo_prefix) {
+                continue;
+            }
+            for rev_dir in [short, commit] {
+                let candidate = entry.path().join(rev_dir).join(&subdir).join(rel_path);
+                if candidate.is_file() {
+                    return std::fs::read_to_string(&candidate).unwrap_or_else(|e| {
+                        panic!("failed to read {}: {e}", candidate.display())
+                    });
+                }
+            }
+        }
+    }
+    panic!("locked crate {crate_name} ({commit}) file {rel_path} not found in Cargo git checkouts");
+}

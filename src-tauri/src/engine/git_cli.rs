@@ -3658,7 +3658,7 @@ mod tests {
     /// and the reverse. Also pins the locale rule of [`lc_ctype_from_inherited`].
     #[test]
     fn textconv_guard_matches_the_vendored_guarded_args() {
-        let source = include_str!("../../vendored/dc-proc/src/lib.rs");
+        let source = crate::read_locked_crate_file("dc-proc", "src/lib.rs");
         let body = source
             .split("let guards: &[&str] = match sub.to_str() {")
             .nth(1)

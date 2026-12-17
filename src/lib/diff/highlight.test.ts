@@ -1,6 +1,4 @@
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   composeLineSpans,
@@ -323,9 +321,12 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     expect(syntaxHighlight).toHaveBeenCalledTimes(1);
   });
 
-  it("mirrors the backend's MAX_HIGHLIGHT_CODE_BYTES", () => {
-    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-    const rust = readFileSync(join(repoRoot, "src-tauri", "vendored", "markdev-highlight", "src", "lib.rs"), "utf8");
+  it("mirrors the backend's MAX_HIGHLIGHT_CODE_BYTES", async () => {
+    // @ts-expect-error ESM script without .d.ts
+    const { resolveLockedCrateFile } = (await import("../../../scripts/locked-crates.mjs")) as {
+      resolveLockedCrateFile: (crateName: string, relativePath: string) => string;
+    };
+    const rust = readFileSync(resolveLockedCrateFile("markdev-highlight", "src/lib.rs"), "utf8");
     const match = rust.match(/pub const MAX_HIGHLIGHT_CODE_BYTES: usize = ([\d_ *]+);/);
     expect(match, "MAX_HIGHLIGHT_CODE_BYTES not found in markdev-highlight/src/lib.rs").not.toBeNull();
     // The declaration is a product of integer literals, e.g. `1024 * 1024`.

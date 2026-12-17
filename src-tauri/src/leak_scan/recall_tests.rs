@@ -941,19 +941,22 @@ fn vendor_rank(rule_id: &str) -> (String, Tier, usize) {
     (stem.to_string(), Tier::Other, usize::MAX)
 }
 
-/// dc-redact's shape names, read from the vendored table's source: the crate
+/// dc-redact's shape names, read from the locked crate's source: the crate
 /// does not export the table. Used only for the "claims this vendor" label.
-const DC_REDACT_SOURCE: &str = include_str!("../../vendored/dc-redact/src/lib.rs");
+fn dc_redact_source() -> &'static str {
+    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| crate::read_locked_crate_file("dc-redact", "src/lib.rs"))
+}
 
-/// FNV-1a of the vendored table's source as compiled into this run. `ENGINE`
-/// is a constant and says which table was vendored; this says which one was
+/// FNV-1a of the locked table's source as compiled into this run. `ENGINE`
+/// is a constant and says which table was locked; this says which one was
 /// measured, so a run against a swapped-in older table labels itself.
 fn dc_redact_fingerprint() -> String {
-    format!("{:016x}", stable_seed(DC_REDACT_SOURCE))
+    format!("{:016x}", stable_seed(dc_redact_source()))
 }
 
 fn dc_redact_shape_names() -> BTreeSet<String> {
-    DC_REDACT_SOURCE
+    dc_redact_source()
         .split("name: \"")
         .skip(1)
         .filter_map(|rest| rest.split_once('"').map(|(name, _)| name.to_string()))

@@ -3,7 +3,7 @@ import { STATUS_LABELS, type TaskDraft, type TaskStatus } from "./client";
 import { displayTitle } from "./taskDelete";
 import { formatLogsSection } from "./taskLogs";
 import { LIST_BULLET as BULLET, SUBTASK_PLACEHOLDER as PLACEHOLDER_CRITERIA, stripListMarker } from "./intake";
-import AGENT_GUIDANCE from "../../../src-tauri/vendored/dc-store/src/workbench/agent_guidance.md?raw";
+import AGENT_GUIDANCE from "../../../packages/devcouncil-assets/agent_guidance.md?raw";
 
 export const MAX_AGENT_COPY_TASKS = 8;
 export const MAX_SUBTASKS = 128;

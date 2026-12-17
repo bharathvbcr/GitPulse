@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { readLockedCrateRev, resolveLockedCrateFile } from "./locked-crates.mjs";
 
 /**
  * `docs/ARCHIVE_SEPARATION.md` records how a task's archived flag became
@@ -14,11 +15,10 @@ import { describe, expect, it } from "vitest";
 const url = (path: string) => new URL(`../${path}`, import.meta.url);
 const read = (path: string) => readFileSync(url(path), "utf8");
 
-const STORE = "src-tauri/vendored/dc-store/src/workbench/mod.rs";
-const MIGRATION = "src-tauri/vendored/dc-store/src/workbench/items.sql";
+const STORE = "dc-store/src/workbench/mod.rs";
 const record = read("docs/ARCHIVE_SEPARATION.md");
-const store = read(STORE);
-const migration = read(MIGRATION);
+const store = readFileSync(resolveLockedCrateFile("dc-store", "src/workbench/mod.rs"), "utf8");
+const migration = readFileSync(resolveLockedCrateFile("dc-store", "src/workbench/items.sql"), "utf8");
 
 /** The `input.fields(&[...])` list at the top of one function body. */
 function acceptedFields(source: string, fn: string): string[] {
@@ -62,7 +62,7 @@ describe("the store the record describes", () => {
 
   it("filters and orders a list the way the record says", () => {
     const fields = acceptedFields(store, "list_items");
-    expect(fields).toEqual(["limit", "cursor", "workspace_id", "repository_id", "status", "query", "archived", "order", "deleted"]);
+    expect(fields).toEqual(["limit", "cursor", "workspace_id", "repository_id", "status", "query", "archived", "order", "deleted", "label", "updated_since"]);
     for (const order of ["board", "completed", "updated"]) {
       expect(store).toContain(`Some("${order}")`);
       expect(record).toContain(`\`${order}\``);
@@ -78,19 +78,16 @@ describe("the store the record describes", () => {
     expect(record).toContain(`Schema version is **${terminal}**.`);
   });
 
-  it("leaves the vendored commit to VENDOR.json instead of copying it", () => {
-    const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json"));
-    const dcStore = vendor.crates.find((crate: { name: string }) => crate.name === "dc-store");
-    expect(dcStore, "VENDOR.json must describe dc-store").toBeDefined();
-    const commit: string = dcStore.origin.commit;
-    expect(commit, "VENDOR.json must record a full commit").toMatch(/^[0-9a-f]{40}$/);
-    // A copy in this record goes stale on the next re-vendor, which is what
-    // made every re-vendor break this suite. It names the commit by pointing
-    // at VENDOR.json, and no abbreviation of any length may stand in for it.
+  it("leaves the locked commit to Cargo.lock instead of copying it", () => {
+    const commit = readLockedCrateRev("dc-store");
+    expect(commit, "Cargo.lock must record a full commit for dc-store").toMatch(/^[0-9a-f]{40}$/);
+    // A copy in this record goes stale on the next pin bump, which is what
+    // made every bump break this suite. It names the commit by pointing
+    // at Cargo.lock, and no abbreviation of any length may stand in for it.
     for (let length = 7; length <= 40; length++) {
-      expect(record, "the record must not copy the vendored commit").not.toContain(commit.slice(0, length));
+      expect(record, "the record must not copy the locked commit").not.toContain(commit!.slice(0, length));
     }
-    expect(record).toContain("VENDOR.json");
+    expect(record).toContain("Cargo.lock");
   });
 });
 

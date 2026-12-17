@@ -225,15 +225,19 @@ describe("the agent guidance every task handoff carries", () => {
     expect(GUIDANCE).toMatch(/not restate the task as a smaller or easier one/);
   });
 
-  it("is the store's own section, rendered the way the store renders it", () => {
+  it("is the store's own section, rendered the way the store renders it", async () => {
     // dc-store owns the text: every saved brief opens with it, and the
     // terminal and managed lanes deliver that brief. The copy lane renders the
     // same file for unsaved drafts, under the heading the store declares, so a
     // draft and a saved brief cannot drift apart.
-    const vendored = new URL("../src-tauri/vendored/dc-store/src/workbench/", import.meta.url);
-    const text = readFileSync(new URL("agent_guidance.md", vendored), "utf8").trim();
+    const { resolveLockedCrateFile } = await import("./locked-crates.mjs");
+    const text = readFileSync(resolveLockedCrateFile("dc-store", "src/workbench/agent_guidance.md"), "utf8").trim();
+    const synced = readFileSync(new URL("../packages/devcouncil-assets/agent_guidance.md", import.meta.url), "utf8").trim();
+    expect(synced).toBe(text);
     expect(text.length).toBeGreaterThan(1000);
-    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(readFileSync(new URL("briefs.rs", vendored), "utf8"))?.[1];
+    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(
+      readFileSync(resolveLockedCrateFile("dc-store", "src/workbench/briefs.rs"), "utf8"),
+    )?.[1];
     expect(heading).toBeDefined();
     expect(GUIDANCE).toBe(`${heading}\n${text}`);
     // No GitPulse-side copy may come back beside the store's.

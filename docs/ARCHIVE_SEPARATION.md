@@ -12,15 +12,14 @@ pins each claim below to the vendored source.
 
 ## The store (dc-store schema 11)
 
-`dc-store` is vendored from DevCouncil
-([`src-tauri/vendored/VENDOR.json`](../src-tauri/vendored/VENDOR.json) records
-the crate's origin commit; it is deliberately not repeated here, so a re-vendor
-cannot leave this record naming a commit that is no longer the vendored one). The schema 11 change was made upstream on DevCouncil's
-`feat/workbench-schema-11` branch, corrected on `fix/workbench-schema-11-audit`
-(below), and re-vendored with
-`node scripts/vendor-crates.mjs --crate=dc-store`, never edited here.
+`dc-store` is consumed from DevCouncil as a locked Cargo git dependency
+([`src-tauri/Cargo.lock`](../src-tauri/Cargo.lock) records
+the crate's origin commit; it is deliberately not repeated here, so a pin bump
+cannot leave this record naming a commit that is no longer the locked one). The schema 11 change was made upstream on DevCouncil's
+`feat/workbench-schema-11` branch and corrected on `fix/workbench-schema-11-audit`
+(below), never edited here.
 
-Schema version is **17**. The 11 → 12 rung only adds refinement proposals
+Schema version is **19**. The 11 → 12 rung only adds refinement proposals
 (`kind`, and an `acceptance_criteria` lock) and moves the version; the 12 → 13
 rung only moves it too, fencing the short request receipts (a retry rebuilds its
 response from the event, which a schema 12 host would not do); the 13 → 14 rung

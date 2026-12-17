@@ -15,19 +15,41 @@ pub(crate) fn aws_key_id() -> String {
 
 #[test]
 fn the_engine_names_the_vendored_table_version() {
-    let manifest = include_str!("../../vendored/dc-redact/Cargo.toml");
-    let version = manifest
-        .lines()
-        .find_map(|l| l.strip_prefix("version = \""))
-        .and_then(|v| v.strip_suffix('"'))
-        .expect("dc-redact manifest has a version");
-    let vendor: serde_json::Value =
-        serde_json::from_str(include_str!("../../vendored/VENDOR.json")).expect("VENDOR.json");
-    let commit = vendor["crates"]
-        .as_array()
-        .and_then(|crates| crates.iter().find(|c| c["name"] == "dc-redact"))
-        .and_then(|c| c["origin"]["commit"].as_str())
-        .expect("VENDOR.json records dc-redact's commit");
+    let lock = include_str!("../../Cargo.lock");
+    let mut in_dc_redact = false;
+    let mut version: Option<&str> = None;
+    let mut source: Option<&str> = None;
+    for line in lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            if in_dc_redact {
+                break;
+            }
+            continue;
+        }
+        if trimmed == "name = \"dc-redact\"" {
+            in_dc_redact = true;
+            continue;
+        }
+        if !in_dc_redact {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("version = \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            version = Some(rest);
+        } else if let Some(rest) = trimmed
+            .strip_prefix("source = \"")
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            source = Some(rest);
+        }
+    }
+    let version = version.expect("Cargo.lock records dc-redact's version");
+    let commit = source
+        .and_then(|s| s.rsplit_once('#').map(|(_, hash)| hash))
+        .expect("Cargo.lock records dc-redact's commit");
     assert_eq!(
         ENGINE,
         format!("dc-redact {version} (devcouncil@{})", &commit[..8])

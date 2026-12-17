@@ -62,7 +62,7 @@ flowchart TD
         direction TB
         UIHost["Svelte 5 UI (Work · Mavi · Code · History · Insights)"]
         RustIPC["Rust Core (473 Handlers, Tauri 2 IPC)"]
-        InProcessReaders["In-process Vendored Readers<br/>(<code>src-tauri/vendored/</code>)"]
+        InProcessReaders["In-process Locked Readers<br/>(<code>src-tauri/Cargo.lock</code>)"]
         CLIGate["Live Indexing Gate & Daemon Probe<br/>(<code>src-tauri/src/devmap/</code>)"]
         HarnessClient["Harness Client & Grants<br/>(<code>src-tauri/src/harness/</code>)"]
         WorkbenchCmd["Workbench Bridge<br/>(<code>src-tauri/src/workbench.rs</code>)"]

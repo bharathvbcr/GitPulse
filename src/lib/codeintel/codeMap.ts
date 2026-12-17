@@ -1,6 +1,6 @@
 /**
  * The one seam through which GitPulse consumes DevCouncil's shared code-map
- * package (vendored at `src-tauri/vendored/devmap-query/assets/code-map/src`).
+ * package (synced at `packages/devcouncil-assets/code-map/src`).
  *
  * The package owns the pure map logic (payload layout, navigation, globe
  * projection, area tree, label disambiguation, the canvas renderer) so the
@@ -13,7 +13,7 @@
  * Nothing under `assets/code-map/src/page` (the DOM shell of the standalone
  * page) or `assets/code-map/tests` (DevCouncil's bun suite) is imported or
  * type-checked from here. App code imports from this file, never from the
- * vendored path, so a package move is a one-file change.
+ * package path directly, so a package move is a one-file change.
  */
 
 import { getLanguageIconColor } from "../language/languageLogos";
@@ -24,7 +24,7 @@ import {
   type CodeGraphGlobeFrame,
   type CodeGraphHit,
   type CodeGraphPaintRequest,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
+} from "../../../packages/devcouncil-assets/code-map/src/codeGraphRenderer";
 import {
   buildCodeGraphModel as packageBuildCodeGraphModel,
   CODE_GRAPH_LAYOUT_HEIGHT,
@@ -32,13 +32,13 @@ import {
   layoutNodes as packageLayoutNodes,
   type CodeGraphModel,
   type LaidOutNode,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-import type { GraphVizLink, GraphVizNode } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
+} from "../../../packages/devcouncil-assets/code-map/src/graphPayload";
+import type { GraphVizLink, GraphVizNode } from "../../../packages/devcouncil-assets/code-map/src/types";
 
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTree";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTreeNav";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/globeLayout";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphNavigation";
+export * from "../../../packages/devcouncil-assets/code-map/src/areaTree";
+export * from "../../../packages/devcouncil-assets/code-map/src/areaTreeNav";
+export * from "../../../packages/devcouncil-assets/code-map/src/globeLayout";
+export * from "../../../packages/devcouncil-assets/code-map/src/graphNavigation";
 export {
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
@@ -52,9 +52,9 @@ export {
   type GraphCommunity,
   type LaidOutNode,
   type TruncationLegend,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
+} from "../../../packages/devcouncil-assets/code-map/src/graphPayload";
+export * from "../../../packages/devcouncil-assets/code-map/src/labelDisambiguation";
+export * from "../../../packages/devcouncil-assets/code-map/src/nodeLabel";
 export {
   DEFAULT_CODE_GRAPH_THEME,
   GLOBE_LABEL_MIN_DEPTH,
@@ -63,7 +63,7 @@ export {
   type CodeGraphHitKind,
   type CodeGraphPaintRequest,
   type CodeGraphTheme,
-} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
+} from "../../../packages/devcouncil-assets/code-map/src/codeGraphRenderer";
 
 let layoutCount = 0;
 let hitTestCount = 0;
