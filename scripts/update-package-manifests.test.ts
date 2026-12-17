@@ -126,7 +126,7 @@ describe("distribution installers, license SPDX posture, and macOS signing confi
     expect(ps1).not.toMatch(/if\s*\(\s*\$IsBeta\s*\)\s*\{/);
   });
 
-  it("passes POSIX sh syntax validation and dry-run resolution in distribution/install.sh", () => {
+  it.skipIf(process.platform === "win32")("passes POSIX sh syntax validation and dry-run resolution in distribution/install.sh", () => {
     const scriptPath = path.join(REPO_ROOT, "distribution", "install.sh");
     const syntax = spawnSync("sh", ["-n", scriptPath], { encoding: "utf8" });
     expect(syntax.status, syntax.stderr).toBe(0);

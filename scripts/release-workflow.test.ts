@@ -233,8 +233,9 @@ describe("release workflow contracts", () => {
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       expect(pinsCheckoutFirst(block), name).toBe(true);
     }
-    // The macOS jobs in build-installers.yml check out by tag and compare against inputs.commit.
-    for (const name of ["macos-frontend", "macos-arch", "macos-bundle"]) {
+    // All build jobs in build-installers.yml check out by tag and compare against inputs.commit
+    // (satisfying CodeQL's cache-poisoning query while pinning HEAD to preflight's commit).
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle"]) {
       const block = buildJob(name);
       expect(block, name).not.toContain("ref: ${{ inputs.commit }}");
       expect(pinsCheckoutFirst(block, "${{ inputs.commit }}"), name).toBe(true);
@@ -293,7 +294,8 @@ it("pins all build and verification jobs to the preflight commit", () => {
   expect(afterPrepare).toContain("commit: ${{ needs.preflight.outputs.commit }}");
   expect(afterPrepare).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(afterPrepare).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
-  expect(buildWorkflow).toContain("ref: ${{ inputs.commit }}");
+  expect(buildWorkflow).not.toContain("ref: ${{ inputs.commit }}");
+  expect(buildWorkflow).toContain("PREFLIGHT_COMMIT: ${{ inputs.commit }}");
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {

@@ -369,7 +369,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-installers.yml
     with:
-      tag: ${{ env.RELEASE_TAG }}
+      tag: ${{ inputs.tag || github.ref_name }}
       commit: ${{ needs.preflight.outputs.commit }}
       save_cache: ${{ github.event_name == 'push' }}
 
@@ -386,7 +386,7 @@ jobs:
     with:
       commit: ${{ needs.preflight.outputs.commit }}
       version: ${{ needs.preflight.outputs.version }}
-      tag: ${{ env.RELEASE_TAG }}
+      tag: ${{ inputs.tag || github.ref_name }}
 
   # Automated Windows CI verification of signed NSIS and MSI installers:
   # silent NSIS install -> startup smoke-check -> silent NSIS uninstall ->
