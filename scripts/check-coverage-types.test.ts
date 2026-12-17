@@ -528,3 +528,43 @@ describe("check:types on a flattened LedgerStatus", () => {
     }
   }
 });
+
+describe("check:types on exported Error classes", () => {
+  it("parses own fields and Error.message from an exported class and catches drift", () => {
+    const rust = parseRustStructs(
+      "#[derive(Serialize)]\npub struct WireError { pub code: String, pub message: String }",
+      ["WireError"],
+    );
+    const matchingTs = parseTsInterfaces(
+      `export class WireError extends Error {
+        readonly code: string;
+        constructor(code: string, message: string) {
+          super(message);
+          this.code = code;
+        }
+      }`,
+      ["WireError"],
+    );
+    expect(matchingTs.violations).toEqual([]);
+    expect(matchingTs.unparseable).toEqual([]);
+    const ok = compareTypes(rust, matchingTs, ["WireError"]);
+    expect(ok.drifts).toEqual([]);
+    expect(ok.typeDrifts).toEqual([]);
+    expect(ok.fieldCount).toBe(2);
+
+    const driftedTs = parseTsInterfaces(
+      `export class WireError extends Error {
+        readonly code: number;
+        constructor(code: number, message: string) {
+          super(message);
+          this.code = code;
+        }
+      }`,
+      ["WireError"],
+    );
+    const bad = compareTypes(rust, driftedTs, ["WireError"]);
+    expect(bad.typeDrifts).toHaveLength(1);
+    expect(bad.typeDrifts[0]?.field).toBe("code");
+  });
+});
+
