@@ -193,10 +193,7 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="pull-strategy-ff-only"
-      onclick={() =>
-        runAndClose(() =>
-          repoStore.pull(undefined, undefined, undefined, undefined, { ffOnly: true }),
-        )}
+      onclick={() => runAndClose(() => repoStore.pull(undefined, undefined, undefined, undefined, { ffOnly: true }))}
     >
       <ArrowDownToLine size={13} class="shrink-0 text-textMuted" />
       <span>Pull (fast-forward only)</span>
@@ -226,10 +223,7 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="pull-strategy-autostash"
-      onclick={() =>
-        runAndClose(() =>
-          repoStore.pull(undefined, undefined, undefined, undefined, { autostash: true }),
-        )}
+      onclick={() => runAndClose(() => repoStore.pull(undefined, undefined, undefined, undefined, { autostash: true }))}
     >
       <ArrowDownToLine size={13} class="shrink-0 text-textMuted" />
       <span>Pull (autostash)</span>
