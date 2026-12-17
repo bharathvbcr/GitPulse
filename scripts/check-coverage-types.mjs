@@ -109,6 +109,10 @@ const rust = (...parts) => path.join(REPO_ROOT, "src-tauri", "src", ...parts);
 /** @param {...string} parts */
 const ts = (...parts) => path.join(REPO_ROOT, "src", "lib", ...parts);
 
+/** @type {string | undefined} */
+let cachedDevmapQueryModelPath;
+
+/** @type {readonly { label: string, rustPath: string, tsPath: string, structs: readonly string[], flattenFrom?: string }[]} */
 export const CONTRACTS = Object.freeze([
   { label: "global-hygiene", rustPath: rust("storage", "hygiene", "global.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["ReclaimScopes", "CloneBudget", "CleanerConfig", "CleanerCandidate", "CleanerInventory", "CleanerItem", "CleanerRun", "CleanerState"] },
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
@@ -360,8 +364,18 @@ export const CONTRACTS = Object.freeze([
   { label: "codeintel-suspects", rustPath: rust("codeintel", "suspects.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelTouchedSymbol", "CodeintelSuspect", "CodeintelSuspectScope", "CodeintelSuspectsPayload"] },
   // The query envelope's freshness object lives in the locked devmap-query crate
   // and is serialized as-is. Listing it here is what stops a field rename
-  // from looking like a verified bool on the TypeScript side.
-  { label: "codeintel-freshness", rustPath: resolveLockedCrateFile("devmap-query", path.join("src", "model.rs")), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
+  // from looking like a verified bool on the TypeScript side. Resolved lazily
+  // via a getter so `--help` and explicit `--rust`/`--ts` runs never require
+  // a populated Cargo cache or network access at module import time.
+  {
+    label: "codeintel-freshness",
+    get rustPath() {
+      cachedDevmapQueryModelPath ??= resolveLockedCrateFile("devmap-query", path.join("src", "model.rs"));
+      return cachedDevmapQueryModelPath;
+    },
+    tsPath: ts("codeintel", "types.ts"),
+    structs: ["SourceFreshness"],
+  },
   { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.

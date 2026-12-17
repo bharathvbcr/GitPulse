@@ -123,24 +123,45 @@ jobs:
           CONTRACTS_VERSION: ${{ inputs.manvi_contracts_version }}
         run: |
           set -euo pipefail
+          if [[ ! "$MANVI_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "error: invalid MANVI_REV: $MANVI_REV" >&2
+            exit 1
+          fi
+          trap 'rm -rf /tmp/manvi-upstream /tmp/manvi-contracts-out' EXIT
           git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git /tmp/manvi-upstream
           git -C /tmp/manvi-upstream checkout --quiet "$MANVI_REV"
           ver="$CONTRACTS_VERSION"
           if [ -z "$ver" ]; then
             ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/manvi-contracts/package.json","utf8")).version')"
           fi
-          if [ -f /tmp/manvi-upstream/scripts/pack-contracts-package.mjs ]; then
-            mkdir -p /tmp/manvi-contracts-out
-            node /tmp/manvi-upstream/scripts/pack-contracts-package.mjs \
-              --root /tmp/manvi-upstream \
-              --version "$ver" \
-              --commit "$MANVI_REV" \
-              --out-dir /tmp/manvi-contracts-out
-            rm -rf packages/manvi-contracts
-            mkdir -p packages/manvi-contracts
-            tar -xzf "/tmp/manvi-contracts-out/manvi-contracts-${ver}.tgz" -C packages/manvi-contracts --strip-components=1
+          if [ ! -f /tmp/manvi-upstream/scripts/pack-contracts-package.mjs ]; then
+            echo "error: Manvi revision $MANVI_REV does not provide scripts/pack-contracts-package.mjs; cannot refresh @bharathvbcr/manvi-contracts" >&2
+            exit 1
           fi
-          rm -rf /tmp/manvi-upstream /tmp/manvi-contracts-out
+          mkdir -p /tmp/manvi-contracts-out
+          node /tmp/manvi-upstream/scripts/pack-contracts-package.mjs \
+            --root /tmp/manvi-upstream \
+            --version "$ver" \
+            --commit "$MANVI_REV" \
+            --out-dir /tmp/manvi-contracts-out
+          rm -rf packages/manvi-contracts
+          mkdir -p packages/manvi-contracts
+          tar -xzf "/tmp/manvi-contracts-out/manvi-contracts-${ver}.tgz" -C packages/manvi-contracts --strip-components=1
+          EXPECTED_VER="$ver" EXPECTED_REV="$MANVI_REV" node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("packages/manvi-contracts/package.json", "utf8"));
+            if (pkg.version !== process.env.EXPECTED_VER) {
+              throw new Error(`version mismatch: expected ${process.env.EXPECTED_VER}, got ${pkg.version}`);
+            }
+            if (pkg.manvi?.commit !== process.env.EXPECTED_REV) {
+              throw new Error(`commit mismatch: expected ${process.env.EXPECTED_REV}, got ${pkg.manvi?.commit}`);
+            }
+            const actual = fs.readFileSync("packages/manvi-contracts/serve.ops.schema.json");
+            const upstream = fs.readFileSync("/tmp/manvi-upstream/contracts/serve.ops.schema.json");
+            if (!actual.equals(upstream)) {
+              throw new Error("unpacked serve.ops.schema.json does not match upstream Manvi revision");
+            }
+          '
 
       - name: Verify Contracts and Lockfiles
         shell: bash
@@ -156,6 +177,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUSH_TOKEN: ${{ secrets.PIN_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_WORKFLOW_TOKEN: ${{ secrets.PIN_SYNC_TOKEN != '' }}
           DC_REV: ${{ steps.resolve.outputs.devcouncil_rev }}
           MANVI_REV: ${{ steps.resolve.outputs.manvi_rev }}
         run: |
@@ -169,9 +192,14 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
           git add src-tauri/Cargo.toml src-tauri/Cargo.lock .github/workflows Containerfile.linux-test packages/manvi-contracts bun.lock
+          if ! git diff --cached --quiet -- .github/workflows && [ "$HAS_WORKFLOW_TOKEN" != "true" ]; then
+            echo "error: pushing .github/workflows/* updates requires the PIN_SYNC_TOKEN secret (PAT with contents:write and workflows:write); GITHUB_TOKEN cannot modify workflow files." >&2
+            exit 1
+          fi
           git commit -s -m "chore: sync DevCouncil (${DC_REV:0:12}) and Manvi (${MANVI_REV:0:12}) pins"
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force-with-lease origin "$branch"
+          git remote set-url origin "https://x-access-token:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          expected="$(git ls-remote --heads origin "refs/heads/$branch" | awk '{print $1}')"
+          git push --force-with-lease="refs/heads/${branch}:${expected}" origin "$branch"
           if ! gh pr view "$branch" >/dev/null 2>&1; then
             gh pr create \
               --head "$branch" \

@@ -624,7 +624,8 @@ export function scanHostRequestConsumerReachability(files, invoked) {
 
 /**
  * Verify that each declared `HostWorkbenchMethod` has a Rust dispatch arm in
- * `workbench.rs` or vendored `dc-store/src/workbench/mod.rs` (when present).
+ * `workbench.rs` or locked `dc-store/src/workbench/mod.rs` (when a Cargo.toml
+ * manifest is present beside `libPath`).
  *
  * @param {string} libPath
  * @param {Set<string>} declaredMethods
@@ -635,18 +636,20 @@ export function unimplementedHostWorkbenchMethods(libPath, declaredMethods) {
   const workbenchRs = path.join(crateSrc, "workbench.rs");
   if (!existsSync(workbenchRs)) return null;
   const sources = [readFileSync(workbenchRs, "utf8")];
-  try {
-    const manifestPath = path.resolve(crateSrc, "..", "Cargo.toml");
-    const dcStoreWorkbench = resolveLockedCrateFile(
-      "dc-store",
-      path.join("src", "workbench", "mod.rs"),
-      existsSync(manifestPath) ? manifestPath : undefined,
-    );
-    if (existsSync(dcStoreWorkbench)) {
-      sources.push(readFileSync(dcStoreWorkbench, "utf8"));
+  const manifestPath = path.resolve(crateSrc, "..", "Cargo.toml");
+  if (existsSync(manifestPath)) {
+    try {
+      const dcStoreWorkbench = resolveLockedCrateFile(
+        "dc-store",
+        path.join("src", "workbench", "mod.rs"),
+        manifestPath,
+      );
+      if (existsSync(dcStoreWorkbench)) {
+        sources.push(readFileSync(dcStoreWorkbench, "utf8"));
+      }
+    } catch {
+      // Isolated test fixtures with a minimal Cargo.toml lacking dc-store only check workbench.rs.
     }
-  } catch {
-    // Isolated test fixtures without a Cargo.toml beside lib.rs only check workbench.rs.
   }
   const combined = sources.join("\n");
   return [...declaredMethods]
