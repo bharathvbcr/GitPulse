@@ -3,7 +3,7 @@
  * switch, and Git-native Space backlog commands (`cmd_team_*`).
  */
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../ipc/invoke";
 import type {
   SpaceBacklogFieldResolution,
   SpaceBacklogListResult,

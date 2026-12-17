@@ -1634,7 +1634,7 @@
 
 <style>
   .team-subcard {
-    background: var(--c-surface-raised, var(--c-surface));
+    background: var(--bg-surface);
     border-radius: var(--gp-r-sm);
   }
 </style>
