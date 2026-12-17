@@ -469,6 +469,51 @@ describe("wire-shape normalization", () => {
     const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get("V")?.props;
     expect(wrong?.get("a")?.type).not.toBe(rust?.get("a")?.type);
   });
+
+  it("reads an exported Error subclass as its wire fields and catches drift", () => {
+    const rust = parseRustStructs(
+      `pub struct WorkbenchError {
+         pub code: String,
+         pub message: String,
+       }`,
+      ["WorkbenchError"],
+    );
+    const tsClass = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         readonly code: string;
+         constructor(code: string, message: string) {
+           super(message);
+           this.code = code;
+         }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(tsClass.violations).toEqual([]);
+    expect(tsClass.unparseable).toEqual([]);
+    expect(compareTypes(rust, tsClass, ["WorkbenchError"])).toEqual({
+      drifts: [],
+      typeDrifts: [],
+      fieldCount: 2,
+    });
+
+    // Parameter property form also matches.
+    const tsParamProp = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         constructor(readonly code: string, message: string) { super(message); }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(compareTypes(rust, tsParamProp, ["WorkbenchError"]).drifts).toEqual([]);
+
+    // Dropping extends Error loses `message`, and retyping `code` is caught.
+    const tsNoBase = parseTsInterfaces(
+      `export class WorkbenchError { readonly code: number; }`,
+      ["WorkbenchError"],
+    );
+    const diff = compareTypes(rust, tsNoBase, ["WorkbenchError"]);
+    expect(diff.drifts).toEqual([{ struct: "WorkbenchError", rustOnly: ["message"], tsOnly: [] }]);
+    expect(diff.typeDrifts.map((d) => d.field)).toEqual(["code"]);
+  });
 });
 
 // A flattened struct's TS mirror: every mutation of it must be caught.
