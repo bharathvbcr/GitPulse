@@ -472,8 +472,11 @@
   let selectedUnstagedSet = $derived(new Set(selectedUnstaged));
 
   $effect(() => {
-    const next = pruneSelection(fileSelection, stagedPaths, unstagedPaths);
-    if (next !== fileSelection) fileSelection = next;
+    const staged = stagedPaths;
+    const unstaged = unstagedPaths;
+    const current = untrack(() => fileSelection);
+    const next = pruneSelection(current, staged, unstaged);
+    if (next !== current) fileSelection = next;
   });
 
   function stageAll() {
@@ -492,7 +495,7 @@
     }
     if (isFiltering) {
       if (unstagedPaths.length === 0) return;
-      await repoStore.stageFiles(unstagedPaths);
+      void repoStore.stageFiles(unstagedPaths);
       return;
     }
     stageAll();
@@ -507,7 +510,7 @@
     }
     if (isFiltering) {
       if (stagedPaths.length === 0) return;
-      await repoStore.unstageFiles(stagedPaths);
+      void repoStore.unstageFiles(stagedPaths);
       return;
     }
     unstageAll();
