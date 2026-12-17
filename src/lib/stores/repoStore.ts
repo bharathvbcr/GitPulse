@@ -736,24 +736,34 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return repoFacts().map(toWipInput);
   }
 
-  async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
+  async function runStageBatch(
+    kind: IndexAction,
+    targetPaths?: readonly string[],
+  ): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
-      kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
-    );
+    const isSubset = targetPaths !== undefined;
+    if (isSubset && targetPaths.length === 0) return { ok: true };
+    const targetSet = isSubset ? new Set(targetPaths) : null;
+    const files = session.statuses.filter((file) => {
+      const eligible = kind === "unstage" ? file.is_staged : hasUnstagedChanges(file);
+      return eligible && (targetSet === null || targetSet.has(file.path));
+    });
     if (files.length === 0) return { ok: true };
     if (kind === "stage" && files.some((file) => file.is_conflicted)) {
       return {
         ok: false,
-        error: "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
+        error: isSubset
+          ? "Resolve conflicts before staging selected files. Stage each resolved file explicitly."
+          : "Resolve conflicts before staging all files. Stage each resolved file explicitly.",
       };
     }
     const filePaths = indexSelectionPaths(files, kind);
-    const finishActivity = beginMutation(session.path, `${kind}-all`);
+    const activityKind = isSubset ? kind : `${kind}-all`;
+    const finishActivity = beginMutation(session.path, activityKind);
     try {
       const outcome = await runMutating(
-        `${kind}-all`,
+        activityKind,
         `${filePaths.length} paths`,
         (path) => invokeFn("cmd_change_index", { repoPath: path, filePaths, action: kind }),
         { session, trackActivity: false, ...WORKTREE_ONLY },
@@ -852,6 +862,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    stageFiles: (filePaths: readonly string[]) => runStageBatch("stage", filePaths),
+    unstageFiles: (filePaths: readonly string[]) => runStageBatch("unstage", filePaths),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>

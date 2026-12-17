@@ -45,6 +45,24 @@ describe("Sidebar batch staging", () => {
     expect(source).toContain("stage all");
     expect(source).toContain("unstage all");
   });
+
+  it("wires multi-select row handlers, keyboard batch staging, and filter-scoped header actions", () => {
+    expect(source).toContain('from "../sidebar/fileSelection"');
+    expect(source).toContain("applyRowClick(");
+    expect(source).toContain("pruneSelection(");
+    expect(source).toContain("selectAllInSection(");
+    expect(source).toContain("clearSelection()");
+    expect(source).toContain("repoStore.stageFiles(");
+    expect(source).toContain("repoStore.unstageFiles(");
+    expect(source).toContain("aria-multiselectable=\"true\"");
+    expect(source).toContain("aria-selected={selected}");
+    expect(source).toContain("handleStagedKeydown");
+    expect(source).toContain("handleUnstagedKeydown");
+    expect(source).toContain("stage selected (${selectedUnstaged.length})");
+    expect(source).toContain("unstage selected (${selectedStaged.length})");
+    expect(source).toContain("stage filtered (${filteredUnstaged.length})");
+    expect(source).toContain("unstage filtered (${filteredStaged.length})");
+  });
 });
 
 describe("Sidebar resize shell", () => {

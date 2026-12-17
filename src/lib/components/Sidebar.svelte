@@ -82,6 +82,16 @@
     SIDEBAR_RESIZE_STEP,
   } from "../sidebar/metrics";
   import {
+    applyRowClick,
+    clearSelection,
+    emptySelection,
+    pruneSelection,
+    selectAllInSection,
+    selectedPathsForSection,
+    type FileSelectionState,
+    type SelectionSection,
+  } from "../sidebar/fileSelection";
+  import {
     AlertTriangle,
     Archive,
     ArrowDownToLine,
@@ -313,6 +323,7 @@
   let fileFilter = $state("");
   let stagedScroll = $state(0);
   let unstagedScroll = $state(0);
+  let fileSelection = $state<FileSelectionState>(emptySelection());
 
   /* --- Resize drag ---------------------------------------------------------- */
 
@@ -402,6 +413,7 @@
     () => $currentRepoPath,
     () => {
       fileFilter = "";
+      fileSelection = clearSelection();
       stagedScroll = 0;
       unstagedScroll = 0;
       if (bodyScroller) bodyScroller.scrollTop = 0;
@@ -450,14 +462,101 @@
   );
   // Row identity for VirtualList's keyed each, unique even if a status source
   // ever reports one path twice in a list (see uniqueRowKeys).
+  let stagedPaths = $derived(filteredStaged.map((f) => f.path));
+  let unstagedPaths = $derived(filteredUnstaged.map((f) => f.path));
   let stagedKeys = $derived(uniqueRowKeys(filteredStaged.map((f) => f.path)));
   let unstagedKeys = $derived(uniqueRowKeys(filteredUnstaged.map((f) => f.path)));
+  let selectedStaged = $derived(selectedPathsForSection(fileSelection, "staged"));
+  let selectedUnstaged = $derived(selectedPathsForSection(fileSelection, "unstaged"));
+  let selectedStagedSet = $derived(new Set(selectedStaged));
+  let selectedUnstagedSet = $derived(new Set(selectedUnstaged));
+
+  $effect(() => {
+    const next = pruneSelection(fileSelection, stagedPaths, unstagedPaths);
+    if (next !== fileSelection) fileSelection = next;
+  });
 
   function stageAll() {
     void repoStore.stageAll();
   }
   function unstageAll() {
     void repoStore.unstageAll();
+  }
+
+  async function stageBatchAction() {
+    if (selectedUnstaged.length > 0) {
+      const paths = [...selectedUnstaged];
+      const outcome = await repoStore.stageFiles(paths);
+      if (outcome.ok) fileSelection = clearSelection();
+      return;
+    }
+    if (isFiltering) {
+      if (unstagedPaths.length === 0) return;
+      await repoStore.stageFiles(unstagedPaths);
+      return;
+    }
+    stageAll();
+  }
+
+  async function unstageBatchAction() {
+    if (selectedStaged.length > 0) {
+      const paths = [...selectedStaged];
+      const outcome = await repoStore.unstageFiles(paths);
+      if (outcome.ok) fileSelection = clearSelection();
+      return;
+    }
+    if (isFiltering) {
+      if (stagedPaths.length === 0) return;
+      await repoStore.unstageFiles(stagedPaths);
+      return;
+    }
+    unstageAll();
+  }
+
+  function handleRowSelect(event: MouseEvent, section: SelectionSection, path: string): boolean {
+    const hasModifier = event.shiftKey || event.metaKey || event.ctrlKey;
+    if (hasModifier) event.preventDefault();
+    const visiblePaths = section === "staged" ? stagedPaths : unstagedPaths;
+    const result = applyRowClick(fileSelection, section, path, visiblePaths, event);
+    fileSelection = result.state;
+    return result.openDiff;
+  }
+
+  function handleSectionKeydown(event: KeyboardEvent, section: SelectionSection) {
+    const selected = section === "staged" ? selectedStaged : selectedUnstaged;
+    if (event.key === "Escape") {
+      if (fileSelection.paths.length > 0 || fileSelection.anchor !== null) {
+        event.preventDefault();
+        fileSelection = clearSelection();
+      }
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      fileSelection = selectAllInSection(
+        section,
+        section === "staged" ? stagedPaths : unstagedPaths,
+      );
+      return;
+    }
+    if ((event.key === "Enter" || event.key === " ") && selected.length > 0) {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("[data-single-row-action]")) return;
+      event.preventDefault();
+      if (section === "staged") {
+        void unstageBatchAction();
+      } else {
+        void stageBatchAction();
+      }
+    }
+  }
+
+  function handleStagedKeydown(event: KeyboardEvent) {
+    handleSectionKeydown(event, "staged");
+  }
+
+  function handleUnstagedKeydown(event: KeyboardEvent) {
+    handleSectionKeydown(event, "unstaged");
   }
 
   function pathClass(conflicted: boolean): string {
@@ -771,11 +870,20 @@
           {#if !sections.staged && stagedFiles.length > 0}
             <button
               type="button"
-              onclick={unstageAll}
-              title="Unstage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-danger transition-colors"
+              onclick={() => void unstageBatchAction()}
+              disabled={selectedStaged.length === 0 && isFiltering && filteredStaged.length === 0}
+              title={selectedStaged.length > 0
+                ? `Unstage ${selectedStaged.length} selected file${selectedStaged.length === 1 ? "" : "s"}`
+                : isFiltering
+                  ? `Unstage ${filteredStaged.length} filtered file${filteredStaged.length === 1 ? "" : "s"}`
+                  : "Unstage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-danger disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
-              unstage all
+              {selectedStaged.length > 0
+                ? `unstage selected (${selectedStaged.length})`
+                : isFiltering
+                  ? `unstage filtered (${filteredStaged.length})`
+                  : "unstage all"}
             </button>
           {/if}
         </div>
@@ -785,7 +893,14 @@
               {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
             </div>
           {:else}
-            <div style="height: {listHeight(filteredStaged.length)}px">
+            <div
+              role="listbox"
+              aria-multiselectable="true"
+              aria-label="Staged changes"
+              tabindex="-1"
+              onkeydown={handleStagedKeydown}
+              style="height: {listHeight(filteredStaged.length)}px"
+            >
               <VirtualList
                 items={filteredStaged}
                 rowHeight={CHANGE_ROW_HEIGHT}
@@ -796,8 +911,14 @@
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
+                    {@const selected = selectedStagedSet.has(f.path)}
+                    <div
+                      role="option"
+                      aria-selected={selected}
+                      class="pb-0.5 select-none"
+                      style="height: {CHANGE_ROW_HEIGHT}px"
+                    >
+                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 group transition-colors {selected ? 'bg-accent/15 ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover'}">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
@@ -805,7 +926,11 @@
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
                           class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
-                          onclick={() => repoStore.selectFileDiff(f.path, true)}
+                          onclick={(event) => {
+                            if (handleRowSelect(event, "staged", f.path)) {
+                              repoStore.selectFileDiff(f.path, true);
+                            }
+                          }}
                           title={f.path}
                         >
                           {#if parts.dir}
@@ -815,6 +940,7 @@
                         </button>
                         <button
                           type="button"
+                          data-single-row-action
                           onclick={(e) => {
                             e.stopPropagation();
                             void repoStore.unstageFile(f.path);
@@ -859,11 +985,20 @@
           {#if !sections.unstaged && unstagedFiles.length > 0}
             <button
               type="button"
-              onclick={stageAll}
-              title="Stage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-ok transition-colors"
+              onclick={() => void stageBatchAction()}
+              disabled={selectedUnstaged.length === 0 && isFiltering && filteredUnstaged.length === 0}
+              title={selectedUnstaged.length > 0
+                ? `Stage ${selectedUnstaged.length} selected file${selectedUnstaged.length === 1 ? "" : "s"}`
+                : isFiltering
+                  ? `Stage ${filteredUnstaged.length} filtered file${filteredUnstaged.length === 1 ? "" : "s"}`
+                  : "Stage all files"}
+              class="text-micro lowercase font-normal text-textMuted hover:text-ok disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
-              stage all
+              {selectedUnstaged.length > 0
+                ? `stage selected (${selectedUnstaged.length})`
+                : isFiltering
+                  ? `stage filtered (${filteredUnstaged.length})`
+                  : "stage all"}
             </button>
           {/if}
         </div>
@@ -873,7 +1008,14 @@
               {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
             </div>
           {:else}
-            <div style="height: {listHeight(filteredUnstaged.length)}px">
+            <div
+              role="listbox"
+              aria-multiselectable="true"
+              aria-label="Working tree changes"
+              tabindex="-1"
+              onkeydown={handleUnstagedKeydown}
+              style="height: {listHeight(filteredUnstaged.length)}px"
+            >
               <VirtualList
                 items={filteredUnstaged}
                 rowHeight={CHANGE_ROW_HEIGHT}
@@ -884,8 +1026,14 @@
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
+                    {@const selected = selectedUnstagedSet.has(f.path)}
+                    <div
+                      role="option"
+                      aria-selected={selected}
+                      class="pb-0.5 select-none"
+                      style="height: {CHANGE_ROW_HEIGHT}px"
+                    >
+                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 group transition-colors {selected ? 'bg-accent/15 ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover'}">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
@@ -893,7 +1041,11 @@
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
                           class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
-                          onclick={() => repoStore.selectFileDiff(f.path, false)}
+                          onclick={(event) => {
+                            if (handleRowSelect(event, "unstaged", f.path)) {
+                              repoStore.selectFileDiff(f.path, false);
+                            }
+                          }}
                           title={f.path}
                         >
                           {#if parts.dir}
@@ -903,6 +1055,7 @@
                         </button>
                         <button
                           type="button"
+                          data-single-row-action
                           onclick={(e) => {
                             e.stopPropagation();
                             void repoStore.stageFile(f.path);

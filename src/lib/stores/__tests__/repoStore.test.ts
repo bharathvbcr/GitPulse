@@ -2767,6 +2767,126 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({});
   });
 
+  it("stageFiles and unstageFiles send only the requested subset in one cmd_change_index call", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => [
+        { path: "a.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "b.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "c.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "s1.ts", status_code: "M ", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "s2.ts", status_code: "M ", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 },
+      ] as never,
+      cmd_change_index: async (_cmd, args) => {
+        calls.push(args);
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/subset");
+    expect((await store.stageFiles(["a.ts", "c.ts"])).ok).toBe(true);
+    expect((await store.unstageFiles(["s2.ts"])).ok).toBe(true);
+    expect(calls).toEqual([
+      { repoPath: "/r/subset", filePaths: ["a.ts", "c.ts"], action: "stage" },
+      { repoPath: "/r/subset", filePaths: ["s2.ts"], action: "unstage" },
+    ]);
+  });
+
+  it("unstageFiles expands selected renames to include old_path", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => [
+        { path: "new.txt", old_path: "old.txt", status_code: "R ", is_staged: true, is_conflicted: false, additions: 0, deletions: 0 },
+        { path: "other.txt", status_code: "M ", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 },
+      ] as never,
+      cmd_change_index: async (_cmd, args) => {
+        calls.push(args);
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/rename-subset");
+    expect((await store.unstageFiles(["new.txt"])).ok).toBe(true);
+    expect(calls).toEqual([
+      { repoPath: "/r/rename-subset", filePaths: ["new.txt", "old.txt"], action: "unstage" },
+    ]);
+  });
+
+  it("stageFiles refuses when a selected file is conflicted but allows clean subsets", async () => {
+    const calls: unknown[] = [];
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => [
+        { path: "clean.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "conflict.ts", status_code: "UU", is_staged: false, is_conflicted: true, additions: 1, deletions: 0 },
+      ] as never,
+      cmd_change_index: async (_cmd, args) => {
+        calls.push(args);
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/conflict-subset");
+    const refused = await store.stageFiles(["clean.ts", "conflict.ts"]);
+    expect(refused.ok).toBe(false);
+    expect(refused.error).toMatch(/conflict/i);
+    expect(calls).toEqual([]);
+
+    const allowed = await store.stageFiles(["clean.ts"]);
+    expect(allowed.ok).toBe(true);
+    expect(calls).toEqual([
+      { repoPath: "/r/conflict-subset", filePaths: ["clean.ts"], action: "stage" },
+    ]);
+  });
+
+  it("stageFiles and unstageFiles are no-ops for empty or non-matching subsets", async () => {
+    const mutation = vi.fn(async () => undefined as never);
+    let statusReads = 0;
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => {
+        statusReads += 1;
+        return [
+          { path: "a.ts", status_code: " M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+        ] as never;
+      },
+      cmd_change_index: mutation,
+    }));
+    await store.openRepo("/r/empty-subset");
+    expect(await store.stageFiles([])).toEqual({ ok: true });
+    expect(await store.unstageFiles([])).toEqual({ ok: true });
+    expect(await store.stageFiles(["missing.ts"])).toEqual({ ok: true });
+    expect(await store.unstageFiles(["a.ts"])).toEqual({ ok: true });
+    expect(mutation).not.toHaveBeenCalled();
+    expect(statusReads).toBe(1);
+  });
+
+  it("stageFiles runs exactly one status refresh on success and one on error", async () => {
+    let statusReads = 0;
+    let shouldFail = false;
+    const { store } = makeStore(makeInvoke({
+      cmd_get_status: async () => {
+        statusReads += 1;
+        return Array.from({ length: 10 }, (_, i) => ({
+          path: `f${i}.ts`,
+          status_code: " M",
+          is_staged: false,
+          is_conflicted: false,
+          additions: 1,
+          deletions: 0,
+        })) as never;
+      },
+      cmd_change_index: async () => {
+        if (shouldFail) throw new Error("index.lock busy");
+        return undefined as never;
+      },
+    }));
+    await store.openRepo("/r/refresh-subset"); // statusReads === 1
+    expect((await store.stageFiles(["f0.ts", "f1.ts", "f2.ts"])).ok).toBe(true);
+    expect(statusReads).toBe(2);
+
+    shouldFail = true;
+    const failed = await store.stageFiles(["f3.ts", "f4.ts"]);
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toContain("index.lock busy");
+    expect(statusReads).toBe(3);
+  });
+
   it("interactive rebase uses the same policy outcome and activity owner", async () => {
     const result = deferred<unknown>();
     const { store } = makeStore(makeInvoke({ cmd_rebase_interactive: async () => { await result.promise; throw new Error("Rebase blocked"); } }));
