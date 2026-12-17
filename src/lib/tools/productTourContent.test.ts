@@ -5,6 +5,7 @@ import { getTourChapters, powerTips, TOUR_CHAPTERS, workspaceSurfaces } from "./
 describe("product tour content", () => {
   it("lists one chapter per tour step, in step order", () => {
     const chapters = getTourChapters();
+    expect(chapters).toHaveLength(4);
     expect(chapters.map((chapter) => chapter.id)).toEqual([...TOUR_STEPS]);
     expect(chapters[0]).toBe(TOUR_CHAPTERS[TOUR_STEPS[0]]);
   });

@@ -597,5 +597,21 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("renders an enabled primary CTA and secondary recovery actions on the 'No agent work yet' empty state", () => {
+    const emptyBlock = source.slice(
+      source.indexOf('title="No agent work yet"'),
+      source.indexOf("{:else if visible.length > 0}"),
+    );
+    expect(emptyBlock).toContain("action={");
+    expect(emptyBlock).toContain("Open Mavi");
+    expect(emptyBlock).toContain("Connect an agent");
+    expect(emptyBlock).toContain("Open repository");
+    expect(emptyBlock).toContain("Open Terminal");
+    expect(emptyBlock).not.toMatch(/disabled:\s*true/);
+    expect(source).toContain('window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents" } }))');
+    expect(source).toContain('repoStore.setActiveTab("mavi")');
+    expect(source).toContain("repoStore.setTerminalOpen(true)");
+  });
 });
 

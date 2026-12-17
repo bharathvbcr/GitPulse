@@ -10,59 +10,29 @@ export interface TourChapterMeta {
 }
 
 export const TOUR_CHAPTERS: Readonly<Record<TourStepId, TourChapterMeta>> = {
-  welcome: {
-    id: "welcome",
-    shortLabel: "Welcome",
-    title: "Your work, in one place",
-    eyebrow: "Welcome to Waylode",
-  },
   repository: {
     id: "repository",
-    shortLabel: "Repo",
+    shortLabel: "Repository",
     title: "Start with a repository",
-    eyebrow: "Step 2 · Repositories",
-  },
-  views: {
-    id: "views",
-    shortLabel: "Views",
-    title: "Find your way around",
-    eyebrow: "Step 3 · Views & Lenses",
+    eyebrow: "Step 1 · Repositories",
   },
   workspace: {
     id: "workspace",
     shortLabel: "Workspace",
-    title: "Fleet, Agents, and the Dock",
-    eyebrow: "Step 4 · Workspace Surfaces",
-  },
-  tasks: {
-    id: "tasks",
-    shortLabel: "Tasks",
-    title: "Turn an idea into a task",
-    eyebrow: "Step 5 · Shared Task Board",
+    title: "Explore your workspace",
+    eyebrow: "Step 2 · Workspace",
   },
   "agents-setup": {
     id: "agents-setup",
-    shortLabel: "Tools",
-    title: "Connect agents and tools",
-    eyebrow: "Step 6 · Agents & Optional CLIs",
-  },
-  permissions: {
-    id: "permissions",
-    shortLabel: "Privacy",
-    title: "Access, on your terms",
-    eyebrow: "Step 7 · Privacy & Permissions",
-  },
-  tips: {
-    id: "tips",
-    shortLabel: "Tips",
-    title: "Shortcuts and power tips",
-    eyebrow: "Step 8 · Speed & Craft",
+    shortLabel: "Agents",
+    title: "Connect agents and Claude",
+    eyebrow: "Step 3 · Agents & Claude",
   },
   ready: {
     id: "ready",
     shortLabel: "Ready",
     title: "Ready when you are",
-    eyebrow: "Setup Complete",
+    eyebrow: "Step 4 · Setup Complete",
   },
 };
 

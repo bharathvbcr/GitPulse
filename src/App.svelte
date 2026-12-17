@@ -170,6 +170,7 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadWorkspaceImportModal = () => import("./lib/components/settings/WorkspaceImportModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -260,6 +261,7 @@
     });
   };
   let isBranchCleanupOpen = $state(false);
+  let isWorkspaceImportOpen = $state(false);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -271,6 +273,7 @@
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
+  let workspaceImportMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
@@ -280,6 +283,7 @@
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openWorkspaceImportDialog() { isWorkspaceImportOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -302,6 +306,7 @@
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
+    if (isWorkspaceImportOpen) workspaceImportMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -2062,6 +2067,9 @@
   <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->
   <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
+    onClone={openCloneDialog}
+    onScan={openWorkspaceImportDialog}
+    onImport={openWorkspaceImportDialog}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
@@ -2145,6 +2153,9 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if workspaceImportMounted}
+      <LazyMount load={loadWorkspaceImportModal} name="Workspace import" props={{ isOpen: isWorkspaceImportOpen, onClose: () => (isWorkspaceImportOpen = false) }} />
     {/if}
     <LeaderHud />
     <Tooltip />

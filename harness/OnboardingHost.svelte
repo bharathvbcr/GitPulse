@@ -24,6 +24,9 @@
     tour,
     workspace,
     openRepository,
+    openClone = () => {},
+    openScan = () => {},
+    openImport = () => {},
     openSettings,
     openTools,
     openPalette = () => {},
@@ -34,6 +37,9 @@
     tour: ProductTourStore;
     workspace: Writable<TourWorkspace>;
     openRepository: () => Promise<void>;
+    openClone?: () => void;
+    openScan?: () => void;
+    openImport?: () => void;
     openSettings: () => void;
     openTools: () => void;
     openPalette?: () => void;
@@ -94,6 +100,9 @@
   <ProductTour
     {tour}
     onOpenRepository={openRepository}
+    onClone={openClone}
+    onScan={openScan}
+    onImport={openImport}
     onSettings={openSettings}
     onTools={openTools}
     onTasks={tasks}

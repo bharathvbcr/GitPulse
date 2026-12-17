@@ -36,6 +36,7 @@
     ListChecks,
     Loader2,
     Play,
+    Plug,
     RefreshCw,
     Rows3,
     Search,
@@ -766,6 +767,20 @@
     // repository registered after the plane opened is still named.
     registered.want($board.runs.map((run) => run.repository_id));
   });
+  function openMaviFromEmpty() {
+    interfaceStore.setGlobalSurface("repository");
+    repoStore.setActiveTab("mavi");
+  }
+
+  function openAgentSetupFromEmpty() {
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents" } }));
+  }
+
+  function openTerminalFromEmpty() {
+    if (!$repoStore.currentPath) return;
+    interfaceStore.setGlobalSurface("repository");
+    repoStore.setTerminalOpen(true);
+  }
 </script>
 
 <svelte:window onkeydown={onWindowKey} onpointerdown={onWindowPointerDown} />
@@ -1298,7 +1313,32 @@
         {:else if plane.gaps.length > 0 || scanning}
           <div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div>
         {:else}
-          <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
+          <EmptyState
+            compact
+            icon={Bot}
+            title="No agent work yet"
+            hint="No agent checkouts, terminals or task runs in the open repositories. Connect a coding agent, open Mavi, or start a terminal to see live work here."
+            action={$repoStore.currentPath
+              ? { label: "Open Mavi", onClick: openMaviFromEmpty, icon: Bot }
+              : { label: "Connect an agent", onClick: openAgentSetupFromEmpty, icon: Plug }}
+          />
+          <div class="mt-1 flex flex-wrap items-center justify-center gap-2" data-testid="agents-empty-secondary-actions">
+            {#if $repoStore.currentPath}
+              <button type="button" class="gp-btn" data-size="sm" onclick={openAgentSetupFromEmpty}>
+                <Plug size={12} />
+                <span>Connect an agent</span>
+              </button>
+              <button type="button" class="gp-btn" data-size="sm" onclick={openTerminalFromEmpty}>
+                <SquareTerminal size={12} />
+                <span>Open Terminal</span>
+              </button>
+            {:else}
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void repoStore.pickAndOpenRepo()}>
+                <FolderOpen size={12} />
+                <span>Open repository</span>
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
     {:else if visible.length > 0}

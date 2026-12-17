@@ -9,16 +9,11 @@ function fixture(raw: string | null = null) {
 }
 
 describe("product walkthrough lifecycle", () => {
-  it("defines the 9 walkthrough steps in chapter order", () => {
+  it("defines the 4 repo-aware walkthrough steps in chapter order", () => {
     expect(TOUR_STEPS).toEqual([
-      "welcome",
       "repository",
-      "views",
       "workspace",
-      "tasks",
       "agents-setup",
-      "permissions",
-      "tips",
       "ready",
     ]);
   });
@@ -27,10 +22,13 @@ describe("product walkthrough lifecycle", () => {
     const { tour, storage } = fixture();
     tour.initialize();
     expect(get(tour).open).toBe(true);
+    expect(get(tour).version).toBe(2);
+    expect(get(tour).error).toBe(null);
     tour.next();
     const resumed = createProductTour(() => storage);
     resumed.initialize();
     expect(get(resumed).step).toBe(1);
+    expect(get(resumed).version).toBe(2);
   });
 
   it("persists Later without claiming completion and reopens at that step", () => {
@@ -58,7 +56,7 @@ describe("product walkthrough lifecycle", () => {
     tour.initialize(); tour.back();
     expect(get(tour).step).toBe(0);
     expect(tour.finish()).toBe(false);
-    for (let i = 0; i < 50; i++) tour.next();
+    for (let i = 0; i < 10; i++) tour.next();
     expect(get(tour).step).toBe(TOUR_STEPS.length - 1);
     expect(tour.finish()).toBe(true);
     const resumed = createProductTour(() => storage);
@@ -68,12 +66,12 @@ describe("product walkthrough lifecycle", () => {
     expect(get(resumed).step).toBe(0);
   });
 
-  it("jumps via goTo with clamping and persists the active step", () => {
+  it("jumps via goTo with clamping and persists version 2 progress", () => {
     const { tour, storage, readSaved } = fixture();
     tour.initialize();
-    tour.goTo(4);
-    expect(get(tour).step).toBe(4);
-    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 1, step: 4, status: "active" });
+    tour.goTo(2);
+    expect(get(tour).step).toBe(2);
+    expect(JSON.parse(readSaved() ?? "{}")).toEqual({ version: 2, step: 2, status: "active" });
 
     tour.goTo(-3);
     expect(get(tour).step).toBe(0);
@@ -93,16 +91,65 @@ describe("product walkthrough lifecycle", () => {
     const { tour } = fixture();
     tour.initialize();
     tour.dismiss();
-    tour.goTo(3);
+    tour.goTo(2);
     expect(get(tour).open).toBe(false);
     expect(get(tour).step).toBe(0);
   });
 
-  it.each(['null', '{}', '{', '{"version":2}', '{"version":1,"step":-1,"status":"active"}', '{"version":1,"step":99,"status":"active"}', '{"version":1,"step":0.5,"status":"active"}', '{"version":1,"step":0,"status":"granted"}'])("recovers invalid data: %s", raw => {
+  it("migrates version 1 completed and deferred records cleanly to version 2", () => {
+    const completed = fixture(JSON.stringify({ version: 1, step: 8, status: "completed" }));
+    completed.tour.initialize();
+    expect(get(completed.tour)).toMatchObject({
+      version: 2,
+      step: TOUR_STEPS.length - 1,
+      status: "completed",
+      open: false,
+      error: null,
+    });
+    completed.tour.open();
+    expect(get(completed.tour).step).toBe(0);
+    expect(JSON.parse(completed.readSaved() ?? "{}")).toEqual({ version: 2, step: 0, status: "active" });
+
+    const deferred = fixture(JSON.stringify({ version: 1, step: 5, status: "deferred" }));
+    deferred.tour.initialize();
+    expect(get(deferred.tour)).toMatchObject({
+      version: 2,
+      step: 2,
+      status: "deferred",
+      open: false,
+      error: null,
+    });
+
+    const active = fixture(JSON.stringify({ version: 1, step: 3, status: "active" }));
+    active.tour.initialize();
+    expect(get(active.tour)).toMatchObject({
+      version: 2,
+      step: 1,
+      status: "active",
+      open: true,
+      error: null,
+    });
+  });
+
+  it.each([
+    "null",
+    "{}",
+    "{",
+    "[]",
+    '{"version":3,"step":0,"status":"active"}',
+    '{"version":2}',
+    '{"version":2,"step":-1,"status":"active"}',
+    '{"version":2,"step":4,"status":"active"}',
+    '{"version":1,"step":9,"status":"active"}',
+    '{"version":2,"step":0.5,"status":"active"}',
+    '{"version":2,"step":0,"status":"granted"}',
+  ])("fails loudly with an explicit error state on invalid data: %s", (raw) => {
     const { tour } = fixture(raw);
     tour.initialize();
     expect(get(tour).open).toBe(true);
     expect(get(tour).step).toBe(0);
+    expect(get(tour).version).toBe(2);
+    expect(get(tour).error).toContain("couldn't be loaded");
   });
 
   it("reports unavailable storage and allows an explicit session-only exit", () => {
