@@ -65,3 +65,23 @@ describe("PulseHotspotMap rescan action", () => {
     expect(view).toContain("coverageMetric.refresh(path, { force: true })");
   });
 });
+
+describe("PulseHotspotMap keyboard accessibility", () => {
+  it("renders clickable hotspot rows as keyboard-focusable with a focus-visible ring", () => {
+    const body = render(PulseHotspotMap, {
+      props: {
+        topFiles: [{ path: "src/app.ts", additions: 40, deletions: 10, commits_count: 5 }],
+        coverageReport: null,
+      },
+    }).body;
+    expect(body).toMatch(/<tr[^>]*tabindex="0"[^>]*>/);
+    expect(body).toContain("focus-visible:outline-2 focus-visible:outline-accent");
+  });
+
+  it("activates rows on Enter and Space and prevents scroll jump on Space", () => {
+    expect(source).toContain('onkeydown={(event) => handleRowKeydown(event, hotspot.path)}');
+    expect(source).toContain('event.key !== "Enter" && event.key !== " "');
+    expect(source).toContain('if (event.key === " ") event.preventDefault()');
+    expect(source).toContain("onSelectFile?.(path)");
+  });
+});

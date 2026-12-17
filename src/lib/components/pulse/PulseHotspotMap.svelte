@@ -71,6 +71,13 @@
         return { tone: "ok", label: "Low" };
     }
   }
+
+  /** Activates a hotspot row from the keyboard without scrolling the table container on Space. */
+  function handleRowKeydown(event: KeyboardEvent, path: string) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    if (event.key === " ") event.preventDefault();
+    onSelectFile?.(path);
+  }
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-4">
@@ -172,8 +179,10 @@
           {#each filteredHotspots as hotspot (hotspot.path)}
             {@const badge = getRiskBadge(hotspot.riskLevel)}
             <tr
-              class="hover:bg-surfaceHover/60 transition-colors duration-(--gp-dur-instant) group cursor-pointer"
+              class="hover:bg-surfaceHover/60 transition-colors duration-(--gp-dur-instant) group cursor-pointer focus-visible:outline-2 focus-visible:outline-accent"
+              tabindex="0"
               onclick={() => onSelectFile?.(hotspot.path)}
+              onkeydown={(event) => handleRowKeydown(event, hotspot.path)}
             >
               <td class="py-2 px-3 font-mono text-textPrimary flex items-center gap-1.5 truncate max-w-xs sm:max-w-md">
                 <FileCode size={13} class="text-textMuted shrink-0" />

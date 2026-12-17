@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
@@ -99,5 +101,137 @@ describe("stylesheet carries no rules the shipped webviews cannot reach", () => 
     // how a stale copy misleads the next person to touch it.
     expect(css).not.toContain("-moz-range-track");
     expect(css).not.toContain("-moz-range-thumb");
+  });
+});
+
+const INTERACTIVE_TAGS = new Set(["input", "textarea", "select", "button", "a", "summary"]);
+const INTERACTIVE_ROLES = /\brole=["'](?:button|tab|menuitem|option|switch|checkbox|radio|combobox|textbox|searchbox|listbox|treeitem)["']/;
+const TABBABLE_ATTR = /\btabindex=(?:["']0["']|\{\s*0\s*\})/;
+const FOCUS_OUTLINE_NONE = /(?<![\w-])focus:outline-none(?![\w-])/;
+const ALLOWED_FOCUS_GUARD = /\bgp-field(?:-multi)?\b|\bgp-select\b|forced-colors:focus-visible:/;
+
+/** Walks `dir` and returns all `.svelte` file paths in deterministic order. */
+function listSvelteFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...listSvelteFiles(full));
+    } else if (entry.name.endsWith(".svelte")) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * Scans Svelte template markup for Tailwind `focus:outline-none` on interactive
+ * controls that neither wear a shared field utility (`gp-field` / `gp-select`)
+ * nor declare an explicit `forced-colors:focus-visible:` outline override.
+ * Programmatic focus targets (`tabindex="-1"`) and `focus-visible:outline-none`
+ * containers with forced-colors overrides are excluded to avoid false positives.
+ */
+function findUnwrappedFocusOutlineNoneViolations(source: string, fileLabel: string): string[] {
+  const stripped = source
+    .replace(/<script\b[\s\S]*?<\/script>/gi, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/<style\b[\s\S]*?<\/style>/gi, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, " "));
+
+  const violations: string[] = [];
+  let i = 0;
+  while (i < stripped.length) {
+    if (stripped[i] !== "<") {
+      i += 1;
+      continue;
+    }
+    const next = stripped[i + 1];
+    if (!next || !/[a-zA-Z]/.test(next)) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    let quote: string | null = null;
+    let braceDepth = 0;
+    i += 1;
+    while (i < stripped.length) {
+      const ch = stripped[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < stripped.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}" && braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (ch === ">" && braceDepth === 0) {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+
+    const tagText = stripped.slice(start, i);
+    if (!FOCUS_OUTLINE_NONE.test(tagText)) continue;
+    if (ALLOWED_FOCUS_GUARD.test(tagText)) continue;
+
+    const tagMatch = /^<([a-zA-Z][\w:-]*)/.exec(tagText);
+    if (!tagMatch) continue;
+    const tagName = tagMatch[1].toLowerCase();
+    const isInteractive =
+      INTERACTIVE_TAGS.has(tagName) ||
+      INTERACTIVE_ROLES.test(tagText) ||
+      TABBABLE_ATTR.test(tagText);
+    if (!isInteractive) continue;
+
+    const line = stripped.slice(0, start).split("\n").length;
+    violations.push(`${fileLabel}:${line} <${tagName}> uses focus:outline-none without gp-field or forced-colors:focus-visible outline`);
+  }
+  return violations;
+}
+
+describe("templates do not strip forced-colours outlines with Tailwind focus:outline-none", () => {
+  it("flags unwrapped controls using focus:outline-none while allowing guarded or programmatic targets", () => {
+    expect(
+      findUnwrappedFocusOutlineNoneViolations(
+        '<input type="text" class="w-full focus:outline-none focus:border-accent" />',
+        "Fixture.svelte",
+      ),
+    ).toEqual([
+      "Fixture.svelte:1 <input> uses focus:outline-none without gp-field or forced-colors:focus-visible outline",
+    ]);
+
+    expect(
+      findUnwrappedFocusOutlineNoneViolations(
+        '<button type="button" class="focus:outline-none">Save</button>',
+        "Fixture.svelte",
+      ),
+    ).toHaveLength(1);
+
+    expect(
+      findUnwrappedFocusOutlineNoneViolations(
+        [
+          '<input type="text" class="gp-field focus:outline-none" />',
+          '<input type="text" class="focus:outline-none forced-colors:focus-visible:[outline:2px_solid_Highlight]" />',
+          '<div tabindex="-1" class="focus:outline-none">stage</div>',
+          '<div tabindex="0" class="focus-visible:outline-none forced-colors:focus-visible:[outline:2px_solid_Highlight]">viewer</div>',
+        ].join("\n"),
+        "Fixture.svelte",
+      ),
+    ).toEqual([]);
+  });
+
+  it("has zero unwrapped focus:outline-none controls across Svelte templates", () => {
+    const srcRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const violations = listSvelteFiles(srcRoot).flatMap((filePath) =>
+      findUnwrappedFocusOutlineNoneViolations(
+        readFileSync(filePath, "utf8"),
+        relative(srcRoot, filePath),
+      ),
+    );
+    expect(violations).toEqual([]);
   });
 });
