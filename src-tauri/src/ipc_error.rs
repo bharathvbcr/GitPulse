@@ -378,6 +378,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_last_fetch_at",
     "cmd_list_branches",
     "cmd_list_remotes",
+    "cmd_list_repo_dir",
     "cmd_list_repo_files",
     "cmd_list_submodules",
     "cmd_list_tags",

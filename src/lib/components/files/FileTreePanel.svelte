@@ -4,7 +4,13 @@
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
-  import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    listFolderFiles,
+    listRepoDir,
+    listRepoFiles,
+    peekRepoListing,
+    repoListingRevision,
+  } from "../../files/repoListing";
   import {
     AlertCircle,
     ArrowLeft,
@@ -172,6 +178,12 @@
   // Replaced wholesale by each listing, never edited in place — a deep proxy
   // over tens of thousands of paths would buy nothing.
   let files = $state.raw<readonly string[]>([]);
+  let repoTruncated = $state(false);
+  let repoTotalCount = $state(0);
+  let dirFiles = $state.raw<Record<string, readonly string[]>>({});
+  let loadedDirs = $state<Record<string, boolean>>({});
+  let loadingDirs = $state<Record<string, boolean>>({});
+  let dirError = $state<{ dirPath: string; message: string } | null>(null);
   let isLoading = $state(false);
   let errorMsg = $state<string | null>(null);
   /**
@@ -184,6 +196,7 @@
   /** The repository `files` was listed for, so a switch never shows its rows. */
   let listedRepo: string | null = null;
   let inflight: AsyncGuard | null = null;
+  const dirGuards = new Map<string, AsyncGuard>();
 
   let query = $state("");
   let debouncedQuery = $state("");
@@ -652,6 +665,55 @@
       .map(([ext]) => ext);
   });
 
+  function cancelDirLoads() {
+    for (const guard of dirGuards.values()) guard.cancel();
+    dirGuards.clear();
+  }
+
+  function resetDirSlices() {
+    cancelDirLoads();
+    dirFiles = {};
+    loadedDirs = {};
+    loadingDirs = {};
+    dirError = null;
+  }
+
+  function collectDirPaths(paths: readonly string[]): Record<string, boolean> {
+    const next: Record<string, boolean> = {};
+    for (const p of paths) {
+      let idx = p.indexOf("/");
+      while (idx > 0) {
+        next[p.slice(0, idx)] = true;
+        idx = p.indexOf("/", idx + 1);
+      }
+    }
+    return next;
+  }
+
+  async function loadDirEntries(repo: string, dirPath: string, force = false) {
+    dirGuards.get(dirPath)?.cancel();
+    const guard = createAsyncGuard();
+    dirGuards.set(dirPath, guard);
+    loadingDirs = { ...loadingDirs, [dirPath]: true };
+    if (dirError?.dirPath === dirPath) dirError = null;
+    try {
+      const listing = await listRepoDir(repo, dirPath, { force });
+      if (!guard.isLive() || effectiveRepoPath !== repo) return;
+      dirFiles = { ...dirFiles, [dirPath]: listing.files };
+      loadedDirs = { ...loadedDirs, [dirPath]: true };
+    } catch (err: unknown) {
+      if (!guard.isLive() || effectiveRepoPath !== repo) return;
+      dirError = { dirPath, message: formatError(err) };
+    } finally {
+      if (dirGuards.get(dirPath) === guard) dirGuards.delete(dirPath);
+      if (guard.isLive()) {
+        const next = { ...loadingDirs };
+        delete next[dirPath];
+        loadingDirs = next;
+      }
+    }
+  }
+
   /**
    * `force` is for a caller that knows the tree changed behind the store's
    * back (this panel's own create, move and delete) or is retrying a failure.
@@ -664,16 +726,29 @@
     const held = force || folderMode ? null : peekRepoListing(repo);
     if (held) {
       // Re-entering the view with nothing changed: no call, and no blank frame.
-      files = held;
+      const repoChanged = repo !== listedRepo;
+      files = held.files;
+      repoTruncated = held.truncated;
+      repoTotalCount = held.total_count;
+      if (repoChanged) {
+        resetDirSlices();
+        if (held.truncated) collapsed = collectDirPaths(held.files);
+      }
       listedRepo = repo;
       hasLoaded = true;
       errorMsg = null;
       isLoading = false;
       return;
     }
-    if (repo !== listedRepo) {
+    const repoChanged = repo !== listedRepo;
+    if (repoChanged) {
       files = [];
+      repoTruncated = false;
+      repoTotalCount = 0;
+      resetDirSlices();
       hasLoaded = false;
+    } else if (force) {
+      resetDirSlices();
     }
     isLoading = true;
     errorMsg = null;
@@ -682,6 +757,8 @@
         const listing = await listFolderFiles(repo);
         if (!guard.isLive()) return;
         files = listing.files;
+        repoTruncated = false;
+        repoTotalCount = listing.files.length;
         listedRepo = listing.folderPath;
         hasLoaded = true;
         if (
@@ -696,9 +773,14 @@
           });
         }
       } else {
-        const list = await listRepoFiles(repo, { force });
+        const listing = await listRepoFiles(repo, { force });
         if (!guard.isLive()) return;
-        files = list;
+        files = listing.files;
+        repoTruncated = listing.truncated;
+        repoTotalCount = listing.total_count;
+        if (listing.truncated && (repoChanged || force)) {
+          collapsed = collectDirPaths(listing.files);
+        }
         listedRepo = repo;
         hasLoaded = true;
       }
@@ -716,6 +798,7 @@
   $effect(() => {
     return () => {
       inflight?.cancel();
+      cancelDirLoads();
       pathOpenGuard?.cancel();
     };
   });
@@ -741,10 +824,14 @@
     const folderMode = isBrowseFolder;
     void statusMembership;
     void $currentHeadTip;
+    void $repoListingRevision;
     untrack(() => {
       if (!repo) {
         inflight?.cancel();
         files = [];
+        repoTruncated = false;
+        repoTotalCount = 0;
+        resetDirSlices();
         listedRepo = null;
         hasLoaded = false;
         errorMsg = null;
@@ -760,12 +847,17 @@
     });
   });
 
-  let listedPaths = $derived.by(() =>
-    mergeListedAndStatusPaths(
-      files,
+  let listedPaths = $derived.by(() => {
+    const dirSlices = Object.values(dirFiles);
+    const mergedBase =
+      dirSlices.length === 0
+        ? files
+        : mergeListedAndStatusPaths(files, dirSlices.flat());
+    return mergeListedAndStatusPaths(
+      mergedBase,
       effectiveStatuses.map((s) => s.path),
-    ),
-  );
+    );
+  });
 
   /**
    * Filtering carries its own honesty flag: the path scan runs under a
@@ -887,7 +979,18 @@
   }
 
   function toggle(dirPath: string) {
-    collapsed = { ...collapsed, [dirPath]: !isCollapsed(dirPath) };
+    const wasCollapsed = isCollapsed(dirPath);
+    collapsed = { ...collapsed, [dirPath]: !wasCollapsed };
+    if (
+      wasCollapsed &&
+      !isBrowseFolder &&
+      repoTruncated &&
+      effectiveRepoPath &&
+      !loadedDirs[dirPath] &&
+      !loadingDirs[dirPath]
+    ) {
+      void loadDirEntries(effectiveRepoPath, dirPath);
+    }
   }
 
   function expandAll() {
@@ -1584,6 +1687,48 @@
     </div>
   {/if}
 
+  {#if repoTruncated && !isBrowseFolder && hasLoaded}
+    <div
+      data-testid="explorer-repo-truncated"
+      class="gp-notice shrink-0 text-meta mx-2 mt-1 flex items-center justify-between gap-2"
+      data-tone="warn"
+    >
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span
+          class="gp-chip shrink-0"
+          data-kind="label"
+          data-tone="warn"
+          title="Repository listing hit its file limit; expand folders to load more entries"
+          data-testid="explorer-browse-truncated"
+        >Partial</span>
+        <span class="truncate text-textMuted">
+          Showing {files.length.toLocaleString()} of {repoTotalCount.toLocaleString()} files — expand folders to load more
+        </span>
+      </div>
+    </div>
+  {/if}
+
+  {#if dirError && !isBrowseFolder}
+    <div
+      role="alert"
+      data-testid="explorer-dir-error"
+      class="gp-notice shrink-0 text-meta mx-2 mt-1"
+      data-tone="danger"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="truncate min-w-0" title={dirError.message}>Couldn't load {dirError.dirPath}: {dirError.message}</span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          onclick={() => {
+            if (effectiveRepoPath && dirError) void loadDirEntries(effectiveRepoPath, dirError.dirPath, true);
+          }}
+        >Try again</button>
+      </div>
+    </div>
+  {/if}
+
   <div class="px-2 pt-2 pb-1.5 shrink-0 max-h-[min(16rem,45%)] overflow-y-auto overscroll-contain space-y-1.5">
     {#if toolbarRow}
       <div class="pb-0.5" data-explorer-toolbar-row>
@@ -1976,6 +2121,9 @@
                       <FolderOpen size={13} class="shrink-0 text-warn" />
                     {/if}
                     <span class="whitespace-nowrap text-textPrimary font-medium">{r.name}</span>
+                    {#if loadingDirs[r.path]}
+                      <span class="text-micro text-textMuted shrink-0">Loading…</span>
+                    {/if}
                     {#if dirtyCount > 0}
                       <!-- A collapsed folder says how much it is hiding, not
                            merely that it hides something. -->

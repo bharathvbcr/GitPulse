@@ -131,6 +131,41 @@ export function statusPathKey(statuses: readonly Pick<StatusLike, "path">[]): st
 }
 
 /**
+ * True when a porcelain v1 status code can change which paths exist in the
+ * repository (untracked, added, deleted, renamed, or copied). Pure edits to
+ * already-tracked files (`M`, `MM`, `UU`, `T`) return false so saving a
+ * tracked file does not invalidate the cached repository file listing.
+ */
+export function isMembershipChangingStatusCode(code: string): boolean {
+  if (isUntrackedStatusCode(code)) return true;
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === "A" || ch === "D" || ch === "R" || ch === "C") return true;
+  }
+  return false;
+}
+
+/**
+ * Sorted status paths whose status codes can alter file-list membership.
+ * Excludes plain modifications to already-tracked paths so status polls on
+ * edited tracked files trigger zero full-listing IPC reloads.
+ */
+export function statusMembershipKey(
+  statuses: readonly Pick<StatusLike, "path" | "status_code">[],
+): string {
+  if (statuses.length === 0) return "";
+  const paths: string[] = [];
+  for (const status of statuses) {
+    if (isMembershipChangingStatusCode(status.status_code)) {
+      paths.push(status.path);
+    }
+  }
+  if (paths.length === 0) return "";
+  paths.sort();
+  return paths.join("\n");
+}
+
+/**
  * How many dirty descendants each directory holds. Walking the ancestors is
  * the same pass the membership set needed, so counting is free and lets a
  * collapsed directory say how much it is hiding instead of only that it hides

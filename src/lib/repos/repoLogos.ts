@@ -26,7 +26,7 @@ function browserStorage(): StorageLike | null {
 }
 
 export const repoLogos = createRepoLogoStore({
-  list: (repoPath) => listRepoFiles(repoPath),
+  list: (repoPath) => listRepoFiles(repoPath).then((listing) => listing.files),
   blob: (repoPath, filePath) =>
     invoke<FileBlob>("cmd_get_file_blob", { repoPath, filePath, commitId: null, withDigest: false }),
   storage: browserStorage(),

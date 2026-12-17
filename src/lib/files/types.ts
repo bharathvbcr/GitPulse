@@ -77,6 +77,13 @@ export type FileWriteError =
   /** Refused or failed before anything was written. */
   | { code: "refused"; message: string };
 
+/** Bounded repository file listing returned by the backend listing commands. */
+export interface RepoFileListing {
+  files: string[];
+  truncated: boolean;
+  total_count: number;
+}
+
 /**
  * Single-file language detection. Consumed as an anonymous
  * `{ name; color_hex; category }` at the invoke call until it was named here —

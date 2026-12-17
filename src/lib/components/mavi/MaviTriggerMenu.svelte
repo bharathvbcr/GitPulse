@@ -30,6 +30,9 @@
     commands,
     files,
     filesLoading = false,
+    filesError = null,
+    filesTruncated = false,
+    filesTotalCount = 0,
     agentModels,
     modelsLoading = false,
     selectedIndex,
@@ -37,6 +40,7 @@
     onSelectCommand,
     onSelectFile,
     onSelectAgentModel,
+    onRetryFiles,
     onHoverIndex,
     onClose,
   }: {
@@ -44,6 +48,9 @@
     commands: readonly SlashCommandItem[];
     files: readonly string[];
     filesLoading?: boolean;
+    filesError?: string | null;
+    filesTruncated?: boolean;
+    filesTotalCount?: number;
     agentModels: readonly AgentModelOption[];
     modelsLoading?: boolean;
     selectedIndex: number;
@@ -51,6 +58,7 @@
     onSelectCommand: (cmd: SlashCommandItem) => void;
     onSelectFile: (path: string) => void;
     onSelectAgentModel: (opt: AgentModelOption) => void;
+    onRetryFiles?: () => void;
     onHoverIndex: (index: number) => void;
     onClose: () => void;
   } = $props();
@@ -102,6 +110,17 @@
     <div class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1">
       <span class="text-meta font-semibold text-textPrimary shrink-0">{categoryTitle}</span>
       <div class="flex items-center gap-1.5 min-w-0">
+        {#if trigger.kind === "@" && filesTruncated}
+          <span
+            class="gp-chip shrink-0"
+            data-kind="label"
+            data-tone="warn"
+            data-testid="mavi-trigger-files-partial"
+            title={filesTotalCount > 0
+              ? `Showing a bounded subset of ${filesTotalCount.toLocaleString()} files`
+              : "Showing a partial file listing"}
+          >Partial</span>
+        {/if}
         {#if (trigger.kind === "@" && filesLoading && files.length > 0) || (trigger.kind === "&" && modelsLoading && agentModels.length > 0)}
           <span class="text-micro text-textMuted shrink-0">Refreshing…</span>
         {/if}
@@ -158,11 +177,40 @@
           {/each}
         {/if}
       {:else if trigger.kind === "@"}
-        {#if filesLoading && files.length === 0}
+        {#if filesError}
+          <div
+            role="alert"
+            data-testid="mavi-trigger-files-error"
+            class="gp-notice text-meta flex items-center justify-between gap-2 mx-1 my-1"
+            data-tone="danger"
+          >
+            <span class="truncate min-w-0" title={filesError}>Couldn't list files: {filesError}</span>
+            {#if onRetryFiles}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-testid="mavi-trigger-files-retry"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={onRetryFiles}
+              >Try again</button>
+            {/if}
+          </div>
+        {:else if filesLoading && files.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">Listing files…</div>
         {:else if files.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching files</div>
         {:else}
+          {#if filesTruncated}
+            <div
+              class="px-2.5 py-1 text-micro text-warn"
+              data-testid="mavi-trigger-files-partial-note"
+            >
+              {filesTotalCount > 0
+                ? `Partial listing (${filesTotalCount.toLocaleString()} total files in repository).`
+                : "Partial file listing shown."}
+            </div>
+          {/if}
           {#each files as path, i (path)}
             {@const parts = splitPath(path)}
             <button

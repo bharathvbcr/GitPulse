@@ -15,7 +15,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import { createComposerInput } from "../../mavi/composerInput.svelte";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -117,9 +117,7 @@
   let dragDepth = 0;
   let localDragOver = $state(false);
 
-  let repoFiles = $state<readonly string[]>([]);
-  let filesLoading = $state(false);
-  let loadedRepoPath = "";
+  const composerInput = createComposerInput();
   let modelsRequested = false;
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
@@ -161,7 +159,7 @@
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
+    activeTrigger?.kind === "@" ? filterRepoFiles(composerInput.files, activeTrigger.query, touchedFiles) : [],
   );
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
@@ -194,23 +192,9 @@
 
   $effect(() => {
     const path = repoPath;
-    if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
-    }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch(() => {
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path) filesLoading = false;
-        });
+    composerInput.syncRepo(path);
+    if (activeTrigger?.kind === "@" && path) {
+      void composerInput.ensureFiles(path);
     }
   });
 
@@ -576,13 +560,17 @@
         trigger={activeTrigger}
         commands={slashCommands}
         files={matchedFiles}
-        {filesLoading}
+        filesLoading={composerInput.filesLoading}
+        filesError={composerInput.filesError}
+        filesTruncated={composerInput.filesTruncated}
+        filesTotalCount={composerInput.filesTotalCount}
         agentModels={matchedModels}
         {modelsLoading}
         selectedIndex={effectiveSelectedIndex}
         onSelectCommand={handleSelectCommand}
         onSelectFile={handleSelectFile}
         onSelectAgentModel={handleSelectAgentModel}
+        onRetryFiles={() => void composerInput.retryFiles(repoPath)}
         onHoverIndex={(index) => (selectedIndex = index)}
         onClose={() => {
           if (activeTrigger) dismissedKey = `${activeTrigger.kind}:${activeTrigger.start}`;

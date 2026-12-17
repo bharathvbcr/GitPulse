@@ -6,6 +6,7 @@ import {
   mergeListedAndStatusPaths,
   statusMatchesScope,
   statusLiveKey,
+  statusMembershipKey,
   statusPathKey,
   statusBadgeClass,
   statusBadgeLabel,
@@ -88,6 +89,25 @@ describe("statusPathKey and mergeListedAndStatusPaths", () => {
       ]),
     ).toBe("a.ts\nb.ts");
     expect(statusPathKey([])).toBe("");
+  });
+
+  it("statusMembershipKey ignores tracked modifications and tracks untracked/added/deleted/renamed paths", () => {
+    expect(
+      statusMembershipKey([
+        status({ path: "edited.ts", status_code: " M" }),
+        status({ path: "staged.ts", status_code: "M ", is_staged: true }),
+        status({ path: "both.ts", status_code: "MM", is_staged: true }),
+        status({ path: "conflict.ts", status_code: "UU", is_conflicted: true }),
+      ]),
+    ).toBe("");
+    expect(
+      statusMembershipKey([
+        status({ path: "edited.ts", status_code: " M" }),
+        status({ path: "z-new.ts", status_code: "??" }),
+        status({ path: "a-gone.ts", status_code: " D" }),
+        status({ path: "m-added.ts", status_code: "A ", is_staged: true }),
+      ]),
+    ).toBe("a-gone.ts\nm-added.ts\nz-new.ts");
   });
 
   it("changes the live key when staged flags or churn change, not only paths", () => {

@@ -52,14 +52,30 @@ pub const REFS_TAG_CAP: usize = 200;
 /// before `cat-file blob`.
 const MAX_WORKING_TREE_BYTES: u64 = budget::MAX_FILE_BYTES;
 
-/// Hard ceiling on [`GitReader::list_repo_files`]'s payload.
+/// Hard ceiling on [`GitReader::list_repo_files`] and [`GitReader::list_repo_dir`] payloads.
 ///
-/// The file explorer ships every visible path over IPC in one `Vec<String>`;
+/// The file explorer ships visible paths over IPC in one [`RepoFileListing`];
 /// without a bound, a monorepo with millions of entries would serialize an
 /// unbounded allocation into the frontend on every open. Past the cap the
-/// call fails loudly instead of truncating silently — a partial tree rendered
-/// as complete would read as fact.
+/// backend returns a deterministic bounded listing with `truncated: true` and
+/// one representative entry per immediate directory so the explorer can show
+/// a `Partial` notice and expand folders lazily via [`GitReader::list_repo_dir`].
 const MAX_REPO_FILES: usize = 200_000;
+
+/// Bounded listing of tracked and non-ignored untracked paths in a Git repository.
+///
+/// When a repository exceeds [`MAX_REPO_FILES`], the listing stays within the
+/// memory ceiling instead of failing closed with an error screen: `files`
+/// holds a deterministic sorted prefix plus one representative path per
+/// immediate directory (so every folder is visible and expandable via
+/// [`GitReader::list_repo_dir`]), `truncated` is `true`, and `total_count`
+/// records the full entry count before truncation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoFileListing {
+    pub files: Vec<String>,
+    pub truncated: bool,
+    pub total_count: usize,
+}
 
 /// Ceiling on the changed-file list shipped with a single commit.
 ///
@@ -1576,7 +1592,7 @@ impl GitReader {
     /// `core.quotepath=off` delivers raw UTF-8 paths NUL-separated, the same
     /// belt-and-braces pairing as [`GitReader::get_status`], so spaces,
     /// quotes, glob characters, and non-ASCII names survive verbatim.
-    pub fn list_repo_files(repo_path: &str) -> Result<Vec<String>, CommandError> {
+    pub fn list_repo_files(repo_path: &str) -> Result<RepoFileListing, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         let stdout = git_text(
             &repo,
@@ -1591,12 +1607,49 @@ impl GitReader {
             ],
         )?;
         let files = parse_ls_files_entries(&stdout);
-        if files.len() > MAX_REPO_FILES {
-            return Err(format!(
-                "File explorer unavailable: this repository contains more than {MAX_REPO_FILES} files"
-            ).into());
-        }
-        Ok(files)
+        Ok(bound_repo_files(files, MAX_REPO_FILES, None))
+    }
+
+    /// Lists tracked and non-ignored untracked paths strictly under `prefix`
+    /// inside `repo_path`, bounded by [`MAX_REPO_FILES`].
+    ///
+    /// Used for lazy directory expansion when [`GitReader::list_repo_files`]
+    /// returns a truncated listing. Validates both the repository root and
+    /// `prefix` against traversal and NUL/control bytes before invoking Git.
+    pub fn list_repo_dir(repo_path: &str, prefix: &str) -> Result<RepoFileListing, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let normalized = normalize_repo_dir_prefix(&repo, prefix)?;
+        let spec = literal_pathspec(&normalized);
+        let stdout = match git_text(
+            &repo,
+            &[
+                "-c",
+                "core.quotepath=off",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                spec.as_str(),
+            ],
+        ) {
+            Ok(out) => out,
+            Err(err) if git_pathspec_rejected_as_outside_repo(err.message()) => {
+                return Ok(RepoFileListing {
+                    files: Vec::new(),
+                    truncated: false,
+                    total_count: 0,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let dir_prefix = format!("{normalized}/");
+        let files: Vec<String> = parse_ls_files_entries(&stdout)
+            .into_iter()
+            .filter(|entry| entry.starts_with(&dir_prefix))
+            .collect();
+        Ok(bound_repo_files(files, MAX_REPO_FILES, Some(&normalized)))
     }
 
     /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
@@ -6443,6 +6496,85 @@ pub(crate) fn sanitize_repo_file_entries<'a>(
 
 fn parse_ls_files_entries(raw: &str) -> Vec<String> {
     sanitize_repo_file_entries(raw.split('\0'))
+}
+
+fn normalize_repo_dir_prefix(repo: &Path, prefix: &str) -> Result<String, CommandError> {
+    if prefix.is_empty() || prefix.contains('\0') || prefix.chars().any(|c| c.is_control()) {
+        return Err("Invalid directory prefix".into());
+    }
+    if prefix.starts_with('/') || prefix.contains('\\') {
+        return Err("Directory prefix must be a relative POSIX path".into());
+    }
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err("Invalid directory prefix".into());
+    }
+    sandbox_join(repo, trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+/// Bounds a byte-sorted, deduplicated file listing to at most `cap` entries.
+///
+/// When `files.len() > cap`, reserves the first path for each distinct
+/// immediate directory (at root when `prefix` is `None`, or directly beneath
+/// `prefix/` when `prefix` is `Some`) up to `cap`, then fills remaining slots
+/// with the earliest remaining paths in deterministic sorted order.
+fn bound_repo_files(files: Vec<String>, cap: usize, prefix: Option<&str>) -> RepoFileListing {
+    let total_count = files.len();
+    if total_count <= cap {
+        return RepoFileListing {
+            files,
+            truncated: false,
+            total_count,
+        };
+    }
+
+    let strip_prefix = prefix.map(|p| format!("{p}/"));
+    let mut seen_dirs: HashSet<&str> = HashSet::new();
+    let mut selected = vec![false; total_count];
+    let mut selected_count = 0usize;
+
+    for (idx, path) in files.iter().enumerate() {
+        if selected_count >= cap {
+            break;
+        }
+        let rel = match strip_prefix.as_deref() {
+            Some(p) => path.strip_prefix(p).unwrap_or(path.as_str()),
+            None => path.as_str(),
+        };
+        if let Some((dir, _)) = rel.split_once('/') {
+            if seen_dirs.insert(dir) {
+                selected[idx] = true;
+                selected_count += 1;
+            }
+        }
+    }
+
+    for flag in &mut selected {
+        if selected_count >= cap {
+            break;
+        }
+        if !*flag {
+            *flag = true;
+            selected_count += 1;
+        }
+    }
+
+    let bounded: Vec<String> = files
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(path, keep)| keep.then_some(path))
+        .collect();
+
+    RepoFileListing {
+        files: bounded,
+        truncated: true,
+        total_count,
+    }
 }
 
 /// One `git status --porcelain=v1 -z` record decoded into typed fields.
@@ -13799,8 +13931,11 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     fn list_repo_files_empty_repo_returns_empty_list() {
         let dir = tempfile::TempDir::new().unwrap();
         git_in(dir.path(), &["init", "-b", "main"]);
-        let files = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("empty repo");
-        assert!(files.is_empty());
+        let listing =
+            GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("empty repo");
+        assert!(listing.files.is_empty());
+        assert!(!listing.truncated);
+        assert_eq!(listing.total_count, 0);
     }
 
     #[test]
@@ -13849,9 +13984,11 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         std::fs::write(dir.path().join("fresh.txt"), "new\n").unwrap();
         std::fs::write(dir.path().join("ignored.log"), "noise\n").unwrap();
 
-        let files = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("listing");
+        let listing = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("listing");
+        assert!(!listing.truncated);
+        assert_eq!(listing.total_count, 4);
         assert_eq!(
-            files,
+            listing.files,
             [".gitignore", "README.md", "fresh.txt", "src/deep/nested.rs"]
         );
     }
@@ -13898,8 +14035,10 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
 
         let mut expected: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         expected.sort();
-        let files = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("listing");
-        assert_eq!(files, expected);
+        let listing = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("listing");
+        assert!(!listing.truncated);
+        assert_eq!(listing.total_count, expected.len());
+        assert_eq!(listing.files, expected);
     }
 
     #[test]
@@ -13916,8 +14055,9 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
 
         let first = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("first");
         assert!(
-            first.windows(2).all(|pair| pair[0] < pair[1]),
-            "must be strictly ascending: {first:?}"
+            first.files.windows(2).all(|pair| pair[0] < pair[1]),
+            "must be strictly ascending: {:?}",
+            first.files
         );
         let second = GitReader::list_repo_files(&dir.path().to_string_lossy()).expect("second");
         assert_eq!(first, second);
@@ -13939,12 +14079,14 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         );
     }
 
-    /// The cap must fail loud, never truncate. Registered purely in the index
-    /// via update-index --index-info — no blob objects are written and
-    /// ls-files reads the index, not the worktree — same ghost-object trick
-    /// as the ghost branch in branch_stats_counts_failed_walks_instead_of_hiding_them.
+    /// Past MAX_REPO_FILES, list_repo_files returns a bounded deterministic
+    /// listing with `truncated: true`, `total_count` set to the real index
+    /// count, and at least one representative entry per top-level directory so
+    /// File Explorer can expand any folder lazily via `list_repo_dir`.
+    /// Registered purely in the index via update-index --index-info so no blob
+    /// objects are written.
     #[test]
-    fn list_repo_files_fails_loudly_past_max_repo_files_cap() {
+    fn list_repo_files_bounds_payload_past_max_repo_files_cap_and_lists_dir() {
         use std::io::Write;
         let dir = tempfile::TempDir::new().unwrap();
         git_in(dir.path(), &["init", "-b", "main"]);
@@ -13959,26 +14101,60 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             .expect("spawn update-index");
         {
             let stdin = child.stdin.as_mut().expect("stdin pipe");
-            for i in 0..=MAX_REPO_FILES {
-                writeln!(stdin, "100644 {oid} 0\tbulk-{i:06}.txt").unwrap();
+            for i in 0..(MAX_REPO_FILES - 1) {
+                writeln!(stdin, "100644 {oid} 0\talpha/bulk-{i:06}.txt").unwrap();
             }
+            writeln!(stdin, "100644 {oid} 0\tzeta/one.rs").unwrap();
+            writeln!(stdin, "100644 {oid} 0\tzeta/sub/two.rs").unwrap();
         }
         assert!(child.wait().unwrap().success());
 
-        let err = GitReader::list_repo_files(&dir.path().to_string_lossy())
-            .expect_err("over-cap listing must fail loudly");
+        let root = dir.path().to_string_lossy().to_string();
+        let listing =
+            GitReader::list_repo_files(&root).expect("over-cap listing must return bounded Ok");
+        assert!(listing.truncated);
+        assert_eq!(listing.total_count, MAX_REPO_FILES + 1);
+        assert_eq!(listing.files.len(), MAX_REPO_FILES);
         assert!(
-            err.message()
-                .to_lowercase()
-                .contains("file explorer unavailable"),
-            "got: {err}",
-            err = err.message()
+            listing.files.windows(2).all(|pair| pair[0] < pair[1]),
+            "bounded listing must remain byte-sorted"
         );
         assert!(
-            err.contains(&MAX_REPO_FILES.to_string()),
-            "got: {err}",
-            err = err.message()
+            listing.files.iter().any(|p| p.starts_with("zeta/")),
+            "top-level directory beyond the prefix cut must stay represented"
         );
+
+        let zeta = GitReader::list_repo_dir(&root, "zeta").expect("list_repo_dir zeta");
+        assert!(!zeta.truncated);
+        assert_eq!(zeta.total_count, 2);
+        assert_eq!(zeta.files, vec!["zeta/one.rs", "zeta/sub/two.rs"]);
+
+        let zeta_trailing =
+            GitReader::list_repo_dir(&root, "zeta/").expect("list_repo_dir with trailing slash");
+        assert_eq!(zeta_trailing, zeta);
+    }
+
+    #[test]
+    fn list_repo_dir_rejects_traversal_and_nul_prefixes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-b", "main"]);
+        let root = dir.path().to_string_lossy().to_string();
+        for bad in [
+            "",
+            "/",
+            "/etc",
+            "..",
+            "../outside",
+            "src/../etc",
+            "src/./a",
+            "src\0evil",
+            "src\\evil",
+        ] {
+            assert!(
+                GitReader::list_repo_dir(&root, bad).is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]

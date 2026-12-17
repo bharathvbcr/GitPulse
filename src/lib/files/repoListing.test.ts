@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writable } from "svelte/store";
 
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
@@ -9,10 +9,13 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 import { invoke } from "../ipc/invoke";
 import { filesUnder } from "../stores/sourceScan";
 import {
+  createDebouncedMembershipTracker,
   createRepoListing,
   listFolderFiles,
   MAX_CACHED_LISTINGS,
+  MEMBERSHIP_INVALIDATION_DEBOUNCE_MS,
   releaseListingsOfClosedTabs,
+  type RepoFileListing,
 } from "./repoListing";
 
 const invokeMock = vi.mocked(invoke);
@@ -21,18 +24,46 @@ beforeEach(() => {
   invokeMock.mockReset();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+function makeListing(files: string[], overrides: Partial<RepoFileListing> = {}): RepoFileListing {
+  return {
+    files,
+    truncated: false,
+    total_count: files.length,
+    ...overrides,
+  };
+}
+
 function rig(initialKey: string | null = "k1") {
   const calls: string[] = [];
-  const state = { key: initialKey as string | null, fail: false, files: ["a.ts", "b.ts"] };
+  const dirCalls: Array<{ repoPath: string; prefix: string }> = [];
+  const state = {
+    key: initialKey as string | null,
+    fail: false,
+    failDir: false,
+    listing: makeListing(["a.ts", "b.ts"]),
+    dirs: new Map<string, RepoFileListing>([
+      ["src", makeListing(["src/index.ts", "src/util.ts"])],
+      ["zeta", makeListing(["zeta/one.rs", "zeta/sub/two.rs"])],
+    ]),
+  };
   const listing = createRepoListing({
     fetch: async (repoPath) => {
       calls.push(repoPath);
       if (state.fail) throw new Error("listing refused");
-      return state.files;
+      return state.listing;
+    },
+    fetchDir: async (repoPath, prefix) => {
+      dirCalls.push({ repoPath, prefix });
+      if (state.failDir) throw new Error("dir listing refused");
+      return state.dirs.get(prefix) ?? makeListing([]);
     },
     keyFor: () => state.key,
   });
-  return { listing, calls, state };
+  return { listing, calls, dirCalls, state };
 }
 
 describe("repository file listing owner", () => {
@@ -56,8 +87,8 @@ describe("repository file listing owner", () => {
     await listing.list("/r/a");
     state.key = "k2";
     expect(listing.peek("/r/a")).toBeNull();
-    state.files = ["a.ts", "b.ts", "new.ts"];
-    expect(await listing.list("/r/a")).toEqual(["a.ts", "b.ts", "new.ts"]);
+    state.listing = makeListing(["a.ts", "b.ts", "new.ts"]);
+    expect(await listing.list("/r/a")).toEqual(makeListing(["a.ts", "b.ts", "new.ts"]));
     expect(calls).toHaveLength(2);
   });
 
@@ -67,7 +98,7 @@ describe("repository file listing owner", () => {
     await expect(listing.list("/r/a")).rejects.toThrow("listing refused");
     expect(listing.peek("/r/a")).toBeNull();
     state.fail = false;
-    expect(await listing.list("/r/a")).toEqual(["a.ts", "b.ts"]);
+    expect(await listing.list("/r/a")).toEqual(makeListing(["a.ts", "b.ts"]));
     expect(calls).toHaveLength(2);
   });
 
@@ -104,6 +135,80 @@ describe("repository file listing owner", () => {
     expect(listing.peek(repos[0])).toBeNull();
     expect(listing.peek(repos[repos.length - 1])).not.toBeNull();
   });
+
+  it("caches directory slices per repository key, joins in-flight reads, and clears on invalidation", async () => {
+    const { listing, dirCalls, state } = rig();
+    await listing.list("/r/a");
+    const [first, second] = await Promise.all([
+      listing.listDir("/r/a", "zeta/"),
+      listing.listDir("/r/a", "zeta"),
+    ]);
+    expect(first).toBe(second);
+    expect(first.files).toEqual(["zeta/one.rs", "zeta/sub/two.rs"]);
+    expect(listing.peekDir("/r/a", "zeta")).toBe(first);
+    expect(dirCalls).toEqual([{ repoPath: "/r/a", prefix: "zeta" }]);
+
+    // Failed directory read is never cached
+    state.failDir = true;
+    await expect(listing.listDir("/r/a", "src")).rejects.toThrow("dir listing refused");
+    expect(listing.peekDir("/r/a", "src")).toBeNull();
+
+    // Key change invalidates cached directory slices too
+    state.failDir = false;
+    state.key = "k2";
+    expect(listing.peekDir("/r/a", "zeta")).toBeNull();
+    await listing.listDir("/r/a", "zeta");
+    expect(dirCalls).toHaveLength(3);
+  });
+});
+
+describe("scoped and debounced membership invalidation", () => {
+  it("does not invalidate the cached listing on tracked-file edits", async () => {
+    vi.useFakeTimers();
+    const commits: string[] = [];
+    const tracker = createDebouncedMembershipTracker({
+      debounceMs: MEMBERSHIP_INVALIDATION_DEBOUNCE_MS,
+      onCommit: (_repo, key) => commits.push(key),
+    });
+
+    const calls: string[] = [];
+    const listing = createRepoListing({
+      fetch: async (repoPath) => {
+        calls.push(repoPath);
+        return makeListing(["src/a.ts", "src/b.ts"]);
+      },
+      keyFor: (repoPath) => tracker.currentKey(repoPath),
+    });
+
+    tracker.observe("/r/a", []);
+    await listing.list("/r/a");
+    expect(calls).toHaveLength(1);
+
+    // Repeated status polls editing tracked files trigger 0 reloads
+    tracker.observe("/r/a", [{ path: "src/a.ts", status_code: " M" }]);
+    tracker.observe("/r/a", [
+      { path: "src/a.ts", status_code: "MM" },
+      { path: "src/b.ts", status_code: "M " },
+    ]);
+    await vi.advanceTimersByTimeAsync(MEMBERSHIP_INVALIDATION_DEBOUNCE_MS * 3);
+    expect(commits).toEqual([]);
+    await listing.list("/r/a");
+    expect(calls).toHaveLength(1);
+
+    // Untracked/deleted status changes coalesce on the debounce window
+    tracker.observe("/r/a", [{ path: "src/new1.ts", status_code: "??" }]);
+    await vi.advanceTimersByTimeAsync(100);
+    tracker.observe("/r/a", [
+      { path: "src/new1.ts", status_code: "??" },
+      { path: "src/new2.ts", status_code: "??" },
+    ]);
+    await vi.advanceTimersByTimeAsync(MEMBERSHIP_INVALIDATION_DEBOUNCE_MS);
+    expect(commits).toEqual(["src/new1.ts\nsrc/new2.ts"]);
+
+    await listing.list("/r/a");
+    expect(calls).toHaveLength(2);
+    tracker.dispose();
+  });
 });
 
 describe("listings of closed tabs", () => {
@@ -131,13 +236,22 @@ describe("listings of closed tabs", () => {
   });
 });
 
-describe("one owner for cmd_list_repo_files", () => {
-  it("no other source file asks the backend for the listing", () => {
+describe("one owner for cmd_list_repo_files and cmd_list_repo_dir", () => {
+  it("no other source file asks the backend for repo listings or dir slices", () => {
     const src = join(dirname(fileURLToPath(import.meta.url)), "..");
-    const askers = filesUnder(src, (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"))
+    const files = filesUnder(
+      src,
+      (name) => (name.endsWith(".ts") || name.endsWith(".svelte")) && !name.endsWith(".test.ts"),
+    );
+    const repoListingAskers = files
       .filter((file) => readFileSync(file, "utf8").includes("cmd_list_repo_files"))
       .map((file) => relative(src, file));
-    expect(askers).toEqual([join("files", "repoListing.ts")]);
+    expect(repoListingAskers).toEqual([join("files", "repoListing.ts")]);
+
+    const repoDirAskers = files
+      .filter((file) => readFileSync(file, "utf8").includes("cmd_list_repo_dir"))
+      .map((file) => relative(src, file));
+    expect(repoDirAskers).toEqual([join("files", "repoListing.ts")]);
   });
 });
 

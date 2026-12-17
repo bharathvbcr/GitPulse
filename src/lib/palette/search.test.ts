@@ -15,7 +15,7 @@ const workspace: WorkspaceSearchResult = { items: [], repos_queried: 1, unavaila
 function dependencies() {
   return {
     symbols: vi.fn<typeof searchDependencies.symbols>().mockResolvedValue(symbols("test")),
-    files: vi.fn<typeof searchDependencies.files>().mockResolvedValue(["README.md"]),
+    files: vi.fn<typeof searchDependencies.files>().mockResolvedValue({ files: ["README.md"], truncated: false, total_count: 1 }),
     workspace: vi.fn<typeof searchDependencies.workspace>().mockResolvedValue(workspace),
     repos: vi.fn<typeof searchDependencies.repos>().mockResolvedValue({ version: 1, registry_root: "/repo", registry_path: "/repo/workspace.json", repos: [], skipped_untrusted: [], skipped_unavailable: [] }),
   };
@@ -72,11 +72,20 @@ describe("palette search lifecycle", () => {
     scheduleSearch(request, publish, deps); await vi.runAllTimersAsync();
     expect(publish.mock.lastCall?.[0]).toEqual(emptySearch());
   });
-  it("loads files through their existing bounded IPC owner and reports errors", async () => {
+  it("loads files through their existing bounded IPC owner and reports truncation and errors", async () => {
     vi.useFakeTimers(); const deps = dependencies(); const publish = vi.fn();
     scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
     expect(deps.files).toHaveBeenCalledWith("/repo");
-    expect(publish.mock.lastCall?.[0].files).toEqual(["README.md"]);
+    expect(publish.mock.lastCall?.[0]).toMatchObject({ files: ["README.md"], failed: false, note: null });
+
+    deps.files.mockResolvedValueOnce({ files: ["alpha/a.ts", "zeta/b.ts"], truncated: true, total_count: 200_001 });
+    scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
+    expect(publish.mock.lastCall?.[0]).toMatchObject({
+      files: ["alpha/a.ts", "zeta/b.ts"],
+      failed: false,
+      note: "Showing 2 of 200,001 files (partial listing).",
+    });
+
     deps.files.mockRejectedValueOnce(Error("File count limit"));
     scheduleSearch({ ...request, mode: "files" }, publish, deps); await vi.runAllTimersAsync();
     expect(publish.mock.lastCall?.[0]).toMatchObject({ failed: true, files: [], note: "Couldn't search: File count limit" });

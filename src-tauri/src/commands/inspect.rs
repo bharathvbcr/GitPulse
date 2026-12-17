@@ -340,8 +340,18 @@ pub async fn cmd_get_file_blame(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcError> {
+pub async fn cmd_list_repo_files(
+    repo_path: String,
+) -> Result<crate::engine::git_reader::RepoFileListing, IpcError> {
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_list_repo_dir(
+    repo_path: String,
+    prefix: String,
+) -> Result<crate::engine::git_reader::RepoFileListing, IpcError> {
+    off_thread(move || GitReader::list_repo_dir(&repo_path, &prefix)).await
 }
 
 #[tauri::command(async)]

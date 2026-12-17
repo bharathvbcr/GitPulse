@@ -951,7 +951,9 @@ mod tests {
         let _ = git_directories(&canon);
 
         let before = process::spawn_log::spawns_in(&canon).len();
-        let files = GitReader::list_repo_files(&root_str).expect("list_repo_files");
+        let files = GitReader::list_repo_files(&root_str)
+            .expect("list_repo_files")
+            .files;
         let report = content_search::search(
             &root_str,
             "needle_",
@@ -1127,8 +1129,8 @@ mod tests {
         ) = {
             let _absent = TestDcgrepBinding::bind_absent_binary();
             (
-                GitReader::list_repo_files(&root_str).unwrap(),
-                GitReader::list_repo_files(&wt_str).unwrap(),
+                GitReader::list_repo_files(&root_str).unwrap().files,
+                GitReader::list_repo_files(&wt_str).unwrap().files,
                 content_search::search(
                     &root_str,
                     "needle_match",
@@ -1193,8 +1195,8 @@ mod tests {
 
         if let Some(bin) = host_bin.as_ref() {
             let _dc = TestDcgrepBinding::bind_test_binary(Path::new(bin));
-            let dc_files = GitReader::list_repo_files(&root_str).unwrap();
-            let dc_wt_files = GitReader::list_repo_files(&wt_str).unwrap();
+            let dc_files = GitReader::list_repo_files(&root_str).unwrap().files;
+            let dc_wt_files = GitReader::list_repo_files(&wt_str).unwrap().files;
             let dc_regex = content_search::search(
                 &root_str,
                 "needle_match",
@@ -1299,7 +1301,7 @@ mod tests {
                 &|| false,
             )
             .unwrap();
-            let dc_nested_files = GitReader::list_repo_files(&root_str).unwrap();
+            let dc_nested_files = GitReader::list_repo_files(&root_str).unwrap().files;
             assert_eq!(dc_nested_search, git_nested_search);
             assert!(
                 dc_nested_files.iter().all(|p| !p.contains("secret.rs")),
@@ -1337,7 +1339,7 @@ mod tests {
         let _ = git_directories(&canon);
         let before = process::spawn_log::spawns_in(&canon).len();
 
-        let files = GitReader::list_repo_files(&root_str).unwrap();
+        let files = GitReader::list_repo_files(&root_str).unwrap().files;
         let search = content_search::search(
             &root_str,
             "needle",
@@ -1377,7 +1379,9 @@ mod tests {
         let stub = write_exe(stub_dir.path(), "dcgrep", &script);
         let _binding = TestDcgrepBinding::bind_test_binary(&stub);
 
-        let files = GitReader::list_repo_files(&root_str).expect("list_repo_files");
+        let files = GitReader::list_repo_files(&root_str)
+            .expect("list_repo_files")
+            .files;
         assert!(!marker.exists(), "list_repo_files invoked `dcgrep files`");
         assert_eq!(files, vec!["a.txt"]);
     }
@@ -1398,7 +1402,7 @@ mod tests {
         invalidate_cache();
 
         assert_eq!(
-            GitReader::list_repo_files(&root_str).unwrap(),
+            GitReader::list_repo_files(&root_str).unwrap().files,
             vec!["a.txt"]
         );
 
@@ -1459,7 +1463,7 @@ mod tests {
             root,
             &["config", "core.excludesFile", ignore_file.to_str().unwrap()],
         );
-        let files = GitReader::list_repo_files(&root_str).unwrap();
+        let files = GitReader::list_repo_files(&root_str).unwrap().files;
         assert!(!files.contains(&"skip_me.txt".to_string()));
         let wt_search = content_search::search(
             &root_str,
@@ -1474,7 +1478,7 @@ mod tests {
         // Split index falls back cleanly to git ls-files.
         git_in(root, &["config", "--unset", "core.excludesFile"]);
         git_in(root, &["update-index", "--split-index"]);
-        let split_files = GitReader::list_repo_files(&root_str).unwrap();
+        let split_files = GitReader::list_repo_files(&root_str).unwrap().files;
         assert!(split_files.contains(&"a.txt".to_string()));
 
         // Whitespace-only regex falls back cleanly to git grep instead of hitting dcgrep's empty-regex refusal.
@@ -1697,7 +1701,7 @@ mod tests {
         // Failing `health` must fail closed naming GITPULSE_DCGREP_BIN in the search entry
         // point; listing is git's and never consults dcgrep.
         assert_eq!(
-            GitReader::list_repo_files(&root_str).unwrap(),
+            GitReader::list_repo_files(&root_str).unwrap().files,
             vec!["a.txt"]
         );
 
@@ -1722,7 +1726,7 @@ mod tests {
         .unwrap();
         // Before invalidation, cached false fails closed; after suite_status(), probe reruns!
         let _ = crate::tool_install::components::suite_status();
-        let files_after = GitReader::list_repo_files(&root_str).unwrap();
+        let files_after = GitReader::list_repo_files(&root_str).unwrap().files;
         assert_eq!(files_after, vec!["a.txt"]);
     }
 

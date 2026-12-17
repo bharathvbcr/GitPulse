@@ -39,7 +39,7 @@ an explanation.
 | Prefix | Source | Completeness |
 | --- | --- | --- |
 | `>` or none | Command catalog and open/recent repositories | All matched commands, paged by 50 |
-| `/` | `cmd_list_repo_files` | All returned tracked/untracked non-ignored paths; the backend rejects inventories above its file cap |
+| `/` | `cmd_list_repo_files` | Bounded tracked/untracked non-ignored paths; inventories above the file cap return a partial listing with a truncation note |
 | `%` | Open tabs, recent paths and tab actions | Bounded by the workspace store's existing limits |
 | `#` | Active repository's loaded graph commits | Loaded history only; older history and unavailable history are disclosed |
 | `@` | Active repository's branch snapshot | Current branch and unavailable checkout states are explained |

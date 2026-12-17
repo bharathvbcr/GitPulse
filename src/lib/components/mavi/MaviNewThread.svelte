@@ -52,7 +52,7 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import { createComposerInput } from "../../mavi/composerInput.svelte";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -194,26 +194,14 @@
   let selectedIndex = $state(0);
   let lastTriggerSignature = "";
 
-  let repoFiles = $state<readonly string[]>([]);
-  let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
+  const composerInput = createComposerInput();
+
+  $effect(() => {
+    composerInput.syncRepo($currentRepoPath);
+  });
 
   function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
-      })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
-      })
-      .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
-      });
+    void composerInput.ensureFiles($currentRepoPath);
   }
 
   let requestedCatalogs = false;
@@ -266,7 +254,7 @@
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
+    activeTrigger?.kind === "@" ? filterRepoFiles(composerInput.files, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
     buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
@@ -775,13 +763,17 @@
       placement="below"
       commands={slashCommands}
       files={matchedFiles}
-      filesLoading={repoFilesLoading}
+      filesLoading={composerInput.filesLoading}
+      filesError={composerInput.filesError}
+      filesTruncated={composerInput.filesTruncated}
+      filesTotalCount={composerInput.filesTotalCount}
       agentModels={matchedAgentModels}
       {modelsLoading}
       selectedIndex={activeMenuIndex}
       onSelectCommand={(cmd) => void selectCommand(cmd)}
       onSelectFile={(path) => void selectFile(path)}
       onSelectAgentModel={(opt) => void selectAgentModel(opt)}
+      onRetryFiles={() => void composerInput.retryFiles($currentRepoPath)}
       onHoverIndex={(idx) => (selectedIndex = idx)}
       onClose={() => (triggerSuppressed = true)}
     />
