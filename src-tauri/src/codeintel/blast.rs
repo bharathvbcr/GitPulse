@@ -1005,6 +1005,7 @@ pub fn hunk_impact_batch_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use dc_regress::{
         AffectedTestFile, FileChange, ImpactedFile, ImpactedModule, ImpactedSymbol, Owner,
         SeedSymbol, UnattributedChange,
@@ -1292,9 +1293,9 @@ mod tests {
 
         let hunks = vec![
             CodeintelHunkRange {
-                file_path: "src/shared.rs".into(),
+                file_path: "src/lib.rs".into(),
                 start_line: 1,
-                end_line: 5,
+                end_line: 3,
             },
             CodeintelHunkRange {
                 file_path: "src/unindexed_ghost.rs".into(),
@@ -1302,7 +1303,7 @@ mod tests {
                 end_line: 3,
             },
             CodeintelHunkRange {
-                file_path: "src/shared.rs".into(),
+                file_path: "src/lib.rs".into(),
                 start_line: 999,
                 end_line: 1005,
             },
@@ -1321,11 +1322,11 @@ mod tests {
         assert_eq!(h0.basis_mode, BASIS_MODE_EXACT);
         assert!(
             !h0.seeds.is_empty(),
-            "expected attributed seed for src/shared.rs:1-5"
+            "expected attributed seed for src/lib.rs:1-3"
         );
         assert!(
             h0.impacted_count > 0,
-            "expected inbound impacted symbols for src/shared.rs:1-5"
+            "expected inbound impacted symbols for src/lib.rs:1-3"
         );
         assert!(
             h0.affected_tests
@@ -1370,9 +1371,9 @@ mod tests {
         let lane_str = lane.to_str().unwrap();
 
         let hunks = vec![CodeintelHunkRange {
-            file_path: "src/shared.rs".into(),
+            file_path: "src/lib.rs".into(),
             start_line: 1,
-            end_line: 4,
+            end_line: 3,
         }];
 
         let payload = hunk_impact_batch_with_cancel(
@@ -1429,9 +1430,9 @@ mod tests {
         let lane_str = lane.to_str().unwrap();
 
         let hunks = vec![CodeintelHunkRange {
-            file_path: "src/shared.rs".into(),
+            file_path: "src/lib.rs".into(),
             start_line: 1,
-            end_line: 4,
+            end_line: 3,
         }];
 
         let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, None, None, true);
@@ -1465,7 +1466,7 @@ mod tests {
 
         let hunks: Vec<CodeintelHunkRange> = (0..(MAX_HUNK_IMPACT_BATCH + 4))
             .map(|i| CodeintelHunkRange {
-                file_path: "src/shared.rs".into(),
+                file_path: "src/lib.rs".into(),
                 start_line: 1 + (i as u32 % 3),
                 end_line: 1 + (i as u32 % 3),
             })
@@ -1530,7 +1531,7 @@ mod tests {
         let status = std::process::Command::new("git")
             .args(["add", "src/caller.rs", "src/callee.rs"])
             .current_dir(repo.path())
-            .status()
+            .status_locked()
             .expect("git add");
         assert!(status.success(), "git add failed");
         let status = std::process::Command::new("git")
@@ -1546,14 +1547,14 @@ mod tests {
                 "seed fixture",
             ])
             .current_dir(repo.path())
-            .status()
+            .status_locked()
             .expect("git commit");
         assert!(status.success(), "git commit failed");
 
         let head_out = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(repo.path())
-            .output()
+            .output_locked()
             .expect("git rev-parse HEAD");
         assert!(head_out.status.success());
         let head_sha = String::from_utf8(head_out.stdout)

@@ -124,7 +124,7 @@ describe("composeHunkImpactPayloads", () => {
     expect(composed.file_fallback_hunks).toBe(1);
     expect(composed.indexed_head).toBe("8f3a1c2d9e");
     // Unattributed basis_mismatch entry is preserved so the panel discloses the gap.
-    expect(composed.unattributed.some((u) => u.reason_kind === "basis_mismatch")).toBe(true);
+    expect((composed.unattributed ?? []).some((u) => u.reason_kind === "basis_mismatch")).toBe(true);
   });
 
   it("sets layers_truncated and records a forge-truncation caveat when diffTruncated is true", () => {
