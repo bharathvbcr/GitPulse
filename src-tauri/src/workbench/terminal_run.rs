@@ -259,26 +259,65 @@ pub(crate) fn augment_brief_with_previous_attempts(
     format!("{markdown}{separator}{section}")
 }
 
-fn prepare_brief_markdown(state: &WorkbenchState, task_id: &str, markdown: &str) -> String {
-    if task_id.trim().is_empty() {
-        return markdown.to_owned();
-    }
-    match state.with_store(|store| {
-        Ok(augment_brief_with_previous_attempts(
-            store, task_id, markdown,
-        ))
-    }) {
-        Ok(augmented) => augmented,
-        Err(error) => {
-            log::warn!(
-                target: "workbench",
-                "could not read prior attempt evidence for task {task_id}: {}: {}",
-                error.code,
-                error.message
-            );
-            markdown.to_owned()
+struct PreparedBrief {
+    markdown: String,
+    #[cfg_attr(not(feature = "research-context-prewarm"), allow(dead_code))]
+    suppress_devmap_mcp: bool,
+}
+
+fn prepare_brief_markdown_with_meta(
+    state: &WorkbenchState,
+    task_id: &str,
+    cwd: &str,
+    markdown: &str,
+) -> PreparedBrief {
+    let base = if task_id.trim().is_empty() {
+        markdown.to_owned()
+    } else {
+        match state.with_store(|store| {
+            Ok(augment_brief_with_previous_attempts(
+                store, task_id, markdown,
+            ))
+        }) {
+            Ok(augmented) => augmented,
+            Err(error) => {
+                log::warn!(
+                    target: "workbench",
+                    "could not read prior attempt evidence for task {task_id}: {}: {}",
+                    error.code,
+                    error.message
+                );
+                markdown.to_owned()
+            }
+        }
+    };
+
+    #[cfg(feature = "research-context-prewarm")]
+    {
+        let prewarmed = super::context_prewarm::prewarm_brief(cwd, &base, MAX_BRIEF_TOTAL_BYTES);
+        PreparedBrief {
+            markdown: prewarmed.markdown,
+            suppress_devmap_mcp: prewarmed.suppress_devmap_mcp,
         }
     }
+
+    #[cfg(not(feature = "research-context-prewarm"))]
+    {
+        let _ = cwd;
+        PreparedBrief {
+            markdown: base,
+            suppress_devmap_mcp: false,
+        }
+    }
+}
+
+fn prepare_brief_markdown(
+    state: &WorkbenchState,
+    task_id: &str,
+    cwd: &str,
+    markdown: &str,
+) -> String {
+    prepare_brief_markdown_with_meta(state, task_id, cwd, markdown).markdown
 }
 
 pub(super) fn spawn<R: tauri::Runtime>(
@@ -377,8 +416,20 @@ fn start<R: tauri::Runtime>(
     options: terminal_command::LaunchOptions<'_>,
     output: terminal::OutputSink,
 ) -> Result<TerminalSpawned, WorkbenchError> {
-    let brief_markdown = prepare_brief_markdown(state, &source.task_id, &source.brief.markdown);
-    let brief = terminal_command::BriefFile::create(&brief_markdown)?;
+    let prepared = prepare_brief_markdown_with_meta(
+        state,
+        &source.task_id,
+        &source.cwd,
+        &source.brief.markdown,
+    );
+    let brief = terminal_command::BriefFile::create(&prepared.markdown)?;
+    let extra_env = if prepared.suppress_devmap_mcp {
+        let mut env = std::collections::HashMap::new();
+        env.insert(crate::mcp::NO_DEVMAP_ENV.to_owned(), "1".to_owned());
+        Some(env)
+    } else {
+        None
+    };
     let args = terminal_command::arguments(
         &source.provider,
         &source.permission_mode,
@@ -439,6 +490,7 @@ fn start<R: tauri::Runtime>(
         launcher,
         program,
         args,
+        extra_env,
         output,
         observer,
         isolation,
@@ -1300,6 +1352,7 @@ mod tests {
         let first_brief = super::prepare_brief_markdown(
             &state,
             &first_source.task_id,
+            &first_source.cwd,
             &first_source.brief.markdown,
         );
         assert_eq!(
@@ -1339,6 +1392,7 @@ mod tests {
         let after_pass = super::prepare_brief_markdown(
             &state,
             &first_source.task_id,
+            &first_source.cwd,
             &first_source.brief.markdown,
         );
         assert_eq!(after_pass, first_source.brief.markdown);
@@ -1414,6 +1468,7 @@ mod tests {
         let retry_brief = super::prepare_brief_markdown(
             &state,
             &first_source.task_id,
+            &first_source.cwd,
             &first_source.brief.markdown,
         );
         assert!(retry_brief.starts_with(&first_source.brief.markdown));

@@ -232,6 +232,9 @@ export function sources(env = process.env, from = REPO) {
         // took it as a hard dependency upstream after that, so a re-vendor
         // without it fails to resolve rather than building a stale tree.
         "dc-proc",
+        // Optional parse-repair dependency of `devmap-extract` (needed in
+        // Cargo's path resolution even when `parse` feature is off).
+        "dc-parse-repair",
         // Python fnmatch semantics and the secret-path table. `devmap-extract`
         // took it as a hard dependency upstream (it withholds secret paths from
         // the code graph), so a re-vendor without it fails to resolve.

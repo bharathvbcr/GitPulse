@@ -469,7 +469,7 @@ pub(crate) fn open_repo_map(repo_path: &str) -> Result<Store, CommandError> {
     open_indexed_store(&resolve_repo(repo_path)?).map_err(CommandError::from)
 }
 
-fn open_repo_map_with_stacked(
+pub(crate) fn open_repo_map_with_stacked(
     repo_path: &str,
 ) -> Result<(Store, Option<devmap_query::StackedStore>), CommandError> {
     open_indexed_store_any(&resolve_repo(repo_path)?)
@@ -1890,7 +1890,7 @@ pub fn impact_at_rung(
             cancel,
             failure: "Impact computation failed",
         },
-        |engine, req, rung| engine.impact_at_rung(req, rung),
+        |engine, req, rung| engine.impact_at_rung(req, rung, None),
     )
 }
 
@@ -1930,7 +1930,7 @@ pub fn dependencies_at_rung(
             cancel,
             failure: "Dependencies lookup failed",
         },
-        |engine, req, rung| engine.dependencies_at_rung(req, rung),
+        |engine, req, rung| engine.dependencies_at_rung(req, rung, None),
     )
 }
 
@@ -2156,7 +2156,7 @@ pub fn neighbors(
     let mut out = Vec::new();
     for chunk in targets.chunks(MAX_NEIGHBOR_TARGETS) {
         let report = engine
-            .neighbors_at_rung(chunk, budget, min_confidence, max_depth, rung)
+            .neighbors_at_rung(chunk, budget, min_confidence, max_depth, rung, None)
             .map_err(|e| format!("neighbors failed: {e}"))?;
         for entry in report {
             out.push(CodeintelNeighbors {

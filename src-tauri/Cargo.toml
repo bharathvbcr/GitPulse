@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Study 006: gated in-process DevMap context-pack pre-warming at agent launch.
+# Strictly off in default builds; also requires WAYLODE_RESEARCH_CONTEXT_PREWARM=1 at runtime.
+research-context-prewarm = []
 
 [lib]
 name = "waylode_lib"

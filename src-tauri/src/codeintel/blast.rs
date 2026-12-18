@@ -126,6 +126,7 @@ fn unattributed_reason_kind(reason: &UnattributedReason) -> &'static str {
         UnattributedReason::BasisMismatch { .. } => "basis_mismatch",
         UnattributedReason::BeyondEndOfFile { .. } => "beyond_end_of_file",
         UnattributedReason::ContentUnavailable { .. } => "content_unavailable",
+        UnattributedReason::FileRenamed { .. } => "file_renamed",
     }
 }
 
@@ -535,6 +536,7 @@ mod tests {
                 qualified_name: "src/api.rs::handle".into(),
                 file_path: "src/api.rs".into(),
                 distance: 1,
+                confidence: 1.0,
             }],
             vec![
                 ImpactedFile {
@@ -590,6 +592,7 @@ mod tests {
                 Unavailable::ImpactIncomplete {
                     depth: 3,
                     reached: 12,
+                    reason: None,
                 },
                 Unavailable::GraphEmpty {
                     reason: "unbuilt".into(),

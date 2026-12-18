@@ -20,6 +20,8 @@ pub(crate) mod agy_plugin;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
+#[cfg(feature = "research-context-prewarm")]
+pub mod context_prewarm;
 pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
