@@ -76,9 +76,10 @@
         <Rocket size={18} class="text-info" />
         <h3 class="text-sm font-semibold text-textPrimary">Delivery and operations (DORA)</h3>
         <span class="gp-chip" data-tone="neutral">Local-first</span>
+        <span class="gp-chip" data-tone="neutral">Git-tag heuristics</span>
       </div>
       <p class="text-xs text-textMuted mt-0.5">
-        Deployment frequency and change lead times computed directly from git release tags and commit ancestry.
+        Deployment frequency and change lead times computed directly from git release tags and commit ancestry. For measured task cycle time, PR latency, and agent outcomes, open Insights → Delivery.
       </p>
     </div>
 

@@ -233,6 +233,22 @@ CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS delivery_pr_history (
+  repo_path       TEXT NOT NULL,
+  pr_number       INTEGER NOT NULL,
+  state           TEXT NOT NULL,
+  is_draft        INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  first_review_at TEXT NOT NULL DEFAULT '',
+  closed_at       TEXT NOT NULL DEFAULT '',
+  merged_at       TEXT NOT NULL DEFAULT '',
+  updated_at      TEXT NOT NULL DEFAULT '',
+  actor_kind      TEXT NOT NULL DEFAULT 'unknown',
+  fetched_at      TEXT NOT NULL,
+  PRIMARY KEY (repo_path, pr_number)
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_pr_history_repo_created
+  ON delivery_pr_history(repo_path, created_at);
 "#;
 
 /// This build's event schema version, written into every row.
@@ -5365,6 +5381,135 @@ pub struct PulseSnapshotEntry {
     pub bus_factor: usize,
     pub coverage_pct: Option<f64>,
     pub snapshot_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrHistoryRecord {
+    pub pr_number: u64,
+    pub state: String,
+    pub is_draft: bool,
+    pub created_at: String,
+    pub first_review_at: String,
+    pub closed_at: String,
+    pub merged_at: String,
+    pub updated_at: String,
+    pub actor_kind: String,
+    pub fetched_at: String,
+}
+
+/// Persists historical pull request timestamps locally into `ledger.sqlite`
+/// so delivery analytics can compute review and merge turnaround offline.
+pub fn record_pr_history(
+    repo_path: &str,
+    records: &[PrHistoryRecord],
+) -> Result<usize, LedgerError> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let repo_identity = redact::text(&canonical_repo(repo_path));
+    with_conn(repo_path, |conn| {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| LedgerError::new("pr_history_tx_failed", e.to_string()))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    r#"
+                    INSERT INTO delivery_pr_history (
+                        repo_path, pr_number, state, is_draft, created_at,
+                        first_review_at, closed_at, merged_at, updated_at,
+                        actor_kind, fetched_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(repo_path, pr_number) DO UPDATE SET
+                        state = excluded.state,
+                        is_draft = excluded.is_draft,
+                        created_at = CASE WHEN excluded.created_at <> '' THEN excluded.created_at ELSE delivery_pr_history.created_at END,
+                        first_review_at = CASE WHEN excluded.first_review_at <> '' THEN excluded.first_review_at ELSE delivery_pr_history.first_review_at END,
+                        closed_at = CASE WHEN excluded.closed_at <> '' THEN excluded.closed_at ELSE delivery_pr_history.closed_at END,
+                        merged_at = CASE WHEN excluded.merged_at <> '' THEN excluded.merged_at ELSE delivery_pr_history.merged_at END,
+                        updated_at = CASE WHEN excluded.updated_at <> '' THEN excluded.updated_at ELSE delivery_pr_history.updated_at END,
+                        actor_kind = CASE WHEN excluded.actor_kind <> '' AND excluded.actor_kind <> 'unknown' THEN excluded.actor_kind ELSE delivery_pr_history.actor_kind END,
+                        fetched_at = excluded.fetched_at
+                    "#,
+                )
+                .map_err(|e| LedgerError::new("pr_history_prepare_failed", e.to_string()))?;
+            for rec in records {
+                stmt.execute(params![
+                    repo_identity,
+                    rec.pr_number as i64,
+                    redact::text(&rec.state),
+                    i64::from(rec.is_draft),
+                    redact::text(&rec.created_at),
+                    redact::text(&rec.first_review_at),
+                    redact::text(&rec.closed_at),
+                    redact::text(&rec.merged_at),
+                    redact::text(&rec.updated_at),
+                    redact::text(&rec.actor_kind),
+                    redact::text(&rec.fetched_at),
+                ])
+                .map_err(|e| LedgerError::new("pr_history_upsert_failed", e.to_string()))?;
+                count += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|e| LedgerError::new("pr_history_commit_failed", e.to_string()))?;
+        Ok(count)
+    })
+}
+
+/// Reads locally persisted pull request turnaround history in read-only mode
+/// without creating or mutating `ledger.sqlite`.
+pub fn read_pr_history_readonly(repo_path: &str) -> Result<Vec<PrHistoryRecord>, LedgerError> {
+    let db_path = ledger_path(repo_path);
+    let Some(conn) = open_readonly(&db_path)? else {
+        return Ok(Vec::new());
+    };
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_pr_history'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| LedgerError::new("pr_history_schema_check_failed", e.to_string()))?
+        .unwrap_or(false);
+    if !table_exists {
+        return Ok(Vec::new());
+    }
+    let repo_identity = redact::text(&canonical_repo(repo_path));
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT pr_number, state, is_draft, created_at, first_review_at,
+                   closed_at, merged_at, updated_at, actor_kind, fetched_at
+            FROM delivery_pr_history
+            WHERE repo_path = ?1
+            ORDER BY pr_number DESC
+            "#,
+        )
+        .map_err(|e| LedgerError::new("pr_history_query_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map(params![repo_identity], |row| {
+            Ok(PrHistoryRecord {
+                pr_number: row.get::<_, i64>(0)?.max(0) as u64,
+                state: row.get(1)?,
+                is_draft: row.get::<_, i64>(2)? != 0,
+                created_at: row.get(3)?,
+                first_review_at: row.get(4)?,
+                closed_at: row.get(5)?,
+                merged_at: row.get(6)?,
+                updated_at: row.get(7)?,
+                actor_kind: row.get(8)?,
+                fetched_at: row.get(9)?,
+            })
+        })
+        .map_err(|e| LedgerError::new("pr_history_map_failed", e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| LedgerError::new("pr_history_row_failed", e.to_string()))?);
+    }
+    Ok(out)
 }
 
 pub fn save_pulse_snapshot(repo_path: &str, input: &PulseSnapshotInput) -> Result<(), LedgerError> {

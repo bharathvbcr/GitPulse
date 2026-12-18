@@ -226,6 +226,13 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
         summary: "Where disk went: git objects, worktrees, and ignored build artifacts.",
         paletteCommand: "Scan repository disk usage",
       },
+      {
+        id: "delivery",
+        label: "Delivery",
+        summary:
+          "Local-first delivery & coding-agent outcomes: task cycle time, PR review/merge latency, first-pass verification, rework, and cost per outcome.",
+        paletteCommand: "Open Delivery — task cycle time, PR latency and agent outcomes",
+      },
     ],
   },
 };

@@ -116,6 +116,8 @@ impl From<ForgePullRequest> for PullRequestInfo {
             updated_at: pr.updated_at,
             review_decision: String::new(),
             first_review_at: String::new(),
+            closed_at: String::new(),
+            merged_at: String::new(),
             is_cross_repository: false,
             head_owner: pr.author,
         }

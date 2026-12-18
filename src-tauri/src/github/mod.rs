@@ -56,6 +56,12 @@ pub struct PullRequestInfo {
     /// review. Empty when nobody has reviewed yet — which is the interesting
     /// case, and must stay distinguishable from "reviewed at time zero".
     pub first_review_at: String,
+    /// RFC 3339 timestamp when the PR was closed, or empty if still open.
+    #[serde(default)]
+    pub closed_at: String,
+    /// RFC 3339 timestamp when the PR was merged, or empty if unmerged.
+    #[serde(default)]
+    pub merged_at: String,
     /// The head branch lives in a fork. `head_ref` then names a branch of the
     /// contributor's repository, so it must never be matched to a same-named
     /// local branch or to `origin/<head_ref>`.
@@ -741,6 +747,10 @@ struct GhPullRequest {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "closedAt", default)]
+    closed_at: Option<String>,
+    #[serde(rename = "mergedAt", default)]
+    merged_at: Option<String>,
     #[serde(rename = "reviewDecision", default)]
     review_decision: Option<String>,
     #[serde(default)]
@@ -1132,26 +1142,91 @@ const PR_DISPLAY_LIMIT: usize = 50;
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
+    list_pull_requests_by_state(remote, "open", PR_DISPLAY_LIMIT)
+}
+
+fn list_pull_requests_by_state(
+    remote: &GitHubRepoRef,
+    state: &str,
+    display_limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
             "pr",
             "list",
             "--state",
-            "open",
+            state,
             "--limit",
             &fetch_limit,
             "--json",
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         None,
     )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_pr_list(&stdout, display_limit).map_err(CommandError::from)
+}
+
+/// Summary returned after syncing historical pull request timestamps into the
+/// local ledger for offline delivery analytics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrHistorySyncResult {
+    pub repo_path: String,
+    pub fetched_count: usize,
+    pub persisted_count: usize,
+    pub truncated: bool,
+}
+
+fn prs_to_history_records(prs: &[PullRequestInfo]) -> Vec<crate::ledger::PrHistoryRecord> {
+    let fetched_at =
+        crate::insights::delivery::format_rfc3339_utc(crate::insights::delivery::now_utc_ms());
+    prs.iter()
+        .map(|pr| crate::ledger::PrHistoryRecord {
+            pr_number: pr.number,
+            state: pr.state.clone(),
+            is_draft: pr.is_draft,
+            created_at: pr.created_at.clone(),
+            first_review_at: pr.first_review_at.clone(),
+            closed_at: pr.closed_at.clone(),
+            merged_at: pr.merged_at.clone(),
+            updated_at: pr.updated_at.clone(),
+            actor_kind: "unknown".to_string(),
+            fetched_at: fetched_at.clone(),
+        })
+        .collect()
+}
+
+/// Fetches open, merged, and closed pull requests from GitHub and persists
+/// their turnaround timestamps locally in `ledger.sqlite`.
+pub fn sync_pr_history(
+    repo_path: &str,
+    limit: Option<usize>,
+) -> Result<PrHistorySyncResult, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let Some(remote) = discover_github_remote(&repo.to_string_lossy())? else {
+        return Err(CommandError::plain(
+            "This repository has no GitHub remote configured.",
+        ));
+    };
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let cap = limit.unwrap_or(100).clamp(1, 250);
+    let (prs, truncated) = list_pull_requests_by_state(&remote, "all", cap)?;
+    let records = prs_to_history_records(&prs);
+    let persisted_count = crate::ledger::record_pr_history(repo_path, &records)
+        .map_err(|e| CommandError::plain(format!("Could not persist PR history: {e}")))?;
+    Ok(PrHistorySyncResult {
+        repo_path: repo.to_string_lossy().into_owned(),
+        fetched_count: prs.len(),
+        persisted_count,
+        truncated,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1227,6 +1302,8 @@ fn parse_pr_list(
             first_review_at: earliest_review(&pr.reviews),
             created_at: pr.created_at.unwrap_or_default(),
             updated_at: pr.updated_at.unwrap_or_default(),
+            closed_at: pr.closed_at.unwrap_or_default(),
+            merged_at: pr.merged_at.unwrap_or_default(),
             review_decision: pr.review_decision.unwrap_or_default(),
             is_cross_repository: pr.is_cross_repository,
             head_owner: pr
@@ -3278,6 +3355,11 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 .unwrap_or_else(|_| Err("thread panic".into())),
         )
     });
+
+    if let Ok((ref prs, _)) = pr_outcome {
+        let records = prs_to_history_records(prs);
+        let _ = crate::ledger::record_pr_history(repo_path, &records);
+    }
 
     assemble_github_context(
         remote,

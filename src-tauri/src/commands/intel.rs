@@ -555,6 +555,34 @@ pub async fn cmd_spend_breakers_save(
     off_thread(move || crate::insights::spend::save_breaker_config(config)).await
 }
 
+/// Computes local-first delivery & coding-agent outcome analytics directly from
+/// local SQLite stores (`workbench.sqlite`, `ledger.sqlite`, local spend).
+#[tauri::command(async)]
+pub async fn cmd_delivery_report(
+    repo_paths: Vec<String>,
+    window_days: Option<u32>,
+    actor_filter: Option<String>,
+) -> Result<crate::insights::delivery::LocalDeliveryReport, IpcError> {
+    off_thread(move || {
+        crate::insights::delivery::local_delivery_report(
+            &repo_paths,
+            window_days,
+            actor_filter.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Fetches historical open/closed/merged PR timestamps via `gh` and persists
+/// them locally in `ledger.sqlite` for offline delivery analytics.
+#[tauri::command(async)]
+pub async fn cmd_delivery_sync_prs(
+    repo_path: String,
+    limit: Option<usize>,
+) -> Result<crate::github::PrHistorySyncResult, IpcError> {
+    off_thread(move || crate::github::sync_pr_history(&repo_path, limit)).await
+}
+
 /// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).
 #[tauri::command(async)]
 pub async fn cmd_forge_discover(
