@@ -188,4 +188,16 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("detects Git LFS pointers, renders metadata cards with inline Pull and Raw toggle, and routes LFS images through cmd_lfs_read_object_preview", () => {
+    expect(source).toContain("detectLfsPointerDiff");
+    expect(source).toContain('data-testid="diff-lfs-pointer-card"');
+    expect(source).toContain('data-testid="diff-lfs-pull-btn"');
+    expect(source).toContain('data-testid="diff-lfs-raw-toggle"');
+    expect(source).toContain('invoke<LfsObjectPreview>("cmd_lfs_read_object_preview"');
+    expect(source).toContain('"cmd_lfs_pull"');
+    expect(source).toContain("REPO_TASK_PROGRESS_EVENT");
+    expect(source).toContain("nextOperationId");
+    expect(source).toContain("formatTransferBytes");
+  });
 });

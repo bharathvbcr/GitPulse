@@ -16,6 +16,7 @@ pub mod gix_status;
 pub mod handoff;
 pub mod land_proposals;
 pub mod land_queue;
+pub mod lfs;
 pub mod maintenance;
 pub mod merge_tree;
 #[cfg(test)]
