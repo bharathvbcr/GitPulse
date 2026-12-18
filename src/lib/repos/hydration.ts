@@ -225,6 +225,37 @@ export function createHydrationController(deps: HydrationDeps) {
     return invokeFn<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
   }
 
+  async function resolveWorkspaceTarget(path: string): Promise<import("./storeTypes").WorkspaceTarget> {
+    try {
+      const resolved = await resolvePath(path);
+      return {
+        kind: "git_repo",
+        path: resolved.path,
+        name: resolved.name,
+        is_bare: resolved.is_bare,
+        common_dir: resolved.common_dir ?? null,
+      };
+    } catch (repoErr: unknown) {
+      if (repositoryTrustRefused(repoErr)) {
+        throw repoErr;
+      }
+      try {
+        return await invokeFn<import("./storeTypes").WorkspaceTarget>(
+          "cmd_resolve_workspace_target",
+          { path },
+        );
+      } catch (folderErr: unknown) {
+        if (
+          folderErr instanceof Error &&
+          folderErr.message.includes("unexpected command")
+        ) {
+          throw repoErr;
+        }
+        throw folderErr;
+      }
+    }
+  }
+
   function resolvedFields(id: string, resolved: ResolvedRepo) {
     familyUnknown.delete(id);
     return {
@@ -573,7 +604,46 @@ export function createHydrationController(deps: HydrationDeps) {
     generation: number,
     facet: HydrationFacet = "all",
   ): Promise<void> {
-    if (!deps.sessionById(id)) return;
+    const initialSession = deps.sessionById(id);
+    if (!initialSession) return;
+    if (initialSession.workspaceKind === "local_folder") {
+      const run = (snapshotRuns.get(id) ?? 0) + 1;
+      snapshotRuns.set(id, run);
+      try {
+        await invokeFn("cmd_list_folder_files", { folderPath: path });
+        if (snapshotRuns.get(id) !== run) return;
+        deps.applyToSession(id, generation, {
+          statuses: [],
+          branches: [],
+          tags: [],
+          currentBranch: null,
+          defaultBranch: null,
+          stashEntries: [],
+          stashFailed: false,
+          stashTruncated: false,
+          tagsTruncated: false,
+          tagsFailed: false,
+          isLoading: false,
+          error: null,
+          trustRequired: false,
+          missing: false,
+          hasHydrated: true,
+          statsPending: false,
+          statsFailed: false,
+          statusPollFailures: 0,
+          statusUnavailableSince: null,
+        });
+        sessionBook.hydratedAt.set(id, now());
+        deps.onContentRevision(path, `${generation}:${run}`);
+      } catch (err: unknown) {
+        if (snapshotRuns.get(id) !== run) return;
+        deps.applyToSession(id, generation, {
+          isLoading: false,
+          error: describeError(err, "repo"),
+        });
+      }
+      return;
+    }
     const run = (snapshotRuns.get(id) ?? 0) + 1;
     snapshotRuns.set(id, run);
     const pollsAtStart = statusPollApplied.get(id) ?? 0;
@@ -701,6 +771,7 @@ export function createHydrationController(deps: HydrationDeps) {
     loadMetadataFacet,
     loadSnapshot,
     resolvePath,
+    resolveWorkspaceTarget,
     resolvedFields,
     withCarriedChurn,
     learnFamily,

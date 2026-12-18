@@ -116,6 +116,56 @@ pub(crate) fn is_git_repository(canonical: &Path) -> bool {
     has_bare_layout(canonical)
 }
 
+/// Validates and enforces trust for either a Git repository or a plain local
+/// folder. Git repositories continue through [`validate_repo`] unchanged;
+/// non-Git directories require canonical non-root validation plus an explicit
+/// folder-scoped trust grant via [`crate::repository_trust::require_local_folder`].
+pub fn validate_workspace_dir(path: &str) -> Result<PathBuf, CommandError> {
+    if path.is_empty() || path.contains('\0') || path.chars().any(char::is_control) {
+        return Err("Invalid workspace path".into());
+    }
+    let raw = Path::new(path);
+    if !raw.is_absolute() {
+        return Err("Workspace path must be absolute".into());
+    }
+    let canonical = raw
+        .canonicalize()
+        .map_err(|e| format!("Cannot access path '{path}': {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", canonical.display()).into());
+    }
+    if is_git_repository(&canonical) {
+        return validate_repo(path);
+    }
+    crate::repository_trust::require_local_folder(&canonical)
+}
+
+/// Initializes a new Git repository in-place inside a standalone non-Git
+/// folder after explicit user confirmation, returning the resolved repository.
+///
+/// Refuses filesystem roots, existing Git repositories, and subdirectories
+/// nested inside an enclosing Git worktree without modifying disk.
+pub fn init_local_git_repo(folder_path: &str) -> Result<ResolvedRepo, CommandError> {
+    let canonical = crate::engine::folder_browse::validate_browsable_folder(folder_path)?;
+    if is_git_repository(&canonical) {
+        return Err(format!(
+            "Directory is already a Git repository: {}",
+            canonical.display()
+        )
+        .into());
+    }
+    if let Some(enclosing) = find_git_root(&canonical) {
+        return Err(format!(
+            "Directory is inside an existing Git repository at {}",
+            enclosing.display()
+        )
+        .into());
+    }
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    git_global(&["-C", &canonical_str, "init"])?;
+    resolve_repo_git_safe(&canonical_str)
+}
+
 fn has_bare_layout(path: &Path) -> bool {
     path.join("HEAD").is_file() && path.join("objects").is_dir()
 }
@@ -650,11 +700,11 @@ pub fn sandbox_write_expecting(
     }
 }
 
-/// The sandboxed target of a write: inside the repository, through no symlink
-/// that leaves it, and not git's own metadata.
+/// The sandboxed target of a write: inside the repository or trusted local
+/// folder, through no symlink that leaves it, and not git's own metadata.
 fn write_target(repo_path: &str, file_path: &str) -> Result<PathBuf, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    sandbox_join_write(&repo, file_path)
+    let root = validate_workspace_dir(repo_path)?;
+    sandbox_join_write(&root, file_path)
 }
 
 /// Why a file write through [`sandbox_create`] or [`sandbox_save_edited_text`]
@@ -744,8 +794,8 @@ pub struct SavedFile {
 pub fn sandbox_create(repo_path: &str, file_path: &str) -> Result<(), FileWriteError> {
     // The entry, not what it resolves to: a link at the path (dangling or not)
     // is something already there, and `Expect::Absent` must see the link.
-    let repo = validate_repo(repo_path)?;
-    let dest = sandbox_join_write_entry(&repo, file_path)?;
+    let root = validate_workspace_dir(repo_path)?;
+    let dest = sandbox_join_write_entry(&root, file_path)?;
     crate::diff::write_regular_expecting(&dest, Expect::Absent, |_| Ok(Vec::new()))
         .map(|_| ())
         .map_err(|failure| FileWriteError::from_failure(failure, file_path, None))

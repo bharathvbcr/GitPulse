@@ -465,7 +465,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   function revealGraph(session: RepoSession | undefined) {
-    if (!session) {
+    if (!session || session.workspaceKind === "local_folder") {
       graph.showRepo(null);
       return;
     }
@@ -536,6 +536,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     const latest = internal.sessions[session.id];
     if (
       latest &&
+      latest.workspaceKind !== "local_folder" &&
       internal.workspace.activeId === session.id &&
       (facet === "all" || facet === "branches")
     ) {

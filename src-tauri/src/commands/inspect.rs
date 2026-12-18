@@ -277,7 +277,15 @@ pub async fn cmd_write_file_content(
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
         Ok((|| {
-            let policy = guard_file(&repo_path, &file_path, "modify")?;
+            let is_git = std::path::Path::new(&repo_path)
+                .canonicalize()
+                .ok()
+                .is_some_and(|canon| crate::engine::git_cli::is_git_repository(&canon));
+            let policy = if is_git {
+                guard_file(&repo_path, &file_path, "modify")?
+            } else {
+                no_git_verdict()
+            };
             let save = if overwrite.unwrap_or(false) {
                 sandbox_overwrite_edited_text
             } else {
@@ -302,7 +310,15 @@ pub async fn cmd_create_file(
 ) -> Result<Guarded<()>, FileWriteError> {
     off_thread(move || {
         Ok((|| {
-            let policy = guard_file(&repo_path, &file_path, "create")?;
+            let is_git = std::path::Path::new(&repo_path)
+                .canonicalize()
+                .ok()
+                .is_some_and(|canon| crate::engine::git_cli::is_git_repository(&canon));
+            let policy = if is_git {
+                guard_file(&repo_path, &file_path, "create")?
+            } else {
+                no_git_verdict()
+            };
             sandbox_create(&repo_path, &file_path)?;
             Ok(Guarded { policy, output: () })
         })())

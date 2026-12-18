@@ -346,17 +346,28 @@ fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
 }
 
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
+    if repo_path.is_empty() || repo_path.contains('\0') || repo_path.chars().any(char::is_control) {
+        return Err("Invalid folder path.".to_string());
+    }
     let dir =
         std::fs::canonicalize(repo_path).map_err(|_| "That folder does not exist.".to_string())?;
-    // The nearest ancestor holding `.git` (a directory, or a linked worktree's
-    // `.git` file) is what `git rev-parse --show-toplevel` answers. Found
-    // without running git, because nothing runs in a repository before its
-    // trust is checked, and that check needs the root this finds.
-    let root = dir
+    if !dir.is_dir() {
+        return Err("That path is not a directory.".to_string());
+    }
+    if crate::engine::folder_browse::is_filesystem_root(&dir) {
+        return Err("Refusing to run Mavi in the filesystem root.".to_string());
+    }
+    // Prefer the nearest ancestor holding `.git` (a directory, or a linked
+    // worktree's `.git` file) so subdirectories inside a Git repository still
+    // resolve to the worktree root. Plain non-Git folders resolve to their own
+    // canonical root and are gated by folder-scoped trust.
+    if let Some(root) = dir
         .ancestors()
         .find(|candidate| candidate.join(".git").exists())
-        .ok_or_else(|| "That folder is not in a Git repository.".to_string())?;
-    Ok(root.to_path_buf())
+    {
+        return Ok(root.to_path_buf());
+    }
+    Ok(dir)
 }
 
 fn start(
@@ -380,7 +391,7 @@ fn start(
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
-            crate::repository_trust::require(&root)?;
+            crate::repository_trust::require_workspace(&root)?;
             // Trust is judged on the canonical spelling; the agent and its
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.

@@ -60,6 +60,24 @@ pub struct FolderFileListing {
     pub truncated: bool,
 }
 
+/// First-class discriminated workspace target: either a Git repository or a
+/// plain local directory opened without creating `.git` on disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceTarget {
+    GitRepo {
+        path: String,
+        name: String,
+        is_bare: bool,
+        common_dir: Option<String>,
+    },
+    LocalFolder {
+        path: String,
+        name: String,
+        trusted: bool,
+    },
+}
+
 /// Bounded in-memory LRU of canonical folder roots explicitly opened for read-only
 /// browsing in File Explorer. `get_folder_file_blob` and `markdown::render` require
 /// membership here so the webview cannot read arbitrary unbrowsed paths on disk.
@@ -244,7 +262,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn is_filesystem_root(canonical: &Path) -> bool {
+pub(crate) fn is_filesystem_root(canonical: &Path) -> bool {
     canonical.parent().is_none()
 }
 
@@ -287,7 +305,7 @@ fn nearest_existing_non_root_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// Validates and canonicalizes a folder root suitable for read-only browsing.
 /// Refuses missing paths, non-directories, control/NUL characters, and filesystem roots.
-fn validate_browsable_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
+pub(crate) fn validate_browsable_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
     let cleaned = strip_quotes_and_file_uri(folder_path)?;
     let expanded = expand_tilde(&cleaned)?;
     if !expanded.is_absolute() {
@@ -570,6 +588,60 @@ pub fn get_folder_file_blob(
     Ok(build_file_blob(file_path, &bytes, disk_base))
 }
 
+/// Resolves a local path into either a [`WorkspaceTarget::GitRepo`] or a
+/// [`WorkspaceTarget::LocalFolder`] without mutating disk or creating `.git`.
+///
+/// For a plain local folder, validates that it is an existing non-root
+/// directory, registers it for bounded read-only browsing, and reports whether
+/// a live folder-scoped trust grant already covers it.
+pub fn resolve_workspace_target(raw_path: &str) -> Result<WorkspaceTarget, CommandError> {
+    let canonical = validate_browsable_folder(raw_path)?;
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    if git_cli::is_git_repository(&canonical) {
+        let resolved = git_cli::resolve_repo_git_safe(&canonical_str)?;
+        return Ok(WorkspaceTarget::GitRepo {
+            path: resolved.path,
+            name: resolved.name,
+            is_bare: resolved.is_bare,
+            common_dir: resolved.common_dir,
+        });
+    }
+    register_folder(&canonical);
+    let name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "folder".to_string());
+    let trusted = crate::repository_trust::is_local_folder_trusted(&canonical).unwrap_or(false);
+    Ok(WorkspaceTarget::LocalFolder {
+        path: canonical_str,
+        name,
+        trusted,
+    })
+}
+
+/// Resolves a file or directory dropped or launched from the OS into either the
+/// enclosing Git repository root or, if none exists, the canonical non-root
+/// local directory itself (or its parent directory when `path` is a file).
+pub fn find_workspace_target_root(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(git_root) = find_git_root(path) {
+        return Some(git_root);
+    }
+    let start = if path.is_file() {
+        path.parent()?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    let canonical = start.canonicalize().ok()?;
+    if !canonical.is_dir() || is_filesystem_root(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +896,80 @@ mod tests {
         let text = link_blob.text.as_deref().unwrap_or("");
         assert!(!text.contains("top secret"), "leaked outside bytes: {text}");
         assert!(text.contains("secret.txt"), "expected link target: {text}");
+    }
+
+    #[test]
+    fn resolve_workspace_target_opens_plain_folder_without_creating_git() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("README.md"), "# Plain folder\n").unwrap();
+        let root_str = dir.path().to_str().unwrap();
+
+        let target = resolve_workspace_target(root_str).expect("resolve plain folder");
+        match target {
+            WorkspaceTarget::LocalFolder {
+                path,
+                name,
+                trusted,
+            } => {
+                assert_eq!(Path::new(&path), fs::canonicalize(dir.path()).unwrap());
+                assert!(!name.is_empty());
+                assert!(!trusted);
+            }
+            other => panic!("expected LocalFolder, got {other:?}"),
+        }
+        assert!(
+            !dir.path().join(".git").exists(),
+            "opening a plain folder must never create .git"
+        );
+    }
+
+    #[test]
+    fn find_workspace_target_root_accepts_plain_folder_and_nested_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("notes").join("draft.md");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, "hello\n").unwrap();
+
+        let from_dir = find_workspace_target_root(dir.path()).expect("dir root");
+        assert_eq!(Path::new(&from_dir), fs::canonicalize(dir.path()).unwrap());
+
+        let from_file = find_workspace_target_root(&nested).expect("file parent root");
+        assert_eq!(
+            Path::new(&from_file),
+            fs::canonicalize(nested.parent().unwrap()).unwrap()
+        );
+
+        #[cfg(unix)]
+        assert!(
+            find_workspace_target_root(Path::new("/")).is_err(),
+            "filesystem root must be rejected"
+        );
+    }
+
+    #[test]
+    fn local_folder_trust_and_git_init_promotion_work_end_to_end() {
+        let trust_store = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("todo.txt"), "ship it\n").unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+
+        // Untrusted plain folder is denied with REQUIRED prefix.
+        let err = crate::repository_trust::require_local_folder_in(trust_store.path(), &canonical)
+            .expect_err("untrusted plain folder must be refused");
+        assert!(
+            err.message().starts_with(crate::repository_trust::REQUIRED),
+            "expected REQUIRED prefix, got: {}",
+            err.message()
+        );
+
+        // Explicit Git init promotes the plain folder into a Git repo and rejects re-init.
+        let promoted = git_cli::init_local_git_repo(dir.path().to_str().unwrap())
+            .expect("init_local_git_repo should succeed");
+        assert_eq!(Path::new(&promoted.path), canonical);
+        assert!(dir.path().join(".git").exists());
+        assert!(
+            git_cli::init_local_git_repo(dir.path().to_str().unwrap()).is_err(),
+            "re-initializing an existing Git repo must be rejected"
+        );
     }
 }

@@ -30,6 +30,10 @@ export async function resolveGitRoot(path: string): Promise<string> {
   return invoke<string>("cmd_resolve_git_root", { path });
 }
 
+export async function resolveWorkspaceRoot(path: string): Promise<string> {
+  return invoke<string>("cmd_resolve_workspace_root", { path });
+}
+
 export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promise<() => void> {
   if (!isTauri()) return () => {};
 
@@ -143,7 +147,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
         overlay = wantOverlay;
         if (decision.dropped === null) return;
         try {
-          const root = await resolveGitRoot(decision.dropped);
+          const root = await resolveWorkspaceRoot(decision.dropped);
           handlers.openRepo(root);
         } catch (err) {
           handlers.openError(formatError(err));

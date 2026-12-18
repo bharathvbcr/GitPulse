@@ -1343,6 +1343,67 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
 }
 
+/// Validates that `folder` is an existing canonical non-root directory and
+/// reports whether a live folder-scoped trust grant covers it.
+///
+/// Never mutates disk and never runs Git.
+pub fn is_local_folder_trusted(folder: &Path) -> Result<bool, CommandError> {
+    let canonical = canonical_non_root_folder(folder)?;
+    let (read_root, _) = effective_read_root()?;
+    Ok(folder::is_folder_trusted_in(&read_root, &canonical))
+}
+
+/// Requires an explicit folder-scoped trust grant for a canonical non-Git
+/// local folder before allowing file writes, terminal spawns, Mavi launches,
+/// or file watching.
+pub fn require_local_folder(folder: &Path) -> Result<PathBuf, CommandError> {
+    let (read_root, _) = effective_read_root()?;
+    require_local_folder_in(&read_root, folder)
+}
+
+pub(crate) fn require_local_folder_in(root: &Path, folder: &Path) -> Result<PathBuf, CommandError> {
+    let canonical = canonical_non_root_folder(folder)?;
+    if folder::is_folder_trusted_in(root, &canonical) {
+        return Ok(canonical);
+    }
+    Err(format!(
+        "{REQUIRED}: Trust the folder at {} in Waylode before running terminals, agents, watchers, or saving files.",
+        shown(&canonical)
+    )
+    .into())
+}
+
+/// Requires trust for either a Git repository (`require`) or a plain local
+/// folder (`require_local_folder`), preserving Git trust invariants unchanged.
+pub fn require_workspace(path: &Path) -> Result<(), CommandError> {
+    let canonical = canonical_non_root_folder(path)?;
+    if crate::engine::git_cli::is_git_repository(&canonical) {
+        require(&canonical)
+    } else {
+        require_local_folder(&canonical).map(|_| ())
+    }
+}
+
+fn canonical_non_root_folder(folder: &Path) -> Result<PathBuf, CommandError> {
+    let raw = folder.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err("Invalid folder path".into());
+    }
+    if !folder.is_absolute() {
+        return Err("Folder path must be absolute".into());
+    }
+    let canonical = folder
+        .canonicalize()
+        .map_err(|e| format!("Cannot access folder '{}': {e}", folder.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", canonical.display()).into());
+    }
+    if canonical.parent().is_none() {
+        return Err(format!("Refusing to trust filesystem root: {}", canonical.display()).into());
+    }
+    Ok(canonical)
+}
+
 /// The command that trusts `checkout` on a headless host, quoted for a shell and
 /// in backticks, so every message that sends a person there spells it the same.
 pub(crate) fn trust_command(checkout: &Path) -> String {

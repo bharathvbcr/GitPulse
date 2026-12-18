@@ -625,6 +625,54 @@ fn admits(_folder: &Path, _current: &Identity) -> bool {
     true
 }
 
+/// Whether a trusted folder record still admits a plain non-Git local folder
+/// at `canonical`: both the trusted folder and `canonical` must be owned by
+/// this user and not writable by other accounts on Unix.
+#[cfg(unix)]
+fn admits_local_folder(trusted_folder: &Path, canonical: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if ownership_refusal(trusted_folder, euid, &crate::fs_entry::user_private_group).is_some() {
+        return false;
+    }
+    fs::symlink_metadata(canonical).is_ok_and(|meta| {
+        meta.is_dir() && meta.uid() == euid && crate::fs_entry::writable_by_this_user_only(&meta)
+    })
+}
+
+#[cfg(not(unix))]
+fn admits_local_folder(_trusted_folder: &Path, canonical: &Path) -> bool {
+    canonical.is_dir()
+}
+
+/// Checks whether a canonical non-root local folder is covered by a live
+/// trusted-folder grant in `root` (either the folder itself or an ancestor).
+pub(crate) fn is_folder_trusted_in(root: &Path, canonical: &Path) -> bool {
+    if canonical.parent().is_none() || !canonical.is_dir() {
+        return false;
+    }
+    for ancestor in canonical.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let record = match stored::<Record>(&record_path(root, ancestor)) {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(_) => continue,
+        };
+        if record.kind != KIND || record.schema != SCHEMA {
+            continue;
+        }
+        let Ok(now) = directory(ancestor) else {
+            continue;
+        };
+        if record.folder.same_persisted_object(&now) && admits_local_folder(&now.path, canonical) {
+            return true;
+        }
+    }
+    false
+}
+
 /// One trusted folder in the store, as the listing shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FolderListing {

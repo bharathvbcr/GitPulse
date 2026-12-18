@@ -9,6 +9,22 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
     off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
 }
 
+/// Resolves a local path into either a Git repository or a plain local folder
+/// without modifying disk or creating `.git`.
+#[tauri::command(async)]
+pub async fn cmd_resolve_workspace_target(
+    path: String,
+) -> Result<crate::engine::WorkspaceTarget, IpcError> {
+    off_thread(move || crate::engine::resolve_workspace_target(&path)).await
+}
+
+/// Initializes a new Git repository inside a standalone non-Git local folder
+/// after explicit user confirmation, returning the promoted repository metadata.
+#[tauri::command(async)]
+pub async fn cmd_init_repo(folder_path: String) -> Result<ResolvedRepo, IpcError> {
+    off_thread(move || crate::engine::init_local_git_repo(&folder_path)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,

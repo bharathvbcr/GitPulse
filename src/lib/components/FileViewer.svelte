@@ -150,6 +150,10 @@
   let activeTabPath = $derived(tabState.active);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
+  const isLocalFolder = $derived(!isBrowseFolder && $repoStore.workspaceKind === "local_folder");
+  const isLocalFolderTrusted = $derived(isLocalFolder && $repoStore.folderTrusted);
+  const isReadOnlyWorkspace = $derived(isBrowseFolder || (isLocalFolder && !$repoStore.folderTrusted));
+  const isGitRepo = $derived(!isBrowseFolder && !isLocalFolder);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
   /** The open file's document: its text, its one draft, and a refused save's conflict. */
   const activeDoc = $derived(documentIn($openDocuments, activeRoot, activeTabPath));
@@ -216,7 +220,7 @@
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
 
   let activeStatus = $derived.by(() => {
-    if (!activeTabPath || isBrowseFolder) return null;
+    if (!activeTabPath || !isGitRepo) return null;
     return $repoStore.statuses.find((s) => s.path === activeTabPath) ?? null;
   });
 
@@ -385,6 +389,9 @@
     if (isExplorerBrowseFolder(repo)) {
       throw new Error("Browsed folders are read-only");
     }
+    if (isLocalFolder && !$repoStore.folderTrusted) {
+      throw new Error("Trust this folder before saving changes");
+    }
     const repositoryChanged = () => {
       if ($repoStore.currentPath !== repo) {
         throw new Error("Repository changed before save; the editor draft was kept");
@@ -394,6 +401,8 @@
     await saveDocument(repo, path, newContent, {
       overrideBase,
       overwrite,
+      folderMode: isLocalFolder,
+      writable: isLocalFolderTrusted,
       beforeWrite: repositoryChanged,
       afterSave: async () => {
         if ($repoStore.currentPath === repo) await repoStore.refresh();
@@ -439,7 +448,12 @@
     // The draft is gone and the editor must close on the disk version, which a
     // viewer kept mounted across an in-place reload would not do; dropping the
     // blob (`remount`) brings the placeholder back and remounts it.
-    await loadDocument(repo, path, { force: true, remount: true });
+    await loadDocument(repo, path, {
+      force: true,
+      remount: true,
+      folderMode: isBrowseFolder || isLocalFolder,
+      writable: isLocalFolderTrusted,
+    });
   }
 
   async function requestDiscardDraft(path: string): Promise<boolean> {
@@ -797,7 +811,7 @@
   });
 
   const activeStatusCode = $derived(
-    tabState.active && !isBrowseFolder
+    tabState.active && isGitRepo
       ? ($repoStore.statuses.find((s) => s.path === tabState.active)?.status_code ?? "")
       : "",
   );
@@ -805,13 +819,15 @@
     const repo = activeRoot;
     const path = tabState.active;
     const code = activeStatusCode;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
+    const folderMode = isBrowseFolder || isLocalFolder;
+    const writable = isLocalFolderTrusted;
+    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}\u0000${folderMode ? 1 : 0}\u0000${writable ? 1 : 0}`;
     if (key === prevLoadKey) return;
     prevLoadKey = key;
     if (!repo || !path) return;
     // Forced: the open file is read again on every activation and status
     // change, kept on screen meanwhile. Held above, so the store keeps it.
-    void loadDocument(repo, path, { force: true });
+    void loadDocument(repo, path, { force: true, folderMode, writable });
   });
 
   $effect(() => {
@@ -1084,7 +1100,7 @@
           <Copy size={12} />
         </button>
 
-        {#if !isBrowseFolder}
+        {#if isGitRepo}
         <button
           type="button"
           onclick={() => void openActiveInPreferredEditor()}
@@ -1137,7 +1153,7 @@
           <GitCommit size={11} />
           <span>Blame</span>
         </button>
-        {:else}
+        {:else if isReadOnlyWorkspace}
         <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
           Read-only folder
         </span>
@@ -1178,7 +1194,7 @@
         role="tabpanel"
         class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
       >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
+        {#if isGitRepo && $explorerLens.lens === "blame" && activeTabPath}
           <!-- Blame reads the same selection the tabs drive, so it follows
                the active tab. It does not wait for the editor's read. -->
           <LazyView load={loadBlame} name="Blame" />
@@ -1208,7 +1224,7 @@
             filePath={activeTabPath}
             blob={activeBlob}
             repoPath={activeRoot}
-            readOnly={isBrowseFolder}
+            readOnly={isReadOnlyWorkspace}
             draftContent={activeDraft?.content ?? null}
             dirty={activeTabDirty}
             onSave={(newContent) => saveDraft(activeTabPath, newContent)}

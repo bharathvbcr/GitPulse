@@ -936,6 +936,43 @@ impl RepoFileWatcher {
         Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
     }
 
+    /// Watches a plain non-Git local folder without requiring `.git` or
+    /// filtering out events under the folder root as Git-internal noise.
+    pub fn watch_folder_scoped(folder_root: &Path, scope: WatchScope) -> Result<Self, String> {
+        if !folder_root.exists() {
+            return Err(format!("Folder does not exist: {}", folder_root.display()));
+        }
+
+        let (tx, rx) = sync_channel(EVENT_QUEUE_CAPACITY);
+        let wake = tx.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let (lifetime, retired) = channel::<()>();
+
+        let filter = EventFilter::new(None, Vec::new(), RecursiveMode::Recursive);
+        let forwarder = Arc::new(Forwarder {
+            tx,
+            overflow: Arc::clone(&overflow),
+            filter: Arc::clone(&filter),
+        });
+        let target = Target {
+            git_dir: folder_root.to_path_buf(),
+            common: None,
+            root: None,
+            root_mode: RecursiveMode::Recursive,
+            narrowable: false,
+        };
+        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+
+        Ok(Self {
+            registration,
+            retired,
+            receiver: rx,
+            overflow,
+            wake,
+            filter,
+        })
+    }
+
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
     /// exercise the mode the other platforms use on this one.
     #[cfg(test)]

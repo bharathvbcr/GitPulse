@@ -175,6 +175,7 @@
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
+  import LocalFolderBanner from "./lib/components/LocalFolderBanner.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
     FolderOpen,
@@ -1954,6 +1955,9 @@
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
             <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
+              {#if $repoStore.workspaceKind === "local_folder"}
+                <LocalFolderBanner />
+              {/if}
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}

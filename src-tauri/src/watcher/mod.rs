@@ -1324,10 +1324,16 @@ where
         change: change.take(),
     };
     let filter = watcher.filter();
+    let is_plain_folder = internal_roots.is_empty();
     // The rule set the callback filters with is the one this loop classifies
-    // with: one load, published to both.
+    // with: one load, published to both. Plain folders have no Git repo and
+    // must not spawn `git ls-files`.
     let load_rules = || {
-        let loaded = Arc::new(IgnoreRules::load(Path::new(&path)));
+        let loaded = if is_plain_folder {
+            Arc::new(IgnoreRules::builtin())
+        } else {
+            Arc::new(IgnoreRules::load(Path::new(&path)))
+        };
         filter.publish_rules(Arc::clone(&loaded));
         loaded
     };
@@ -1655,26 +1661,53 @@ where
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
     #[cfg(test)]
-    eprintln!("watch setup {repo_path}: validate repository");
-    // A watch only reads: it registers OS watches on the work tree and the Git
-    // directory and runs `ls-files` through the bounded git runner. So it takes
-    // the same admission as a Git read, which an inert repository (its Git files
-    // name no program to run) passes without an approval. Staging, stashing and
-    // everything that runs the repository's own code stay on `validate_repo`.
-    let canonical = validate_repo_git_safe(&repo_path)?;
-    let key = canonical.to_string_lossy().into_owned();
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: resolve git directory");
-    let git_dir = resolve_git_dir(&canonical)?;
-    // Bare repos have no separate worktree root (git dir == repo); a normal
-    // checkout and a linked worktree both do. The worktree watch is what makes
-    // unstaged edits fire `repo-changed` (recursive on macOS, top-level
-    // entries elsewhere; see `RepoFileWatcher::watch_repo`).
-    let worktree_root = if git_dir == canonical {
-        None
+    eprintln!("watch setup {repo_path}: validate workspace");
+    let raw_path = Path::new(&repo_path);
+    let is_git = raw_path
+        .canonicalize()
+        .ok()
+        .is_some_and(|canon| crate::engine::git_cli::is_git_repository(&canon));
+
+    let (canonical, git_dir, worktree_root, common_dir, is_plain_folder) = if is_git {
+        // A watch only reads: it registers OS watches on the work tree and the Git
+        // directory and runs `ls-files` through the bounded git runner. So it takes
+        // the same admission as a Git read, which an inert repository (its Git files
+        // name no program to run) passes without an approval. Staging, stashing and
+        // everything that runs the repository's own code stay on `validate_repo`.
+        let canonical = validate_repo_git_safe(&repo_path)?;
+        #[cfg(test)]
+        eprintln!("watch setup {repo_path}: resolve git directory");
+        let git_dir = resolve_git_dir(&canonical)?;
+        // Bare repos have no separate worktree root (git dir == repo); a normal
+        // checkout and a linked worktree both do. The worktree watch is what makes
+        // unstaged edits fire `repo-changed` (recursive on macOS, top-level
+        // entries elsewhere; see `RepoFileWatcher::watch_repo`).
+        let worktree_root = if git_dir == canonical {
+            None
+        } else {
+            Some(canonical.clone())
+        };
+        let key_for_log = canonical.to_string_lossy().into_owned();
+        #[cfg(test)]
+        eprintln!("watch setup {repo_path}: resolve common directory");
+        let common_dir = match resolve_git_common_dir(&canonical) {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                log::debug!(
+                    target: "watcher",
+                    "linked-worktree ref watching degraded for {key_for_log}: {e}", e = e.message()
+                );
+                None
+            }
+        };
+        (canonical, git_dir, worktree_root, common_dir, false)
     } else {
-        Some(canonical.clone())
+        // Plain local folders require explicit folder-scoped trust before
+        // installing OS file watchers.
+        let canonical = crate::repository_trust::require_local_folder(raw_path)?;
+        (canonical.clone(), canonical, None, None, true)
     };
+    let key = canonical.to_string_lossy().into_owned();
 
     let existing = {
         let guard = state.lock_sessions()?;
@@ -1697,28 +1730,18 @@ where
         return Ok(key);
     }
 
-    // Linked worktrees keep refs/heads in the COMMON dir; watch it too so
-    // checkouts made in any worktree refresh every view of the repo.
-    #[cfg(test)]
-    eprintln!("watch setup {repo_path}: resolve common directory");
-    let common_dir = match resolve_git_common_dir(&canonical) {
-        Ok(dir) => Some(dir),
-        Err(e) => {
-            log::debug!(
-                target: "watcher",
-                "linked-worktree ref watching degraded for {key}: {e}", e = e.message()
-            );
-            None
-        }
-    };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
-        &git_dir,
-        worktree_root.as_deref(),
-        common_dir.as_deref(),
-        scope.unwrap_or_default(),
-    )?;
+    let mut watcher = if is_plain_folder {
+        RepoFileWatcher::watch_folder_scoped(&canonical, scope.unwrap_or_default())?
+    } else {
+        RepoFileWatcher::watch_repo_scoped(
+            &git_dir,
+            worktree_root.as_deref(),
+            common_dir.as_deref(),
+            scope.unwrap_or_default(),
+        )?
+    };
 
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: reserve and launch session");
@@ -1749,12 +1772,18 @@ where
     // The noise filter needs every watched git-internal root (private git dir
     // plus the shared common dir) to scope its rules; the worktree root is
     // deliberately NOT in this set — worktree-top-level files are content.
-    let mut internal_roots = vec![git_dir.clone()];
-    if let Some(common) = &common_dir {
-        if common != &git_dir && !internal_roots.contains(common) {
-            internal_roots.push(common.clone());
+    let mut internal_roots = if is_plain_folder {
+        Vec::new()
+    } else {
+        let mut roots = vec![git_dir.clone()];
+        if let Some(common) = &common_dir {
+            if common != &git_dir && !roots.contains(common) {
+                roots.push(common.clone());
+            }
         }
-    }
+        roots
+    };
+    let _ = &mut internal_roots;
     let emit_path = key.clone();
     let thread_stop = stop.clone();
     let session_stop = stop.clone();

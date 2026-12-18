@@ -38,7 +38,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, Window, WindowEvent};
 
-use crate::engine::find_git_root;
+use crate::engine::{find_git_root, find_workspace_target_root};
 use actions::NativeAction;
 use menu::build_native_menu;
 use tray::GlyphVariant;
@@ -1354,7 +1354,7 @@ pub fn apply_background_boot_tray<R: Runtime>(
 }
 
 pub fn queue_and_emit_open<R: Runtime>(app: &AppHandle<R>, path: &Path) {
-    match find_git_root(path) {
+    match find_workspace_target_root(path) {
         Some(root) => {
             let root_str = root.to_string_lossy().into_owned();
             let desktop_state = app.state::<DesktopState>();
@@ -1860,6 +1860,15 @@ pub fn cmd_resolve_git_root(path: String) -> Result<String, String> {
     find_git_root(Path::new(&path))
         .map(|p| p.to_string_lossy().into_owned())
         .ok_or_else(|| format!("Not a Git repository: {path}"))
+}
+
+/// Resolves a dropped or launched path into either its enclosing Git repository
+/// root or, for non-Git paths, the canonical non-root directory itself.
+#[tauri::command(async)]
+pub fn cmd_resolve_workspace_root(path: String) -> Result<String, String> {
+    find_workspace_target_root(Path::new(&path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("Cannot open path as a workspace: {path}"))
 }
 
 /// Arms close protection only after the frontend listener is installed.

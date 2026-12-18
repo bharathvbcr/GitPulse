@@ -4567,20 +4567,24 @@ pub enum Place {
 }
 
 impl Place {
-    /// The canonical repository and the directory inside it to start in,
-    /// checked the way every spawn is: a git work tree, and a start directory
-    /// that resolves inside it.
+    /// The canonical workspace root (Git repository or trusted local folder)
+    /// and the directory inside it to start in. Tasks remain Git-only.
     fn resolve(&self) -> Result<(std::path::PathBuf, std::path::PathBuf), CommandError> {
         let (root, start_dir) = match self {
             Place::Repo {
                 repo_path,
                 start_dir,
-            } => (repo_path.clone(), start_dir.clone()),
-            Place::Task { cwd } => task_start(cwd)?,
+            } => (
+                crate::engine::validate_workspace_dir(repo_path)?,
+                start_dir.clone(),
+            ),
+            Place::Task { cwd } => {
+                let (task_root, task_start_dir) = task_start(cwd)?;
+                (validate_repo(&task_root)?, task_start_dir)
+            }
         };
-        let repo = validate_repo(&root)?;
-        let start = resolve_start_dir(&repo, start_dir.as_deref())?;
-        Ok((repo, start))
+        let start = resolve_start_dir(&root, start_dir.as_deref())?;
+        Ok((root, start))
     }
 }
 

@@ -189,7 +189,7 @@ describe("native shell integration", () => {
 
   it("resolves dropped paths through root resolution and reports drag-open failures", async () => {
     invokeMock.mockImplementation((command: string, payload?: { path?: string }) => {
-      if (command === "cmd_resolve_git_root") {
+      if (command === "cmd_resolve_workspace_root") {
         if (payload?.path === "/repo/good") return "/root/good";
         throw new Error("not-a-git-repo");
       }

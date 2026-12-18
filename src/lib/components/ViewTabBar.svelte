@@ -69,24 +69,32 @@
    * Features, and not hidden in Settings → Views unless pinned (the section the
    * view was left on, and Work → Overview while conflicts stand).
    */
+  let isLocalFolder = $derived($repoStore.workspaceKind === "local_folder");
   function enabledSections(view: ViewTab) {
-    return visibleSectionsFor(
+    const sections = visibleSectionsFor(
       view,
       $interfaceStore.hiddenSections,
       { activeSection: activeSectionFor(view, $repoStore.viewSections), conflictedCount },
       $featureStore.disabled,
     );
+    if (isLocalFolder && view === "code") {
+      return sections.filter((section) => section.id === "explorer");
+    }
+    return sections;
   }
   // The header lists only the views the user kept, plus the ones visibility
   // pins on regardless (the active view, and Work while conflicts stand).
-  let navItems = $derived(
-    visibleViewNav(
+  // Plain local folders only expose non-Git workspaces (Code and Mavi).
+  let navItems = $derived.by(() => {
+    const items = visibleViewNav(
       $interfaceStore.hiddenViews,
       { activeTab, conflictedCount, viewOrder: $interfaceStore.viewOrder },
       undefined,
       $featureStore.disabled,
-    ),
-  );
+    );
+    if (!isLocalFolder) return items;
+    return items.filter((item) => item.id === "code" || item.id === "mavi");
+  });
   let maviCounts = $derived(maviStore.attention());
   let attention: AttentionContext = $derived({
     conflictedCount,

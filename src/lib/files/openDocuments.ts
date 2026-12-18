@@ -77,8 +77,10 @@ export type DocumentLoad =
 export interface LoadDocumentOptions {
   force?: boolean;
   remount?: boolean;
-  /** Explicitly route reads through `cmd_get_folder_file_blob` in read-only browse mode. */
+  /** Explicitly route reads through `cmd_get_folder_file_blob` in folder mode. */
   folderMode?: boolean;
+  /** When true alongside `folderMode`, allows guarded editing/saving in a trusted LocalFolder tab. */
+  writable?: boolean;
   /** Request an optional digest from `cmd_get_folder_file_blob` when in folder mode. */
   withDigest?: boolean;
 }
@@ -92,8 +94,10 @@ export interface SaveOptions {
   overrideBase?: string | null;
   /** The user's choice to keep the buffer: byte-exact even over a file the editor could not round-trip. */
   overwrite?: boolean;
-  /** Explicitly mark the save as targeting a read-only browse folder (always refused). */
+  /** Explicitly mark the save as targeting a folder browse root. */
   folderMode?: boolean;
+  /** When true, permits saving in a trusted LocalFolder workspace tab (subject to backend trust and expectedBase guards). */
+  writable?: boolean;
   /** Runs inside the save queue just before the write; throwing refuses the save. */
   beforeWrite?: () => void;
   /** Runs inside the save queue once the draft is completed, so it is ordered with the write. */
@@ -262,9 +266,10 @@ export function loadDocument(
   const target = normalizeDocumentPath(path);
   const key = documentKey(repo, target);
   const useFolderMode = options.folderMode ?? isExplorerBrowseFolder(repo);
+  const effectiveReadOnly = useFolderMode && options.writable !== true;
   if (!options.force) {
     const doc = documents.get(key);
-    if (doc?.blob && !doc.loading && doc.readOnly === useFolderMode) {
+    if (doc?.blob && !doc.loading && doc.readOnly === effectiveReadOnly) {
       return Promise.resolve({ status: "loaded", blob: doc.blob });
     }
     const pending = inflight.get(key);
@@ -276,13 +281,17 @@ export function loadDocument(
     ...doc,
     loading: true,
     error: null,
-    readOnly: useFolderMode,
+    readOnly: effectiveReadOnly,
     blob: options.remount ? null : doc.blob,
   }));
   const answer = async (): Promise<DocumentLoad> => {
     try {
       const blob = useFolderMode
-        ? await getFolderFileBlob(repo, target, options.withDigest)
+        ? await getFolderFileBlob(
+            repo,
+            target,
+            options.withDigest ?? (options.writable ? true : undefined),
+          )
         : await invoke<FileBlob>("cmd_get_file_blob", {
             repoPath: repo,
             filePath: target,
@@ -294,7 +303,7 @@ export function loadDocument(
         blob,
         loading: false,
         error: null,
-        readOnly: useFolderMode,
+        readOnly: effectiveReadOnly,
       }));
       return { status: "loaded", blob };
     } catch (err: unknown) {
@@ -305,7 +314,7 @@ export function loadDocument(
         blob: null,
         loading: false,
         error,
-        readOnly: useFolderMode,
+        readOnly: effectiveReadOnly,
       }));
       return { status: "failed", error };
     }
@@ -411,7 +420,10 @@ export async function saveDocument(
 ): Promise<void> {
   const target = normalizeDocumentPath(path);
   if (!repo || !target) throw new Error("No active file to save");
-  if (options.folderMode || isDocumentReadOnly(repo, target)) {
+  const blockedReadOnly =
+    (options.folderMode && options.writable !== true) ||
+    (options.writable !== true && isDocumentReadOnly(repo, target));
+  if (blockedReadOnly) {
     throw new Error("Cannot save files in read-only folder browse mode");
   }
   try {

@@ -598,4 +598,54 @@ describe("read-only browse folder mode", () => {
     ).rejects.toThrow(/read-only/i);
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
+
+  it("allows editing and guarded saves when folderMode and writable are both true", async () => {
+    const folderBlob: FileBlob = {
+      path: "notes.md",
+      is_binary: false,
+      is_image: false,
+      mime: "text/markdown",
+      text: "hello\n",
+      invalid_utf8_bytes: 0,
+      eol: "lf",
+      disk_base: "1:base-token",
+    };
+    const updatedBlob: FileBlob = {
+      ...folderBlob,
+      text: "updated\n",
+      disk_base: "1:new-token",
+    };
+    invokeMock
+      .mockResolvedValueOnce(folderBlob)
+      .mockResolvedValueOnce({ output: "1:new-token", verdict: { action: "allow" } })
+      .mockResolvedValueOnce(updatedBlob);
+
+    holdDocument(FOLDER, "notes.md", "code");
+    const loaded = await loadDocument(FOLDER, "notes.md", {
+      folderMode: true,
+      writable: true,
+    });
+    expect(loaded).toEqual({ status: "loaded", blob: folderBlob });
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "cmd_get_folder_file_blob", {
+      folderPath: FOLDER,
+      filePath: "notes.md",
+      withDigest: true,
+    });
+    expect(isDocumentReadOnly(FOLDER, "notes.md")).toBe(false);
+
+    editDocument(FOLDER, "notes.md", "updated\n", "hello\n");
+    expect(getDocument(FOLDER, "notes.md")?.draft?.content).toBe("updated\n");
+
+    await saveDocument(FOLDER, "notes.md", "updated\n", {
+      folderMode: true,
+      writable: true,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "cmd_write_file_content", {
+      repoPath: FOLDER,
+      filePath: "notes.md",
+      content: "updated\n",
+      expectedBase: "1:base-token",
+    });
+    expect(getDocument(FOLDER, "notes.md")?.draft).toBeNull();
+  });
 });

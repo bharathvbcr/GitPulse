@@ -88,6 +88,27 @@ export interface FileStatus {
   warnings?: string[];
 }
 
+export type WorkspaceKind = "git_repo" | "local_folder";
+
+/**
+ * Discriminated workspace target mirrored from Rust `WorkspaceTarget`
+ * (`src-tauri/src/engine/folder_browse.rs`).
+ */
+export type WorkspaceTarget =
+  | {
+      kind: "git_repo";
+      path: string;
+      name: string;
+      is_bare: boolean;
+      common_dir?: string | null;
+    }
+  | {
+      kind: "local_folder";
+      path: string;
+      name: string;
+      trusted: boolean;
+    };
+
 export interface ResolvedRepo {
   path: string;
   name: string;
@@ -142,6 +163,10 @@ export interface OpenRepoTab {
   familyRoot?: string | null;
   isActive: boolean;
   isBare: boolean;
+  /** Discriminates a Git repository tab from a plain local folder tab. */
+  workspaceKind?: WorkspaceKind;
+  /** True when a `local_folder` tab has explicit folder-scoped trust approval. */
+  folderTrusted?: boolean;
   isDirty: boolean;
   isLoading: boolean;
   error: string | null;
@@ -202,6 +227,10 @@ export interface RepoSession {
   path: string;
   name: string;
   isBare: boolean;
+  /** Discriminates a Git repository session from a plain local folder session. */
+  workspaceKind: WorkspaceKind;
+  /** True when a `local_folder` session has explicit folder-scoped trust approval. */
+  folderTrusted: boolean;
   /** From `ResolvedRepo.common_dir`; null until resolved or when unreadable. */
   commonDir: string | null;
   pinned: boolean;
@@ -364,6 +393,10 @@ export interface RepoState {
   collapsedGroups: string[];
   groupColors: GroupColor[];
   currentPath: string | null;
+  /** Active workspace kind: `"git_repo"` or `"local_folder"`. */
+  workspaceKind: WorkspaceKind;
+  /** True when the active `local_folder` tab has folder-scoped trust approval. */
+  folderTrusted: boolean;
   branches: BranchInfo[];
   tags: TagInfo[];
   currentBranch: string | null;

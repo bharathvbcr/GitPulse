@@ -58,9 +58,11 @@ pub use deadbranch::{
     DeadbranchBackupInfo, DeadbranchCleanResult, DeadbranchConfig, DeadbranchRestoreResult,
     DeadbranchScanResult, StaleBranchInfo,
 };
+pub use folder_browse::{find_workspace_target_root, resolve_workspace_target, WorkspaceTarget};
 pub use git_cli::{
-    find_git_root, resolve_git_dir, resolve_repo, resolve_repo_git_safe, sandbox_join,
-    sandbox_write, validate_repo, validate_repo_git_safe, ResolvedRepo,
+    find_git_root, init_local_git_repo, resolve_git_dir, resolve_repo, resolve_repo_git_safe,
+    sandbox_join, sandbox_write, validate_repo, validate_repo_git_safe, validate_workspace_dir,
+    ResolvedRepo,
 };
 pub use git_reader::{
     AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,

@@ -114,7 +114,13 @@ export interface TabActionsDeps {
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createHydrationController>,
+        "cancelStatus" | "resolveWorkspaceTarget"
+      >
+    >;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -370,9 +376,52 @@ export function createTabActions(deps: TabActionsDeps) {
       extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
     deps.setWorkspaceError(null);
     let resolved: ResolvedRepo | null = null;
+    let resolvedKind: "git_repo" | "local_folder" = "git_repo";
+    let resolvedFolderTrusted = false;
     let deferredTrustMessage: string | null = null;
+    const resolveTarget = async (
+      targetPath: string,
+    ): Promise<{
+      resolved: ResolvedRepo;
+      kind: "git_repo" | "local_folder";
+      folderTrusted: boolean;
+    }> => {
+      if (hydration.resolveWorkspaceTarget) {
+        const target = await hydration.resolveWorkspaceTarget(targetPath);
+        if (target.kind === "local_folder") {
+          return {
+            kind: "local_folder",
+            folderTrusted: target.trusted,
+            resolved: {
+              path: target.path,
+              name: target.name,
+              is_bare: false,
+              common_dir: null,
+            },
+          };
+        }
+        return {
+          kind: "git_repo",
+          folderTrusted: false,
+          resolved: {
+            path: target.path,
+            name: target.name,
+            is_bare: target.is_bare,
+            common_dir: target.common_dir ?? null,
+          },
+        };
+      }
+      return {
+        kind: "git_repo",
+        folderTrusted: false,
+        resolved: await hydration.resolvePath(targetPath),
+      };
+    };
     try {
-      resolved = await hydration.resolvePath(rawPath);
+      const outcome = await resolveTarget(rawPath);
+      resolved = outcome.resolved;
+      resolvedKind = outcome.kind;
+      resolvedFolderTrusted = outcome.folderTrusted;
     } catch (err: unknown) {
       const message = describeError(err, "repo");
       const refused = repositoryTrustRefused(err);
@@ -380,7 +429,10 @@ export function createTabActions(deps: TabActionsDeps) {
         try {
           const trustedPath = await requestTrustFn(rawPath, "Trust and Open", invokeFn);
           if (!trustedPath) return false;
-          resolved = await hydration.resolvePath(trustedPath);
+          const outcome = await resolveTarget(trustedPath);
+          resolved = outcome.resolved;
+          resolvedKind = outcome.kind;
+          resolvedFolderTrusted = outcome.folderTrusted;
         } catch (trustError: unknown) {
           deps.setWorkspaceError(describeError(trustError, "repo"));
           deps.publish();
@@ -472,12 +524,28 @@ export function createTabActions(deps: TabActionsDeps) {
       deferredTrustMessage ??
       deps.getInternal().workspaceError ??
       "Repository is unavailable";
+    const requestedTab = extras.restore?.viewTab ?? carriedSession?.activeTab;
+    const clampedLocalTab =
+      resolvedKind === "local_folder"
+        ? requestedTab === "mavi"
+          ? "mavi"
+          : "code"
+        : requestedTab;
     const session = existing
       ? {
           ...deps.bumped(existing),
           path,
           name: fromResolve?.name ?? existing.name,
           isBare: fromResolve?.isBare ?? existing.isBare,
+          workspaceKind: resolved ? resolvedKind : existing.workspaceKind,
+          folderTrusted: resolved ? resolvedFolderTrusted : existing.folderTrusted,
+          activeTab:
+            resolved &&
+            resolvedKind === "local_folder" &&
+            existing.activeTab !== "code" &&
+            existing.activeTab !== "mavi"
+              ? "code"
+              : existing.activeTab,
           commonDir: fromResolve ? fromResolve.commonDir : existing.commonDir,
           pinned:
             opened.workspace.tabs.find((tab) => tab.id === opened.id)?.pinned ??
@@ -497,8 +565,10 @@ export function createTabActions(deps: TabActionsDeps) {
           {
             name: fromResolve?.name,
             isBare: fromResolve?.isBare,
+            workspaceKind: resolvedKind,
+            folderTrusted: resolvedFolderTrusted,
             commonDir: fromResolve?.commonDir ?? null,
-            activeTab: extras.restore?.viewTab ?? carriedSession?.activeTab,
+            activeTab: clampedLocalTab,
             viewSections: extras.restore?.viewSections ?? carriedSession?.viewSections,
             historyList: extras.restore?.historyList ?? carriedSession?.historyList,
             searchQuery: extras.restore?.searchQuery ?? carriedSession?.searchQuery,
@@ -518,20 +588,25 @@ export function createTabActions(deps: TabActionsDeps) {
     const shouldPresent = activate && deps.getInternal().workspace.activeId === opened.id;
     if (shouldPresent) {
       deps.syncFilterFromSession(session);
-      graph.showRepo(session.path);
+      if (session.workspaceKind === "git_repo") {
+        graph.showRepo(session.path);
+      }
     }
     deps.publish();
     if (!resolved) return true;
     if (extras.skipHydrate && !shouldPresent) return true;
-    await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
-    if (shouldPresent && !extras.keepEpoch) {
-      await watchCoordinator.noteTabActivated(path);
+    if (session.workspaceKind === "git_repo" || session.folderTrusted) {
+      await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
+      if (shouldPresent && !extras.keepEpoch) {
+        await watchCoordinator.noteTabActivated(path);
+      }
     }
     await hydration.hydrate(opened.id, path, session.generation);
     const latest = deps.getInternal().sessions[opened.id];
     if (
       shouldPresent &&
       latest &&
+      latest.workspaceKind === "git_repo" &&
       deps.getInternal().workspace.activeId === opened.id
     ) {
       deps.revealGraph(latest);
@@ -595,8 +670,10 @@ export function createTabActions(deps: TabActionsDeps) {
     watchCoordinator.onActivated(session.path);
     statusPoller.resetDuration();
     statusPoller.rearm();
-    if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
-    await watchCoordinator.acquireWatch(id, session.path, true);
+    if (session.workspaceKind === "git_repo" || session.folderTrusted) {
+      if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
+      await watchCoordinator.acquireWatch(id, session.path, true);
+    }
     if (
       extras.force ||
       refreshOwed ||
@@ -689,8 +766,96 @@ export function createTabActions(deps: TabActionsDeps) {
     return true;
   }
 
+  async function trustLocalFolder(id: string): Promise<boolean> {
+    const session = deps.getInternal().sessions[id];
+    if (!session || session.workspaceKind !== "local_folder") return false;
+    try {
+      const preview = await invokeFn<{
+        path: string;
+        refused?: string | null;
+        identity: string;
+        trusted: boolean;
+      }>("cmd_inspect_trusted_folder", { path: session.path });
+      if (preview.refused) {
+        deps.setError(preview.refused);
+        return false;
+      }
+      const granted = preview.trusted
+        ? true
+        : await invokeFn<boolean>("cmd_grant_trusted_folder", {
+            path: preview.path,
+            expectedIdentity: preview.identity,
+          });
+      if (!granted) return false;
+      const live = deps.getInternal().sessions[id];
+      if (!live || live.workspaceKind !== "local_folder") return false;
+      const updated = deps.bumped({ ...live, folderTrusted: true, error: null });
+      deps.putSession(updated);
+      deps.publish();
+      const onScreen = deps.getInternal().workspace.activeId === id;
+      await watchCoordinator.acquireWatch(id, updated.path, onScreen);
+      if (onScreen) {
+        watchCoordinator.onActivated(updated.path);
+        await watchCoordinator.noteTabActivated(updated.path);
+      }
+      return true;
+    } catch (err: unknown) {
+      deps.setError(describeError(err, "repo"));
+      return false;
+    }
+  }
+
+  async function promoteLocalFolderToGit(id: string): Promise<boolean> {
+    const session = deps.getInternal().sessions[id];
+    if (!session || session.workspaceKind !== "local_folder") return false;
+    try {
+      const resolved = await invokeFn<ResolvedRepo>("cmd_init_repo", {
+        folderPath: session.path,
+      });
+      const live = deps.getInternal().sessions[id];
+      if (!live) return false;
+      const fields = hydration.resolvedFields(id, resolved);
+      const promoted = deps.bumped({
+        ...live,
+        ...fields,
+        workspaceKind: "git_repo",
+        folderTrusted: false,
+        isLoading: true,
+        error: null,
+        trustRequired: false,
+        hasHydrated: false,
+      });
+      deps.putSession(promoted);
+      const onScreen = deps.getInternal().workspace.activeId === id;
+      if (onScreen) {
+        deps.syncFilterFromSession(promoted);
+        graph.showRepo(promoted.path);
+      }
+      deps.publish();
+      await watchCoordinator.unwatch(promoted.path);
+      await watchCoordinator.acquireWatch(id, promoted.path, onScreen);
+      if (onScreen) {
+        watchCoordinator.onActivated(promoted.path);
+        await watchCoordinator.noteTabActivated(promoted.path);
+      }
+      await hydration.hydrate(id, promoted.path, promoted.generation);
+      const after = deps.getInternal().sessions[id];
+      if (onScreen && after && deps.getInternal().workspace.activeId === id) {
+        deps.revealGraph(after);
+      }
+      statusPoller.ensure();
+      deps.flushPersist();
+      return true;
+    } catch (err: unknown) {
+      deps.setError(describeError(err, "repo"));
+      return false;
+    }
+  }
+
   return {
     trustTab: (id: string) => grantTrust(id),
+    trustLocalFolder,
+    promoteLocalFolderToGit,
     openRefusal: (rawPath: string): string | null => {
       const probe = openWorkspaceTab(deps.getInternal().workspace, rawPath, options, {
         activate: false,

@@ -153,6 +153,8 @@
   const isOverrideRepo = $derived(Boolean(repoPath && repoPath !== $currentRepoPath));
   const activeBrowseFolder = $derived(!isOverrideRepo ? $explorerBrowseFolder : null);
   const isBrowseFolder = $derived(activeBrowseFolder !== null);
+  const isLocalFolder = $derived(!isOverrideRepo && !isBrowseFolder && $repoStore.workspaceKind === "local_folder");
+  const isFolderMode = $derived(isBrowseFolder || isLocalFolder);
   const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
   let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
@@ -238,7 +240,7 @@
   }
 
   function selectMode(next: ExplorerRail) {
-    if (next === "search" && isBrowseFolder) return;
+    if (next === "search" && isFolderMode) return;
     showExplorerRail(next);
     void tick().then(() => fieldEl?.focus());
   }
@@ -308,7 +310,7 @@
   // the same array does not notify, so everything below recomputes on a status
   // change and not on a file click, a loading flag or a background tab.
   const statuses = $derived($repoStore.statuses);
-  const effectiveStatuses = $derived(isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES : statuses);
+  const effectiveStatuses = $derived(isOverrideRepo || isFolderMode ? EMPTY_STATUSES : statuses);
 
   let statusMap = $derived.by(() => {
     const map = new Map<string, FileStatus>();
@@ -726,7 +728,7 @@
   // (see `currentHeadTip`) compare by value, so the listing below reloads only
   // when the repository, the set of dirty paths, or HEAD changes.
   const repoStatusKey = $derived(statusPathKey(statuses));
-  const statusMembership = $derived(isOverrideRepo || isBrowseFolder ? "" : repoStatusKey);
+  const statusMembership = $derived(isOverrideRepo || isFolderMode ? "" : repoStatusKey);
 
   // A new repository starts with every folder expanded again.
   $effect(() => {
@@ -738,7 +740,7 @@
   // the effect above.
   $effect(() => {
     const repo = effectiveRepoPath;
-    const folderMode = isBrowseFolder;
+    const folderMode = isFolderMode;
     void statusMembership;
     void $currentHeadTip;
     untrack(() => {
@@ -1498,7 +1500,7 @@
       </span>
     </div>
     <div class="flex flex-wrap items-center justify-end gap-0.5 min-w-0 ml-auto">
-      {#if !isBrowseFolder}
+      {#if !isFolderMode}
       <button
         type="button"
         onclick={() => createNewFile("")}
@@ -1628,10 +1630,10 @@
       <button
         type="button"
         onclick={() => selectMode(toggledSearchMode(mode))}
-        disabled={isBrowseFolder}
+        disabled={isFolderMode}
         aria-pressed={contentMode}
         aria-label={CONTENTS_TOGGLE_LABEL}
-        title={isBrowseFolder ? "Content search is unavailable when browsing a plain folder" : contentsToggleTitle(mode)}
+        title={isFolderMode ? "Content search is unavailable in a plain folder" : contentsToggleTitle(mode)}
         class="gp-icon-btn shrink-0 rounded-full {contentMode ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'} disabled:opacity-40 disabled:cursor-not-allowed"
         data-size="sm"
         data-explorer-contents-toggle
@@ -1833,7 +1835,7 @@
     >
       <div class="flex items-center justify-between gap-2">
         <span>{describeFailure({ verb: "refresh", object: "the file list" }, errorMsg).headline} Showing the last successful listing.</span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isFolderMode); }}>Try again</button>
       </div>
       <div class="text-textMuted truncate" title={errorMsg}>{errorMsg}</div>
     </div>
@@ -1861,7 +1863,7 @@
       <div class="h-full flex flex-col items-center justify-center gap-2 text-xs p-4 text-center">
         <span class="font-medium text-danger">{describeFailure({ verb: "list", object: "the files" }, errorMsg).headline}</span>
         <span class="text-textMuted">{errorMsg}</span>
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isFolderMode); }}>Try again</button>
       </div>
     {:else if rows.length === 0}
       {#if externalPathIntent}
@@ -1873,8 +1875,8 @@
       {:else}
         <EmptyState
           icon={Search}
-          title={isFiltering ? "No matching files" : isBrowseFolder ? "Folder is empty" : "Workspace is empty"}
-          hint={isFiltering ? "Try clearing or relaxing your search/status filter." : isBrowseFolder ? "No files detected in this folder." : "No files detected in this repository."}
+          title={isFiltering ? "No matching files" : isFolderMode ? "Folder is empty" : "Workspace is empty"}
+          hint={isFiltering ? "Try clearing or relaxing your search/status filter." : isFolderMode ? "No files detected in this folder." : "No files detected in this repository."}
         />
       {/if}
     {:else}
@@ -2065,7 +2067,7 @@
     <div class="gp-menu-sep" role="separator"></div>
 
     {#if row.kind === "dir"}
-      {#if !isBrowseFolder}
+      {#if !isFolderMode}
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => createNewFile(row.path)}>
           <FilePlus size={13} class="text-accent" />
           <span>New file in folder…</span>
@@ -2153,7 +2155,7 @@
           <span>Open in viewer</span>
         </button>
       {/if}
-      {#if !isBrowseFolder}
+      {#if !isFolderMode}
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
           <SquareArrowOutUpRight size={13} class="text-textMuted" />
           <span>Open in editor</span>
@@ -2202,7 +2204,7 @@
       {/if}
     {/if}
 
-    {#if !isBrowseFolder || row.kind !== "dir"}
+    {#if !isFolderMode || row.kind !== "dir"}
       <div class="gp-menu-sep" role="separator"></div>
     {/if}
 
@@ -2218,7 +2220,7 @@
       </button>
     {/if}
 
-    {#if !isBrowseFolder}
+    {#if !isFolderMode}
       <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInSystem(row.path)}>
         <ExternalLink size={13} class="text-textMuted" />
         <span>Open with default app</span>

@@ -148,6 +148,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       return;
     }
     if (session!.trustRequired) return;
+    if (session!.workspaceKind === "local_folder") return;
     const path = session!.path;
     const generation = session!.generation;
     const sessionId = session!.id;

@@ -230,7 +230,7 @@
     <div bind:this={trailing} class="contents" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
     <!-- The glance: overlap with other worktrees, the branch's pull request,
          the last fetch, the stash. Absent when there is nothing to say. -->
-    {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
+    {#if Glance && $repoStore.workspaceKind !== "local_folder"}<Glance onOpenAgents={openAgents} />{/if}
 
     {#if agents.state !== "none"}
       <button

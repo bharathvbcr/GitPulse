@@ -124,8 +124,8 @@ use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
 #[cfg(feature = "gui")]
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
-    cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
-    cmd_take_pending_open, cmd_webview_idle_hint,
+    cmd_main_ready, cmd_resolve_git_root, cmd_resolve_workspace_root, cmd_set_exit_guard_ready,
+    cmd_set_recent_menu, cmd_take_pending_open, cmd_webview_idle_hint,
 };
 #[cfg(feature = "gui")]
 use logging::crash::{
@@ -845,6 +845,8 @@ pub fn run() {
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
+            cmd_resolve_workspace_target,
+            cmd_init_repo,
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,
@@ -950,6 +952,7 @@ pub fn run() {
             desktop::popover::cmd_status_action,
             desktop::popover::cmd_resize_status,
             cmd_resolve_git_root,
+            cmd_resolve_workspace_root,
             cmd_open_worktree_path,
             cmd_reveal_worktree_path,
             desktop::editor::cmd_open_in_editor,
