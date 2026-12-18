@@ -469,6 +469,39 @@ describe("wire-shape normalization", () => {
     const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get("V")?.props;
     expect(wrong?.get("a")?.type).not.toBe(rust?.get("a")?.type);
   });
+
+  it("checks an exported Error subclass against its Rust error struct", () => {
+    const rust = parseRustStructs(
+      `pub struct E { pub code: String, pub message: String }`,
+      ["E"],
+    );
+    const ts = parseTsInterfaces(
+      `export class E extends Error {
+         readonly code: string;
+         constructor(code: string, message: string) {
+           super(message);
+           this.code = code;
+         }
+       }`,
+      ["E"],
+    );
+    expect(ts.violations).toEqual([]);
+    expect(ts.unparseable).toEqual([]);
+    expect(compareTypes(rust, ts, ["E"]).drifts).toEqual([]);
+    expect(compareTypes(rust, ts, ["E"]).typeDrifts).toEqual([]);
+
+    const wrongType = parseTsInterfaces(
+      `export class E extends Error {
+         readonly code: number;
+         constructor(code: number, message: string) {
+           super(message);
+           this.code = code;
+         }
+       }`,
+      ["E"],
+    );
+    expect(compareTypes(rust, wrongType, ["E"]).typeDrifts.map((d) => d.field)).toEqual(["code"]);
+  });
 });
 
 // A flattened struct's TS mirror: every mutation of it must be caught.
