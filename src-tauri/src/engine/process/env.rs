@@ -173,32 +173,99 @@ pub(crate) fn strip_injected_git_env(cmd: &mut Command) {
 /// would find nothing. In the launches where it *is* set, PATH was inherited
 /// too and resolution never reaches this list. `~/.cargo/bin` is rustup's
 /// default and the only spelling reachable here.
-pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    if let Some(home) = home {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
-        // Grok Build installs the real binary under `~/.grok/bin` and may
-        // only symlink `grok` into `~/.local/bin`. A GUI PATH that sees
-        // neither Homebrew nor that symlink still has to find it.
-        dirs.push(PathBuf::from(home).join(".grok/bin"));
+#[cfg(any(windows, test))]
+pub(super) fn windows_gui_launch_fallback_dirs(
+    home: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    program_files_x86: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+
+    let pf = program_files
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let pf_x86 = program_files_x86
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+
+    // Git for Windows (system-wide install).
+    push_unique(pf.join("Git").join("cmd"));
+    push_unique(pf.join("Git").join("usr").join("bin"));
+    push_unique(pf_x86.join("Git").join("cmd"));
+
+    // Go toolchain (MSI installer default and legacy C:\Go\bin).
+    push_unique(pf.join("Go").join("bin"));
+    push_unique(PathBuf::from(r"C:\Go\bin"));
+
+    let local_app_data_dir = local_app_data
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join("AppData").join("Local")));
+    if let Some(lad) = local_app_data_dir {
+        // Winget portable links and per-user Git for Windows.
+        push_unique(lad.join("Microsoft").join("WinGet").join("Links"));
+        push_unique(lad.join("Programs").join("Git").join("cmd"));
     }
-    // Fixed system path, so it does not depend on knowing `home` — gating it
-    // on that withheld a still-valid directory from launchd/daemon contexts,
-    // which are exactly the ones with no inherited PATH. Kept in its original
-    // position so no existing precedence between these dirs shifts.
-    dirs.push(PathBuf::from("/usr/local/go/bin"));
-    if let Some(home) = home {
-        // Standard GOBIN/GOPATH install location (`go install ...` default).
-        dirs.push(PathBuf::from(home).join("go/bin"));
-        // rustup's install root: `cargo`, `rustc`, `rustup` and every
-        // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
-        // here and nowhere a GUI-launch PATH can see.
-        dirs.push(PathBuf::from(home).join(".cargo/bin"));
+
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        let home_dir = PathBuf::from(home);
+        // Scoop shims.
+        push_unique(home_dir.join("scoop").join("shims"));
+        // User local binaries (Agent Connect links, user CLIs).
+        push_unique(home_dir.join(".local").join("bin"));
+        push_unique(home_dir.join(".grok").join("bin"));
+        // Standard GOPATH\bin and rustup/cargo bin.
+        push_unique(home_dir.join("go").join("bin"));
+        push_unique(home_dir.join(".cargo").join("bin"));
     }
+
     dirs
+}
+
+pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let pf = std::env::var_os("ProgramFiles");
+        let pf_x86 = std::env::var_os("ProgramFiles(x86)");
+        let lad = std::env::var_os("LOCALAPPDATA");
+        windows_gui_launch_fallback_dirs(home, pf.as_deref(), pf_x86.as_deref(), lad.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = home {
+            dirs.push(PathBuf::from(home).join(".local/bin"));
+            // Grok Build installs the real binary under `~/.grok/bin` and may
+            // only symlink `grok` into `~/.local/bin`. A GUI PATH that sees
+            // neither Homebrew nor that symlink still has to find it.
+            dirs.push(PathBuf::from(home).join(".grok/bin"));
+        }
+        // Fixed system path, so it does not depend on knowing `home` — gating it
+        // on that withheld a still-valid directory from launchd/daemon contexts,
+        // which are exactly the ones with no inherited PATH. Kept in its original
+        // position so no existing precedence between these dirs shifts.
+        dirs.push(PathBuf::from("/usr/local/go/bin"));
+        if let Some(home) = home {
+            // Standard GOBIN/GOPATH install location (`go install ...` default).
+            dirs.push(PathBuf::from(home).join("go/bin"));
+            // rustup's install root: `cargo`, `rustc`, `rustup` and every
+            // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
+            // here and nowhere a GUI-launch PATH can see.
+            dirs.push(PathBuf::from(home).join(".cargo/bin"));
+        }
+        dirs
+    }
 }
 
 /// Whose `PATH` a spawn was handed, which decides whether the

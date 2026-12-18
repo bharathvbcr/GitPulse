@@ -2271,10 +2271,80 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
 }
 
 pub fn preflight(tool: ExternalTool) -> PreflightReport {
+    preflight_with(
+        tool,
+        cfg!(windows),
+        process::find_external_tool,
+        find_windows_cl_via_vswhere,
+    )
+}
+
+/// Parse the first non-empty path line from `vswhere.exe -find ... cl.exe` output.
+fn parse_vswhere_cl_output(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Locate MSVC `cl.exe` via Visual Studio Installer's `vswhere.exe` on Windows.
+fn find_windows_cl_via_vswhere() -> Option<String> {
+    let mut candidates = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(root) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            candidates.push(
+                PathBuf::from(root)
+                    .join("Microsoft Visual Studio")
+                    .join("Installer")
+                    .join("vswhere.exe"),
+            );
+        }
+    }
+    candidates.push(
+        PathBuf::from(r"C:\Program Files (x86)")
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe"),
+    );
+    if let Some(on_path) = process::find_external_tool("vswhere.exe") {
+        candidates.push(PathBuf::from(on_path));
+    }
+    let vswhere = candidates.into_iter().find(|p| p.is_file())?;
+    let mut cmd = Command::new(&vswhere);
+    cmd.args([
+        "-latest",
+        "-products",
+        "*",
+        "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "-find",
+        r"VC\Tools\MSVC\**\bin\Host*\*\cl.exe",
+    ]);
+    let run = process::run_bounded_capped(cmd, "vswhere", Duration::from_secs(5), None, 64 * 1024)
+        .ok()?;
+    let run = run.require_complete("vswhere").ok()?;
+    if !run.success {
+        return None;
+    }
+    let path = parse_vswhere_cl_output(&String::from_utf8_lossy(&run.stdout))?;
+    Path::new(&path).is_file().then_some(path)
+}
+
+fn preflight_with<F, V>(
+    tool: ExternalTool,
+    is_windows: bool,
+    mut find_tool: F,
+    mut find_vswhere_cl: V,
+) -> PreflightReport
+where
+    F: FnMut(&str) -> Option<String>,
+    V: FnMut() -> Option<String>,
+{
     let mut requirements = Vec::new();
     match tool {
         ExternalTool::Devmap => {
-            let cargo = process::find_external_tool("cargo");
+            let cargo = find_tool("cargo");
             let ver = cargo.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("--version");
@@ -2294,9 +2364,18 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                     .is_none()
                     .then(|| "needed for cargo install / --git".into()),
             });
-            let cc = process::find_external_tool("cc")
-                .or_else(|| process::find_external_tool("clang"))
-                .or_else(|| process::find_external_tool("gcc"));
+            let cc = find_tool("cc")
+                .or_else(|| find_tool("clang"))
+                .or_else(|| find_tool("gcc"))
+                .or_else(|| {
+                    if is_windows {
+                        find_tool("cl.exe")
+                            .or_else(|| find_tool("cl"))
+                            .or_else(&mut find_vswhere_cl)
+                    } else {
+                        None
+                    }
+                });
             requirements.push(PreflightRequirement {
                 name: "c_compiler".into(),
                 found: cc.is_some(),
@@ -2304,13 +2383,17 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                 version: None,
                 satisfies: cc.is_some(),
                 note: cc.is_none().then(|| {
-                    "devmap-extract compiles tree-sitter grammars; missing cc fails mid-build"
-                        .into()
+                    if is_windows {
+                        "devmap-extract compiles tree-sitter grammars; install Visual Studio Build Tools (cl.exe) or a C compiler".into()
+                    } else {
+                        "devmap-extract compiles tree-sitter grammars; missing cc fails mid-build"
+                            .into()
+                    }
                 }),
             });
         }
         ExternalTool::Manvi => {
-            let go = process::find_external_tool("go");
+            let go = find_tool("go");
             let ver = go.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("version");
@@ -2338,7 +2421,7 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
             });
         }
     }
-    let curl = process::find_external_tool("curl");
+    let curl = find_tool("curl");
     requirements.push(PreflightRequirement {
         name: "curl".into(),
         found: curl.is_some(),
@@ -2951,6 +3034,63 @@ mod tests {
             "estimate must cite phase-0 measured seconds, got: {}",
             report.estimate
         );
+    }
+
+    #[test]
+    fn preflight_windows_detects_cl_exe_on_path_and_via_vswhere() {
+        let cl_path = r"C:\BuildTools\VC\Tools\MSVC\14.40\bin\Hostx64\x64\cl.exe".to_string();
+        let on_path = preflight_with(
+            ExternalTool::Devmap,
+            true,
+            |name| (name == "cl.exe").then(|| cl_path.clone()),
+            || None,
+        );
+        let cc = on_path
+            .requirements
+            .iter()
+            .find(|r| r.name == "c_compiler")
+            .expect("c_compiler requirement");
+        assert!(cc.found && cc.satisfies);
+        assert_eq!(cc.path.as_deref(), Some(cl_path.as_str()));
+
+        let via_vswhere = preflight_with(
+            ExternalTool::Devmap,
+            true,
+            |_| None,
+            || Some(cl_path.clone()),
+        );
+        let cc_vs = via_vswhere
+            .requirements
+            .iter()
+            .find(|r| r.name == "c_compiler")
+            .expect("c_compiler requirement");
+        assert!(cc_vs.found && cc_vs.satisfies);
+        assert_eq!(cc_vs.path.as_deref(), Some(cl_path.as_str()));
+
+        // On non-Windows hosts, cl.exe / vswhere are not consulted.
+        let unix_missing = preflight_with(
+            ExternalTool::Devmap,
+            false,
+            |name| (name == "cl.exe").then(|| cl_path.clone()),
+            || Some(cl_path.clone()),
+        );
+        let cc_unix = unix_missing
+            .requirements
+            .iter()
+            .find(|r| r.name == "c_compiler")
+            .expect("c_compiler requirement");
+        assert!(!cc_unix.found && !cc_unix.satisfies);
+
+        assert_eq!(
+            parse_vswhere_cl_output(
+                "\n  C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\MSVC\\14.40.33807\\bin\\Hostx64\\x64\\cl.exe  \r\n"
+            ),
+            Some(
+                r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.40.33807\bin\Hostx64\x64\cl.exe"
+                    .to_string()
+            )
+        );
+        assert_eq!(parse_vswhere_cl_output("   \r\n  "), None);
     }
 
     #[test]
