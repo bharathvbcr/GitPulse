@@ -32,6 +32,7 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_error: None,
             releases_truncated: false,
             warnings: Vec::new(),
+            rate_limit: None,
         })
 }
 
@@ -58,6 +59,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         truncated: false,
         error: Some(e),
         went_red: Vec::new(),
+        rate_limit: None,
     })
 }
 

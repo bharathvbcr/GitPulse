@@ -342,6 +342,7 @@
       const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
       liveRuns = report;
+      livePoll?.setRateLimit(report.rate_limit ?? null);
       if (report.checked) {
         // Which runs just went red is the native observer's call, the one the
         // CI watcher also acts on (`github/outcome.rs`). The rule: a run is

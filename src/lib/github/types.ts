@@ -55,6 +55,20 @@ export interface WorkflowRunInfo {
   event: string;
 }
 
+/** Mirrors `GitHubRateLimitStatus` in src-tauri/src/github/rate_limit.rs. */
+export interface GitHubRateLimitStatus {
+  rest_remaining: number | null;
+  rest_limit: number | null;
+  rest_reset_epoch_secs: number | null;
+  graphql_remaining: number | null;
+  graphql_limit: number | null;
+  graphql_reset_epoch_secs: number | null;
+  last_graphql_cost: number | null;
+  safety_threshold: number;
+  throttled: boolean;
+  reason: string;
+}
+
 /**
  * Wire shape of `cmd_github_runs` — the narrow listing behind the live poll.
  *
@@ -78,6 +92,8 @@ export interface GitHubRunsReport {
    * what says whether "none" means none.
    */
   went_red: WorkflowRunInfo[];
+  /** Latest tracked GitHub API rate-limit status for this host. */
+  rate_limit?: GitHubRateLimitStatus;
 }
 
 /** One Actions workflow from `gh workflow list`. */
@@ -180,6 +196,8 @@ export interface GitHubContextBase {
    * PR-listing parse failure). Empty while everything fetched cleanly.
    */
   warnings?: string[];
+  /** Latest tracked GitHub API rate-limit status for this host. */
+  rate_limit?: GitHubRateLimitStatus;
 }
 
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */

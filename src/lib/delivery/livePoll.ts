@@ -20,6 +20,7 @@ import {
   resolveLimits,
   type PollLimits,
   type PollState,
+  type RateLimitHint,
 } from "./pollSchedule";
 
 /** How the poll is doing, for the badge that says so. */
@@ -37,6 +38,11 @@ export interface LivePoll {
    * the timer nor re-opens a closed session.
    */
   sync(anyInFlight: boolean): void;
+  /**
+   * Update the latest GitHub API rate-limit hint so the scheduler widens
+   * poll intervals and surfaces a clear status reason when quota drops.
+   */
+  setRateLimit(hint: RateLimitHint | null): void;
   /**
    * Forget an exhausted session and start over.
    *
@@ -75,6 +81,7 @@ export function createLivePoll(options: {
    */
   let nextAllowedAt = 0;
   let lastInFlight = false;
+  let lastRateLimit: RateLimitHint | null = null;
   let disposed = false;
   let published: LiveState = { kind: "idle", reason: "" };
 
@@ -100,7 +107,13 @@ export function createLivePoll(options: {
     // Never overlap. `gh run list` is capped at 45s and the cadence is 6s, so
     // without this a slow call stacks a new subprocess every tick.
     if (inflight) return;
-    const decision = decidePoll({ anyInFlight: lastInFlight, state, now: now(), limits });
+    const decision = decidePoll({
+      anyInFlight: lastInFlight,
+      state,
+      now: now(),
+      limits,
+      rateLimit: lastRateLimit,
+    });
     if (decision.kind !== "poll") {
       // Idle or exhausted: stop spending ticks and say which.
       stopTimer();
@@ -130,7 +143,13 @@ export function createLivePoll(options: {
     // against a repository nobody is looking at.
     if (disposed) return;
     state = afterPoll(state, { ok }, now());
-    const next = decidePoll({ anyInFlight: lastInFlight, state, now: now(), limits });
+    const next = decidePoll({
+      anyInFlight: lastInFlight,
+      state,
+      now: now(),
+      limits,
+      rateLimit: lastRateLimit,
+    });
     nextAllowedAt = now() + next.delayMs;
     if (next.kind === "poll") {
       publish({ kind: "live", reason: next.reason });
@@ -160,7 +179,13 @@ export function createLivePoll(options: {
       return;
     }
 
-    const decision = decidePoll({ anyInFlight: true, state, now: now(), limits });
+    const decision = decidePoll({
+      anyInFlight: true,
+      state,
+      now: now(),
+      limits,
+      rateLimit: lastRateLimit,
+    });
     if (decision.kind !== "poll") {
       stopTimer();
       publish({ kind: "paused", reason: decision.reason });
@@ -168,6 +193,25 @@ export function createLivePoll(options: {
     }
     publish({ kind: "live", reason: decision.reason });
     startTimer();
+  }
+
+  function setRateLimit(hint: RateLimitHint | null): void {
+    if (disposed) return;
+    lastRateLimit = hint;
+    if (!lastInFlight) return;
+    const decision = decidePoll({
+      anyInFlight: true,
+      state,
+      now: now(),
+      limits,
+      rateLimit: lastRateLimit,
+    });
+    if (decision.kind === "poll") {
+      if (decision.delayMs > limits.baseIntervalMs) {
+        nextAllowedAt = Math.max(nextAllowedAt, now() + decision.delayMs);
+      }
+      publish({ kind: "live", reason: decision.reason });
+    }
   }
 
   function reset(): void {
@@ -184,5 +228,5 @@ export function createLivePoll(options: {
     stopTimer();
   }
 
-  return { sync, reset, dispose };
+  return { sync, setRateLimit, reset, dispose };
 }

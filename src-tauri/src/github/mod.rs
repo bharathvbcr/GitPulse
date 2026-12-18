@@ -8,8 +8,12 @@ pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod graphql_sync;
+pub mod http_client;
 pub mod outcome;
 pub mod pr_worktree;
+pub mod rate_limit;
+pub use rate_limit::GitHubRateLimitStatus;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -175,6 +179,9 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Latest tracked GitHub REST/GraphQL rate-limit status for this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<GitHubRateLimitStatus>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -209,6 +216,10 @@ pub struct GitHubRunsReport {
     /// `checked` is what says which.
     #[serde(default)]
     pub went_red: Vec<WorkflowRunInfo>,
+    /// Latest tracked GitHub REST/GraphQL rate-limit status for this host so
+    /// `pollSchedule.ts` can widen poll intervals before hitting HTTP 403.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<GitHubRateLimitStatus>,
 }
 
 impl GitHubRunsReport {
@@ -224,6 +235,7 @@ impl GitHubRunsReport {
             truncated: false,
             error: Some(error),
             went_red: Vec::new(),
+            rate_limit: remote.and_then(|r| rate_limit::coordinator().status(&r.host)),
         }
     }
 }
@@ -258,6 +270,12 @@ fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
     (report, requested_at)
 }
 
+fn runs_refresh_coalescer() -> &'static rate_limit::RefreshCoalescer<GitHubRunsReport> {
+    static COALESCER: std::sync::OnceLock<rate_limit::RefreshCoalescer<GitHubRunsReport>> =
+        std::sync::OnceLock::new();
+    COALESCER.get_or_init(|| rate_limit::RefreshCoalescer::new(rate_limit::DEFAULT_COALESCE_WINDOW))
+}
+
 fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
@@ -277,7 +295,8 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
+    let coalesce_key = format!("{}::{}", remote.host.to_ascii_lowercase(), remote.slug());
+    runs_refresh_coalescer().run(&coalesce_key, || match list_workflow_runs(&remote) {
         Ok((runs, truncated)) => GitHubRunsReport {
             available: true,
             checked: true,
@@ -288,9 +307,10 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
             truncated,
             error: None,
             went_red: Vec::new(),
+            rate_limit: rate_limit::coordinator().status(&remote.host),
         },
         Err(error) => GitHubRunsReport::unavailable(true, Some(&remote), error.into_message()),
-    }
+    })
 }
 
 /// One open Dependabot alert, shaped for the Health view.
@@ -1125,14 +1145,20 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
+/// Display cap used by legacy `gh pr list` fallback and unit tests.
+#[cfg(test)]
 const PR_DISPLAY_LIMIT: usize = 50;
+/// Fallback cap when `gh pr list` runs because direct GraphQL token resolution
+/// is unavailable.
+const PR_CLI_FALLBACK_LIMIT: usize = 200;
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
+    if let Some(result) = graphql_sync::try_fetch_open_pull_requests_graphql(remote)? {
+        return Ok(result);
+    }
+    let fetch_limit = (PR_CLI_FALLBACK_LIMIT + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1151,7 +1177,31 @@ fn list_pull_requests(
         Duration::from_secs(45),
         None,
     )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_pr_list(&stdout, PR_CLI_FALLBACK_LIMIT).map_err(CommandError::from)
+}
+
+/// Fetches all open pull requests for a repository using cursor-paginated
+/// GraphQL (falling back to `gh pr list` when token resolution is unavailable).
+pub fn load_pull_requests_report(
+    repo_path: &str,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    if let Some(result) = graphql_sync::try_fetch_open_pull_requests_graphql(&remote)? {
+        return Ok(result);
+    }
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    list_pull_requests(&remote)
+}
+
+/// Lists all open pull requests for branch stack sync without a fixed 50/100
+/// row cap.
+pub fn list_pull_requests_for_stack(
+    repo_path: &str,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    load_pull_requests_report(repo_path)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1181,14 +1231,20 @@ struct GhWorkflowRun {
     event: Option<String>,
 }
 
-/// Display cap for the recent workflow-run list; one extra row is fetched so
-/// capping is reported, matching every other section's convention.
+/// Display cap used by legacy unit tests for `parse_workflow_runs`.
+#[cfg(test)]
 const RUN_DISPLAY_LIMIT: usize = 20;
+/// Fallback limit when `gh run list` runs because direct REST token resolution
+/// is unavailable.
+const RUN_CLI_FALLBACK_LIMIT: usize = 100;
 
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
-    let fetch_limit = (RUN_DISPLAY_LIMIT + 1).to_string();
+    if let Some(result) = graphql_sync::try_fetch_workflow_runs_rest(remote)? {
+        return Ok(result);
+    }
+    let fetch_limit = (RUN_CLI_FALLBACK_LIMIT + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1202,7 +1258,7 @@ fn list_workflow_runs(
         Duration::from_secs(45),
         None,
     )?;
-    parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_runs(&stdout, RUN_CLI_FALLBACK_LIMIT).map_err(CommandError::from)
 }
 
 fn parse_pr_list(
@@ -1712,12 +1768,28 @@ pub(crate) fn api_host_flags(remote: &GitHubRepoRef) -> Vec<String> {
     }
 }
 
-/// Runs one read-only `gh api` call pinned to this remote's host.
+/// Runs one read-only GitHub REST `GET` through the in-process `reqwest` client
+/// with `ETag` caching, falling back to `gh api` when token resolution is
+/// unavailable.
 fn capture_gh_api(
     remote: &GitHubRepoRef,
     endpoint: &str,
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
+    if let Ok(Some(resp)) = http_client::try_rest_get(remote, endpoint) {
+        let success = resp.status == 200 || resp.status == 304;
+        let stderr = if success {
+            Vec::new()
+        } else {
+            format!("HTTP {}", resp.status).into_bytes()
+        };
+        return Ok(CapturedOutput {
+            success,
+            status_code: if success { 0 } else { 1 },
+            stdout: resp.body,
+            stderr,
+        });
+    }
     let mut args: Vec<String> = vec!["api".to_string(), endpoint.to_string()];
     args.extend(api_host_flags(remote));
     capture_gh_args(&args, timeout)
@@ -1739,12 +1811,32 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
     args
 }
 
-/// Runs one read-only `gh api graphql` call pinned to this remote's host.
+/// Runs one read-only GitHub GraphQL query through the in-process `reqwest`
+/// client, falling back to `gh api graphql` when token resolution is
+/// unavailable.
 fn capture_gh_graphql(
     remote: &GitHubRepoRef,
     query: &str,
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
+    let variables = serde_json::json!({
+        "owner": remote.owner,
+        "name": remote.name,
+    });
+    if let Ok(Some(resp)) = http_client::try_graphql_post(remote, query, &variables) {
+        let success = resp.status == 200;
+        let stderr = if success {
+            Vec::new()
+        } else {
+            format!("HTTP {}", resp.status).into_bytes()
+        };
+        return Ok(CapturedOutput {
+            success,
+            status_code: if success { 0 } else { 1 },
+            stdout: resp.body,
+            stderr,
+        });
+    }
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
 }
 
@@ -2910,17 +3002,25 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     })
 }
 
-/// Reads one pull request with `gh pr view`. Read-only, like the listings.
+/// Reads one pull request via in-process GraphQL (falling back to `gh pr view`
+/// when token resolution is unavailable). Read-only, like the listings.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    if let Ok(Some(mut batched)) =
+        graphql_sync::try_batch_load_pull_request_details(&remote, &[number])
+    {
+        if let Some(item) = batched.pop() {
+            return Ok(item.detail);
+        }
+    }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let number = number.to_string();
     let stdout = run_gh(
         &remote,
@@ -2929,6 +3029,21 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
         Some(&repo),
     )?;
     parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
+/// Fetches details, changed files, and review threads for multiple pull
+/// requests using aliased GraphQL batches (at most 100 PRs per query).
+pub fn batch_view_pull_requests(
+    repo_path: &str,
+    numbers: &[u64],
+) -> Result<Vec<graphql_sync::BatchedPullRequestDetail>, CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    if let Some(batched) = graphql_sync::try_batch_load_pull_request_details(&remote, numbers)? {
+        return Ok(batched);
+    }
+    Err("GitHub token unavailable for batched GraphQL pull-request lookup".into())
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -3193,6 +3308,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                rate_limit: None,
             };
         }
         Err(e) => {
@@ -3217,6 +3333,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                rate_limit: None,
             };
         }
     };
@@ -3243,6 +3360,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            rate_limit: rate_limit::coordinator().status(&remote.host),
         };
     }
 
@@ -3362,6 +3480,7 @@ fn assemble_github_context(
         (true, None)
     };
 
+    let rate_limit = rate_limit::coordinator().status(&remote.host);
     GitHubContext {
         available,
         cli_present: true,
@@ -3383,6 +3502,7 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        rate_limit,
     }
 }
 

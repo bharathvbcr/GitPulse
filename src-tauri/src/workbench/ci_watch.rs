@@ -1067,7 +1067,9 @@ pub(crate) fn install(host: WorkbenchState) {
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            std::thread::sleep(crate::github::rate_limit::recommended_sweep_delay(
+                SWEEP_PERIOD,
+            ));
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");

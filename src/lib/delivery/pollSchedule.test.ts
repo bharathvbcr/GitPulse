@@ -5,10 +5,13 @@ import {
   closedPollSession,
   decidePoll,
   DEFAULT_POLL_LIMITS,
+  DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD,
   idlePollState,
+  rateLimitBackoff,
   resolveLimits,
   type PollLimits,
   type PollState,
+  type RateLimitHint,
 } from "./pollSchedule";
 
 const LIMITS: PollLimits = {
@@ -316,3 +319,60 @@ describe("shipped defaults", () => {
     expect(DEFAULT_POLL_LIMITS.maxDurationMs).toBeLessThanOrEqual(30 * 60_000);
   });
 });
+
+describe("rate-limit adaptive widening", () => {
+  const hint = (overrides: Partial<RateLimitHint> = {}): RateLimitHint => ({
+    rest_remaining: 4500,
+    rest_limit: 5000,
+    rest_reset_epoch_secs: null,
+    graphql_remaining: 4800,
+    graphql_limit: 5000,
+    graphql_reset_epoch_secs: null,
+    last_graphql_cost: 1,
+    safety_threshold: DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD,
+    throttled: false,
+    reason: "",
+    ...overrides,
+  });
+
+  it("does not widen when remaining quota is at or above the safety threshold", () => {
+    const res = rateLimitBackoff(hint({ rest_remaining: 500, graphql_remaining: 500 }), LIMITS, 0);
+    expect(res).toBeNull();
+  });
+
+  it("widens the interval with a clear reason when REST quota drops below threshold", () => {
+    const decision = decidePoll({
+      anyInFlight: true,
+      state: state(),
+      now: 10_000,
+      limits: { ...LIMITS, rateLimitSafetyThreshold: 500 },
+      rateLimit: hint({ rest_remaining: 120, rest_limit: 5000, throttled: true }),
+    });
+    expect(decision.kind).toBe("poll");
+    expect(decision.delayMs).toBeGreaterThan(LIMITS.baseIntervalMs);
+    expect(decision.delayMs).toBeLessThanOrEqual(LIMITS.maxIntervalMs);
+    expect(decision.reason).toContain("120");
+    expect(decision.reason).toContain("500");
+  });
+
+  it("widens on low GraphQL quota and surfaces reset window when exhausted", () => {
+    const nowMs = 1_700_000_000_000;
+    const decision = decidePoll({
+      anyInFlight: true,
+      state: state(),
+      now: nowMs,
+      limits: LIMITS,
+      rateLimit: hint({
+        graphql_remaining: 0,
+        graphql_limit: 5000,
+        graphql_reset_epoch_secs: 1_700_000_030,
+        last_graphql_cost: 4,
+        throttled: true,
+      }),
+    });
+    expect(decision.kind).toBe("poll");
+    expect(decision.delayMs).toBe(LIMITS.maxIntervalMs);
+    expect(decision.reason.toLowerCase()).toContain("quota");
+  });
+});
+

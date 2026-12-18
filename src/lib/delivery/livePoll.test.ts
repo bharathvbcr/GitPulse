@@ -378,4 +378,42 @@ describe("state reporting", () => {
     live.dispose();
     void h;
   });
+
+  it("widens poll cadence and reports a status reason when quota drops below threshold", async () => {
+    const { h, live, states, pollCount } = setup();
+    live.sync(true);
+    // Initial poll completes and delivers a low-quota rate-limit snapshot.
+    h.advance(LIMITS.baseIntervalMs);
+    h.fire();
+    await Promise.resolve();
+    expect(pollCount()).toBe(1);
+
+    live.setRateLimit({
+      rest_remaining: 80,
+      rest_limit: 5000,
+      rest_reset_epoch_secs: null,
+      graphql_remaining: 4800,
+      graphql_limit: 5000,
+      graphql_reset_epoch_secs: null,
+      last_graphql_cost: 1,
+      safety_threshold: 500,
+      throttled: true,
+      reason: "GitHub REST quota low (80/5000 remaining; threshold 500)",
+    });
+
+    // At the normal base interval (1s), the widened schedule must not fire yet.
+    h.advance(LIMITS.baseIntervalMs);
+    h.fire();
+    await Promise.resolve();
+    expect(pollCount()).toBe(1);
+
+    // Once the widened delay elapses, the next poll fires and the live state surfaces the reason.
+    h.advance(LIMITS.maxIntervalMs);
+    h.fire();
+    await Promise.resolve();
+    expect(pollCount()).toBe(2);
+    expect(states.at(-1)?.kind).toBe("live");
+    expect(states.at(-1)?.reason).toContain("80");
+    live.dispose();
+  });
 });

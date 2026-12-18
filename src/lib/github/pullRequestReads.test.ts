@@ -49,4 +49,26 @@ describe("pullRequestReads", () => {
     expect(reads.has("/r/bound-first")).toBe(false);
     expect(reads.has(`/r/bound-${MAX_REMEMBERED_REPOSITORIES - 1}`)).toBe(true);
   });
+
+  it("retains all 150 open pull requests from paginated GraphQL sync without silent drops", () => {
+    const manyPrs: PullRequestInfo[] = Array.from({ length: 150 }, (_, idx) => ({
+      number: idx + 1,
+      title: `PR #${idx + 1}`,
+      state: "OPEN",
+      head_ref: `feat-${idx + 1}`,
+      base_ref: "main",
+      url: `https://github.com/o/r/pull/${idx + 1}`,
+      is_draft: false,
+      ci_status: "success",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-02T00:00:00Z",
+      review_decision: "APPROVED",
+      first_review_at: "",
+    }));
+    notePullRequests("/r/many-prs", context({ pull_requests: manyPrs }), 5000);
+    const stored = get(pullRequestReads).get("/r/many-prs");
+    expect(stored?.prs).toHaveLength(150);
+    expect(stored?.prs[0]?.number).toBe(1);
+    expect(stored?.prs[149]?.number).toBe(150);
+  });
 });

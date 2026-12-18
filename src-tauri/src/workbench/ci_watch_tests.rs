@@ -51,6 +51,7 @@ fn listing(runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         truncated: false,
         error: None,
         went_red: Vec::new(),
+        rate_limit: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn unreadable(why: &str) -> GitHubRunsReport {
         truncated: false,
         error: Some(why.into()),
         went_red: Vec::new(),
+        rate_limit: None,
     }
 }
 

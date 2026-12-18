@@ -38,6 +38,35 @@ export interface PollLimits {
   maxPolls: number;
   /** Consecutive failures after which the session gives up entirely. */
   maxFailures: number;
+  /**
+   * Remaining GitHub API quota below which polling automatically widens its
+   * interval. Optional so existing callers keep working; defaults to
+   * {@link DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD}.
+   */
+  rateLimitSafetyThreshold?: number;
+}
+
+/**
+ * Default remaining GitHub API quota threshold below which poll intervals
+ * automatically widen to protect the user's token from HTTP 403 exhaustion.
+ */
+export const DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD = 500;
+
+/**
+ * Rate-limit metadata reported by the shared Rust coordinator (REST headers
+ * `X-RateLimit-Remaining` / `X-RateLimit-Reset` and GraphQL `rateLimit.cost`).
+ */
+export interface RateLimitHint {
+  rest_remaining?: number | null;
+  rest_limit?: number | null;
+  rest_reset_epoch_secs?: number | null;
+  graphql_remaining?: number | null;
+  graphql_limit?: number | null;
+  graphql_reset_epoch_secs?: number | null;
+  last_graphql_cost?: number | null;
+  safety_threshold?: number | null;
+  throttled?: boolean;
+  reason?: string;
 }
 
 /**
@@ -129,7 +158,7 @@ function resolveLimit(value: number, fallback: number): number {
  */
 export function resolveLimits(limits: PollLimits = DEFAULT_POLL_LIMITS): PollLimits {
   const baseIntervalMs = resolveLimit(limits.baseIntervalMs, DEFAULT_POLL_LIMITS.baseIntervalMs);
-  return {
+  const resolved: PollLimits = {
     baseIntervalMs,
     // A ceiling below the base would invert the backoff into a *faster* poll
     // on failure, which is the opposite of backing off.
@@ -141,6 +170,13 @@ export function resolveLimits(limits: PollLimits = DEFAULT_POLL_LIMITS): PollLim
     maxPolls: resolveLimit(limits.maxPolls, DEFAULT_POLL_LIMITS.maxPolls),
     maxFailures: resolveLimit(limits.maxFailures, DEFAULT_POLL_LIMITS.maxFailures),
   };
+  if (limits.rateLimitSafetyThreshold !== undefined) {
+    resolved.rateLimitSafetyThreshold = resolveLimit(
+      limits.rateLimitSafetyThreshold,
+      DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD,
+    );
+  }
+  return resolved;
 }
 
 /**
@@ -175,14 +211,107 @@ export function backoffDelayMs(failures: number, limits: PollLimits): number {
  * than an ever-longer delay — a poll stretched to an hour is indistinguishable
  * from a dead one, and only one of those can be reported honestly.
  */
+/**
+ * Computes a widened poll delay and clear status reason when GitHub API quota
+ * falls below the configured safety threshold. Returns null when quota is
+ * healthy or unreported.
+ */
+export function rateLimitBackoff(
+  rateLimit: RateLimitHint | null | undefined,
+  limits: PollLimits,
+  nowMs: number,
+): { delayMs: number; reason: string } | null {
+  if (!rateLimit) return null;
+  const { baseIntervalMs: base, maxIntervalMs: ceiling } = resolveLimits(limits);
+  const threshold = resolveLimit(
+    limits.rateLimitSafetyThreshold ??
+      rateLimit.safety_threshold ??
+      DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD,
+    DEFAULT_RATE_LIMIT_SAFETY_THRESHOLD,
+  );
+
+  const candidates: Array<{
+    kind: "REST" | "GraphQL";
+    remaining: number;
+    limit: number | null;
+    resetEpochSecs: number | null;
+  }> = [];
+
+  if (typeof rateLimit.rest_remaining === "number" && Number.isFinite(rateLimit.rest_remaining)) {
+    candidates.push({
+      kind: "REST",
+      remaining: Math.max(0, Math.floor(rateLimit.rest_remaining)),
+      limit:
+        typeof rateLimit.rest_limit === "number" && Number.isFinite(rateLimit.rest_limit)
+          ? Math.max(0, Math.floor(rateLimit.rest_limit))
+          : null,
+      resetEpochSecs:
+        typeof rateLimit.rest_reset_epoch_secs === "number" &&
+        Number.isFinite(rateLimit.rest_reset_epoch_secs)
+          ? Math.floor(rateLimit.rest_reset_epoch_secs)
+          : null,
+    });
+  }
+  if (
+    typeof rateLimit.graphql_remaining === "number" &&
+    Number.isFinite(rateLimit.graphql_remaining)
+  ) {
+    candidates.push({
+      kind: "GraphQL",
+      remaining: Math.max(0, Math.floor(rateLimit.graphql_remaining)),
+      limit:
+        typeof rateLimit.graphql_limit === "number" && Number.isFinite(rateLimit.graphql_limit)
+          ? Math.max(0, Math.floor(rateLimit.graphql_limit))
+          : null,
+      resetEpochSecs:
+        typeof rateLimit.graphql_reset_epoch_secs === "number" &&
+        Number.isFinite(rateLimit.graphql_reset_epoch_secs)
+          ? Math.floor(rateLimit.graphql_reset_epoch_secs)
+          : null,
+    });
+  }
+
+  const tight = candidates
+    .filter((c) => c.remaining < threshold)
+    .sort((a, b) => a.remaining - b.remaining)[0];
+
+  if (!tight) return null;
+
+  const limitSuffix = tight.limit !== null ? `/${tight.limit}` : "";
+  if (tight.remaining === 0) {
+    let delayMs = ceiling;
+    if (tight.resetEpochSecs !== null && Number.isFinite(nowMs)) {
+      const waitMs = tight.resetEpochSecs * 1_000 - nowMs;
+      if (waitMs > 0) {
+        delayMs = Math.max(base, Math.min(ceiling, Math.floor(waitMs)));
+      }
+    }
+    const reason =
+      rateLimit.reason && rateLimit.reason.trim().length > 0
+        ? rateLimit.reason
+        : `GitHub ${tight.kind} API quota exhausted (0${limitSuffix} remaining) — slowing polls`;
+    return { delayMs, reason };
+  }
+
+  const pressure = Math.min(1, Math.max(0, (threshold - tight.remaining) / threshold));
+  const scaled = Math.round(base + (ceiling - base) * pressure);
+  const delayMs = Math.max(base, Math.min(ceiling, scaled));
+  const reason =
+    rateLimit.reason && rateLimit.reason.trim().length > 0
+      ? rateLimit.reason
+      : `GitHub ${tight.kind} API quota low (${tight.remaining}${limitSuffix} remaining) — widening poll interval`;
+  return { delayMs, reason };
+}
+
 export function decidePoll(input: {
   anyInFlight: boolean;
   state: PollState;
   now: number;
   limits?: PollLimits;
+  rateLimit?: RateLimitHint | null;
 }): PollDecision {
   const limits = resolveLimits(input.limits ?? DEFAULT_POLL_LIMITS);
-  const { anyInFlight, state, now } = input;
+  const { anyInFlight, state, now, rateLimit } = input;
 
   if (!anyInFlight) {
     return { kind: "idle", delayMs: 0, reason: "nothing in flight" };
@@ -215,14 +344,19 @@ export function decidePoll(input: {
       };
     }
   }
-  const delayMs = backoffDelayMs(state.failures, limits);
+  const failureDelayMs = backoffDelayMs(state.failures, limits);
+  const quota = rateLimitBackoff(rateLimit, limits, now);
+  const delayMs = quota ? Math.max(failureDelayMs, quota.delayMs) : failureDelayMs;
+  const reason =
+    state.failures > 0
+      ? `retrying after ${state.failures} failure(s)`
+      : quota
+        ? quota.reason
+        : "watching work in flight";
   return {
     kind: "poll",
     delayMs,
-    reason:
-      state.failures > 0
-        ? `retrying after ${state.failures} failure(s)`
-        : "watching work in flight",
+    reason,
   };
 }
 
