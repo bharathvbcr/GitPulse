@@ -398,7 +398,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
-export class WorkbenchError extends Error {
+class WorkbenchErrorBase extends Error {
   /** The refusal's code in the one spelling call sites compare against: Manvi's `E_*` serve codes are folded onto their lowercase originals (`errorCodes.ts`). */
   readonly code: string;
   constructor(code: string, message: string) {
@@ -406,6 +406,13 @@ export class WorkbenchError extends Error {
     this.code = canonicalWorkbenchCode(code);
   }
 }
+
+export interface WorkbenchError {
+  readonly code: string;
+  message: string;
+}
+
+export class WorkbenchError extends WorkbenchErrorBase {}
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid();

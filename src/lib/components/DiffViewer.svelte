@@ -590,6 +590,7 @@
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
   const isStash = $derived($repoStore.selectionKind === "stash");
+  const stashEntriesStore = repoStore.stashEntries;
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -1560,7 +1561,7 @@
         : "Uncommitted changes";
     }
     if (isStash) {
-      const entry = $repoStore.stashEntries.find((e) => e.oid === commitId);
+      const entry = $stashEntriesStore.find((e) => e.oid === commitId);
       if (entry) return entry.message || entry.subject || `Stash ${shortHash(commitId)}`;
       return `Stash ${shortHash(commitId)}`;
     }

@@ -776,6 +776,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
     openTabs: field((state) => state.openTabs),
+    stashEntries: field((state) => state.stashEntries),
     currentBranch: field((state) => state.currentBranch),
     watch: field((state) => state.watch),
     operation: field((state) => state.operation),
