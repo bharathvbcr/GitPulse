@@ -20,7 +20,7 @@
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::DiffPayload;
-use crate::engine::git_writer::{repo_mutation_lock, validate_oid};
+use crate::engine::git_writer::{repo_mutation_lock, validate_oid, worktree_mutation_lock};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -225,7 +225,7 @@ pub(crate) fn stash_create_with_gate(
         )
         .into());
     }
-    let lock = repo_mutation_lock(&repo);
+    let lock = worktree_mutation_lock(&repo);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -258,7 +258,7 @@ pub(crate) fn apply_oid_with_gate(
             .into(),
         ));
     }
-    let lock = repo_mutation_lock(&worktree);
+    let lock = worktree_mutation_lock(&worktree);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -412,6 +412,11 @@ where
 {
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
+    // Canonical lock order: per-worktree lock before common-directory lock.
+    let wt_lock = worktree_mutation_lock(&repo);
+    let _wt_guard = wt_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let lock = repo_mutation_lock(&repo);
     let _guard = lock
         .lock()

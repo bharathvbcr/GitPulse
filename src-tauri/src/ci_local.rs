@@ -159,6 +159,48 @@ pub struct CiPlan {
     pub test_scope: CiTestScope,
 }
 
+/// Pre-resolved DevMap affected-test manifest computed from the source
+/// repository before checking out a candidate commit into a clean scratch
+/// worktree.
+///
+/// A clean scratch checkout has no dirty working-tree files for `git status`
+/// to seed `affected_tests`, and does not carry its own DevMap store. Passing a
+/// pre-resolved manifest lets `ci_local` run narrowed affected tests in scratch,
+/// or fail closed directly to the full suite when the graph is unavailable or
+/// branch policy requires a full suite.
+#[derive(Debug, Clone)]
+pub struct PreResolvedTestManifest {
+    /// Changed file paths (relative to repo root) between base and candidate.
+    pub seeds: Vec<String>,
+    /// Pre-computed DevMap affected-tests result (or fail-closed marker).
+    pub affected: crate::codeintel::CodeintelAffectedTests,
+}
+
+impl PreResolvedTestManifest {
+    /// Builds a fail-closed manifest that instructs `ci_local` to run the full
+    /// suite directly with `reason` recorded in [`CiTestScope`].
+    pub fn full_suite(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            seeds: Vec::new(),
+            affected: crate::codeintel::CodeintelAffectedTests {
+                available: false,
+                reason: Some(reason.clone()),
+                targets: Vec::new(),
+                tests: crate::codeintel::CodeintelResponse::unavailable(&reason),
+                blast_radius: crate::codeintel::CodeintelBlastRadius {
+                    seeds: Vec::new(),
+                    unmatched_targets: Vec::new(),
+                    layers: crate::codeintel::CodeintelResponse::unavailable(&reason),
+                    total_impacted: 0,
+                },
+                fail_closed: true,
+                fail_closed_reason: Some(reason),
+            },
+        }
+    }
+}
+
 impl CiStep {
     fn rendered_command(&self) -> String {
         let mut line = self.program.clone();
@@ -264,11 +306,21 @@ fn find_go_modules(repo_root: &Path) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Optional `[land_queue]` section in `.waylode/ci.toml` controlling how
+/// scratch verification treats narrowed (`"passed-affected"`) verdicts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclarativeLandQueueConfig {
+    pub scratch_verification_policy: Option<crate::engine::land_queue::ScratchVerificationPolicy>,
+    pub target_branch_policies:
+        std::collections::BTreeMap<String, crate::engine::land_queue::ScratchVerificationPolicy>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarativeCiConfig {
     pub nextest: Option<bool>,
     pub replace_auto: bool,
     pub steps: Vec<CiStep>,
+    pub land_queue: Option<DeclarativeLandQueueConfig>,
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -588,9 +640,60 @@ pub fn load_declarative_ci_config(
     parse_declarative_ci_toml(&raw).map(Some)
 }
 
+fn parse_toml_branch_key(raw: &str, line_no: usize) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Empty branch name in [land_queue] on line {} of .waylode/ci.toml",
+            line_no + 1
+        )
+        .into());
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        let parsed = parse_toml_string(trimmed)?;
+        if parsed.trim().is_empty() {
+            return Err(format!(
+                "Empty branch name in [land_queue] on line {} of .waylode/ci.toml",
+                line_no + 1
+            )
+            .into());
+        }
+        return Ok(parsed);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid branch key `{trimmed}` on line {} of .waylode/ci.toml (quote branch names containing spaces)",
+            line_no + 1
+        )
+        .into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_policy_value(
+    raw: &str,
+    line_no: usize,
+) -> Result<crate::engine::land_queue::ScratchVerificationPolicy, CommandError> {
+    let parsed = parse_toml_string(raw)?;
+    crate::engine::land_queue::ScratchVerificationPolicy::parse_toml_str(&parsed).map_err(|_| {
+        format!(
+            "Invalid scratch_verification_policy `{parsed}` on line {} of .waylode/ci.toml (expected one of: accept_narrowed, promote_to_full_suite, require_full_suite)",
+            line_no + 1
+        )
+        .into()
+    })
+}
+
 fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandError> {
+    enum Section {
+        TopLevel,
+        Step(RawStepTable),
+        LandQueue,
+        LandQueueBranches,
+    }
+
     let mut cfg = DeclarativeCiConfig::default();
-    let mut current: Option<RawStepTable> = None;
+    let mut section = Section::TopLevel;
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let clean = strip_toml_comment(raw_line).trim();
@@ -598,12 +701,22 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
             continue;
         }
         if clean.starts_with('[') {
-            if let Some(prev) = current.take() {
+            if let Section::Step(prev) = std::mem::replace(&mut section, Section::TopLevel) {
                 cfg.steps.push(finalize_step_table(prev)?);
             }
             match clean {
                 "[[step]]" | "[[steps]]" => {
-                    current = Some(RawStepTable::default());
+                    section = Section::Step(RawStepTable::default());
+                }
+                "[land_queue]" => {
+                    cfg.land_queue
+                        .get_or_insert_with(DeclarativeLandQueueConfig::default);
+                    section = Section::LandQueue;
+                }
+                "[land_queue.target_branch_policies]" | "[land_queue.branches]" => {
+                    cfg.land_queue
+                        .get_or_insert_with(DeclarativeLandQueueConfig::default);
+                    section = Section::LandQueueBranches;
                 }
                 _ => {
                     return Err(format!(
@@ -624,8 +737,8 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
         };
         let key = key.trim();
         let val = val.trim();
-        if let Some(step) = current.as_mut() {
-            match key {
+        match &mut section {
+            Section::Step(step) => match key {
                 "name" => step.name = Some(parse_toml_string(val)?),
                 "program" => step.program = Some(parse_toml_string(val)?),
                 "args" => step.args = Some(parse_toml_string_array(val)?),
@@ -637,9 +750,37 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                     )
                     .into());
                 }
+            },
+            Section::LandQueue => {
+                let lq = cfg
+                    .land_queue
+                    .get_or_insert_with(DeclarativeLandQueueConfig::default);
+                if key == "scratch_verification_policy" {
+                    lq.scratch_verification_policy = Some(parse_policy_value(val, line_no)?);
+                } else if let Some(branch_raw) = key
+                    .strip_prefix("target_branch_policies.")
+                    .or_else(|| key.strip_prefix("branches."))
+                {
+                    let branch = parse_toml_branch_key(branch_raw, line_no)?;
+                    let policy = parse_policy_value(val, line_no)?;
+                    lq.target_branch_policies.insert(branch, policy);
+                } else {
+                    return Err(format!(
+                        "Unknown [land_queue] key `{key}` on line {} of .waylode/ci.toml",
+                        line_no + 1
+                    )
+                    .into());
+                }
             }
-        } else {
-            match key {
+            Section::LandQueueBranches => {
+                let lq = cfg
+                    .land_queue
+                    .get_or_insert_with(DeclarativeLandQueueConfig::default);
+                let branch = parse_toml_branch_key(key, line_no)?;
+                let policy = parse_policy_value(val, line_no)?;
+                lq.target_branch_policies.insert(branch, policy);
+            }
+            Section::TopLevel => match key {
                 "nextest" => {
                     cfg.nextest = Some(match val {
                         "true" => true,
@@ -673,10 +814,10 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                     )
                     .into());
                 }
-            }
+            },
         }
     }
-    if let Some(last) = current.take() {
+    if let Section::Step(last) = section {
         cfg.steps.push(finalize_step_table(last)?);
     }
     Ok(cfg)
@@ -1662,37 +1803,67 @@ pub fn run_ci_local_for(
     repo_path: &str,
     attempt_task: Option<&str>,
 ) -> Result<CiLocalReport, CommandError> {
+    run_ci_local_with_manifest(repo_path, attempt_task, None)
+}
+
+/// Runs CI:local against `repo_path`, optionally using a pre-resolved DevMap
+/// affected-test manifest (such as one computed before checking out a candidate
+/// commit into a clean scratch worktree).
+pub fn run_ci_local_with_manifest(
+    repo_path: &str,
+    attempt_task: Option<&str>,
+    pre_resolved: Option<&PreResolvedTestManifest>,
+) -> Result<CiLocalReport, CommandError> {
     let repo = validate_repo(repo_path)?;
     let ci_cfg = load_declarative_ci_config(&repo)?;
     let use_nextest =
         ci_cfg.as_ref().and_then(|c| c.nextest).unwrap_or(true) && nextest_installed();
     let started = Instant::now();
-    let seeds = match crate::engine::git_reader::GitReader::get_status(repo_path) {
-        Ok(statuses) => seed_paths_from_statuses(&statuses),
-        Err(e) => {
-            // Not knowing the changed-file set is the same class of failure as
-            // an unmatched seed: never narrow tests on a guess.
+    let mut plan = if let Some(manifest) = pre_resolved {
+        if manifest.affected.fail_closed && manifest.seeds.is_empty() {
             let mut steps = plan_ci_steps(&repo);
-            if steps.is_empty() {
-                return Err(
-                    "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
-                        .into(),
-                );
-            }
-            apply_nextest_if_installed(&mut steps, use_nextest);
-            let reason = format!(
-                "could not read git status to seed affected tests: {e}",
-                e = e.message()
-            );
+            let reason = manifest
+                .affected
+                .fail_closed_reason
+                .clone()
+                .or_else(|| manifest.affected.reason.clone())
+                .unwrap_or_else(|| "full suite required".into());
             annotate_full_suite_steps(&mut steps, &reason);
-            let plan = CiPlan {
+            CiPlan {
                 steps,
                 test_scope: CiTestScope::full_suite(reason, Vec::new()),
-            };
-            return Ok(finish_run(&repo, plan, started, attempt_task));
+            }
+        } else {
+            plan_ci_from_affected(&repo, &manifest.seeds, &manifest.affected)
         }
+    } else {
+        let seeds = match crate::engine::git_reader::GitReader::get_status(repo_path) {
+            Ok(statuses) => seed_paths_from_statuses(&statuses),
+            Err(e) => {
+                // Not knowing the changed-file set is the same class of failure as
+                // an unmatched seed: never narrow tests on a guess.
+                let mut steps = plan_ci_steps(&repo);
+                if steps.is_empty() {
+                    return Err(
+                        "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
+                            .into(),
+                    );
+                }
+                apply_nextest_if_installed(&mut steps, use_nextest);
+                let reason = format!(
+                    "could not read git status to seed affected tests: {e}",
+                    e = e.message()
+                );
+                annotate_full_suite_steps(&mut steps, &reason);
+                let plan = CiPlan {
+                    steps,
+                    test_scope: CiTestScope::full_suite(reason, Vec::new()),
+                };
+                return Ok(finish_run(&repo, plan, started, attempt_task));
+            }
+        };
+        plan_ci_with_affected(&repo, &seeds)
     };
-    let mut plan = plan_ci_with_affected(&repo, &seeds);
     if plan.steps.is_empty() {
         return Err(
             "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
@@ -3347,5 +3518,75 @@ command = "go test ./integration/..."
                 "{bad_toml:?} must be rejected fail-closed"
             );
         }
+    }
+
+    #[test]
+    fn declarative_ci_toml_parses_land_queue_policy_and_rejects_invalid_values() {
+        use crate::engine::land_queue::ScratchVerificationPolicy;
+
+        let parsed = parse_declarative_ci_toml(
+            r#"
+nextest = true
+
+[land_queue]
+scratch_verification_policy = "accept_narrowed"
+target_branch_policies.staging = "promote_to_full_suite"
+
+[land_queue.target_branch_policies]
+main = "require_full_suite"
+"release/1.0" = "promote_to_full_suite"
+
+[[step]]
+name = "Check"
+program = "cargo"
+args = ["check"]
+"#,
+        )
+        .expect("valid [land_queue] TOML must parse");
+
+        let lq = parsed.land_queue.expect("[land_queue] section must exist");
+        assert_eq!(
+            lq.scratch_verification_policy,
+            Some(ScratchVerificationPolicy::AcceptNarrowed)
+        );
+        assert_eq!(
+            lq.target_branch_policies.get("main"),
+            Some(&ScratchVerificationPolicy::RequireFullSuite)
+        );
+        assert_eq!(
+            lq.target_branch_policies.get("release/1.0"),
+            Some(&ScratchVerificationPolicy::PromoteToFullSuite)
+        );
+        assert_eq!(
+            lq.target_branch_policies.get("staging"),
+            Some(&ScratchVerificationPolicy::PromoteToFullSuite)
+        );
+        assert_eq!(parsed.steps.len(), 1);
+
+        // Invalid policy names and unknown keys must return clear parse errors.
+        for bad_toml in [
+            "[land_queue]\nscratch_verification_policy = \"allow_all\"\n",
+            "[land_queue]\nscratch_verification_policy = \"\"\n",
+            "[land_queue]\nunknown_opt = \"accept_narrowed\"\n",
+            "[land_queue.target_branch_policies]\nmain = \"full_suite\"\n",
+            "[land_queue.branches]\n\"\" = \"require_full_suite\"\n",
+        ] {
+            let err = parse_declarative_ci_toml(bad_toml)
+                .expect_err(&format!("{bad_toml:?} must be rejected"));
+            assert!(
+                !err.message().is_empty(),
+                "parse error message must not be empty for {bad_toml:?}"
+            );
+        }
+
+        // Verify PreResolvedTestManifest::full_suite sets fail_closed and preserves reason.
+        let manifest =
+            PreResolvedTestManifest::full_suite("branch `main` policy requires full suite");
+        assert!(manifest.seeds.is_empty());
+        assert!(manifest.affected.fail_closed);
+        assert_eq!(
+            manifest.affected.fail_closed_reason.as_deref(),
+            Some("branch `main` policy requires full suite")
+        );
     }
 }

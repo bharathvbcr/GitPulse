@@ -37,7 +37,7 @@ pub struct CodeintelBlastUnattributed {
     /// `None` means through the end of the file (`WHOLE_FILE_END_LINE`).
     pub end_line: Option<u32>,
     /// `outside_every_symbol`, `file_not_indexed`, `no_post_image_lines`,
-    /// `basis_mismatch`, `beyond_end_of_file`, or `content_unavailable`.
+    /// `file_renamed`, `basis_mismatch`, `beyond_end_of_file`, or `content_unavailable`.
     pub reason_kind: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,11 +47,12 @@ pub struct CodeintelBlastUnattributed {
 }
 
 /// One symbol reached by the inbound walk from the seeds.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CodeintelBlastImpactedSymbol {
     pub qualified_name: String,
     pub file_path: String,
     pub distance: u32,
+    pub confidence: f32,
 }
 
 /// One file reached by the blast walk (or touched directly by the change).
@@ -123,10 +124,10 @@ fn unattributed_reason_kind(reason: &UnattributedReason) -> &'static str {
         UnattributedReason::OutsideEverySymbol { .. } => "outside_every_symbol",
         UnattributedReason::FileNotIndexed => "file_not_indexed",
         UnattributedReason::NoPostImageLines { .. } => "no_post_image_lines",
+        UnattributedReason::FileRenamed { .. } => "file_renamed",
         UnattributedReason::BasisMismatch { .. } => "basis_mismatch",
         UnattributedReason::BeyondEndOfFile { .. } => "beyond_end_of_file",
         UnattributedReason::ContentUnavailable { .. } => "content_unavailable",
-        UnattributedReason::FileRenamed { .. } => "file_renamed",
     }
 }
 
@@ -241,6 +242,7 @@ fn to_payload(report: BlastReport, indexed_head: &str) -> CodeintelBlastPayload 
             qualified_name: i.qualified_name,
             file_path: i.file_path,
             distance: i.distance,
+            confidence: i.confidence,
         })
         .collect();
 
