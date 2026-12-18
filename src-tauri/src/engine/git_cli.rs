@@ -1497,11 +1497,18 @@ pub(crate) fn git_with_index(
 /// way a caller points git's object writes anywhere but the repository. The
 /// same trust check, spawn gate and output caps as [`git_captured`] apply; the
 /// deadline is the caller's.
+///
+/// `index_file` points `GIT_INDEX_FILE` at a caller-owned index (an inherited
+/// one stays untrusted, as in [`git_with_index`]), and `stdin_bytes` feeds the
+/// child, for a quarantined `read-tree` / `update-index` / `write-tree`
+/// transaction.
 pub(crate) fn git_captured_quarantined(
     repo: &Path,
     args: &[&str],
     object_dir: &Path,
     alternates: &std::ffi::OsStr,
+    index_file: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
@@ -1509,7 +1516,15 @@ pub(crate) fn git_captured_quarantined(
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
-    run_bounded(command, &label, timeout, None)
+    if let Some(index) = index_file {
+        // Git rejects the Windows verbatim prefix in GIT_INDEX_FILE.
+        #[cfg(windows)]
+        let plain_index = index.to_str().and_then(simplified_windows_path);
+        #[cfg(windows)]
+        let index = plain_index.as_deref().map(Path::new).unwrap_or(index);
+        command.env("GIT_INDEX_FILE", index);
+    }
+    run_bounded(command, &label, timeout, stdin_bytes)
 }
 
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
