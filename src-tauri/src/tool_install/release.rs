@@ -101,6 +101,7 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
 }
 
 /// Whether `tool` has a supported prebuilt target on this platform.
+#[cfg(test)]
 fn platform_supported(tool: ExternalTool) -> Result<(), String> {
     platform_supported_for_target(tool, platform_target())
 }
