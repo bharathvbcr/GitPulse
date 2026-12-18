@@ -29,6 +29,7 @@ export function themeFromCss(el: Element): CodeGraphTheme {
     dead: token(style, "--cm-dead", base.dead),
     unwired: token(style, "--cm-unwired", base.unwired),
     entry: token(style, "--cm-entry", base.entry),
+    boundary: token(style, "--cm-boundary", base.boundary ?? base.selection),
   };
 }
 

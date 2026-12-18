@@ -1,10 +1,11 @@
 use super::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
-use super::gaps::CallBlindStarts;
+use super::gaps::{empty_single_term_search_note, CallBlindStarts};
+use super::traversal::{near_edge_symbol_candidates, symbol_not_indexed_reason};
 use super::{
-    attribution_coverage_gap, budget_take, byte_span_to_line_range, cap_source_span,
-    empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
+    attach_component_note, attribution_coverage_gap, budget_take, byte_span_to_line_range,
+    cap_source_span, empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
     traversed_resolution_edges, unavailable_response, QueryEngine, RadiusSide, MAX_TRAVERSAL_DEPTH,
 };
 use crate::model::{Request, ResolutionAvailability, Response, SymbolHit};
@@ -34,6 +35,8 @@ impl<'a> QueryEngine<'a> {
     pub fn search(&self, req: Request<String>) -> Response<SymbolHit> {
         if req.query.trim().is_empty() {
             return Response {
+                index_state: crate::model::IndexState::Ready,
+                recovery_action: None,
                 source_freshness: crate::model::SourceFreshness::unverified(
                     "whole-tree source freshness was not checked for this answer",
                 ),
@@ -45,14 +48,21 @@ impl<'a> QueryEngine<'a> {
                 tokens_used: 0,
                 resolution: ResolutionAvailability::Available,
                 walk_incomplete: None,
+                honesty: crate::honesty::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: None,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unwired_candidates: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,
                 scope: None,
+                recovery: None,
+                access_accounting: None,
             };
         }
         let q_lower = req.query.to_lowercase();
@@ -165,6 +175,11 @@ impl<'a> QueryEngine<'a> {
                 empty_result_gap(response.total, &req.query),
             ),
         );
+        let note = empty_single_term_search_note(response.total, &req.query);
+        attach_component_note(&mut response, note);
+        if response.total == 0 && !req.query.trim().is_empty() {
+            response.recovery = Some(crate::recovery::search_empty_hint(req.query.trim()));
+        }
         response
     }
 
@@ -182,19 +197,20 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let query = &req.query;
+        let raw_query = &req.query;
+        let normalized_query = crate::path_norm::normalize_query_target(raw_query, None);
         let extraction = self
             .extractions
             .iter()
-            .find(|extraction| &extraction.file_path == query);
+            .find(|extraction| extraction.file_path == normalized_query);
         if let Some(extraction) = extraction {
             if matches!(extraction.parse_outcome, ParseOutcome::Failed { .. }) {
                 return unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: format!("{query} could not be parsed"),
+                    reason: format!("{raw_query} could not be parsed"),
                 });
             }
         }
-        let target = query.trim();
+        let target = normalized_query.as_str();
         // A file query reads every edge written in the file; a symbol query reads
         // the edges leaving the `(symbol, file)` nodes it names.
         let mut outbound_nodes: Option<BTreeSet<(String, String)>> = None;
@@ -208,9 +224,9 @@ impl<'a> QueryEngine<'a> {
                     });
                 (
                     file_edge_coverage_gap(&extraction.parse_outcome),
-                    BTreeSet::from([(query.clone(), query.clone())]),
+                    BTreeSet::from([(normalized_query.clone(), normalized_query.clone())]),
                     RadiusSide::FileCallees,
-                    shadowed_symbol_count(query, symbols),
+                    shadowed_symbol_count(&normalized_query, symbols),
                 )
             }
             None => {
@@ -248,8 +264,14 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
                 if named.is_empty() {
+                    let candidates = near_edge_symbol_candidates(&self.resolution.edges, target);
+                    let label = if target.is_empty() {
+                        raw_query.as_str()
+                    } else {
+                        target
+                    };
                     return unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: format!("{query} is not indexed"),
+                        reason: symbol_not_indexed_reason(label, &candidates),
                     });
                 }
                 let files: BTreeSet<&str> = named.iter().map(|(_, file)| file.as_str()).collect();
@@ -274,7 +296,7 @@ impl<'a> QueryEngine<'a> {
             devmap_analyze::combine_reasons(self.coverage_gap.clone(), file_sites),
         );
         let inbound_target = match &outbound_nodes {
-            None => InboundTarget::File(query),
+            None => InboundTarget::File(&normalized_query),
             Some(_) => InboundTarget::Symbols(&inbound_nodes),
         };
         let mut deps = Vec::new();
@@ -284,7 +306,7 @@ impl<'a> QueryEngine<'a> {
                 continue;
             }
             let outbound = match &outbound_nodes {
-                None => &edge.source_file == query,
+                None => edge.source_file == normalized_query,
                 Some(nodes) => {
                     nodes.contains(&(edge.source_symbol.clone(), edge.source_file.clone()))
                 }
@@ -304,7 +326,7 @@ impl<'a> QueryEngine<'a> {
         let outbound_before_rung = deps.len();
         deps.sort_by(dependency_order);
         if outbound_nodes.is_some() && deps.is_empty() {
-            if let Some(reason) = call_blind.refusal_when_empty(query) {
+            if let Some(reason) = call_blind.refusal_when_empty(raw_query) {
                 let mut response =
                     unavailable_response(ResolutionAvailability::Unavailable { reason });
                 response.walk_incomplete = coverage_gap;
@@ -313,7 +335,7 @@ impl<'a> QueryEngine<'a> {
         }
         // `dependencies` here takes no rung floor, so the cut never empties it.
         let note = dependency_note(&DependencyFacts {
-            query,
+            query: &normalized_query,
             outbound_before_rung,
             outbound_after_rung: deps.len(),
             inbound,
@@ -336,7 +358,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized_target = crate::path_norm::normalize_query_target(&req.query, None);
+        let target = normalized_target.as_str();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges
@@ -402,7 +425,8 @@ impl<'a> QueryEngine<'a> {
                 reason: error.to_string(),
             });
         }
-        let target = req.query.trim();
+        let normalized_target = crate::path_norm::normalize_query_target(&req.query, None);
+        let target = normalized_target.as_str();
         let starts: BTreeSet<(String, String)> = self
             .resolution
             .edges

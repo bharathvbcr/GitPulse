@@ -121,11 +121,13 @@ pub(crate) fn extract_php_calls(
         assigned_to: php_assigned_binding(node, source),
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }

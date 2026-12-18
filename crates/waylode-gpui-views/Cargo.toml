@@ -1,0 +1,26 @@
+[package]
+name = "waylode-gpui-views"
+version = "0.2.0-beta.2"
+edition = "2021"
+rust-version = "1.100"
+description = "Isolated Stage 3 native GPUI view crate for Waylode (gated on Stages 1 & 2 owner sign-off)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_gpui_views"
+path = "src/lib.rs"
+
+[[bin]]
+name = "waylode-gpui-views"
+path = "src/main.rs"
+
+[dependencies]
+# Pinned to exact GPUI 0.3.0 with `test-support` so headless layout/render
+# tests and `--bench-view` run deterministically without a GPU display server.
+# `src-tauri/Cargo.toml` remains free of `gpui` until owner sign-off.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

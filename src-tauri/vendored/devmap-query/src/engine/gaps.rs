@@ -110,7 +110,8 @@ impl CallBlindStarts {
         self.checked > 0 && self.unchecked == 0 && self.blind.len() == self.checked
     }
 
-    /// The caveat, or `None` when no checked start is call-blind.
+    /// The caveat, or `None` when no checked start is call-blind and no start
+    /// files went unchecked past [`MAX_CALL_BLIND_FILES_CHECKED`].
     ///
     /// `None` on every answer about a language that has a call extractor is
     /// the load-bearing case, for the reason [`analysis_coverage_gap`] gives:
@@ -120,7 +121,14 @@ impl CallBlindStarts {
     /// the coverage report use, so all three read as one fact.
     pub(super) fn reason(&self) -> Option<String> {
         if self.blind.is_empty() {
-            return None;
+            return (self.unchecked > 0).then(|| {
+                format!(
+                    "{} start file(s) were not checked for languages with no call extractor \
+                     (past the {MAX_CALL_BLIND_FILES_CHECKED}-file check cap), so an empty or \
+                     short answer here may reflect an unchecked call-blind language",
+                    self.unchecked
+                )
+            });
         }
         let files: Vec<String> = self
             .blind
@@ -143,6 +151,18 @@ impl CallBlindStarts {
         }
         Some(reason)
     }
+
+    /// Structured [`crate::honesty::HonestyCaveat`] for call-blind or unchecked
+    /// start files, or `None` when all checked starts have call extractors and
+    /// none went unchecked.
+    pub(super) fn honesty_caveat(&self) -> Option<crate::honesty::HonestyCaveat> {
+        let message = self.reason()?;
+        Some(crate::honesty::HonestyCaveat::CallBlind {
+            count: (!self.blind.is_empty()).then_some(self.blind.len()),
+            unchecked: self.unchecked,
+            message,
+        })
+    }
 }
 
 /// The file a traversal query names, when it names one — for the answer that
@@ -156,8 +176,11 @@ pub(super) fn query_file(query: &str) -> Option<&str> {
 }
 
 pub(super) fn qualify_response<T>(response: &mut Response<T>, reason: &str) {
-    response.walk_incomplete =
-        devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason.to_string()));
+    response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+        crate::honesty::HonestyCategory::CoverageGap,
+        None,
+        reason,
+    ));
 }
 
 /// Why an answer derived from one generation's graph is a lower bound.
@@ -1223,6 +1246,148 @@ impl StoreQueryEngine<'_> {
             .collect();
         Ok(radius_note(side, &keys, keys_not_checked, found))
     }
+
+    /// Batched version of [`Self::radius_attribution_gap`] for callers (like
+    /// `explore_once`) that evaluate many definitions over the same generation.
+    ///
+    /// Issues at most one `unattributed_sites_naming`, one
+    /// `unattributed_sites_within`, and (if needed) one
+    /// `unattributed_sites_in_files` store read across all requests, while
+    /// preserving per-request `MAX_RADIUS_LEDGER_KEYS` truncation flags and
+    /// `stacked` overlay tombstone filtering.
+    pub(super) fn radius_attribution_gaps_batched(
+        &self,
+        generation: Option<u32>,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        requests: &[(RadiusSide, &BTreeSet<(String, String)>)],
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(analysis) = analysis else {
+            return Ok(vec![None; requests.len()]);
+        };
+        let Some(repository_wide) =
+            attribution_coverage_gap(analysis.unresolved_calls, analysis.resolution_rate.as_ref())
+        else {
+            return Ok(vec![None; requests.len()]);
+        };
+        let breakdown_usable = matches!(
+            (analysis.unresolved_calls, analysis.resolution_rate.as_ref()),
+            (Some(total), Some(rate))
+                if rate.unresolved_sites == total && rate.explained_sites <= total
+        );
+        let Some(generation) = generation.filter(|_| breakdown_usable) else {
+            return Ok(vec![Some(repository_wide); requests.len()]);
+        };
+
+        type RadiusKeyEntry = (String, BTreeSet<LangFamily>);
+        type RadiusSiteMap = BTreeMap<String, (Vec<RadiusSite>, bool)>;
+
+        let per_request: Vec<(RadiusSide, Vec<RadiusKeyEntry>, usize)> = requests
+            .iter()
+            .map(|(side, reached)| {
+                let (keys, not_checked) = radius_keys(reached, *side);
+                (*side, keys, not_checked)
+            })
+            .collect();
+
+        let mut caller_keys: BTreeSet<String> = BTreeSet::new();
+        let mut callee_keys: BTreeSet<String> = BTreeSet::new();
+        let mut file_keys: BTreeSet<String> = BTreeSet::new();
+        for (side, keys, _) in &per_request {
+            let bucket = match side {
+                RadiusSide::Callers => &mut caller_keys,
+                RadiusSide::Callees => &mut callee_keys,
+                RadiusSide::FileCallees => &mut file_keys,
+            };
+            for (key, _) in keys {
+                bucket.insert(key.clone());
+            }
+        }
+
+        let filter_overlay = |raw: devmap_store::UnresolvedSitesByName| -> RadiusSiteMap {
+            raw.into_iter()
+                .map(|(key, (rows, truncated))| {
+                    let rows = rows
+                        .into_iter()
+                        .filter(|row| {
+                            !self.stacked.is_some_and(|st| {
+                                let p = Path::new(&row.source_file);
+                                st.overlay().is_file_tombstoned(p)
+                                    || st.overlay().modified_files.contains_key(p)
+                            })
+                        })
+                        .map(|row| RadiusSite {
+                            source_file: row.source_file,
+                            callee_name: row.callee_name,
+                            receiver: row.receiver,
+                        })
+                        .collect();
+                    (key, (rows, truncated))
+                })
+                .collect()
+        };
+
+        let read_side = |side: RadiusSide,
+                         key_set: BTreeSet<String>|
+         -> anyhow::Result<Option<RadiusSiteMap>> {
+            if key_set.is_empty() {
+                return Ok(Some(BTreeMap::new()));
+            }
+            self.cancel.check()?;
+            let lookup: Vec<String> = key_set.into_iter().collect();
+            let raw = match side {
+                RadiusSide::Callers => self.store.unattributed_sites_naming(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+                RadiusSide::Callees => self.store.unattributed_sites_within(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+                RadiusSide::FileCallees => self.store.unattributed_sites_in_files(
+                    generation,
+                    &lookup,
+                    RADIUS_SITES_PER_KEY,
+                )?,
+            };
+            Ok(raw.map(filter_overlay))
+        };
+
+        let callers_found = read_side(RadiusSide::Callers, caller_keys)?;
+        let callees_found = read_side(RadiusSide::Callees, callee_keys)?;
+        let files_found = read_side(RadiusSide::FileCallees, file_keys)?;
+
+        let pruned_note = || {
+            format!(
+                "the unresolved ledger could not be read at generation {generation}, the one this \
+                 answer came from (it was pruned mid-query); whether calls the resolver could not \
+                 bind touch this answer is unknown — ask again"
+            )
+        };
+
+        let mut notes = Vec::with_capacity(per_request.len());
+        for (side, keys, not_checked) in per_request {
+            if keys.is_empty() {
+                notes.push(None);
+                continue;
+            }
+            let found = match side {
+                RadiusSide::Callers => callers_found.as_ref(),
+                RadiusSide::Callees => callees_found.as_ref(),
+                RadiusSide::FileCallees => files_found.as_ref(),
+            };
+            let Some(found) = found else {
+                notes.push(Some(pruned_note()));
+                continue;
+            };
+            notes.push(radius_note_ref(side, &keys, not_checked, found));
+        }
+        Ok(notes)
+    }
 }
 
 /// One unattributed site, as either engine reads it.
@@ -1276,7 +1441,16 @@ pub(super) fn radius_note(
     side: RadiusSide,
     keys: &[(String, BTreeSet<LangFamily>)],
     keys_not_checked: usize,
-    mut found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+    found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
+) -> Option<String> {
+    radius_note_ref(side, keys, keys_not_checked, &found)
+}
+
+pub(super) fn radius_note_ref(
+    side: RadiusSide,
+    keys: &[(String, BTreeSet<LangFamily>)],
+    keys_not_checked: usize,
+    found: &BTreeMap<String, (Vec<RadiusSite>, bool)>,
 ) -> Option<String> {
     let mut sites = 0usize;
     let mut more = false;
@@ -1288,8 +1462,10 @@ pub(super) fn radius_note(
     let mut path_sites = 0usize;
     let mut path_labels: BTreeSet<String> = BTreeSet::new();
     for (key, families) in keys {
-        let (rows, truncated) = found.remove(key).unwrap_or_default();
-        more |= truncated;
+        let Some((rows, truncated)) = found.get(key) else {
+            continue;
+        };
+        more |= *truncated;
         for row in rows {
             // A Python call cannot be a missed caller of a Go function.
             if side == RadiusSide::Callers {
@@ -1304,11 +1480,11 @@ pub(super) fn radius_note(
             // as metadata, and a secret path's text is withheld outright.
             if row.receiver.as_deref().is_some_and(|r| r.contains("::")) {
                 path_sites += 1;
-                path_labels.insert(row.callee_name);
+                path_labels.insert(row.callee_name.clone());
                 continue;
             }
             sites += 1;
-            labels.insert(row.callee_name);
+            labels.insert(row.callee_name.clone());
         }
     }
     let mut notes = Vec::new();
@@ -1585,6 +1761,41 @@ pub(super) fn empty_ask_gap(query: &str) -> Option<String> {
         "no name or docstring shared a term with this query; ask seeds on names and \
          docstrings then re-ranks over call edges, and does not read file bodies — \
          zero here is not evidence of absence"
+            .to_string()
+    })
+}
+
+/// Recovery note for a single-term zero-result keyword search on a healthy index.
+///
+/// Carried on `Response::note` rather than `walk_incomplete` so a completed
+/// single-term check never claims the corpus had holes, while still telling
+/// the caller that file bodies were not read and pointing to `devmap_literals`.
+pub(super) fn empty_single_term_search_note(total: u32, query: &str) -> Option<String> {
+    (total == 0 && query.split_whitespace().count() == 1).then(|| {
+        format!(
+            "no symbol matched this term; {SEARCH_SCOPE_NOTE}. \
+             To search string literals or body text, try devmap_literals."
+        )
+    })
+}
+
+/// [`empty_single_term_search_note`] for the semantic surface.
+pub(super) fn empty_single_term_semantic_note(total: u32, query: &str) -> Option<String> {
+    (total == 0 && query.split_whitespace().count() == 1).then(|| {
+        format!(
+            "no symbol name or qualified name scored against this term; {SEARCH_SCOPE_NOTE}. \
+             To search string literals or body text, try devmap_literals."
+        )
+    })
+}
+
+/// [`empty_single_term_search_note`] for [`StoreQueryEngine::ask`].
+pub(super) fn empty_single_term_ask_note(query: &str) -> Option<String> {
+    (query.split_whitespace().count() == 1).then(|| {
+        "no name or docstring shared this term; ask seeds on names and \
+         docstrings then re-ranks over call edges, and does not read file bodies — \
+         zero here is not evidence of absence. \
+         To search string literals or body text, try devmap_literals."
             .to_string()
     })
 }
@@ -1938,5 +2149,45 @@ mod charged_range_tests {
             merge_ranges(vec![(10, 20), (0, 5), (5, 8), (15, 30), (40, 41)]),
             vec![(0, 8), (10, 30), (40, 41)]
         );
+    }
+
+    #[test]
+    fn call_blind_starts_warns_when_unchecked_files_exist_with_empty_blind() {
+        let starts = CallBlindStarts {
+            unchecked: 2,
+            ..Default::default()
+        };
+        let reason = starts
+            .reason()
+            .expect("unchecked files must emit a warning even when blind is empty");
+        assert!(
+            reason
+                .contains("2 start file(s) were not checked for languages with no call extractor"),
+            "unexpected reason: {reason}"
+        );
+        let caveat = starts
+            .honesty_caveat()
+            .expect("unchecked files must emit a structured caveat");
+        assert_eq!(caveat.severity(), crate::honesty::HonestySeverity::Warning);
+        assert_eq!(
+            caveat.category(),
+            crate::honesty::HonestyCategory::CallBlind
+        );
+        assert_eq!(caveat.message(), reason);
+        assert!(matches!(
+            caveat,
+            crate::honesty::HonestyCaveat::CallBlind {
+                count: None,
+                unchecked: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn call_blind_starts_returns_none_when_neither_blind_nor_unchecked() {
+        let starts = CallBlindStarts::default();
+        assert!(starts.reason().is_none());
+        assert!(starts.honesty_caveat().is_none());
     }
 }

@@ -30,7 +30,7 @@
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::symbolic_ref_target;
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_writer::worktree_mutation_lock;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -787,7 +787,7 @@ where
     J: FnOnce(&[&str]) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
-    let lock = repo_mutation_lock(&repo);
+    let lock = worktree_mutation_lock(&repo);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

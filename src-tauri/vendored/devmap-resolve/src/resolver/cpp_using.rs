@@ -35,34 +35,56 @@ struct CppSymbolEntry {
     tu_private: bool,
 }
 
+impl Fingerprint for CppSymbolEntry {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        self.file.fingerprint(h);
+        self.qualified_name.fingerprint(h);
+        self.kind.fingerprint(h);
+        self.tu_private.fingerprint(h);
+    }
+}
+
 /// Corpus-wide C++ namespace and symbol lookup index built during
 /// [`Resolver::index_extractions`].
-#[derive(Default)]
 pub(super) struct CppIndex {
     /// Every non-anonymous `::`-joined namespace path declared anywhere in the
     /// indexed CStyle corpus (including prefixes: `"a::b"` inserts `"a"` and
     /// `"a::b"`).
-    known_namespaces: BTreeSet<String>,
+    known_namespaces: TrackedSet<String>,
     /// Parent namespace path (`""` for global) -> inline child full namespace
     /// paths (`"foo::v1"`).
-    inline_namespaces: BTreeMap<String, Vec<String>>,
+    inline_namespaces: TrackedMap<String, Vec<String>>,
     /// `(namespace_path, bare_name)` -> non-anonymous declarations directly
     /// visible in `namespace_path` (including inline children; TU-private
     /// `static` free functions are tagged via `tu_private`).
-    ns_symbols: BTreeMap<(String, String), Vec<CppSymbolEntry>>,
+    ns_symbols: TrackedMap<(String, String), Vec<CppSymbolEntry>>,
     /// `(file_path, non_anon_enclosing_ns, bare_name)` -> TU-private
     /// anonymous-namespace declarations (`namespace { ... }`), kept separate
     /// from `ns_symbols` so they never collide with cross-file symbols in the
     /// enclosing named namespace or leak across translation units.
-    anon_symbols: BTreeMap<(String, String, String), Vec<CppSymbolEntry>>,
+    anon_symbols: TrackedMap<(String, String, String), Vec<CppSymbolEntry>>,
     /// `(namespace_path, type_name, member_name)` -> class/struct methods
     /// reachable via `ns::Type::member()`.
-    ns_type_members: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    ns_type_members: TrackedMap<(String, String, String), Vec<(String, String)>>,
     /// Bare names of indexed CStyle types (`Class`/`Struct`/`Enum`/`Interface`),
     /// used to separate `Class::method` from out-of-line `ns::func` definitions.
-    type_names: BTreeSet<String>,
+    type_names: TrackedSet<String>,
     /// `(file, qualified_name)` of indexed CStyle types.
-    type_identities: BTreeSet<(String, String)>,
+    type_identities: TrackedSet<(String, String)>,
+}
+
+impl Default for CppIndex {
+    fn default() -> Self {
+        Self {
+            known_namespaces: TrackedSet::new(TableId::CppKnownNamespaces),
+            inline_namespaces: TrackedMap::new(TableId::CppInlineNamespaces),
+            ns_symbols: TrackedMap::new(TableId::CppNsSymbols),
+            anon_symbols: TrackedMap::new(TableId::CppAnonSymbols),
+            ns_type_members: TrackedMap::new(TableId::CppNsTypeMembers),
+            type_names: TrackedSet::new(TableId::CppTypeNames),
+            type_identities: TrackedSet::new(TableId::CppTypeIdentities),
+        }
+    }
 }
 
 impl CppIndex {
@@ -74,6 +96,16 @@ impl CppIndex {
         self.ns_type_members.clear();
         self.type_names.clear();
         self.type_identities.clear();
+    }
+
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        self.known_namespaces.write_fingerprints(out);
+        self.inline_namespaces.write_fingerprints(out);
+        self.ns_symbols.write_fingerprints(out);
+        self.anon_symbols.write_fingerprints(out);
+        self.ns_type_members.write_fingerprints(out);
+        self.type_names.write_fingerprints(out);
+        self.type_identities.write_fingerprints(out);
     }
 }
 
@@ -1414,6 +1446,6 @@ impl Resolver {
                 },
             }
         };
-        Some(self.reference_edge(ext, &target_file, &target_symbol, reference, res))
+        self.reference_edge(ext, &target_file, &target_symbol, reference, res)
     }
 }

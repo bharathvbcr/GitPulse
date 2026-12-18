@@ -30,7 +30,7 @@
 // about a persisted map without linking 32 C grammars — produced five
 // dead-code warnings, which is what a `-D warnings` build fails on.
 #[cfg(feature = "parse")]
-use crate::model::BodySignature;
+use crate::model::{BodySignature, ExtractedCloneBlock, SHINGLE_SKETCH_LEN};
 
 /// Below this, a body carries no evidence of duplication.
 ///
@@ -45,15 +45,18 @@ use crate::model::BodySignature;
 /// three-line 52, Go three-line 60. The two populations separate between 25 and
 /// 36, and 32 sits in that gap; 24 would admit the Go and Rust accessors.
 ///
-/// Its effect on this workspace (1,300 files, 12,742 signable symbols): raising
-/// the floor from 1 to 32 drops signed symbols by 10% but cuts Type-1 groups
-/// from 230 to 112 and Type-2 groups from 562 to 384. Nearly all of what it
-/// removes is accessors.
-///
 /// A symbol under the floor gets no signature at all rather than a signature
 /// that is filtered later, so `None` keeps meaning "not computed" everywhere.
 #[cfg(feature = "parse")]
 pub const MIN_SIGNATURE_NODES: u32 = 32;
+
+/// Maximum number of compound sub-function AST blocks emitted per function or
+/// method symbol. Bounds SQLite store growth on deeply nested ASTs.
+#[cfg(feature = "parse")]
+pub const MAX_CLONE_BLOCKS_PER_SYMBOL: usize = 32;
+
+#[cfg(feature = "parse")]
+const SHINGLE_WINDOW: usize = 5;
 
 #[cfg(feature = "parse")]
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -61,11 +64,93 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
 #[cfg(feature = "parse")]
+const TAG_ENTER: u8 = 0x01;
+#[cfg(feature = "parse")]
+const TAG_LEAF_TEXT: u8 = 0x02;
+#[cfg(feature = "parse")]
+const TAG_EXIT: u8 = 0x03;
+
+/// Distinct token mixed into the shingle stream on subtree exit so nesting
+/// shapes are preserved in AST shingles as well as exact/structural hashes.
+#[cfg(feature = "parse")]
+const SHINGLE_EXIT_TOKEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[cfg(feature = "parse")]
 #[inline]
 fn mix(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |acc, byte| {
         (acc ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })
+}
+
+/// Mix a tagged, length-prefixed slice so token boundaries can never collide
+/// (`"ab"+"c"` != `"a"+"bc"`).
+#[cfg(feature = "parse")]
+#[inline]
+fn mix_delimited(hash: u64, tag: u8, bytes: &[u8]) -> u64 {
+    let hash = mix(hash, &[tag]);
+    let len = (bytes.len() as u32).to_le_bytes();
+    let hash = mix(hash, &len);
+    mix(hash, bytes)
+}
+
+/// Deterministic universal hash parameters `(a, b)` for the 32 MinHash lanes.
+/// Every `a` is odd so `a * x + b` is a bijection on `u64`.
+#[cfg(feature = "parse")]
+const MINHASH_SEEDS: [(u64, u64); SHINGLE_SKETCH_LEN] = [
+    (0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9),
+    (0x94d049bb133111eb, 0x369dea0f31a53f85),
+    (0xd6e8feb86659fd93, 0xa0761d6478bd642f),
+    (0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3),
+    (0x589965cc75374cc3, 0x1d8e4e27c47d124f),
+    (0xeb44accab455d165, 0xf1bbcdcbfa540013),
+    (0x2545f4914f6cdd1d, 0x6c62272e07bb0142),
+    (0x632be59bd9b4e019, 0x9e3779b185ebca87),
+    (0xc2b2ae3d27d4eb4f, 0x165667b19e3779f9),
+    (0x85ebca77c2b2ae63, 0x27d4eb2f165667c5),
+    (0x4cf5ad432745937f, 0x517cc1b727220a95),
+    (0x9fb21c651e98df25, 0x286be17e1a5a3c6b),
+    (0x7feb352d94d049bb, 0x846ca68b133111eb),
+    (0x3c79ac492ba7b653, 0x1c69b3f74ac4ae35),
+    (0x6a09e667f3bcc909, 0xbb67ae8584caa73b),
+    (0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1),
+    (0x510e527fade682d1, 0x9b05688c2b3e6c1f),
+    (0x1f83d9abfb41bd6b, 0x5be0cd19137e2179),
+    (0x428a2f98d728ae23, 0x7137449123ef65cd),
+    (0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc),
+    (0x3956c25bf348b539, 0x59f111f1b605d019),
+    (0x923f82a4af194f9b, 0xab1c5ed5da6d8118),
+    (0xd807aa98a3030243, 0x12835b0145706fbe),
+    (0x243185be4ee4b28d, 0x550c7dc3d5ffb4e2),
+    (0x72be5d74f27b896f, 0x80deb1fe3b1696b1),
+    (0x9bdc06a725c71235, 0xc19bf174cf692694),
+    (0xe49b69c19ef14ad3, 0xefbe4786384f25e3),
+    (0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65),
+    (0x2de92c6f592b0275, 0x4a7484aa6ea6e483),
+    (0x5cb0a9dcbd41fbd5, 0x76f988da831153b5),
+    (0x983e5152ee66dfab, 0xa831c66d2db43210),
+    (0xb00327c898fb213f, 0xbf597fc7beef0ee4),
+];
+
+#[cfg(feature = "parse")]
+fn compute_shingle_sketch(tokens: &[u64]) -> Option<[u32; SHINGLE_SKETCH_LEN]> {
+    if tokens.len() < SHINGLE_WINDOW {
+        return None;
+    }
+    let mut sketch = [u32::MAX; SHINGLE_SKETCH_LEN];
+    for window in tokens.windows(SHINGLE_WINDOW) {
+        let mut h = FNV_OFFSET_BASIS;
+        for &tok in window {
+            h = mix(h, &tok.to_le_bytes());
+        }
+        for (slot, &(a, b)) in sketch.iter_mut().zip(MINHASH_SEEDS.iter()) {
+            let permuted = (h.wrapping_mul(a).wrapping_add(b) >> 32) as u32;
+            if permuted < *slot {
+                *slot = permuted;
+            }
+        }
+    }
+    Some(sketch)
 }
 
 /// Whether a node kind names a comment in some grammar.
@@ -85,10 +170,20 @@ fn is_comment_kind(kind: &str) -> bool {
 #[cfg(feature = "parse")]
 mod parse_impl {
     use super::*;
-    use crate::model::{ExtractedSymbol, SymbolKind};
+    use crate::model::{ExtractedSymbol, Span, SymbolKind};
     use tree_sitter::Node;
 
-    /// Hash the subtree rooted at `node` into a Type-1 and a Type-2 signature.
+    enum WalkEvent<'a> {
+        Enter(Node<'a>),
+        Exit,
+    }
+
+    /// Hash the subtree rooted at `node` into a Type-1 exact signature, a
+    /// Type-2 structural signature, and a Type-3 AST shingle MinHash sketch.
+    ///
+    /// Uses an explicit `Enter`/`Exit` stack walk with length-prefixed node
+    /// kinds and leaf text so distinct AST nesting shapes with the same
+    /// pre-order node kinds produce distinct hashes.
     ///
     /// Returns `None` when the body is smaller than [`MIN_SIGNATURE_NODES`],
     /// which is a claim about the *body*, not a failure: there is nothing there
@@ -103,41 +198,157 @@ mod parse_impl {
         let mut exact = FNV_OFFSET_BASIS;
         let mut structural = FNV_OFFSET_BASIS;
         let mut nodes: u32 = 0;
+        let mut shingle_tokens: Vec<u64> = Vec::new();
 
         // Explicit worklist rather than recursion, for the same reason
         // `walk_tree` uses one: a deeply nested expression must not overflow
-        // the stack. Children are pushed in reverse so `pop` yields tree-sitter
-        // pre-order, which makes the hash a function of the tree alone.
-        let mut stack = vec![node];
+        // the stack. Pushing `Exit` before children (which are pushed in
+        // reverse) yields balanced pre-order Enter / post-order Exit events,
+        // uniquely encoding the ordered tree shape.
+        let mut stack = vec![WalkEvent::Enter(node)];
         let mut cursor = node.walk();
-        while let Some(current) = stack.pop() {
-            let kind = current.kind();
-            if is_comment_kind(kind) {
-                continue;
-            }
-            nodes = nodes.saturating_add(1);
-            structural = mix(structural, kind.as_bytes());
-            exact = mix(exact, kind.as_bytes());
-
-            let child_count = current.child_count();
-            if child_count == 0 {
-                // A leaf carries the only text the kind sequence cannot: the
-                // identifier or literal. It separates Type-1 from Type-2.
-                let range = current.byte_range();
-                if let Some(text) = bytes.get(range.start..range.end) {
-                    exact = mix(exact, text);
+        while let Some(event) = stack.pop() {
+            match event {
+                WalkEvent::Exit => {
+                    structural = mix(structural, &[TAG_EXIT]);
+                    exact = mix(exact, &[TAG_EXIT]);
+                    shingle_tokens.push(SHINGLE_EXIT_TOKEN);
                 }
-                continue;
+                WalkEvent::Enter(current) => {
+                    let kind = current.kind();
+                    if is_comment_kind(kind) {
+                        continue;
+                    }
+                    nodes = nodes.saturating_add(1);
+                    let kind_bytes = kind.as_bytes();
+                    structural = mix_delimited(structural, TAG_ENTER, kind_bytes);
+                    exact = mix_delimited(exact, TAG_ENTER, kind_bytes);
+                    shingle_tokens.push(mix_delimited(FNV_OFFSET_BASIS, TAG_ENTER, kind_bytes));
+
+                    let child_count = current.child_count();
+                    if child_count == 0 {
+                        // A leaf carries the only text the kind sequence cannot: the
+                        // identifier or literal. It separates Type-1 from Type-2.
+                        let range = current.byte_range();
+                        if let Some(text) = bytes.get(range.start..range.end) {
+                            exact = mix_delimited(exact, TAG_LEAF_TEXT, text);
+                        }
+                        structural = mix(structural, &[TAG_EXIT]);
+                        exact = mix(exact, &[TAG_EXIT]);
+                        shingle_tokens.push(SHINGLE_EXIT_TOKEN);
+                        continue;
+                    }
+                    stack.push(WalkEvent::Exit);
+                    let children: Vec<Node> = current.children(&mut cursor).collect();
+                    stack.extend(children.into_iter().rev().map(WalkEvent::Enter));
+                }
             }
-            let children: Vec<Node> = current.children(&mut cursor).collect();
-            stack.extend(children.into_iter().rev());
         }
 
-        (nodes >= MIN_SIGNATURE_NODES).then_some(BodySignature {
+        (nodes >= MIN_SIGNATURE_NODES).then(|| BodySignature {
             exact,
             structural,
             nodes,
+            sketch: compute_shingle_sketch(&shingle_tokens),
         })
+    }
+
+    /// Isolate the body subtree of a declaration node so that the symbol's own
+    /// name, visibility modifiers, decorators, and return type do not leak into
+    /// its body identity.
+    ///
+    /// Prefers `child_by_field_name("body")` (the convention across most
+    /// tree-sitter grammars), unwraps decorator/export wrappers, and handles
+    /// grammar-specific type body shapes such as Go `type_declaration` ->
+    /// `type_spec` -> `type` (`struct_type` / `interface_type`).
+    pub fn body_node_of<'a>(mut node: Node<'a>, kind: SymbolKind) -> Option<Node<'a>> {
+        // Unwrap common declaration wrappers so decorators/exports do not hide
+        // the inner declaration's `body` field.
+        for _ in 0..4 {
+            match node.kind() {
+                "decorated_definition" => {
+                    node = node.child_by_field_name("definition")?;
+                }
+                "export_statement" => {
+                    node = node.child_by_field_name("declaration")?;
+                }
+                "type_declaration" => {
+                    // Go `type Foo struct { ... }` wraps `type_spec`.
+                    let mut cursor = node.walk();
+                    let spec = node
+                        .named_children(&mut cursor)
+                        .find(|c| c.kind() == "type_spec")?;
+                    node = spec;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(body) = node.child_by_field_name("body") {
+            return Some(body);
+        }
+
+        // Go `type_spec` exposes the struct/interface definition on field `type`.
+        if node.kind() == "type_spec" {
+            if let Some(ty) = node.child_by_field_name("type") {
+                return Some(ty);
+            }
+        }
+
+        // Grammar-specific named body fields for declarations without a `body` field.
+        for field in ["block", "fields", "variants", "members", "declaration_list"] {
+            if let Some(child) = node.child_by_field_name(field) {
+                return Some(child);
+            }
+        }
+
+        // Fallback: look for a direct named child whose grammar kind is a
+        // body container.
+        let is_type = matches!(
+            kind,
+            SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Trait
+                | SymbolKind::Interface
+                | SymbolKind::Enum
+        );
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            let ck = child.kind();
+            let matched = if is_type {
+                matches!(
+                    ck,
+                    "class_body"
+                        | "interface_body"
+                        | "enum_body"
+                        | "field_declaration_list"
+                        | "ordered_field_declaration_list"
+                        | "declaration_list"
+                        | "enum_variant_list"
+                        | "enumerator_list"
+                        | "struct_type"
+                        | "interface_type"
+                        | "object_type"
+                        | "member_declaration_list"
+                        | "block"
+                        | "body_statement"
+                )
+            } else {
+                matches!(
+                    ck,
+                    "block"
+                        | "statement_block"
+                        | "compound_statement"
+                        | "function_body"
+                        | "body_statement"
+                        | "suite"
+                )
+            };
+            if matched {
+                return Some(child);
+            }
+        }
+        None
     }
 
     /// Whether a symbol kind names something with a body worth comparing.
@@ -157,6 +368,76 @@ mod parse_impl {
                 | SymbolKind::Trait
                 | SymbolKind::Interface
                 | SymbolKind::Enum
+        )
+    }
+
+    /// Whether a tree-sitter node kind is an eligible compound sub-function AST
+    /// block (loop, conditional, match arm, exception/resource block, or nested
+    /// statement block).
+    fn is_compound_block_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "for_statement"
+                | "for_in_statement"
+                | "for_of_statement"
+                | "for_expression"
+                | "while_statement"
+                | "while_expression"
+                | "loop_expression"
+                | "do_statement"
+                | "enhanced_for_statement"
+                | "foreach_statement"
+                | "repeat_statement"
+                | "if_statement"
+                | "if_expression"
+                | "elif_clause"
+                | "else_clause"
+                | "switch_statement"
+                | "switch_expression"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "select_statement"
+                | "when_expression"
+                | "match_expression"
+                | "match_arm"
+                | "switch_case"
+                | "switch_default"
+                | "case_clause"
+                | "expression_case"
+                | "default_case"
+                | "case_statement"
+                | "when_entry"
+                | "try_statement"
+                | "try_expression"
+                | "except_clause"
+                | "catch_clause"
+                | "finally_clause"
+                | "with_statement"
+                | "synchronized_statement"
+                | "block"
+                | "statement_block"
+                | "compound_statement"
+                | "unsafe_block"
+                | "async_block"
+        )
+    }
+
+    /// Whether a node opens a nested declaration that has its own symbol entry
+    /// (so sub-function block extraction should not attribute its inner blocks
+    /// to the outer function).
+    fn is_nested_declaration_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "function_definition"
+                | "function_item"
+                | "function_declaration"
+                | "method_definition"
+                | "method_declaration"
+                | "class_definition"
+                | "class_declaration"
+                | "struct_item"
+                | "impl_item"
+                | "trait_item"
         )
     }
 
@@ -205,7 +486,7 @@ mod parse_impl {
         Some(hash)
     }
 
-    /// Stamp every eligible symbol in `symbols` with its body signature.
+    /// Stamp every eligible symbol in `symbols` with its isolated body signature.
     ///
     /// Runs as a second pass over the tree rather than inside the extraction
     /// walk: the walk emits symbols from thirty-odd language-specific arms, and
@@ -226,12 +507,89 @@ mod parse_impl {
             }
             // `descendant_for_byte_range` returns the smallest node spanning
             // the range, which for a symbol span is the declaration node the
-            // extractor took the span from.
+            // extractor took the span from. Isolate its body so the symbol's
+            // own name, visibility, decorators, and return type do not leak
+            // into its body identity.
             let Some(node) = root.descendant_for_byte_range(start, end) else {
                 continue;
             };
-            symbol.body_signature = signature_of(node, source);
+            let Some(body) = body_node_of(node, symbol.kind) else {
+                continue;
+            };
+            symbol.body_signature = signature_of(body, source);
         }
+    }
+
+    /// Extract eligible compound sub-function AST blocks (`>= MIN_SIGNATURE_NODES`
+    /// nodes) inside `Function` and `Method` bodies, capped at
+    /// [`MAX_CLONE_BLOCKS_PER_SYMBOL`] per symbol.
+    pub fn extract_clone_blocks(
+        symbols: &[ExtractedSymbol],
+        root: Node,
+        source: &str,
+    ) -> Vec<ExtractedCloneBlock> {
+        let mut blocks = Vec::new();
+        for symbol in symbols {
+            if crate::treesitter::walk_deadline_passed() {
+                break;
+            }
+            if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+                continue;
+            }
+            let start = symbol.span.start_byte;
+            let end = symbol.span.end_byte;
+            if end <= start || end > source.len() {
+                continue;
+            }
+            let Some(decl) = root.descendant_for_byte_range(start, end) else {
+                continue;
+            };
+            let Some(body) = body_node_of(decl, symbol.kind) else {
+                continue;
+            };
+            let body_range = body.byte_range();
+            let mut emitted_for_symbol = 0usize;
+
+            let mut cursor = body.walk();
+            let initial_children: Vec<Node> = body.named_children(&mut cursor).collect();
+            let mut stack: Vec<Node> = initial_children.into_iter().rev().collect();
+
+            while let Some(current) = stack.pop() {
+                if crate::treesitter::walk_deadline_passed() {
+                    break;
+                }
+                if emitted_for_symbol >= MAX_CLONE_BLOCKS_PER_SYMBOL {
+                    break;
+                }
+                let kind = current.kind();
+                if is_comment_kind(kind) || is_nested_declaration_kind(kind) {
+                    continue;
+                }
+                let range = current.byte_range();
+                if is_compound_block_kind(kind) && range != body_range {
+                    if let Some(sig) = signature_of(current, source) {
+                        blocks.push(ExtractedCloneBlock {
+                            owner_name: symbol.name.clone(),
+                            owner_qualified_name: symbol.qualified_name.clone(),
+                            block_kind: kind.to_string(),
+                            span: Span {
+                                start_byte: range.start,
+                                end_byte: range.end,
+                            },
+                            exact: sig.exact,
+                            structural: sig.structural,
+                            nodes: sig.nodes,
+                            sketch: sig.sketch,
+                        });
+                        emitted_for_symbol += 1;
+                    }
+                }
+                let mut child_cursor = current.walk();
+                let children: Vec<Node> = current.named_children(&mut child_cursor).collect();
+                stack.extend(children.into_iter().rev());
+            }
+        }
+        blocks
     }
 
     /// Stamp every symbol with its declaration hash.
@@ -259,7 +617,8 @@ mod parse_impl {
 
 #[cfg(feature = "parse")]
 pub use parse_impl::{
-    declaration_hash_of, signature_of, stamp_declaration_hashes, stamp_signatures,
+    body_node_of, declaration_hash_of, extract_clone_blocks, signature_of,
+    stamp_declaration_hashes, stamp_signatures,
 };
 
 #[cfg(all(test, feature = "parse"))]
@@ -365,17 +724,162 @@ function fetchPrimary(client, options) {
 
     #[test]
     fn a_symbol_name_is_not_part_of_its_body_identity() {
-        // Two functions with the same body under different names are clones.
-        // If the declaration's own identifier leaked into the hash they would
-        // not match, and the single most common form of copy-paste — same code,
-        // new name — would be invisible.
+        // Two functions with the same body under different names are Type-1
+        // exact clones as well as structural clones. Isolating the body keeps
+        // the declaration's own identifier out of both hashes.
         let a = format!("def compute(rows, rate):{BODY}");
         let b = format!("def calculate(rows, rate):{BODY}");
         let sa = sig("a.py", &a, "compute").expect("a signed");
         let sb = sig("b.py", &b, "calculate").expect("b signed");
         assert_eq!(
+            sa.exact, sb.exact,
+            "renaming the function changed its exact body identity"
+        );
+        assert_eq!(
             sa.structural, sb.structural,
             "renaming the function changed its body shape"
+        );
+    }
+
+    #[test]
+    fn visibility_decorators_and_return_types_do_not_change_body_identity() {
+        let py_plain = format!("def compute(rows, rate):{BODY}");
+        let py_decorated = format!("@cache\n@log_calls\ndef calculate(rows, rate) -> float:{BODY}");
+        let pa = sig("a.py", &py_plain, "compute").expect("plain python signed");
+        let pb = sig("b.py", &py_decorated, "calculate").expect("decorated python signed");
+        assert_eq!(pa.exact, pb.exact);
+        assert_eq!(pa.structural, pb.structural);
+
+        let rs_priv = r#"
+fn compute(rows: &[Row], rate: f64) -> f64 {
+    let mut total = 0.0;
+    for row in rows {
+        if row.active {
+            total += row.amount * rate;
+        } else {
+            total -= row.penalty;
+        }
+    }
+    total
+}
+"#;
+        let rs_pub = r#"
+pub async fn calculate(rows: &[Row], rate: f64) -> Result<f64, Error> {
+    let mut total = 0.0;
+    for row in rows {
+        if row.active {
+            total += row.amount * rate;
+        } else {
+            total -= row.penalty;
+        }
+    }
+    total
+}
+"#;
+        let ra = sig("a.rs", rs_priv, "compute").expect("priv rust signed");
+        let rb = sig("b.rs", rs_pub, "calculate").expect("pub rust signed");
+        assert_eq!(ra.exact, rb.exact);
+        assert_eq!(ra.structural, rb.structural);
+    }
+
+    #[test]
+    fn renamed_duplicate_types_share_exact_body_signature() {
+        let fields = "\tPath string\n\tLine int\n\tText string\n\tScore float64\n\tKind string\n\tOwner string\n\tDepth int\n\tRatio float64\n\tLabel string\n\tCount int\n\tFlags int\n\tNote string\n";
+        let go_a = format!("package p\n\ntype Match struct {{\n{fields}}}\n");
+        let go_b = format!("package p\n\ntype Skipped struct {{\n{fields}}}\n");
+        let sa = sig("a.go", &go_a, "Match").expect("go Match signed");
+        let sb = sig("b.go", &go_b, "Skipped").expect("go Skipped signed");
+        assert_eq!(sa.exact, sb.exact, "renamed Go structs must match exact");
+        assert_eq!(sa.structural, sb.structural);
+
+        let rs_fields = "    pub path: String,\n    pub line: u32,\n    pub text: String,\n    pub score: f64,\n    pub kind: String,\n    pub owner: String,\n    pub depth: usize,\n    pub label: String,\n";
+        let rs_a = format!("struct Alpha {{\n{rs_fields}}}\n");
+        let rs_b = format!("pub struct Beta {{\n{rs_fields}}}\n");
+        let rsa = sig("a.rs", &rs_a, "Alpha").expect("rust Alpha signed");
+        let rsb = sig("b.rs", &rs_b, "Beta").expect("rust Beta signed");
+        assert_eq!(
+            rsa.exact, rsb.exact,
+            "renamed Rust structs must match exact"
+        );
+        assert_eq!(rsa.structural, rsb.structural);
+    }
+
+    #[test]
+    fn different_ast_nesting_shapes_produce_distinct_hashes() {
+        // Same pre-order node kinds and leaf tokens, different nesting of
+        // parenthesized binary expressions: `((a + b) + c)` vs `(a + (b + c))`.
+        let left_nested = r#"
+def eval_left(a, b, c, d, e, f):
+    x1 = (a + b) + c
+    x2 = (b + c) + d
+    x3 = (c + d) + e
+    x4 = (d + e) + f
+    return x1 + x2 + x3 + x4
+"#;
+        let right_nested = r#"
+def eval_right(a, b, c, d, e, f):
+    x1 = a + (b + c)
+    x2 = b + (c + d)
+    x3 = c + (d + e)
+    x4 = d + (e + f)
+    return x1 + x2 + x3 + x4
+"#;
+        let sl = sig("l.py", left_nested, "eval_left").expect("left signed");
+        let sr = sig("r.py", right_nested, "eval_right").expect("right signed");
+        assert_ne!(
+            sl.structural, sr.structural,
+            "different AST nesting shapes collapsed to the same structural hash"
+        );
+        assert_ne!(
+            sl.exact, sr.exact,
+            "different AST nesting shapes collapsed to the same exact hash"
+        );
+    }
+
+    #[test]
+    fn extracts_compound_sub_function_blocks_above_floor_and_caps_count() {
+        let src = r#"
+def handle_request(rows, rate, extra):
+    header = extra.strip()
+    total = 0
+    for row in rows:
+        if row.active:
+            total += row.amount * rate
+            total += row.bonus * rate
+        else:
+            total -= row.penalty * rate
+    return total + len(header)
+"#;
+        let extraction = extract_file("handler.py", src);
+        let for_blocks: Vec<_> = extraction
+            .clone_blocks
+            .iter()
+            .filter(|b| b.block_kind == "for_statement")
+            .collect();
+        assert_eq!(
+            for_blocks.len(),
+            1,
+            "expected the 40+-node for_statement block to be extracted: {:?}",
+            extraction.clone_blocks
+        );
+        assert_eq!(for_blocks[0].owner_name, "handle_request");
+        assert!(for_blocks[0].nodes >= MIN_SIGNATURE_NODES);
+        assert!(for_blocks[0].sketch.is_some());
+
+        // Deeply repeated loops in one function must be capped at
+        // MAX_CLONE_BLOCKS_PER_SYMBOL.
+        let mut many_loops = String::from("def huge(rows, rate):\n    total = 0\n");
+        for i in 0..(MAX_CLONE_BLOCKS_PER_SYMBOL + 10) {
+            many_loops.push_str(&format!(
+                "    for r{i} in rows:\n        if r{i}.active:\n            total += r{i}.amount * rate + {i}\n        else:\n            total -= r{i}.penalty * rate + {i}\n"
+            ));
+        }
+        many_loops.push_str("    return total\n");
+        let capped = extract_file("huge.py", &many_loops);
+        assert!(
+            capped.clone_blocks.len() <= MAX_CLONE_BLOCKS_PER_SYMBOL,
+            "expected at most {MAX_CLONE_BLOCKS_PER_SYMBOL} blocks, got {}",
+            capped.clone_blocks.len()
         );
     }
 
@@ -428,7 +932,7 @@ function fetchPrimary(client, options) {
         let bodies: &[(&str, &str, &str)] = &[
             (
                 "b.py",
-                "def run(self, x):\n    y = self.prep(x)\n    return self._inner.run(y)\n",
+                "def run(self, x):\n    if x is None:\n        return None\n    y = self.prep(x)\n    return self._inner.run(y)\n",
                 "run",
             ),
             (
@@ -438,7 +942,7 @@ function fetchPrimary(client, options) {
             ),
             (
                 "b.rs",
-                "fn load(p: &Path) -> Result<Vec<u8>> {\n    let b = std::fs::read(p)?;\n    Ok(b)\n}\n",
+                "fn load(p: &Path) -> Result<Vec<u8>> {\n    let b = std::fs::read(p)?;\n    if b.is_empty() {\n        return Err(Error::Empty);\n    }\n    Ok(b)\n}\n",
                 "load",
             ),
         ];
