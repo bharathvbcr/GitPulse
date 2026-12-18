@@ -2371,7 +2371,7 @@
       toastStore.success("Git LFS objects pulled");
     } catch (err) {
       lfsPullError = formatError(err);
-      toastStore.error("Git LFS pull failed", lfsPullError);
+      toastStore.error(`Git LFS pull failed: ${lfsPullError}`);
     } finally {
       unlisten?.();
       lfsPulling = false;
