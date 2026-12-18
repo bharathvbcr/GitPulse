@@ -846,24 +846,21 @@ pub(crate) const PINNED_GIT_CONFIG: &[&str] = &[
     "status.showUntrackedFiles=all",
 ];
 
-/// Returns true when `-c core.fsmonitor=false` should be injected for `args`.
+/// Returns true when `-c core.fsmonitor=false` should be injected for `args`:
+/// for every git command except `git config` and `git version`.
 ///
-/// Apple Git's `fsmonitor--daemon` lacks `pthread_cond_timedwait` and hangs
-/// indefinitely in `_pthread_cond_wait` when FSEvents drops or delays cookie
-/// notifications under memory pressure; any git subcommand (`status`, `diff`,
-/// `ls-files`, `stash`, etc.) attaching to `.git/fsmonitor--daemon.ipc` then
-/// stalls for the full 90s timeout, and fsmonitor cookie files defeat macOS
-/// `PollSkip`. Pinning `core.fsmonitor=false` on Apple Git bypasses the IPC
-/// socket, while non-Apple Git binaries (Linux, Windows, Homebrew/upstream Git
-/// on macOS) are allowed to honor a repository's `core.fsmonitor` setting.
+/// A repository's `core.fsmonitor` names a program git runs on status, diff
+/// and index reads, so honoring it would run repository-defined code on a
+/// read, before and after trust alike; tests/repository_trust.rs
+/// (`status_read_does_not_execute_an_untrusted_repository_fsmonitor`) pins
+/// that it never does. The pin also keeps Apple Git off its
+/// `fsmonitor--daemon`, which lacks `pthread_cond_timedwait` and hangs in
+/// `_pthread_cond_wait` when FSEvents drops cookie notifications under memory
+/// pressure, stalling any attached command for the full 90s timeout.
 ///
-/// `config` and `version` subcommands are excluded so `git config --list`
-/// reports the repository's true config and `git version` (used by
-/// `git_preflight`) never recurses into `GitEnv::current()`.
-pub fn should_pin_fsmonitor_false(args: &[&str], is_apple_git: bool) -> bool {
-    if !is_apple_git {
-        return false;
-    }
+/// `config` and `version` are excluded so `git config --list` reports the
+/// repository's true config and `git version` stays a bare probe.
+pub fn should_pin_fsmonitor_false(args: &[&str]) -> bool {
     if args.contains(&"--version") {
         return false;
     }
@@ -954,27 +951,6 @@ fn git_command_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Command {
-    // Avoid querying `GitEnv::current()` (which invokes `git_preflight` ->
-    // `git version`) when running `git version` or `git config` itself.
-    let is_apple_git = if args.contains(&"--version")
-        || matches!(
-            subcommand_index(args).map(|at| args[at]),
-            Some("config" | "version")
-        ) {
-        false
-    } else {
-        crate::storage::repo_tuning::GitEnv::current().is_apple_git
-    };
-    git_command_with_env_for_git(repo, args, path_var, home, is_apple_git)
-}
-
-pub(crate) fn git_command_with_env_for_git(
-    repo: Option<&Path>,
-    args: &[&str],
-    path_var: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
-    is_apple_git: bool,
-) -> Command {
     let child_path = (!cfg!(windows))
         .then(|| extended_child_path(path_var, home))
         .flatten();
@@ -1005,7 +981,7 @@ pub(crate) fn git_command_with_env_for_git(
     for pin in PINNED_GIT_CONFIG {
         cmd.args(["-c", pin]);
     }
-    if should_pin_fsmonitor_false(args, is_apple_git) {
+    if should_pin_fsmonitor_false(args) {
         cmd.args(["-c", "core.fsmonitor=false"]);
     }
     match subcommand_index(args) {
@@ -4965,51 +4941,42 @@ mod tests {
         assert!(note_tab_activated("").is_err());
     }
 
+    /// Every spawned git disables a repository's fsmonitor hook, on every
+    /// platform: core.fsmonitor names a program git runs, and repository-defined
+    /// code must not run on a read (tests/repository_trust.rs,
+    /// status_read_does_not_execute_an_untrusted_repository_fsmonitor). Only
+    /// `git config` (so `--list` reports the repository's own value) and
+    /// `git version` are left unpinned.
     #[test]
-    fn fsmonitor_pin_is_injected_only_for_apple_git() {
-        let apple_cmd =
-            git_command_with_env_for_git(None, &["status", "--porcelain=v1"], None, None, true);
-        let apple_args: Vec<String> = apple_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            apple_args.iter().any(|a| a == "core.fsmonitor=false"),
-            "Apple Git command must include -c core.fsmonitor=false, got: {apple_args:?}"
-        );
-
-        let non_apple_cmd =
-            git_command_with_env_for_git(None, &["status", "--porcelain=v1"], None, None, false);
-        let non_apple_args: Vec<String> = non_apple_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !non_apple_args.iter().any(|a| a == "core.fsmonitor=false"),
-            "non-Apple Git command must omit core.fsmonitor=false, got: {non_apple_args:?}"
-        );
-
-        let apple_config_cmd =
-            git_command_with_env_for_git(None, &["config", "--list"], None, None, true);
-        let apple_config_args: Vec<String> = apple_config_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !apple_config_args.iter().any(|a| a == "core.fsmonitor=false"),
-            "git config must omit core.fsmonitor=false even on Apple Git, got: {apple_config_args:?}"
-        );
-
-        let apple_version_cmd = git_command_with_env_for_git(None, &["version"], None, None, true);
-        let apple_version_args: Vec<String> = apple_version_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !apple_version_args
-                .iter()
-                .any(|a| a == "core.fsmonitor=false"),
-            "git version must omit core.fsmonitor=false, got: {apple_version_args:?}"
-        );
+    fn fsmonitor_pin_is_injected_for_every_git_but_config_and_version() {
+        let args_of = |args: &[&str]| -> Vec<String> {
+            git_command_with_env(None, args, None, None)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let pinned = |args: &[&str]| args_of(args).iter().any(|a| a == "core.fsmonitor=false");
+        for args in [
+            &["status", "--porcelain=v1"][..],
+            &["diff", "--name-only"][..],
+            &["ls-files"][..],
+        ] {
+            assert!(
+                pinned(args),
+                "{args:?} must pin core.fsmonitor=false: {:?}",
+                args_of(args)
+            );
+        }
+        for args in [
+            &["config", "--list"][..],
+            &["version"][..],
+            &["--version"][..],
+        ] {
+            assert!(
+                !pinned(args),
+                "{args:?} must not pin core.fsmonitor=false: {:?}",
+                args_of(args)
+            );
+        }
     }
 }
