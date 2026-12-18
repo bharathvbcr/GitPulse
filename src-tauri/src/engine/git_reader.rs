@@ -8396,11 +8396,23 @@ mod tests {
     }
 
     #[test]
-    fn pinned_git_config_disables_fsmonitor() {
+    fn pinned_git_config_disables_fsmonitor_only_on_apple_git() {
         assert!(
-            crate::engine::git_cli::PINNED_GIT_CONFIG.contains(&"core.fsmonitor=false"),
-            "PINNED_GIT_CONFIG must pin core.fsmonitor=false: {:?}",
+            !crate::engine::git_cli::PINNED_GIT_CONFIG.contains(&"core.fsmonitor=false"),
+            "PINNED_GIT_CONFIG must not unconditionally pin core.fsmonitor=false: {:?}",
             crate::engine::git_cli::PINNED_GIT_CONFIG
+        );
+        assert!(
+            crate::engine::git_cli::should_pin_fsmonitor_false(&["status"], true),
+            "Apple Git must pin core.fsmonitor=false on status"
+        );
+        assert!(
+            !crate::engine::git_cli::should_pin_fsmonitor_false(&["status"], false),
+            "non-Apple Git must not pin core.fsmonitor=false on status"
+        );
+        assert!(
+            !crate::engine::git_cli::should_pin_fsmonitor_false(&["config", "--list"], true),
+            "git config reads must not pin core.fsmonitor=false"
         );
     }
 
