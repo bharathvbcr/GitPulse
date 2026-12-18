@@ -422,6 +422,8 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-lfs-read-object-preview",
+    "allow-cmd-lfs-pull"
   ]
 }

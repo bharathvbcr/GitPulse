@@ -29,8 +29,15 @@ task's scope; the 14 → 15 rung moves it once more, because CI results arrive a
 `run_ci_*` attention rows a schema 14 host cannot read (no table changes); the
 15 → 16 rung (`workbench/status_merge.sql`) merges the Inbox status into Backlog,
 rewriting `inbox` to `backlog` in every task body and stored copy of one without
-spending a revision, and leaves `archived` alone. The archive behaviour below is
-unchanged by any of them. The 10 → 11 rung (`workbench/items.sql`):
+spending a revision, and leaves `archived` alone; the 16 → 17 rung
+(`workbench/queue_outbox.sql`) adds the cross-repository execution queue, the
+two-way GitHub issue sync and the durable outbox tables; the 17 → 18 rung only
+moves the version, because items gain an optional `owner_account_id` in the body
+(no table changes) that a host rewriting bodies without it would erase; the
+18 → 19 rung only moves it too, fencing the store-native agent RPCs
+(`agent.propose_item`, `agent.update_item`) whose event kinds an older host does
+not know. The archive behaviour below is unchanged by any of them. The
+10 → 11 rung (`workbench/items.sql`):
 
 - adds `archived` and `completed_at` to `work_items` as **VIRTUAL** generated
   columns over the body. The original plan said STORED, but SQLite cannot
@@ -81,7 +88,9 @@ kept while it stays there, cleared when it leaves — and a request naming it is
 refused.
 
 `items.list` accepts `archived` (omitted: both sides), `deleted` (read deleted
-tasks instead of live ones) and `order`: `board` (position), `completed` (most
+tasks instead of live ones), `label` (only tasks carrying that label),
+`updated_since` (only tasks changed at or after that time) and `order`:
+`board` (position), `completed` (most
 recently completed first) or `updated` (most recently changed first). Each
 order has its own cursor prefix, so a cursor is refused under another order
 rather than resuming at a position that means something else.

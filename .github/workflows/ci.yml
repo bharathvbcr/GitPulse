@@ -117,6 +117,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Edition Parity Check (Primary)
+        if: ${{ !cancelled() }}
+        run: bun run check:edition-parity -- --mode primary
+
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
         # V8 sizes its default heap from physical memory: ~4 GB on the Linux
