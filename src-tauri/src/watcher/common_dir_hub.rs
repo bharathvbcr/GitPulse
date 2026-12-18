@@ -480,6 +480,8 @@ mod tests {
     use notify::EventKind;
     use std::sync::atomic::AtomicUsize;
 
+    type TestCallback = Arc<dyn Fn(Result<Event, notify::Error>) + Send + Sync>;
+
     fn make_entry(common_dir: &Path) -> HubEntry {
         HubEntry::new(common_dir.to_path_buf())
     }
@@ -488,14 +490,10 @@ mod tests {
         entry: &HubEntry,
         id: u64,
         interest: RefInterest,
-    ) -> (
-        Arc<AtomicUsize>,
-        Arc<RwLock<RefInterest>>,
-        Arc<dyn Fn(Result<Event, notify::Error>) + Send + Sync>,
-    ) {
+    ) -> (Arc<AtomicUsize>, Arc<RwLock<RefInterest>>, TestCallback) {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
-        let cb: Arc<dyn Fn(Result<Event, notify::Error>) + Send + Sync> = Arc::new(move |_res| {
+        let cb: TestCallback = Arc::new(move |_res| {
             hits_clone.fetch_add(1, Ordering::SeqCst);
         });
         let interest = Arc::new(RwLock::new(interest));
