@@ -12,9 +12,10 @@ use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
 use crate::engine::process;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::fs;
-#[cfg(test)]
-use std::fs::File;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -99,20 +100,17 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
     }
 }
 
-/// Manvi has no Windows release target (CGO / `O_NOFOLLOW`).
+/// Whether `tool` has a supported prebuilt target on this platform.
 fn platform_supported(tool: ExternalTool) -> Result<(), String> {
-    let target = platform_target();
+    platform_supported_for_target(tool, platform_target())
+}
+
+fn platform_supported_for_target(tool: ExternalTool, target: &str) -> Result<(), String> {
     if target == "unsupported" {
         return Err(format!(
             "no prebuilt {} release for this platform",
             tool.as_str()
         ));
-    }
-    if matches!(tool, ExternalTool::Manvi) && cfg!(windows) {
-        return Err(
-            "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
-                .into(),
-        );
     }
     Ok(())
 }
@@ -186,10 +184,17 @@ fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
 }
 
 fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
-    if let Err(reason) = platform_supported(tool) {
+    release_urls_in_for_target(table, tool, platform_target())
+}
+
+fn release_urls_in_for_target(
+    table: &[PinnedRelease],
+    tool: ExternalTool,
+    target: &str,
+) -> ReleaseAvailability {
+    if let Err(reason) = platform_supported_for_target(tool, target) {
         return ReleaseAvailability::Unavailable { reason };
     }
-    let target = platform_target();
     match pinned_for(table, tool, target) {
         Some(pin) => ReleaseAvailability::Available {
             asset_url: pinned_asset_url(tool, pin),
@@ -485,42 +490,36 @@ pub fn parse_checksum_file(text: &str) -> Result<String, String> {
     Ok(hex)
 }
 
-/// Compute SHA-256 of a file via `shasum` / `sha256sum` (no new crate).
-pub fn file_sha256_hex(path: &Path) -> Result<String, CommandError> {
-    sha256_with(Some(path), None)
-}
-
-/// Compute SHA-256 of `bytes`, fed on stdin to the same tools as
-/// [`file_sha256_hex`].
-pub fn bytes_sha256_hex(bytes: &[u8]) -> Result<String, CommandError> {
-    sha256_with(None, Some(bytes))
-}
-
-fn sha256_with(path: Option<&Path>, stdin: Option<&[u8]>) -> Result<String, CommandError> {
-    let try_cmd = |program: &str, args: &[&str]| -> Result<String, CommandError> {
-        let bin =
-            process::find_external_tool(program).ok_or_else(|| format!("{program} not found"))?;
-        let mut cmd = Command::new(&bin);
-        cmd.args(args);
-        if let Some(path) = path {
-            cmd.arg(path);
-        }
-        let run =
-            process::run_bounded_capped(cmd, program, Duration::from_secs(60), stdin, 64 * 1024)?;
-        digest_from_run(run, program)
-    };
-    try_cmd("shasum", &["-a", "256"]).or_else(|_| try_cmd("sha256sum", &[]))
-}
-
-fn digest_from_run(run: process::BoundedRun, program: &str) -> Result<String, CommandError> {
-    let run = run.require_complete(program)?;
-    if !run.success {
-        return Err(format!("{program} failed").into());
+/// Format a SHA-256 digest as 64 lowercase hex characters.
+fn sha256_hex(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
     }
-    let out = String::from_utf8_lossy(&run.stdout);
-    parse_checksum_file(&out)
-        .map_err(|error| format!("{program}: {error}"))
-        .map_err(CommandError::from)
+    hex
+}
+
+/// Compute SHA-256 of a file in-process using the `sha2` crate.
+pub fn file_sha256_hex(path: &Path) -> Result<String, CommandError> {
+    let mut file = File::open(path)
+        .map_err(|e| CommandError::from(format!("read {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| CommandError::from(format!("read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(sha256_hex(&hasher.finalize()))
+}
+
+/// Compute SHA-256 of `bytes` in-process using the `sha2` crate.
+pub fn bytes_sha256_hex(bytes: &[u8]) -> Result<String, CommandError> {
+    Ok(sha256_hex(&Sha256::digest(bytes)))
 }
 
 /// Verify `path`'s digest equals `expected_hex`. Mismatch is a hard error.
@@ -768,25 +767,8 @@ mod tests {
 
     #[test]
     fn audit_digest_requires_complete_hex_output() {
-        for (digest, incomplete) in [
-            ("z".repeat(64), None),
-            (
-                "a".repeat(64),
-                Some(crate::engine::process::Incomplete::OverCap(64)),
-            ),
-        ] {
-            let run = crate::engine::process::BoundedRun {
-                stdout: digest.into_bytes(),
-                stderr: Vec::new(),
-                success: true,
-                status_code: 0,
-                signal: None,
-                incomplete,
-                stderr_incomplete: None,
-                cancelled: false,
-            };
-            assert!(super::digest_from_run(run, "fixture").is_err());
-        }
+        assert!(parse_checksum_file(&"z".repeat(64)).is_err());
+        assert!(parse_checksum_file(&"a".repeat(63)).is_err());
     }
     use super::*;
     use std::io::Write;
@@ -1074,18 +1056,69 @@ mod tests {
     }
 
     #[test]
-    fn manvi_windows_is_explicitly_unavailable() {
-        let urls = release_urls(ExternalTool::Manvi);
-        if cfg!(windows) {
-            match urls {
-                ReleaseAvailability::Unavailable { reason } => {
-                    assert!(reason.to_ascii_lowercase().contains("windows"), "{reason}");
-                }
-                ReleaseAvailability::Available { .. } => {
-                    panic!("manvi must not advertise a Windows prebuilt")
-                }
-            }
-        }
+    fn in_process_sha256_hashes_bytes_and_files_without_external_tools() {
+        // Known NIST / FIPS 180-4 SHA-256 vectors.
+        assert_eq!(
+            bytes_sha256_hex(b"").unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            bytes_sha256_hex(b"hello").unwrap(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let small = dir.path().join("hello.bin");
+        fs::write(&small, b"hello").unwrap();
+        assert_eq!(
+            file_sha256_hex(&small).unwrap(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        verify_checksum(
+            &small,
+            "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824",
+        )
+        .unwrap();
+
+        // Multi-chunk file (> 64 KiB) matches in-memory bytes_sha256_hex.
+        let large_bytes = vec![0x5au8; 200 * 1024 + 13];
+        let large = dir.path().join("large.bin");
+        fs::write(&large, &large_bytes).unwrap();
+        assert_eq!(
+            file_sha256_hex(&large).unwrap(),
+            bytes_sha256_hex(&large_bytes).unwrap()
+        );
+    }
+
+    #[test]
+    fn manvi_windows_target_is_supported_when_pinned() {
+        assert!(
+            platform_supported_for_target(ExternalTool::Manvi, "x86_64-pc-windows-msvc").is_ok()
+        );
+        assert!(platform_supported_for_target(ExternalTool::Manvi, "unsupported").is_err());
+
+        let digest = "cd".repeat(32);
+        let table = [PinnedRelease {
+            tool: "manvi",
+            version: "v0.1.0",
+            target: "x86_64-pc-windows-msvc",
+            asset_name: "manvi-v0.1.0-windows-amd64.exe",
+            format: AssetFormat::Raw,
+            sha256: Box::leak(digest.into_boxed_str()),
+        }];
+        let ReleaseAvailability::Available {
+            asset_url,
+            version,
+            sha256,
+            asset_name,
+        } = release_urls_in_for_target(&table, ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+        else {
+            panic!("a pinned Windows Manvi target must be accepted");
+        };
+        assert!(asset_url.ends_with("/releases/download/v0.1.0/manvi-v0.1.0-windows-amd64.exe"));
+        assert_eq!(version, "v0.1.0");
+        assert_eq!(sha256, "cd".repeat(32));
+        assert_eq!(asset_name, "manvi-v0.1.0-windows-amd64.exe");
     }
 
     #[test]
