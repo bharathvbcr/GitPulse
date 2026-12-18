@@ -100,6 +100,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "unreviewed_e2ee_capabilities": {
+            "type": "array",
+            "description": "Subset of this tier's capabilities that handle sealed customer payloads and must fail closed until the external E2EE cryptographic audit completes.",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }
@@ -152,7 +159,8 @@
           "paywalled": false,
           "capabilities": [
             "share_receiving_inbox"
-          ]
+          ],
+          "unreviewed_e2ee_capabilities": []
         },
         {
           "tier_id": "pro",
@@ -165,7 +173,14 @@
             "task_sharing_5",
             "r2_devmap_cache",
             "mobile_steering",
-            "private_pr_gates"
+            "private_pr_gates",
+            "metered_bedrock_inference",
+            "hosted_sandboxed_vms",
+            "labs_credit_bounty_ledger"
+          ],
+          "unreviewed_e2ee_capabilities": [
+            "device_sync",
+            "mobile_steering"
           ]
         },
         {
@@ -176,9 +191,19 @@
           "paywalled": true,
           "capabilities": [
             "space_radar",
+            "team_presence",
+            "team_blast",
+            "cloud_a2a",
             "team_killswitch",
             "unlimited_private_pr_gates",
             "team_spend_rollups"
+          ],
+          "unreviewed_e2ee_capabilities": [
+            "space_radar",
+            "team_presence",
+            "team_blast",
+            "cloud_a2a",
+            "team_killswitch"
           ]
         },
         {
@@ -193,7 +218,8 @@
             "oidc_scim",
             "byoc_relay",
             "mdm"
-          ]
+          ],
+          "unreviewed_e2ee_capabilities": []
         }
       ],
       "invariants": {
