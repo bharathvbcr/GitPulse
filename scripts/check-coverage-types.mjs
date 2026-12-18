@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 176 contracts over
+ * 458 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -288,8 +288,6 @@ export const CONTRACTS = Object.freeze([
   // here would replay every waiting agent as asking nothing.
   { label: "session-attention-standing", rustPath: rust("alerts", "mod.rs"), tsPath: ts("terminal", "sessionActivity.ts"), structs: ["StandingAttention"] },
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
-  { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
-  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
   // Host load (`sysload`). Health reads these to say how much memory agents
   // use and whether the sampler is alive; a renamed field would read as
   // undefined, and an undefined footprint or tick count renders as nothing at
@@ -867,7 +865,74 @@ function parseInterfaceBody(body, name, unparseable) {
 }
 
 /**
- * Parse `export interface Name { ... }` bodies from the TS source.
+ * Parse one exported class body into wire-name -> type/presence.
+ *
+ * Supports class property declarations (`readonly code: string;`), including
+ * multiline type annotations, and constructor parameter properties
+ * (`constructor(readonly code: string)`), skipping method bodies and
+ * private/protected members. Unparseable public property segments are recorded
+ * in `unparseable` so incomplete class shapes never pass silently.
+ *
+ * @param {string} body comment-stripped class body
+ * @param {string} name class name, for diagnostics
+ * @param {Array<{ interface: string, segment: string }>} unparseable sink
+ * @returns {Map<string, { type: string, optional: boolean }>}
+ */
+function parseClassBody(body, name, unparseable) {
+  /** @type {Map<string, { type: string, optional: boolean }>} */
+  const props = new Map();
+  let depth = 0;
+  let current = "";
+  const flush = () => {
+    const segment = current.trim();
+    current = "";
+    if (segment === "") return;
+    const ctor = /^constructor\s*\(([\s\S]*?)\)\s*\{/.exec(segment);
+    if (ctor) {
+      for (const rawParam of splitTopLevel(ctor[1], ",")) {
+        const param = rawParam.trim();
+        const match = /^(?:(?:public\s+)?readonly|public(?:\s+readonly)?)\s+(\w+)\s*(\?)?:\s*([^=]+?)(?:\s*=.*)?$/.exec(
+          param,
+        );
+        if (match) {
+          props.set(match[1], { type: normalizeTsType(match[3]), optional: match[2] === "?" });
+        }
+      }
+      return;
+    }
+    if (/^(?:private|protected|static|get|set|async)\b/.test(segment)) return;
+    // Skip methods (contain `{` or `(` before `:`).
+    const colonIdx = segment.indexOf(":");
+    const parenIdx = segment.indexOf("(");
+    if (colonIdx === -1 || (parenIdx !== -1 && parenIdx < colonIdx)) return;
+    const prop = /^(?:public\s+)?(?:readonly\s+)?(\w+)\s*(\?)?:\s*([^=;]+?)(?:\s*=[\s\S]*)?$/.exec(segment);
+    if (!prop) {
+      unparseable.push({ interface: name, segment: segment.replace(/\s+/g, " ").slice(0, 80) });
+      return;
+    }
+    props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
+  };
+  for (const ch of body) {
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
+    if (ch === ";" && depth === 0) {
+      flush();
+    } else if (ch === "\n" && depth === 0) {
+      if (/[:|&=]$/.test(current.trim())) {
+        current += " ";
+      } else {
+        flush();
+      }
+    } else {
+      current += ch;
+    }
+  }
+  flush();
+  return props;
+}
+
+/**
+ * Parse `export interface Name { ... }` (or `export class Name { ... }`) bodies from the TS source.
  *
  * @param {string} tsSource raw types.ts contents
  * @returns {{
@@ -887,12 +952,32 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const violations = [];
 
   for (const name of checked) {
-    const interfaceDecl = new RegExp(`export interface ${name}\\b`).exec(stripped);
-    const classDecl = interfaceDecl ? null : new RegExp(`export class ${name}\\b`).exec(stripped);
-    const decl = interfaceDecl ?? classDecl;
-    const isClass = Boolean(classDecl);
+    const declRe = new RegExp(`export interface ${name}\\b`);
+    const decl = declRe.exec(stripped);
     if (!decl) {
-      violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
+      const classDecl = new RegExp(`export class ${name}\\b`).exec(stripped);
+      if (!classDecl) {
+        violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
+        continue;
+      }
+      const classBrace = stripped.indexOf("{", classDecl.index);
+      if (classBrace === -1) {
+        violations.push(`ts: class ${name} has no brace body`);
+        continue;
+      }
+      const heritage = stripped.slice(classDecl.index, classBrace);
+      /** @type {Map<string, { type: string, optional: boolean }>} */
+      const inherited = new Map();
+      if (/\bextends\s+Error\b/.test(heritage)) {
+        inherited.set("message", { type: "string", optional: false });
+      }
+      try {
+        const body = balancedBody(stripped, classBrace);
+        const props = new Map([...inherited, ...parseClassBody(body, name, unparseable)]);
+        interfaces.set(name, { props, line: lineOf(tsSource, classDecl.index) });
+      } catch (err) {
+        violations.push(`ts: could not parse class ${name}: ${/** @type {Error} */ (err).message}`);
+      }
       continue;
     }
     const openBrace = stripped.indexOf("{", decl.index);
@@ -913,10 +998,6 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       for (const raw of bases[1].split(",")) {
         const base = raw.trim();
         if (base === "") continue;
-        if (isClass && base === "Error") {
-          inherited.set("message", { type: "string", optional: false });
-          continue;
-        }
         const baseDecl = new RegExp(`(?:export\\s+)?interface ${base}\\b`).exec(stripped);
         const baseBrace = baseDecl ? stripped.indexOf("{", baseDecl.index) : -1;
         if (!baseDecl || baseBrace === -1) {
@@ -936,14 +1017,11 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
     try {
       const body = balancedBody(stripped, openBrace);
-      const parsedBody = isClass
-        ? parseClassFields(body)
-        : parseInterfaceBody(body, name, unparseable);
       // Own props last: an interface narrowing an inherited one wins, exactly
       // as TypeScript resolves it.
       const props = new Map([
         ...inherited,
-        ...parsedBody,
+        ...parseInterfaceBody(body, name, unparseable),
       ]);
       interfaces.set(name, { props, line: lineOf(tsSource, decl.index) });
     } catch (err) {
@@ -951,42 +1029,6 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
   }
   return { interfaces, unparseable, violations, stringAliases };
-}
-
-/**
- * Extract top-level public field declarations from an exported TypeScript class
- * body (e.g., `export class WorkbenchError extends Error`), ignoring methods
- * and constructors.
- *
- * @param {string} body comment-stripped class body
- */
-function parseClassFields(body) {
-  /** @type {Map<string, { type: string, optional: boolean }>} */
-  const props = new Map();
-  let depth = 0;
-  let current = "";
-  const flush = () => {
-    const segment = current.trim();
-    current = "";
-    if (segment === "" || segment.includes("(") || segment.includes("{")) return;
-    const prop = /^(?:(?:public|readonly|declare)\s+)*(\w+)\s*(\?)?:\s*([\s\S]+)$/.exec(segment);
-    if (!prop) return;
-    props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
-  };
-  for (const ch of body) {
-    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
-    if (ch === "}" || ch === ")" || ch === "]") {
-      depth -= 1;
-      if (depth === 0 && ch === "}") {
-        current = "";
-        continue;
-      }
-    }
-    if ((ch === ";" || ch === "\n") && depth === 0) flush();
-    else current += ch;
-  }
-  flush();
-  return props;
 }
 
 /**

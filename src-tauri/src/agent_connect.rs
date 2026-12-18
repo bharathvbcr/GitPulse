@@ -2600,7 +2600,6 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    #[cfg(unix)]
     let (mcp, hook) = (
         crate::insights::bundled_binary_compat(
             "WAYLODE_MCP_PATH",
@@ -2612,11 +2611,6 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
             "GITPULSE_HOOK_PATH",
             "waylode-hook",
         ),
-    );
-    #[cfg(not(unix))]
-    let (mcp, hook) = (
-        Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
-        Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
     );
     let find = |name: &str| process::find_external_tool(name);
     let cargo_bin = std::env::var_os("CARGO_HOME")
@@ -2829,5 +2823,22 @@ mod cursor_antigravity_tests {
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
         );
+    }
+
+    #[test]
+    fn with_real_env_resolves_bundled_exe_binaries_via_compat() {
+        let serial = crate::harness::sidecar::test_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = dir.path().join("waylode-mcp.exe");
+        let hook = dir.path().join("waylode-hook.exe");
+        std::fs::write(&mcp, b"MZ").unwrap();
+        std::fs::write(&hook, b"MZ").unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_MCP_PATH", &mcp)
+            .set("WAYLODE_HOOK_PATH", &hook);
+
+        let (got_mcp, got_hook) = with_real_env(|env| (env.mcp.clone(), env.hook.clone()));
+        assert_eq!(got_mcp.as_deref(), Ok(mcp.as_path()));
+        assert_eq!(got_hook.as_deref(), Ok(hook.as_path()));
     }
 }
