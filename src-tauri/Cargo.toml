@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Study 007 opt-in research prototype for deterministic edit-atom patch fusion.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_PATCH_FUSION=1` at runtime.
+research-patch-fusion = []
 
 [lib]
 name = "waylode_lib"
@@ -343,6 +347,15 @@ path = "examples/webview_regressions.rs"
 [[example]]
 name = "e2e_seed_trust"
 path = "examples/e2e_seed_trust.rs"
+
+[[example]]
+name = "waylode-patch-fusion"
+path = "examples/waylode-patch-fusion.rs"
+required-features = ["research-patch-fusion"]
+
+[[test]]
+name = "research_patch_fusion"
+required-features = ["research-patch-fusion"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every
