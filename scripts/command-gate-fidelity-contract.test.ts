@@ -37,6 +37,7 @@ const WRITER = readFileSync(
  */
 const DERIVED_ARGV = Object.freeze({
   cmd_stage_file: "change_index_with builds and judges the same literal argv before executing; native batch regressions verify scope and denial before any write",
+  cmd_commit: "GitWriter::commit_argv builds the line the gate judges and commit_inner runs, so drift is impossible",
   cmd_unstage_file: "change_index_with shares the path-limited reset plan with the gate; native tests cover unborn branches and preservation of working files",
   cmd_change_index: "change_index_with judges every bounded chunk before the first write; native stress tests inspect exact argv and late gate denial",
   cmd_stash_save: "handler and writer both use StashSaveOptions::argv; native option tests verify staged and untracked behavior",
@@ -169,10 +170,11 @@ describe("the command gate judges the command that actually runs", () => {
     // comparison below pass while examining nothing.
     // 14 since cmd_checkout_branch moved to a writer-built argv (DERIVED_ARGV),
     // 8 since the branch, tag and release commands moved to shared builders
-    // whose judged == spawned equality commands/parity_tests.rs asserts, and
-    // 7 since cmd_stash_pop (the last hand-copied literal) was removed.
-    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(7);
-    for (const anchor of ["cmd_push", "cmd_commit", "cmd_fetch"]) {
+    // whose judged == spawned equality commands/parity_tests.rs asserts,
+    // 7 since cmd_stash_pop (the last hand-copied literal) was removed, and
+    // 6 since cmd_commit moved to GitWriter::commit_argv (DERIVED_ARGV).
+    expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(6);
+    for (const anchor of ["cmd_push", "cmd_fetch"]) {
       expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
     }
   });

@@ -229,7 +229,7 @@
   // Clearing Amend programmatically (e.g. from another surface) also clears
   // Reset author so the flag can never linger onto a non-amend commit.
   $effect(() => {
-    if (!isAmending && resetAuthor) {
+    if (!isAmending) {
       resetAuthor = false;
     }
   });
