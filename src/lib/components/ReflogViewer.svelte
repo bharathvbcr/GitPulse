@@ -24,9 +24,10 @@
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
-  import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
+  import { AlertCircle, Ellipsis, History, RotateCcw } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import CommitActionsMenu from "./CommitActionsMenu.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
@@ -46,12 +47,20 @@
   const OP_LIST_LIMIT = 50;
 
   let mode: ReflogMode = $state("reflog");
+  let selectedRef = $state("HEAD");
   let entries: ReflogEntry[] = $state([]);
   let loading = $state(false);
   let errorMsg = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
   /** The entry last selected here; several entries can name one commit. */
   let selectedSelector = $state<string | null>(null);
+  let menuState = $state<{ entry: ReflogEntry; x: number; y: number } | null>(null);
+
+  const branchesStore = repoStore.branches;
+  let localBranches = $derived($branchesStore.filter((b) => !b.is_remote));
+  let activeRefLabel = $derived(
+    selectedRef.startsWith("refs/heads/") ? selectedRef.slice("refs/heads/".length) : selectedRef,
+  );
 
   let opEntries: OpSnapshotSummary[] = $state([]);
   let opTotal = $state(0);
@@ -130,6 +139,7 @@
   function selectMode(next: ReflogMode) {
     if (mode === next) return;
     mode = next;
+    menuState = null;
     if (next === "ops") {
       const repo = $repoStore.currentPath;
       if (repo) {
@@ -138,6 +148,46 @@
         void loadOps();
       }
     }
+  }
+
+  function reflogCacheKey(repo: string, ref: string): string {
+    return `${repo}\0${ref}`;
+  }
+
+  function selectRef(nextRef: string) {
+    if (selectedRef === nextRef) return;
+    selectedRef = nextRef;
+    selectedSelector = null;
+    menuState = null;
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const cached = reflogCache.get(reflogCacheKey(repo, nextRef));
+    entries = cached ?? [];
+    void load(nextRef);
+  }
+
+  function openRowMenu(entry: ReflogEntry, x: number, y: number) {
+    menuState = { entry, x, y };
+  }
+
+  function handleRowContextMenu(e: MouseEvent, entry: ReflogEntry) {
+    e.preventDefault();
+    openRowMenu(entry, e.clientX, e.clientY);
+  }
+
+  function openRowMenuFromButton(e: MouseEvent, entry: ReflogEntry) {
+    e.stopPropagation();
+    const target = e.currentTarget;
+    if (target instanceof HTMLElement) {
+      const rect = target.getBoundingClientRect();
+      openRowMenu(entry, rect.left, rect.bottom + 4);
+      return;
+    }
+    openRowMenu(entry, e.clientX, e.clientY);
+  }
+
+  function closeRowMenu() {
+    menuState = null;
   }
 
   function beginReviewUndo(snap: OpSnapshotSummary) {
@@ -194,9 +244,10 @@
     }
   }
 
-  async function load() {
+  async function load(refOverride?: string) {
     const repo = $repoStore.currentPath;
     if (!repo) return;
+    const ref = refOverride ?? selectedRef;
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
@@ -206,10 +257,11 @@
       const next = await invoke<ReflogEntry[]>("cmd_get_reflog", {
         repoPath: repo,
         maxEntries: REFLOG_ENTRY_LIMIT,
+        refName: ref,
       });
       if (!guard.isLive()) return;
       entries = next;
-      reflogCache.set(repo, next);
+      reflogCache.set(reflogCacheKey(repo, ref), next);
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
@@ -267,12 +319,47 @@
     };
   });
 
+  let seenBranchTip: { repo: string; ref: string; tip: string } | null = null;
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const branches = $branchesStore;
+    const ref = selectedRef;
+    untrack(() => {
+      if (!repo || ref === "HEAD" || !ref.startsWith("refs/heads/")) {
+        seenBranchTip = null;
+        return;
+      }
+      const match = branches.find((b) => !b.is_remote && `refs/heads/${b.name}` === ref);
+      if (!match) {
+        seenBranchTip = null;
+        if (branches.length > 0) {
+          selectedRef = "HEAD";
+          selectedSelector = null;
+          menuState = null;
+          const cached = reflogCache.get(reflogCacheKey(repo, "HEAD"));
+          entries = cached ?? [];
+          void load("HEAD");
+        }
+        return;
+      }
+      const prev = seenBranchTip;
+      seenBranchTip = { repo, ref, tip: match.tip_commit_id };
+      if (prev && prev.repo === repo && prev.ref === ref && prev.tip !== match.tip_commit_id) {
+        void load(ref);
+      }
+    });
+  });
+
   // Keyed on the repository alone: the ~6s status poll and stats drains
   // re-emit the store object, and a rerun per emission would cancel and
   // restart the reflog IPC each time.
   $effect(() => {
     const repo = $currentRepoPath;
     return untrack(() => {
+      selectedRef = "HEAD";
+      selectedSelector = null;
+      menuState = null;
+      seenBranchTip = null;
       if (!repo) {
         inflight?.cancel();
         opInflight?.cancel();
@@ -291,9 +378,9 @@
       }
       // Hydrate last-known entries synchronously so a revisit renders
       // instantly and the refresh below updates the table in place.
-      const cached = reflogCache.get(repo);
+      const cached = reflogCache.get(reflogCacheKey(repo, "HEAD"));
       if (cached) entries = cached;
-      void load();
+      void load("HEAD");
       const started = inflight;
       if (mode === "ops") {
         const cachedOps = opCache.get(repo);
@@ -319,6 +406,20 @@
       value={mode}
       onselect={selectMode}
     />
+    {#if mode === "reflog"}
+      <select
+        class="gp-select text-meta max-w-48"
+        data-size="sm"
+        aria-label="Reflog reference"
+        value={selectedRef}
+        onchange={(e) => selectRef(e.currentTarget.value)}
+      >
+        <option value="HEAD">HEAD</option>
+        {#each localBranches as branch (branch.name)}
+          <option value={`refs/heads/${branch.name}`}>{branch.name}</option>
+        {/each}
+      </select>
+    {/if}
     <span class="min-w-0 flex-1 truncate text-textMuted" role="status">
       {#if mode === "ops"}
         {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
@@ -329,7 +430,7 @@
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        {activeRefLabel}'s reflog · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -344,7 +445,7 @@
         <div class="gp-notice" data-tone="unknown" role="alert">
           <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
           <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>Try again</button>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
         </div>
       </div>
     {:else if entries.length === 0}
@@ -376,6 +477,7 @@
               <th class="gp-label px-3 py-2">Action</th>
               <th class="gp-label px-3 py-2">Message</th>
               <th class="gp-label px-3 py-2">When</th>
+              <th class="gp-label px-3 py-2 text-right">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -383,6 +485,7 @@
               {@const current = entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
               <tr
                 aria-current={current ? "true" : undefined}
+                oncontextmenu={(e) => handleRowContextMenu(e, entry)}
                 class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {current ? 'bg-accent/10' : ''}"
               >
                 <td class="px-3 py-1.5 font-mono rounded-l-lg">
@@ -407,7 +510,22 @@
                 </td>
                 <td class="px-3 py-1.5 text-textPrimary">{entry.action}</td>
                 <td class="px-3 py-1.5 text-textMuted truncate max-w-md">{entry.message}</td>
-                <td class="px-3 py-1.5 text-textMuted whitespace-nowrap rounded-r-lg">{formatDate(entry.timestamp)}</td>
+                <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">{formatDate(entry.timestamp)}</td>
+                <td class="px-3 py-1.5 whitespace-nowrap text-right rounded-r-lg">
+                  <button
+                    type="button"
+                    aria-label={`Actions for ${entry.selector}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuState?.entry.selector === entry.selector}
+                    title="Commit recovery actions"
+                    onclick={(e) => openRowMenuFromButton(e, entry)}
+                    class="gp-btn focus-visible:ring-1 focus-visible:ring-accent"
+                    data-variant="ghost"
+                    data-size="sm"
+                  >
+                    <Ellipsis size={13} />
+                  </button>
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -546,3 +664,13 @@
     {/if}
   </div>
 </div>
+
+{#if menuState}
+  <CommitActionsMenu
+    open={true}
+    anchor={{ x: menuState.x, y: menuState.y }}
+    row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, authorName: "" }}
+    label={menuState.entry.selector}
+    onClose={closeRowMenu}
+  />
+{/if}
