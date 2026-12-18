@@ -5126,11 +5126,12 @@ main = "require_full_suite"
         use crate::procguard::LockedSpawn;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(repo)
-            .status_locked()
-            .expect("git init");
+        // Not test_support::git_in: that trusts the repository, and this test
+        // needs it untrusted.
+        let mut init = std::process::Command::new("git");
+        init.args(["init", "-q", "-b", "main"]).current_dir(repo);
+        crate::test_support::pin_git(&mut init);
+        let init = init.status_locked().expect("git init");
         assert!(init.success());
 
         let default_cfg = LandQueueConfig::default();
