@@ -2391,6 +2391,52 @@ fn gui_fallback_keeps_system_dirs_when_home_is_unknown() {
     );
 }
 
+#[test]
+fn windows_gui_fallback_covers_git_go_winget_scoop_cargo_and_user_bins() {
+    let dirs = windows_gui_launch_fallback_dirs(
+        Some(std::ffi::OsStr::new(r"C:\Users\dev")),
+        Some(std::ffi::OsStr::new(r"C:\Program Files")),
+        Some(std::ffi::OsStr::new(r"C:\Program Files (x86)")),
+        Some(std::ffi::OsStr::new(r"C:\Users\dev\AppData\Local")),
+    );
+    for expected in [
+        PathBuf::from(r"C:\Program Files").join("Git").join("cmd"),
+        PathBuf::from(r"C:\Program Files")
+            .join("Git")
+            .join("usr")
+            .join("bin"),
+        PathBuf::from(r"C:\Program Files (x86)")
+            .join("Git")
+            .join("cmd"),
+        PathBuf::from(r"C:\Program Files").join("Go").join("bin"),
+        PathBuf::from(r"C:\Go\bin"),
+        PathBuf::from(r"C:\Users\dev\AppData\Local")
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links"),
+        PathBuf::from(r"C:\Users\dev\AppData\Local")
+            .join("Programs")
+            .join("Git")
+            .join("cmd"),
+        PathBuf::from(r"C:\Users\dev").join("scoop").join("shims"),
+        PathBuf::from(r"C:\Users\dev").join(".local").join("bin"),
+        PathBuf::from(r"C:\Users\dev").join("go").join("bin"),
+        PathBuf::from(r"C:\Users\dev").join(".cargo").join("bin"),
+    ] {
+        assert!(
+            dirs.contains(&expected),
+            "expected {} in {dirs:?}",
+            expected.display()
+        );
+    }
+
+    // System dirs remain present even when home and LOCALAPPDATA are absent.
+    let no_home = windows_gui_launch_fallback_dirs(None, None, None, None);
+    assert!(no_home.contains(&PathBuf::from(r"C:\Program Files").join("Git").join("cmd")));
+    assert!(no_home.contains(&PathBuf::from(r"C:\Program Files").join("Go").join("bin")));
+    assert!(no_home.contains(&PathBuf::from(r"C:\Go\bin")));
+}
+
 /// PATH order wins: a name present on the inherited PATH must not be
 /// shadowed by a fallback-directory copy. Both candidates are executable
 /// so the strict `find_in_dirs` scan considers them at all.
