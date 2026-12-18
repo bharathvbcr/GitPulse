@@ -392,11 +392,9 @@ pub fn load_pull_requests_report(repo_path: &str) -> GitHubPullRequestsReport {
 pub fn load_stack_pull_requests(repo_path: &str) -> Result<Vec<PullRequestInfo>, CommandError> {
     let report = load_pull_requests_report(repo_path);
     if !report.checked && report.pull_requests.is_empty() {
-        return Err(CommandError::plain(
-            report
-                .error
-                .unwrap_or_else(|| "Could not load pull requests for stack".to_string()),
-        ));
+        return Err(CommandError::plain(report.error.unwrap_or_else(|| {
+            "Could not load pull requests for stack".to_string()
+        })));
     }
     Ok(report.pull_requests)
 }
