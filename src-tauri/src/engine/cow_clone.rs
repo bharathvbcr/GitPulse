@@ -782,7 +782,7 @@ pub(crate) fn is_emulated_clone() -> bool {
 }
 
 /// Whether tests have forced byte-copy fallback on this thread.
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn is_byte_copy_forced() -> bool {
     byte_copy_forced()
 }

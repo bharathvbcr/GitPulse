@@ -958,6 +958,8 @@ fn direct_clone_and_apply_delta_handles_type_changes_and_awkward_names() {
         git_in(&main, &["init", "-b", "main"]);
         trust_repo(&main);
         std::fs::write(main.join("normal.txt"), "one\n").unwrap();
+        std::fs::write(main.join("with spaces.txt"), "s1\n").unwrap();
+        #[cfg(unix)]
         std::fs::write(main.join("\"quoted\""), "q1\n").unwrap();
         std::fs::write(main.join("morph"), "was-file\n").unwrap();
         git_in(&main, &["add", "."]);
@@ -968,10 +970,12 @@ fn direct_clone_and_apply_delta_handles_type_changes_and_awkward_names() {
             .to_string();
 
         // Turn `morph` from a file into a directory containing `morph/inner.txt`,
-        // and update `"quoted"`.
+        // and update awkward filenames.
         std::fs::remove_file(main.join("morph")).unwrap();
         std::fs::create_dir_all(main.join("morph")).unwrap();
         std::fs::write(main.join("morph/inner.txt"), "now-dir\n").unwrap();
+        std::fs::write(main.join("with spaces.txt"), "s2\n").unwrap();
+        #[cfg(unix)]
         std::fs::write(main.join("\"quoted\""), "q2\n").unwrap();
         git_in(&main, &["add", "-A"]);
         git_in(&main, &["commit", "-m", "v2"]);
@@ -1005,6 +1009,11 @@ fn direct_clone_and_apply_delta_handles_type_changes_and_awkward_names() {
             std::fs::read_to_string(wt.join("morph/inner.txt")).unwrap(),
             "now-dir\n"
         );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("with spaces.txt")).unwrap(),
+            "s2\n"
+        );
+        #[cfg(unix)]
         assert_eq!(
             std::fs::read_to_string(wt.join("\"quoted\"")).unwrap(),
             "q2\n"
