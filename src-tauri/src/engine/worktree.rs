@@ -3837,8 +3837,11 @@ fn worktree_target_lock(target: &Path) -> Arc<Mutex<()>> {
 }
 
 #[cfg(test)]
+type CowMaterializeHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
-    static COW_MATERIALIZE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+    static COW_MATERIALIZE_HOOK: std::cell::RefCell<Option<CowMaterializeHook>> =
         std::cell::RefCell::new(None);
 }
 
