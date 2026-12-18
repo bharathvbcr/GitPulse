@@ -56,6 +56,12 @@ pub struct PullRequestInfo {
     /// review. Empty when nobody has reviewed yet — which is the interesting
     /// case, and must stay distinguishable from "reviewed at time zero".
     pub first_review_at: String,
+    /// RFC 3339 timestamp when the PR was closed; empty when still open.
+    #[serde(default)]
+    pub closed_at: String,
+    /// RFC 3339 timestamp when the PR was merged; empty when not merged.
+    #[serde(default)]
+    pub merged_at: String,
     /// The head branch lives in a fork. `head_ref` then names a branch of the
     /// contributor's repository, so it must never be matched to a same-named
     /// local branch or to `origin/<head_ref>`.
@@ -741,6 +747,10 @@ struct GhPullRequest {
     created_at: Option<String>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
+    #[serde(rename = "closedAt", default)]
+    closed_at: Option<String>,
+    #[serde(rename = "mergedAt", default)]
+    merged_at: Option<String>,
     #[serde(rename = "reviewDecision", default)]
     review_decision: Option<String>,
     #[serde(default)]
@@ -1146,7 +1156,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,closedAt,mergedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         None,
@@ -1227,6 +1237,8 @@ fn parse_pr_list(
             first_review_at: earliest_review(&pr.reviews),
             created_at: pr.created_at.unwrap_or_default(),
             updated_at: pr.updated_at.unwrap_or_default(),
+            closed_at: pr.closed_at.unwrap_or_default(),
+            merged_at: pr.merged_at.unwrap_or_default(),
             review_decision: pr.review_decision.unwrap_or_default(),
             is_cross_repository: pr.is_cross_repository,
             head_owner: pr
@@ -3278,6 +3290,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 .unwrap_or_else(|_| Err("thread panic".into())),
         )
     });
+
+    if let Ok((ref prs, _)) = pr_outcome {
+        let records: Vec<crate::ledger::PrTimingRecord> = prs
+            .iter()
+            .map(|pr| crate::ledger::PrTimingRecord {
+                pr_number: pr.number,
+                state: pr.state.clone(),
+                is_draft: pr.is_draft,
+                created_at: pr.created_at.clone(),
+                first_review_at: pr.first_review_at.clone(),
+                closed_at: pr.closed_at.clone(),
+                merged_at: pr.merged_at.clone(),
+                updated_at: pr.updated_at.clone(),
+            })
+            .collect();
+        let _ = crate::ledger::record_pr_timing_snapshots(repo_path, &records);
+    }
 
     assemble_github_context(
         remote,

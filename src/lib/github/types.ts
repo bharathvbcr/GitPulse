@@ -197,6 +197,10 @@ export interface PullRequestInfo {
   review_decision: string;
   /** Empty when nobody has reviewed yet — not a zero-hour review. */
   first_review_at: string;
+  /** RFC 3339 timestamp when the PR was closed; empty when open. */
+  closed_at?: string;
+  /** RFC 3339 timestamp when the PR was merged; empty when not merged. */
+  merged_at?: string;
   /** True when the head branch lives in a fork: `head_ref` then names a
    *  branch of the contributor's repository, not of this one. */
   is_cross_repository?: boolean;

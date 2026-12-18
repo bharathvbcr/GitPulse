@@ -233,6 +233,20 @@ CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS pr_timing_history (
+  repo_path       TEXT NOT NULL,
+  pr_number       INTEGER NOT NULL,
+  state           TEXT NOT NULL,
+  is_draft        INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  first_review_at TEXT NOT NULL DEFAULT '',
+  closed_at       TEXT NOT NULL DEFAULT '',
+  merged_at       TEXT NOT NULL DEFAULT '',
+  updated_at      TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (repo_path, pr_number)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_timing_history_repo_updated
+  ON pr_timing_history(repo_path, updated_at DESC);
 "#;
 
 /// This build's event schema version, written into every row.
@@ -5365,6 +5379,102 @@ pub struct PulseSnapshotEntry {
     pub bus_factor: usize,
     pub coverage_pct: Option<f64>,
     pub snapshot_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrTimingRecord {
+    pub pr_number: u64,
+    pub state: String,
+    pub is_draft: bool,
+    pub created_at: String,
+    pub first_review_at: String,
+    pub closed_at: String,
+    pub merged_at: String,
+    pub updated_at: String,
+}
+
+pub fn record_pr_timing_snapshots(
+    repo_path: &str,
+    records: &[PrTimingRecord],
+) -> Result<(), LedgerError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let repo_identity = redact::text(&canonical_repo(repo_path));
+    with_conn(repo_path, |conn| {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                INSERT INTO pr_timing_history
+                  (repo_path, pr_number, state, is_draft, created_at, first_review_at, closed_at, merged_at, updated_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(repo_path, pr_number) DO UPDATE SET
+                  state = excluded.state,
+                  is_draft = excluded.is_draft,
+                  created_at = CASE WHEN excluded.created_at != '' THEN excluded.created_at ELSE pr_timing_history.created_at END,
+                  first_review_at = CASE WHEN excluded.first_review_at != '' THEN excluded.first_review_at ELSE pr_timing_history.first_review_at END,
+                  closed_at = CASE WHEN excluded.closed_at != '' THEN excluded.closed_at ELSE pr_timing_history.closed_at END,
+                  merged_at = CASE WHEN excluded.merged_at != '' THEN excluded.merged_at ELSE pr_timing_history.merged_at END,
+                  updated_at = CASE WHEN excluded.updated_at != '' THEN excluded.updated_at ELSE pr_timing_history.updated_at END
+                "#,
+            )
+            .map_err(|e| LedgerError::new("prepare_pr_timing_failed", e.to_string()))?;
+        for rec in records {
+            stmt.execute(params![
+                repo_identity,
+                i64::try_from(rec.pr_number).unwrap_or(i64::MAX),
+                redact::text(&rec.state),
+                if rec.is_draft { 1_i64 } else { 0_i64 },
+                redact::text(&rec.created_at),
+                redact::text(&rec.first_review_at),
+                redact::text(&rec.closed_at),
+                redact::text(&rec.merged_at),
+                redact::text(&rec.updated_at),
+            ])
+            .map_err(|e| LedgerError::new("insert_pr_timing_failed", e.to_string()))?;
+        }
+        Ok(())
+    })
+}
+
+pub fn get_pr_timing_history(
+    repo_path: &str,
+    limit: Option<usize>,
+) -> Result<Vec<PrTimingRecord>, LedgerError> {
+    let lim = limit.unwrap_or(500).clamp(1, 2000) as i64;
+    let repo_identity = redact::text(&canonical_repo(repo_path));
+    with_conn(repo_path, |conn| {
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT pr_number, state, is_draft, created_at, first_review_at, closed_at, merged_at, updated_at
+                FROM pr_timing_history
+                WHERE repo_path = ?1
+                ORDER BY updated_at DESC, pr_number DESC
+                LIMIT ?2
+                "#,
+            )
+            .map_err(|e| LedgerError::new("query_pr_timing_failed", e.to_string()))?;
+        let rows = stmt
+            .query_map(params![repo_identity, lim], |row| {
+                Ok(PrTimingRecord {
+                    pr_number: row.get::<_, i64>(0)?.max(0) as u64,
+                    state: row.get(1)?,
+                    is_draft: row.get::<_, i64>(2)? != 0,
+                    created_at: row.get(3)?,
+                    first_review_at: row.get(4)?,
+                    closed_at: row.get(5)?,
+                    merged_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })
+            .map_err(|e| LedgerError::new("query_pr_timing_failed", e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| LedgerError::new("row_pr_timing_failed", e.to_string()))?);
+        }
+        Ok(out)
+    })
 }
 
 pub fn save_pulse_snapshot(repo_path: &str, input: &PulseSnapshotInput) -> Result<(), LedgerError> {

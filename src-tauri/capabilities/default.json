@@ -118,6 +118,7 @@
     "allow-cmd-delete-branch",
     "allow-cmd-delete-path",
     "allow-cmd-delete-tag",
+    "allow-cmd-delivery-analytics",
     "allow-cmd-detect-language",
     "allow-cmd-devcouncil-init",
     "allow-cmd-devcouncil-suite-status",

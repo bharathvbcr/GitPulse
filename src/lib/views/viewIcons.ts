@@ -16,6 +16,7 @@ import {
   Network,
   Search,
   TestTube,
+  TrendingUp,
 } from "@lucide/svelte";
 import type { ViewTab } from "../repos/persist";
 
@@ -59,6 +60,7 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     coverage: TestTube,
     health: HeartPulse,
     storage: HardDrive,
+    delivery: TrendingUp,
   },
 };
 

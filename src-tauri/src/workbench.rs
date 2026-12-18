@@ -323,7 +323,7 @@ impl WorkbenchState {
     }
     /// The profile this host owns, for naming it in a record, without creating
     /// anything on disk.
-    fn profile_label(&self) -> PathBuf {
+    pub(crate) fn profile_label(&self) -> PathBuf {
         self.0
             .path
             .clone()

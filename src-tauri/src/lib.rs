@@ -891,6 +891,7 @@ pub fn run() {
             cmd_list_capability_grants,
             cmd_spend_summary,
             cmd_spend_breakers_save,
+            cmd_delivery_analytics,
             cmd_ai_status,
             cmd_manvi_use,
             cmd_manvi_steward_status,

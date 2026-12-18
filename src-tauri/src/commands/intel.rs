@@ -546,6 +546,23 @@ pub async fn cmd_spend_summary(
     off_thread(move || crate::insights::spend::spend_summary(&repo_path)).await
 }
 
+/// Offline local delivery and agent-outcome analytics projection.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_delivery_analytics(
+    state: tauri::State<'_, crate::workbench::WorkbenchState>,
+    repo_path: String,
+    window_days: Option<u32>,
+) -> Result<crate::insights::delivery::LocalDeliveryReport, IpcError> {
+    let wb_path = state.profile_label();
+    let wb_opt = (!wb_path.as_os_str().is_empty()).then_some(wb_path);
+    let days = window_days.unwrap_or(30);
+    off_thread(move || {
+        crate::insights::delivery::local_delivery_report(&repo_path, wb_opt.as_deref(), days)
+    })
+    .await
+}
+
 /// Persist solo daily & per-session USD runaway circuit breakers locally.
 #[tauri::command(async)]
 #[allow(dead_code)]
