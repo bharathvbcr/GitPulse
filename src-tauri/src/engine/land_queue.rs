@@ -5845,34 +5845,55 @@ mod tests {
         let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen_slots = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
-        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let sync = Arc::new((Mutex::new(0usize), Condvar::new()));
 
         let verify_runs_c = Arc::clone(&verify_runs);
         let in_flight_c = Arc::clone(&in_flight);
         let max_in_flight_c = Arc::clone(&max_in_flight);
         let seen_slots_c = Arc::clone(&seen_slots);
-        let barrier_c = Arc::clone(&barrier);
+        let sync_c = Arc::clone(&sync);
 
         let config = LandQueueConfig {
             window: Duration::from_millis(5),
             hard_cap: 1,
             initial_max_size: 1,
             max_train_depth: Some(3),
+            free_space_reader: |_| {
+                crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR * 4)
+            },
             ..LandQueueConfig::default()
         };
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
-            config,
-            Arc::new(move |scratch: &Path, _cand: &str| {
-                verify_runs_c.fetch_add(1, Ordering::AcqRel);
-                let cur = in_flight_c.fetch_add(1, Ordering::AcqRel) + 1;
-                max_in_flight_c.fetch_max(cur, Ordering::AcqRel);
-                seen_slots_c.lock().unwrap().push(scratch.to_path_buf());
-                // All 3 speculative slots must reach verification concurrently!
-                barrier_c.wait();
-                in_flight_c.fetch_sub(1, Ordering::AcqRel);
-                Ok(())
-            }),
-        ));
+        let registry = Arc::new(
+            LandQueueRegistry::with_verifier(
+                config,
+                Arc::new(move |scratch: &Path, _cand: &str| {
+                    verify_runs_c.fetch_add(1, Ordering::AcqRel);
+                    let cur = in_flight_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_in_flight_c.fetch_max(cur, Ordering::AcqRel);
+                    seen_slots_c.lock().unwrap().push(scratch.to_path_buf());
+                    // All 3 speculative slots must reach verification concurrently;
+                    // use a bounded wait so a scheduling regression fails instead of hanging.
+                    let (lock, cv) = &*sync_c;
+                    let mut entered = lock.lock().unwrap();
+                    *entered += 1;
+                    cv.notify_all();
+                    let (guard, timeout) = cv
+                        .wait_timeout_while(entered, Duration::from_secs(10), |n| *n < 3)
+                        .unwrap();
+                    let all_arrived = !timeout.timed_out() || *guard >= 3;
+                    drop(guard);
+                    in_flight_c.fetch_sub(1, Ordering::AcqRel);
+                    if !all_arrived {
+                        return Err(
+                            "timed out waiting for all 3 speculative slots to enter verifier"
+                                .to_string(),
+                        );
+                    }
+                    Ok(())
+                }),
+            )
+            .with_load_pressure_probe(Arc::new(|| false)),
+        );
 
         let mut req1 = LandRequest::new(repo, "train-1", "main", &oid1);
         req1.verify_in_scratch = true;
@@ -5881,12 +5902,25 @@ mod tests {
         let mut req3 = LandRequest::new(repo, "train-3", "main", &oid3);
         req3.verify_in_scratch = true;
 
+        let wait_entered = |target: usize| {
+            let (lock, cv) = &*sync;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(10), |n| *n < target)
+                .unwrap();
+            assert!(
+                *guard >= target,
+                "timed out waiting for slot {target} to enter verifier (got {})",
+                *guard
+            );
+        };
+
         let r1 = Arc::clone(&registry);
         let h1 = std::thread::spawn(move || r1.submit(req1));
-        std::thread::sleep(Duration::from_millis(15));
+        wait_entered(1);
         let r2 = Arc::clone(&registry);
         let h2 = std::thread::spawn(move || r2.submit(req2));
-        std::thread::sleep(Duration::from_millis(15));
+        wait_entered(2);
         let r3 = Arc::clone(&registry);
         let h3 = std::thread::spawn(move || r3.submit(req3));
 
@@ -5913,8 +5947,13 @@ mod tests {
             "each slot must use a distinct scratch slot: {paths:?}"
         );
         for p in paths.iter() {
+            let comps: Vec<_> = p.components().map(|c| c.as_os_str()).collect();
+            let has_pooled_slot = comps.windows(2).any(|w| {
+                w[0] == std::ffi::OsStr::new("verify-scratch")
+                    && w[1] == std::ffi::OsStr::new("slots")
+            });
             assert!(
-                p.to_string_lossy().contains("verify-scratch/slots/"),
+                has_pooled_slot,
                 "expected pooled slot path, got {}",
                 p.display()
             );
@@ -5944,8 +5983,14 @@ mod tests {
         let oid_bad = make_branch_commit(repo, "bad-slot1", "bad1.txt", "bad\n", &base);
         let oid_good = make_branch_commit(repo, "good-slot2", "good2.txt", "good\n", &base);
 
-        let both_entered = Arc::new(std::sync::Barrier::new(2));
-        let both_entered_c = Arc::clone(&both_entered);
+        #[derive(Default)]
+        struct SlotSync {
+            slot1_entered: bool,
+            slot2_entered: bool,
+            slot1_released: bool,
+        }
+        let sync = Arc::new((Mutex::new(SlotSync::default()), Condvar::new()));
+        let sync_c = Arc::clone(&sync);
         let slot2_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slot2_runs_c = Arc::clone(&slot2_runs);
 
@@ -5954,31 +5999,53 @@ mod tests {
             hard_cap: 1,
             initial_max_size: 1,
             max_train_depth: Some(2),
+            free_space_reader: |_| {
+                crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR * 4)
+            },
             ..LandQueueConfig::default()
         };
-        let registry = Arc::new(LandQueueRegistry::with_verifier(
-            config,
-            Arc::new(move |scratch: &Path, _cand: &str| {
-                let has_bad = scratch.join("bad1.txt").exists();
-                let has_good = scratch.join("good2.txt").exists();
-                if has_bad && !has_good {
-                    // Slot 1: wait until speculative slot 2 is also in flight, then fail!
-                    both_entered_c.wait();
-                    Err("slot 1 failed verification".to_string())
-                } else if has_bad && has_good {
-                    // Speculative slot 2 built on top of slot 1's candidate tip.
-                    slot2_runs_c.fetch_add(1, Ordering::AcqRel);
-                    both_entered_c.wait();
-                    // Simulate work while slot 1 fails and cancels slot 2.
-                    std::thread::sleep(Duration::from_millis(40));
-                    Err("speculative slot 2 saw bad1.txt".to_string())
-                } else {
-                    // Rebased slot 2 built cleanly on original target tip!
-                    slot2_runs_c.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                }
-            }),
-        ));
+        let registry = Arc::new(
+            LandQueueRegistry::with_verifier(
+                config,
+                Arc::new(move |scratch: &Path, _cand: &str| {
+                    let has_bad = scratch.join("bad1.txt").exists();
+                    let has_good = scratch.join("good2.txt").exists();
+                    let (lock, cv) = &*sync_c;
+                    if has_bad && !has_good {
+                        // Slot 1: signal entry, wait until speculative slot 2 is also in flight, then fail!
+                        let mut st = lock.lock().unwrap();
+                        st.slot1_entered = true;
+                        cv.notify_all();
+                        let (mut st, _) = cv
+                            .wait_timeout_while(st, Duration::from_secs(10), |s| !s.slot2_entered)
+                            .unwrap();
+                        let saw_slot2 = st.slot2_entered;
+                        st.slot1_released = true;
+                        cv.notify_all();
+                        drop(st);
+                        if !saw_slot2 {
+                            return Err("timed out waiting for speculative slot 2".to_string());
+                        }
+                        Err("slot 1 failed verification".to_string())
+                    } else if has_bad && has_good {
+                        // Speculative slot 2 built on top of slot 1's candidate tip.
+                        slot2_runs_c.fetch_add(1, Ordering::AcqRel);
+                        let mut st = lock.lock().unwrap();
+                        st.slot2_entered = true;
+                        cv.notify_all();
+                        let _ = cv
+                            .wait_timeout_while(st, Duration::from_secs(10), |s| !s.slot1_released)
+                            .unwrap();
+                        Err("speculative slot 2 saw bad1.txt".to_string())
+                    } else {
+                        // Rebased slot 2 built cleanly on original target tip!
+                        slot2_runs_c.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    }
+                }),
+            )
+            .with_load_pressure_probe(Arc::new(|| false)),
+        );
 
         let mut req1 = LandRequest::new(repo, "bad-slot1", "main", &oid_bad);
         req1.verify_in_scratch = true;
@@ -5987,7 +6054,17 @@ mod tests {
 
         let r1 = Arc::clone(&registry);
         let h1 = std::thread::spawn(move || r1.submit(req1));
-        std::thread::sleep(Duration::from_millis(15));
+        {
+            let (lock, cv) = &*sync;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(10), |s| !s.slot1_entered)
+                .unwrap();
+            assert!(
+                guard.slot1_entered,
+                "timed out waiting for slot 1 to enter verifier"
+            );
+        }
         let r2 = Arc::clone(&registry);
         let h2 = std::thread::spawn(move || r2.submit(req2));
 

@@ -823,7 +823,28 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
 fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy() {
     use crate::engine::merge_tree::{verify_in_scratch_with_pool_slots, ScratchFallback};
     use std::collections::HashSet;
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    fn ample_disk(_: &std::path::Path) -> crate::sysload::Reading<u64> {
+        crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR * 4)
+    }
+
+    #[derive(Default)]
+    struct PoolSync {
+        entered: usize,
+        release: bool,
+    }
+
+    struct ReleaseOnDrop(Arc<(Mutex<PoolSync>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.release = true;
+            cv.notify_all();
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     init_repo(dir.path());
@@ -832,16 +853,15 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
     let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
     let slots_root = common.join("gitpulse").join("verify-scratch").join("slots");
 
-    let entered = Arc::new(Barrier::new(4));
-    let release = Arc::new(Barrier::new(4));
+    let sync = Arc::new((Mutex::new(PoolSync::default()), Condvar::new()));
+    let _release_guard = ReleaseOnDrop(Arc::clone(&sync));
     let seen_paths = Arc::new(Mutex::new(Vec::<(Option<usize>, std::path::PathBuf)>::new()));
 
     let mut handles = Vec::new();
     for _ in 0..3 {
         let repo_p = repo.to_path_buf();
         let head_s = head.clone();
-        let entered_c = Arc::clone(&entered);
-        let release_c = Arc::clone(&release);
+        let sync_c = Arc::clone(&sync);
         let seen_c = Arc::clone(&seen_paths);
         handles.push(std::thread::spawn(move || {
             let mut recorded_path = None;
@@ -850,12 +870,17 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
                 &head_s,
                 Some(&mut |scratch: &std::path::Path, _: &str| {
                     recorded_path = Some(scratch.to_path_buf());
-                    entered_c.wait();
-                    release_c.wait();
+                    let (lock, cv) = &*sync_c;
+                    let mut st = lock.lock().unwrap();
+                    st.entered += 1;
+                    cv.notify_all();
+                    let _ = cv
+                        .wait_timeout_while(st, Duration::from_secs(10), |s| !s.release)
+                        .unwrap();
                     Ok(())
                 }),
                 &mut allow_all,
-                crate::sysload::free_bytes,
+                ample_disk,
                 3,
                 None,
             )
@@ -869,7 +894,17 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
     }
 
     // Wait until all 3 pooled slots are simultaneously inside their verifiers.
-    entered.wait();
+    {
+        let (lock, cv) = &*sync;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(10), |s| s.entered < 3)
+            .unwrap();
+        assert_eq!(
+            guard.entered, 3,
+            "all 3 pooled slots must enter their verifiers concurrently"
+        );
+    }
 
     // A 4th concurrent verifier against the 3-slot pool must fall back with PoolBusy.
     let overflow = verify_in_scratch_with_pool_slots(
@@ -877,17 +912,24 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
         &head,
         Some(&mut |_: &std::path::Path, _: &str| Ok(())),
         &mut allow_all,
-        crate::sysload::free_bytes,
+        ample_disk,
         3,
         None,
-    )
-    .unwrap();
+    );
+
+    // Always release the 3 pooled verifiers before asserting on overflow.
+    {
+        let (lock, cv) = &*sync;
+        let mut st = lock.lock().unwrap();
+        st.release = true;
+        cv.notify_all();
+    }
+
+    let overflow = overflow.unwrap();
     assert_eq!(overflow.fallback, Some(ScratchFallback::PoolBusy));
     assert_eq!(overflow.slot_id, None);
     assert!(overflow.verified);
 
-    // Release the 3 pooled verifiers and verify each used a distinct slot under slots/<slot_id>.
-    release.wait();
     let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     for r in &reports {
         assert_eq!(r.fallback, None, "pooled slot must not fall back");
@@ -899,9 +941,11 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
     assert_eq!(slot_ids, HashSet::from([0, 1, 2]));
     for (slot_id, path) in seen.iter() {
         let id = slot_id.unwrap();
+        let expected = slots_root.join(id.to_string()).join("worktree");
+        let actual_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let expected_canon = std::fs::canonicalize(&expected).unwrap_or(expected);
         assert_eq!(
-            *path,
-            slots_root.join(id.to_string()).join("worktree"),
+            actual_canon, expected_canon,
             "slot {id} must verify under slots/{id}/worktree"
         );
     }
@@ -913,7 +957,7 @@ fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy()
         &head,
         Some(&mut |_: &std::path::Path, _: &str| Ok(())),
         &mut allow_all,
-        crate::sysload::free_bytes,
+        ample_disk,
         3,
         Some(&cancel),
     )
