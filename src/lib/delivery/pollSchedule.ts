@@ -360,7 +360,7 @@ export function planTieredPoll(input: TieredPollInput): TieredPollDecision {
       tier: "idle",
       delayMs: 0,
       priorityBranches: [],
-      reason: "no active worktree lanes, in-flight runs, or open PRs",
+      reason: "no active worktrees, in-flight runs, or open PRs",
     };
   }
 
@@ -372,7 +372,7 @@ export function planTieredPoll(input: TieredPollInput): TieredPollDecision {
       tier: "fast",
       delayMs: remainingDelay(input.lastFastSyncAt, fastInterval, input.now),
       priorityBranches,
-      reason: `fast tier for ${priorityBranches.length} active lane/in-flight branch(es)`,
+      reason: `fast tier for ${priorityBranches.length} active worktree/in-flight branch(es)`,
     });
   }
 

@@ -389,7 +389,7 @@ pub fn load_pull_requests_report(repo_path: &str) -> GitHubPullRequestsReport {
 
 /// Returns all cached open pull requests for stack topology / branch matching
 /// with zero 50/100-row truncation.
-pub fn list_pull_requests_for_stack(repo_path: &str) -> Result<Vec<PullRequestInfo>, CommandError> {
+pub fn load_stack_pull_requests(repo_path: &str) -> Result<Vec<PullRequestInfo>, CommandError> {
     let report = load_pull_requests_report(repo_path);
     if !report.checked && report.pull_requests.is_empty() {
         return Err(CommandError::plain(
