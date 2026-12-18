@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  LINUX_PREREQ_REMEDIATION,
   MANVI_GO_INSTALL_LATEST,
+  PREREQ_REMEDIATION,
   PUBLIC_DEVCOUNCIL_GIT,
+  WINDOWS_PREREQ_REMEDIATION,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
+  prereqRemediationFor,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
@@ -147,5 +151,20 @@ describe("buildManviInstallCommand", () => {
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
+  });
+});
+
+describe("prerequisite remediation", () => {
+  it("exposes a non-empty copyable Linux Go install command", () => {
+    expect(LINUX_PREREQ_REMEDIATION.go?.command?.trim().length ?? 0).toBeGreaterThan(0);
+    expect(LINUX_PREREQ_REMEDIATION.go?.command).toContain("go");
+  });
+
+  it("selects platform-appropriate remediation maps", () => {
+    expect(prereqRemediationFor("macos")).toBe(PREREQ_REMEDIATION);
+    expect(prereqRemediationFor("windows")).toBe(WINDOWS_PREREQ_REMEDIATION);
+    expect(prereqRemediationFor("linux")).toBe(LINUX_PREREQ_REMEDIATION);
+    expect(prereqRemediationFor("unknown")).toBe(PREREQ_REMEDIATION);
+    expect(WINDOWS_PREREQ_REMEDIATION.c_compiler?.installHint).toContain("Visual Studio Build Tools");
   });
 });
