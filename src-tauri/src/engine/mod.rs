@@ -29,6 +29,8 @@ pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
+#[cfg(feature = "research-patch-fusion")]
+pub mod research_patch_fusion;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
