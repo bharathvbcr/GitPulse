@@ -77,4 +77,30 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("exposes a per-branch ref selector over local branches and forwards refName to cmd_get_reflog", () => {
+    expect(source).toContain('let selectedRef = $state("HEAD");');
+    expect(source).toContain("const branchesStore = repoStore.branches;");
+    expect(source).toContain("let localBranches = $derived($branchesStore.filter((b) => !b.is_remote));");
+    expect(source).toContain('class="gp-select');
+    expect(source).toContain('<option value="HEAD">HEAD</option>');
+    expect(source).toContain('<option value={`refs/heads/${branch.name}`}>{branch.name}</option>');
+    expect(source).toContain("refName: ref");
+    expect(source).toContain("return `${repo}\\0${ref}`;");
+    expect(source).toContain("prev.tip !== match.tip_commit_id");
+    expect(source).toContain("selectedRef = \"HEAD\";");
+  });
+
+  it("opens CommitActionsMenu from reflog rows on context menu and via a dedicated action button", () => {
+    expect(source).toContain('import CommitActionsMenu from "./CommitActionsMenu.svelte";');
+    const row = source.slice(
+      source.indexOf("{#each shown as entry (entry.selector)}"),
+      source.indexOf("{/each}", source.indexOf("{#each shown as entry (entry.selector)}")),
+    );
+    expect(row).toContain("oncontextmenu={(e) => handleRowContextMenu(e, entry)}");
+    expect(row).toContain("aria-label={`Actions for ${entry.selector}`}");
+    expect(row).toContain("onclick={(e) => openRowMenuFromButton(e, entry)}");
+    expect(source).toContain("<CommitActionsMenu");
+    expect(source).toContain('row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, authorName: "" }}');
+  });
 });

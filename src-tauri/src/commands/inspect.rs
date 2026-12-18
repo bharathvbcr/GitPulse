@@ -389,8 +389,17 @@ pub async fn cmd_list_tags(
 pub async fn cmd_get_reflog(
     repo_path: String,
     max_entries: Option<usize>,
+    ref_name: Option<String>,
 ) -> Result<Vec<ReflogEntry>, IpcError> {
-    off_thread(move || GitReader::get_reflog(&repo_path, max_entries.unwrap_or(200))).await
+    off_thread(move || {
+        let target = ref_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        GitReader::get_reflog_within(&repo_path, target, max_entries.unwrap_or(200), None)
+    })
+    .await
 }
 
 /// Repository-wide content search (using `dcgrep` when installed for the

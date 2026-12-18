@@ -1034,6 +1034,119 @@ fn an_optional_numeric_argument_is_honoured_and_bounded() {
 }
 
 #[test]
+fn cmd_get_reflog_reads_branch_reflogs_defaults_to_head_and_validates_ref_name() {
+    let repo = repo_with_change();
+    let root = repo.path().to_string_lossy().into_owned();
+
+    // Create a feature branch with its own commit so refs/heads/feature has a
+    // distinct reflog, then switch back to the original branch and commit again
+    // so HEAD's reflog diverges from refs/heads/feature.
+    common::run_git(repo.path(), &["checkout", "-b", "feature"]);
+    std::fs::write(repo.path().join("feature.txt"), "feature work\n").unwrap();
+    common::run_git(repo.path(), &["add", "feature.txt"]);
+    common::run_git(
+        repo.path(),
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "feature commit",
+        ],
+    );
+    common::run_git(repo.path(), &["checkout", "-"]);
+    std::fs::write(repo.path().join("main-next.txt"), "main work\n").unwrap();
+    common::run_git(repo.path(), &["add", "main-next.txt"]);
+    common::run_git(
+        repo.path(),
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "main follow-up",
+        ],
+    );
+
+    // Non-HEAD branch reflog returns feature's entries, not HEAD's latest commit.
+    let feature_reflog = invoke(
+        "cmd_get_reflog",
+        json!({ "repoPath": root, "refName": "refs/heads/feature" }),
+    )
+    .expect("feature branch reflog");
+    let feature_entries = feature_reflog.as_array().expect("feature reflog array");
+    assert!(
+        !feature_entries.is_empty(),
+        "expected feature branch reflog entries"
+    );
+    assert!(
+        feature_entries.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("feature commit")
+        }),
+        "expected feature commit in refs/heads/feature reflog: {feature_reflog}"
+    );
+    assert!(
+        !feature_entries.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("main follow-up")
+        }),
+        "HEAD-only commit should not appear in refs/heads/feature reflog: {feature_reflog}"
+    );
+
+    // Omitted and blank refName both default to HEAD.
+    let head_default =
+        invoke("cmd_get_reflog", json!({ "repoPath": root })).expect("HEAD reflog when omitted");
+    let head_blank = invoke(
+        "cmd_get_reflog",
+        json!({ "repoPath": root, "refName": "   " }),
+    )
+    .expect("HEAD reflog when blank");
+    assert_eq!(head_default, head_blank);
+    assert!(
+        head_default
+            .as_array()
+            .expect("HEAD reflog array")
+            .iter()
+            .any(|e| {
+                e["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("main follow-up")
+            }),
+        "expected main follow-up in HEAD reflog: {head_default}"
+    );
+
+    // A branch with no reflog file returns an empty list rather than an error.
+    common::run_git(
+        repo.path(),
+        &["-c", "core.logAllRefUpdates=false", "branch", "no-reflog"],
+    );
+    let no_log = invoke(
+        "cmd_get_reflog",
+        json!({ "repoPath": root, "refName": "refs/heads/no-reflog" }),
+    )
+    .expect("missing branch reflog should return empty list");
+    assert_eq!(no_log, json!([]));
+
+    // Invalid ref names are rejected.
+    for bad_ref in ["../escape", "-bad", "refs/heads/a..b", "HEAD@{0}"] {
+        assert!(
+            invoke(
+                "cmd_get_reflog",
+                json!({ "repoPath": root, "refName": bad_ref }),
+            )
+            .is_err(),
+            "expected invalid ref name '{bad_ref}' to be rejected"
+        );
+    }
+}
+
+#[test]
 fn global_cleaner_state_crosses_ipc_without_an_open_repository() {
     let state = invoke("cmd_cleaner_state", json!({})).unwrap();
     // Cleaner policy version 2: the default reclaim scopes changed.
