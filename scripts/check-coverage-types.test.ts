@@ -565,5 +565,33 @@ describe("parseTsInterfaces on exported classes", () => {
     const bad = compareTypes(rust, driftedTs, ["MyError"]);
     expect(bad.drifts).toEqual([{ struct: "MyError", rustOnly: ["code"], tsOnly: ["status"] }]);
   });
+
+  it("parses multiline class property declarations and reports unparseable public properties", () => {
+    const rust = parseRustStructs(
+      "pub struct MyError { pub code: String, pub message: String }",
+      ["MyError"],
+    );
+    const multilineTs = parseTsInterfaces(
+      `export class MyError extends Error {
+        readonly code: string;
+        readonly retryable:
+          boolean;
+      }`,
+      ["MyError"],
+    );
+    expect(multilineTs.unparseable).toEqual([]);
+    const drifted = compareTypes(rust, multilineTs, ["MyError"]);
+    expect(drifted.drifts).toEqual([{ struct: "MyError", rustOnly: [], tsOnly: ["retryable"] }]);
+
+    const unparseableTs = parseTsInterfaces(
+      `export class MyError extends Error {
+        readonly code: string;
+        [computedProp]: boolean;
+      }`,
+      ["MyError"],
+    );
+    expect(unparseableTs.unparseable).toHaveLength(1);
+    expect(unparseableTs.unparseable[0].interface).toBe("MyError");
+  });
 });
 

@@ -867,14 +867,18 @@ function parseInterfaceBody(body, name, unparseable) {
 /**
  * Parse one exported class body into wire-name -> type/presence.
  *
- * Supports class property declarations (`readonly code: string;`) and
- * constructor parameter properties (`constructor(readonly code: string)`),
- * skipping method bodies and private/protected members.
+ * Supports class property declarations (`readonly code: string;`), including
+ * multiline type annotations, and constructor parameter properties
+ * (`constructor(readonly code: string)`), skipping method bodies and
+ * private/protected members. Unparseable public property segments are recorded
+ * in `unparseable` so incomplete class shapes never pass silently.
  *
  * @param {string} body comment-stripped class body
+ * @param {string} name class name, for diagnostics
+ * @param {Array<{ interface: string, segment: string }>} unparseable sink
  * @returns {Map<string, { type: string, optional: boolean }>}
  */
-function parseClassBody(body) {
+function parseClassBody(body, name, unparseable) {
   /** @type {Map<string, { type: string, optional: boolean }>} */
   const props = new Map();
   let depth = 0;
@@ -902,14 +906,26 @@ function parseClassBody(body) {
     const parenIdx = segment.indexOf("(");
     if (colonIdx === -1 || (parenIdx !== -1 && parenIdx < colonIdx)) return;
     const prop = /^(?:public\s+)?(?:readonly\s+)?(\w+)\s*(\?)?:\s*([^=;]+?)(?:\s*=[\s\S]*)?$/.exec(segment);
-    if (!prop) return;
+    if (!prop) {
+      unparseable.push({ interface: name, segment: segment.replace(/\s+/g, " ").slice(0, 80) });
+      return;
+    }
     props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
   };
   for (const ch of body) {
     if (ch === "{" || ch === "(" || ch === "[") depth += 1;
     if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
-    if ((ch === ";" || ch === "\n") && depth === 0) flush();
-    else current += ch;
+    if (ch === ";" && depth === 0) {
+      flush();
+    } else if (ch === "\n" && depth === 0) {
+      if (/[:|&=]$/.test(current.trim())) {
+        current += " ";
+      } else {
+        flush();
+      }
+    } else {
+      current += ch;
+    }
   }
   flush();
   return props;
@@ -957,7 +973,7 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       }
       try {
         const body = balancedBody(stripped, classBrace);
-        const props = new Map([...inherited, ...parseClassBody(body)]);
+        const props = new Map([...inherited, ...parseClassBody(body, name, unparseable)]);
         interfaces.set(name, { props, line: lineOf(tsSource, classDecl.index) });
       } catch (err) {
         violations.push(`ts: could not parse class ${name}: ${/** @type {Error} */ (err).message}`);

@@ -411,6 +411,43 @@ impl LappiSettingsView {
         }
     }
 
+    /// Executes an accessibility Click action on `control` and restores native
+    /// GPUI focus if clearing the error removes a focused Retry button.
+    pub(crate) fn activate_control_a11y(
+        &mut self,
+        control: FocusedControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let retry_had_focus = self.retry_focus_handle.is_focused(window);
+        match control {
+            FocusedControl::AskToggle => {
+                self.focused_control = control;
+                self.toggle_ask(cx);
+                if self.error.is_none() && retry_had_focus {
+                    let handle = self.ask_focus_handle.clone();
+                    window.focus(&handle, cx);
+                }
+            }
+            FocusedControl::RecordToggle => {
+                self.focused_control = control;
+                self.toggle_record(cx);
+                if self.error.is_none() && retry_had_focus {
+                    let handle = self.record_focus_handle.clone();
+                    window.focus(&handle, cx);
+                }
+            }
+            FocusedControl::RetryButton => {
+                self.reload(cx);
+                if self.error.is_none() && retry_had_focus {
+                    self.focused_control = FocusedControl::AskToggle;
+                    let handle = self.ask_focus_handle.clone();
+                    window.focus(&handle, cx);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_switch_row(
         &self,
@@ -453,15 +490,10 @@ impl LappiSettingsView {
             .aria_toggled(toggled)
             .on_a11y_action(AccessibleAction::Click, {
                 let entity = cx.entity().downgrade();
-                move |_, _, cx| {
+                move |_, window, cx| {
                     entity
                         .update(cx, |this, cx| {
-                            this.focused_control = control;
-                            match control {
-                                FocusedControl::AskToggle => this.toggle_ask(cx),
-                                FocusedControl::RecordToggle => this.toggle_record(cx),
-                                FocusedControl::RetryButton => this.reload(cx),
-                            }
+                            this.activate_control_a11y(control, window, cx);
                         })
                         .ok();
                 }
@@ -626,8 +658,16 @@ impl Render for LappiSettingsView {
                         .aria_keyshortcuts("Enter Space R")
                         .on_a11y_action(AccessibleAction::Click, {
                             let entity = cx.entity().downgrade();
-                            move |_, _, cx| {
-                                entity.update(cx, |this, cx| this.reload(cx)).ok();
+                            move |_, window, cx| {
+                                entity
+                                    .update(cx, |this, cx| {
+                                        this.activate_control_a11y(
+                                            FocusedControl::RetryButton,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
                             }
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -952,6 +992,69 @@ mod tests {
             record_handle.dispatch_action(&FocusPrev, window, cx);
             assert!(ask_handle.is_focused(window));
             assert!(!record_handle.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn a11y_recovery_moves_native_focus_off_removed_retry(cx: &mut TestAppContext) {
+        let backend = Arc::new(InMemoryLappiBackend::new(supported_state()));
+        backend.fail_next_load("transient read failure");
+        let backend_dyn: Arc<dyn LappiBackend> = backend.clone();
+
+        cx.update(bind_keys);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| LappiSettingsView::new(backend_dyn, cx))
+                })
+            })
+            .await
+            .expect("open test window");
+
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let view = window.root(&mut vcx).expect("root view");
+
+        let (ask_handle, record_handle, retry_handle) = view.read_with(&vcx, |v, _| {
+            (
+                v.control_focus_handle(FocusedControl::AskToggle),
+                v.control_focus_handle(FocusedControl::RecordToggle),
+                v.control_focus_handle(FocusedControl::RetryButton),
+            )
+        });
+
+        // 1) Retry owns native focus; a11y Click on Retry recovers and moves focus to Ask.
+        vcx.update(|window, cx| {
+            window.focus(&retry_handle, cx);
+            assert!(retry_handle.is_focused(window));
+            view.update(cx, |v, cx| {
+                v.activate_control_a11y(FocusedControl::RetryButton, window, cx);
+            });
+            assert!(ask_handle.is_focused(window));
+            assert!(!retry_handle.is_focused(window));
+        });
+        view.read_with(&vcx, |v, _| {
+            assert_eq!(v.error(), None);
+            assert_eq!(v.focused_control(), FocusedControl::AskToggle);
+        });
+
+        // 2) Save fails -> Retry owns native focus -> switch a11y Click clears error
+        // and moves native focus off the removed Retry button onto the toggled switch.
+        backend.fail_next_save("transient save failure");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_ask(cx));
+            window.focus(&retry_handle, cx);
+            assert!(retry_handle.is_focused(window));
+            view.update(cx, |v, cx| {
+                v.activate_control_a11y(FocusedControl::RecordToggle, window, cx);
+            });
+            assert!(record_handle.is_focused(window));
+            assert!(!retry_handle.is_focused(window));
+        });
+        view.read_with(&vcx, |v, _| {
+            assert_eq!(v.error(), None);
+            assert!(v.state().settings.record_caller_data);
+            assert_eq!(v.focused_control(), FocusedControl::RecordToggle);
         });
     }
 }
