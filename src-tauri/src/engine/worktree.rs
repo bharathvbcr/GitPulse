@@ -3443,8 +3443,7 @@ struct RepoDirtyScanCursor {
 
 struct PaginatedDirtySelection {
     targets: Vec<usize>,
-    non_priority_targets: Vec<usize>,
-    /// For each entry in `non_priority_targets`, the next cursor position in
+    /// For each round-robin target, the next cursor position in
     /// the full `scannable` list after that entry completes.
     next_cursor_after: Vec<(usize, usize)>,
     start_cursor: usize,
@@ -3493,7 +3492,6 @@ fn select_paginated_dirty_targets(
     if scannable.len() <= page_size || page_size == 0 {
         return PaginatedDirtySelection {
             targets: scannable.into_iter().map(|(idx, _)| idx).collect(),
-            non_priority_targets: Vec::new(),
             next_cursor_after: Vec::new(),
             start_cursor: 0,
         };
@@ -3569,11 +3567,10 @@ fn select_paginated_dirty_targets(
 
     let mut targets = Vec::with_capacity(priority.len() + non_priority_targets.len());
     targets.extend(priority);
-    targets.extend(&non_priority_targets);
+    targets.extend(non_priority_targets);
 
     PaginatedDirtySelection {
         targets,
-        non_priority_targets,
         next_cursor_after,
         start_cursor,
     }
@@ -20393,14 +20390,14 @@ mod scan_once_adversarial_tests {
             super::MAX_DIRTY_SCANS,
         );
         let partial_indices: std::collections::HashSet<usize> = page3
-            .non_priority_targets
+            .next_cursor_after
             .iter()
             .take(10)
-            .copied()
+            .map(|&(idx, _)| idx)
             .collect();
         let partial_paths: Vec<String> =
             partial_indices.iter().map(|&i| paths[i].clone()).collect();
-        let next_expected_idx = page3.non_priority_targets[10];
+        let next_expected_idx = page3.next_cursor_after[10].0;
         super::commit_paginated_dirty_scan(
             &common_dir,
             &page3,
@@ -20416,7 +20413,7 @@ mod scan_once_adversarial_tests {
             super::MAX_DIRTY_SCANS,
         );
         assert_eq!(
-            page4.non_priority_targets[0], next_expected_idx,
+            page4.next_cursor_after[0].0, next_expected_idx,
             "cursor must resume at first unfinished worktree after deadline cutoff"
         );
     }
