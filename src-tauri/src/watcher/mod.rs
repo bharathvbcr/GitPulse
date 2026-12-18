@@ -1888,7 +1888,10 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
         }
     }
     drop(guard);
-    retire_sessions(retired)
+    let result = retire_sessions(retired);
+    // Best-effort stale template pruning when a repository tab is closed/unwatched.
+    crate::engine::worktree_template_pool::prune_stale_templates_best_effort(&repo_path);
+    result
 }
 
 /// The status of `repo_path`: `read`'s answer, or, when `may_reuse` and the

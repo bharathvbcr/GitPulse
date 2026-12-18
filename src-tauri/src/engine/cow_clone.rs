@@ -775,6 +775,18 @@ pub(crate) fn with_emulated_clone<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
+/// Whether tests have enabled emulated CoW cloning on this thread.
+#[cfg(test)]
+pub(crate) fn is_emulated_clone() -> bool {
+    EMULATE_CLONE.with(std::cell::Cell::get)
+}
+
+/// Whether tests have forced byte-copy fallback on this thread.
+#[cfg(test)]
+pub(crate) fn is_byte_copy_forced() -> bool {
+    byte_copy_forced()
+}
+
 /// Copies `src` into `staging`, which must not exist yet. With
 /// `require_clone`, a tree that cannot be cloned is not copied.
 fn clone_tree(
@@ -927,7 +939,7 @@ fn estimate_allocated(
 }
 
 /// One file cloned rather than copied, where this platform can.
-fn try_clone_file(src: &Path, dst: &Path) -> bool {
+pub(crate) fn try_clone_file(src: &Path, dst: &Path) -> bool {
     if byte_copy_forced() {
         return false;
     }
@@ -936,14 +948,43 @@ fn try_clone_file(src: &Path, dst: &Path) -> bool {
     }
     #[cfg(test)]
     if EMULATE_CLONE.with(std::cell::Cell::get) {
-        return fs::copy(src, dst).is_ok();
+        if fs::copy(src, dst).is_ok() {
+            if let Ok(meta) = fs::metadata(src) {
+                let _ = fs::set_permissions(dst, meta.permissions());
+                if let Ok(mtime) = meta.modified() {
+                    if let Ok(file) = fs::File::options().write(true).open(dst) {
+                        let _ = file.set_modified(mtime);
+                    }
+                }
+            }
+            return true;
+        }
     }
     false
 }
 
-/// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
-/// none elsewhere.
-fn clone_primitive(src: &Path, dst: &Path) -> bool {
+/// Clones a file or directory entry on macOS via `clonefile(2)`.
+#[cfg(target_os = "macos")]
+pub(crate) fn clone_entry_macos(src: &Path, dst: &Path) -> bool {
+    if byte_copy_forced() {
+        return false;
+    }
+    if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
+        if let (Ok(src_c), Ok(dst_c)) = (CString::new(src_s), CString::new(dst_s)) {
+            // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+            if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
+                return true;
+            }
+            let _ = fs::remove_file(dst);
+            let _ = fs::remove_dir_all(dst);
+        }
+    }
+    false
+}
+
+/// This platform's per-file clone: `clonefile(2)` on macOS, `FICLONE` on Linux,
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS.
+pub(crate) fn clone_primitive(src: &Path, dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
@@ -1491,6 +1532,7 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     const FICLONE: libc::c_ulong = 0x40049409;
 
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
+    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
     let dst_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1503,6 +1545,9 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        if let Some(perms) = src_perms {
+            let _ = dst_file.set_permissions(perms);
+        }
         Ok(true)
     } else {
         let _ = fs::remove_file(dst);
