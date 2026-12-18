@@ -939,7 +939,7 @@ impl GitReader {
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         Ok(process::with_spawn_source("git_reader.head_id", || {
-            ref_cache::git_text(&repo, &["refs/heads"], &["rev-parse", "HEAD"])
+            ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
         })?
         .trim()
         .to_string())
@@ -1019,7 +1019,9 @@ impl GitReader {
         let wire = chunk.saturating_add(1);
         // One stamp for the whole window: every chunk is kept under the refs
         // as they were before the first walk started, as a lone walk is.
-        let stamp = ref_cache::stamp(&repo, history_namespaces(revision, scope));
+        let ns_owned = history_namespaces(&repo, revision, scope);
+        let ns_refs: Vec<&str> = ns_owned.iter().map(String::as_str).collect();
+        let stamp = ref_cache::stamp(&repo, &ns_refs);
         let stash = std::cell::RefCell::new(HashMap::new());
         let mut commits = if count <= wire {
             let run = ChunkRun {
@@ -4345,6 +4347,14 @@ fn default_base_namespaces(repo: &Path, config: Option<&HashMap<String, String>>
     })
 }
 
+/// Narrowed ref namespaces that [`default_base`] depends on for `repo`, for
+/// callers such as `verification_driver::verification_base` that combine the
+/// default base with a specific branch/HEAD ref.
+pub(crate) fn default_base_stamp_namespaces(repo: &Path) -> Vec<String> {
+    let config = config_snapshot_with(repo, Reads::Cached);
+    default_base_namespaces(repo, config.as_ref().ok())
+}
+
 /// A complete answer's text, for the ref cache: six NUL-separated fields (the
 /// remote, then the remote HEAD and the base each as a presence flag followed
 /// by its value). Refnames, remote names and oids contain no NUL. An
@@ -4698,7 +4708,7 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
-    match ref_cache::git_text(repo, &["refs/heads"], &["symbolic-ref", "--quiet", "HEAD"]) {
+    match ref_cache::git_text(repo, &[], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
     }
@@ -5606,14 +5616,21 @@ struct ChunkRun<'a> {
     ahead_tried: std::cell::Cell<bool>,
 }
 
-/// The refs a history walk starts from, as a ref listing is stamped: a named
-/// revision or `--all` may start anywhere in the ref store, every worktree's
-/// HEAD included.
-fn history_namespaces(revision: Option<&str>, scope: RefScope) -> &'static [&'static str] {
-    if revision.is_some() || scope == RefScope::All {
-        &[ref_cache::ALL_REFS]
+/// The refs a history walk starts from, as a ref listing is stamped: a single
+/// named revision narrows via [`ref_cache::revision_namespaces`] so sibling
+/// branch commits do not invalidate single-branch history walks; `--all` stamps
+/// the whole ref store, and [`RefScope::Named`] stamps [`NAMED_REF_PATTERNS`].
+fn history_namespaces(repo: &Path, revision: Option<&str>, scope: RefScope) -> Vec<String> {
+    if let Some(rev) = revision {
+        return ref_cache::revision_namespaces(repo, rev);
+    }
+    if scope == RefScope::All {
+        vec![ref_cache::ALL_REFS.to_string()]
     } else {
-        &crate::graph::ref_scope::NAMED_REF_PATTERNS
+        crate::graph::ref_scope::NAMED_REF_PATTERNS
+            .iter()
+            .map(|ns| (*ns).to_string())
+            .collect()
     }
 }
 
@@ -8396,11 +8413,23 @@ mod tests {
     }
 
     #[test]
-    fn pinned_git_config_disables_fsmonitor() {
+    fn pinned_git_config_disables_fsmonitor_only_on_apple_git() {
         assert!(
-            crate::engine::git_cli::PINNED_GIT_CONFIG.contains(&"core.fsmonitor=false"),
-            "PINNED_GIT_CONFIG must pin core.fsmonitor=false: {:?}",
+            !crate::engine::git_cli::PINNED_GIT_CONFIG.contains(&"core.fsmonitor=false"),
+            "PINNED_GIT_CONFIG must not unconditionally pin core.fsmonitor=false: {:?}",
             crate::engine::git_cli::PINNED_GIT_CONFIG
+        );
+        assert!(
+            crate::engine::git_cli::should_pin_fsmonitor_false(&["status"], true),
+            "Apple Git must pin core.fsmonitor=false on status"
+        );
+        assert!(
+            !crate::engine::git_cli::should_pin_fsmonitor_false(&["status"], false),
+            "non-Apple Git must not pin core.fsmonitor=false on status"
+        );
+        assert!(
+            !crate::engine::git_cli::should_pin_fsmonitor_false(&["config", "--list"], true),
+            "git config reads must not pin core.fsmonitor=false"
         );
     }
 

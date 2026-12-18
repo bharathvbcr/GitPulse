@@ -339,63 +339,11 @@ pub(crate) fn strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u
     components
 }
 
-/// Symbols something outside the call graph is known to reach.
-///
-/// Seeded from the machinery that already answers this for single symbols, so a
-/// cluster containing an exported symbol, a route handler or a framework entry
-/// point is live for the same reason and by the same rule. Without it, a
-/// perfectly ordinary set of mutually recursive exported functions is a
-/// "cluster nothing reaches".
-///
-/// **It was only seeded from two of them.** `is_exported` and wiring
-/// annotations were here; every exemption the single-symbol cascade computes —
-/// a C-family header export, a Go interface implementation, a heritage
-/// override, a member of an exported type, a Go build variant — was not,
-/// because the cascade computed them one function later and kept them local.
-///
-/// The failure is not a tier disagreement. `__all__ += ["MyClass"]` with
-/// `MyClass.a()` and `MyClass.b()` calling each other is exempted twice by the
-/// single-symbol pass as declared public API, and was reported here at
-/// `DEAD_CLUSTER_CONFIDENCE` with the reason "reached by nothing outside the
-/// component" — a live proposal to delete public API. Two mutually recursive C
-/// functions declared in a shared header are the same shape, and neither had a
-/// test: `an_exported_member_keeps_the_cluster_alive` exercises `is_exported`
-/// and stops there.
-///
-/// `liveness::exempt_symbol_names` is now the one owner and both passes read it.
-fn externally_reachable_symbols(
-    extractions: &[Extraction],
-    exempt: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut reachable = exempt.clone();
-    for ext in extractions {
-        for symbol in &ext.symbols {
-            if symbol.is_exported {
-                reachable.insert(symbol.qualified_name.clone());
-            }
-        }
-        // Every wiring annotation is evidence that something outside the
-        // resolvable call graph reaches its target — that is the type's whole
-        // purpose. A file-scoped annotation names the file, which no symbol id
-        // equals, so it is expanded to the file's symbols here.
-        for annotation in &ext.wiring {
-            if annotation.target_symbol == ext.file_path {
-                for symbol in &ext.symbols {
-                    reachable.insert(symbol.qualified_name.clone());
-                }
-            } else {
-                reachable.insert(annotation.target_symbol.clone());
-            }
-        }
-    }
-    reachable
-}
-
 /// Find components of the resolved call graph that nothing outside reaches.
 ///
-/// Derives the two evidence sets itself; a caller that already holds them (the
-/// liveness pass builds both) uses [`dead_clusters_with`] and skips the second
-/// walk of the corpus.
+/// Derives the evidence sets itself; a caller that already holds them (the
+/// liveness pass builds all three) uses [`dead_clusters_with_peeled`] and skips
+/// the second walk of the corpus.
 pub fn dead_clusters(extractions: &[Extraction], resolution: &ResolutionResult) -> DeadClusterScan {
     let exempt = crate::liveness::exempt_symbol_names(extractions, resolution);
     let unresolved_names: BTreeSet<String> = crate::liveness::unresolved_namesake_names(resolution)
@@ -419,6 +367,31 @@ pub fn dead_clusters_with(
     exempt: &BTreeSet<String>,
     unresolved_names: &BTreeSet<String>,
 ) -> DeadClusterScan {
+    let peeled_dead = crate::liveness::peeled_dead_symbol_names(extractions, resolution);
+    dead_clusters_with_peeled(
+        extractions,
+        resolution,
+        exempt,
+        unresolved_names,
+        &peeled_dead,
+    )
+}
+
+/// [`dead_clusters_with`] reusing the already-peeled dead symbol set from
+/// `analyze_liveness_with_coverage`.
+///
+/// Running over the residual unpeeled subgraph removes dead entries into cycles
+/// (`A -> B <-> C`) so they no longer block SCC detection, prevents duplicating
+/// peeled dead symbols across both `dead_symbols` and `dead_clusters`, and lets
+/// `unreachable_files` cover files made solely of dead chains, cycles, and
+/// cycle tails.
+pub(crate) fn dead_clusters_with_peeled(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    exempt: &BTreeSet<String>,
+    unresolved_names: &BTreeSet<String>,
+    peeled_dead: &BTreeSet<String>,
+) -> DeadClusterScan {
     // Node ids, assigned in first-seen order over a deterministically ordered
     // edge list. `resolution.edges` is sorted by the resolver (R4), so the ids
     // — and therefore the cluster ids below — are stable across runs.
@@ -432,6 +405,9 @@ pub fn dead_clusters_with(
         }
         let source: &str = &edge.source_symbol;
         let target: &str = &edge.target_symbol;
+        if peeled_dead.contains(source) || peeled_dead.contains(target) {
+            continue;
+        }
         let source_id = match id_of.get(source) {
             Some(existing) => *existing,
             None => {
@@ -466,7 +442,12 @@ pub fn dead_clusters_with(
     }
 
     if names.is_empty() {
-        return DeadClusterScan::default();
+        let unreachable_files =
+            files_wholly_inside_clusters(extractions, &BTreeSet::new(), peeled_dead);
+        return DeadClusterScan {
+            unreachable_files,
+            ..Default::default()
+        };
     }
 
     let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
@@ -485,71 +466,120 @@ pub fn dead_clusters_with(
         }
     }
 
-    // A component is reached from outside if any edge crosses into it.
-    let mut has_external_inbound = vec![false; components.len()];
+    // Distinct external components with an edge into each component.
+    let mut external_inbound: Vec<Vec<u32>> = vec![Vec::new(); components.len()];
     for (source, target) in &reaching {
         let from = component_of[*source as usize];
         let into = component_of[*target as usize];
         if from != into {
-            has_external_inbound[into as usize] = true;
+            external_inbound[into as usize].push(from);
         }
     }
+    for inbound in &mut external_inbound {
+        inbound.sort_unstable();
+        inbound.dedup();
+    }
 
-    let externally_reachable = externally_reachable_symbols(extractions, exempt);
+    let eligibility = crate::liveness::corpus_symbol_eligibility(extractions, resolution, exempt);
     let qualifying = qualifying_symbols(resolution, unresolved_names);
 
-    let mut clustered_symbols: BTreeSet<String> = BTreeSet::new();
-    let mut found: Vec<DeadClusterReport> = Vec::new();
-    for (component_id, members) in components.iter().enumerate() {
-        // A single node is a cluster only if it calls itself; otherwise it is
-        // an ordinary symbol, and the single-symbol pass already owns it. This
-        // pass exists for the case that pass structurally cannot see.
-        let is_cycle = members.len() > 1
-            || members
-                .first()
-                .is_some_and(|node| adjacency[*node as usize].contains(node));
-        if !is_cycle || has_external_inbound[component_id] {
-            continue;
-        }
+    struct PendingCluster {
+        cluster_id: u32,
+        member_names: Vec<String>,
+    }
 
-        let mut member_names: Vec<String> = members
+    // Tarjan returns components in reverse topological order. Iterating in
+    // reverse visits sources before sinks, so a dead cycle is discovered before
+    // any dead tail (`A <-> B -> C`) or downstream cycle (`A <-> B -> C <-> D`)
+    // that only it reaches.
+    let mut owner_cluster: Vec<Option<usize>> = vec![None; components.len()];
+    let mut pending_clusters: Vec<PendingCluster> = Vec::new();
+    for component_id in (0..components.len()).rev() {
+        let members = &components[component_id];
+        if members
             .iter()
-            .map(|id| names[*id as usize].to_string())
-            .collect();
-        member_names.sort();
-
-        // One externally reachable member makes the whole component live: an
-        // exported symbol can be called from outside the corpus, and once it is
-        // reached, everything it recurses with is reached too.
-        if member_names
-            .iter()
-            .any(|name| externally_reachable.contains(name))
+            .any(|id| eligibility.excluded.contains(names[*id as usize]))
         {
             continue;
         }
 
-        clustered_symbols.extend(member_names.iter().cloned());
-        let size = member_names.len();
+        let inbound = &external_inbound[component_id];
+        if inbound
+            .iter()
+            .any(|from_comp| owner_cluster[*from_comp as usize].is_none())
+        {
+            continue;
+        }
+
+        let is_cycle = members.len() > 1
+            || members
+                .first()
+                .is_some_and(|node| adjacency[*node as usize].contains(node));
+
+        if is_cycle {
+            let member_names: Vec<String> = members
+                .iter()
+                .map(|id| names[*id as usize].to_string())
+                .collect();
+            let cluster_idx = pending_clusters.len();
+            pending_clusters.push(PendingCluster {
+                cluster_id: component_id as u32,
+                member_names,
+            });
+            owner_cluster[component_id] = Some(cluster_idx);
+        } else if !inbound.is_empty() {
+            // Non-cycle component reached solely by dead cluster(s) / dead
+            // tails (`A <-> B -> C`). Attach it deterministically to the
+            // earliest owning cluster so every participating symbol is reported
+            // once without duplicating it into `dead_symbols`.
+            let Some(owner_idx) = inbound
+                .iter()
+                .filter_map(|from_comp| owner_cluster[*from_comp as usize])
+                .min()
+            else {
+                continue;
+            };
+            for id in members {
+                pending_clusters[owner_idx]
+                    .member_names
+                    .push(names[*id as usize].to_string());
+            }
+            owner_cluster[component_id] = Some(owner_idx);
+        }
+    }
+
+    let mut clustered_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut found: Vec<DeadClusterReport> = Vec::new();
+    for mut pending in pending_clusters {
+        pending.member_names.sort();
+        pending.member_names.dedup();
+        clustered_symbols.extend(pending.member_names.iter().cloned());
+        let size = pending.member_names.len();
         let shown = size.min(DEAD_CLUSTER_MEMBER_CAP);
-        // The evidence `is_reaching_edge` refused to count as reaching is still
-        // evidence. Refusing it was right — a guess must not keep a cluster
-        // alive — but discarding it made the component claim *more* confident
-        // than the single-symbol claim built from the same call site.
-        let qualified = component_is_qualified(&member_names, &qualifying);
+        let qualified = component_is_qualified(&pending.member_names, &qualifying);
+        let module_private_proof = pending
+            .member_names
+            .iter()
+            .find_map(|name| eligibility.module_private.get(name).map(String::as_str));
+        let (confidence, reason) = if qualified {
+            (
+                DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+                qualified_cluster_reason(size, shown),
+            )
+        } else if let Some(proof) = module_private_proof {
+            (
+                DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+                module_private_cluster_reason(size, shown, proof),
+            )
+        } else {
+            (DEAD_CLUSTER_CONFIDENCE, cluster_reason(size, shown))
+        };
         found.push(DeadClusterReport {
-            cluster_id: component_id as u32,
-            members: member_names.into_iter().take(shown).collect(),
+            cluster_id: pending.cluster_id,
+            members: pending.member_names.into_iter().take(shown).collect(),
             size,
-            confidence: if qualified {
-                DEAD_CLUSTER_QUALIFIED_CONFIDENCE
-            } else {
-                DEAD_CLUSTER_CONFIDENCE
-            },
-            reason: if qualified {
-                qualified_cluster_reason(size, shown)
-            } else {
-                cluster_reason(size, shown)
-            },
+            confidence,
+            reason,
         });
     }
 
@@ -566,10 +596,11 @@ pub fn dead_clusters_with(
     found.truncate(DEAD_CLUSTER_CAP);
 
     // Derived after truncation deliberately: the *file* claim rests on the
-    // clusters that were found, not on the ones that fit in the report. Basing
-    // it on the truncated list would make a file's reachability depend on how
-    // many other clusters happened to exist.
-    let unreachable_files = files_wholly_inside_clusters(extractions, &clustered_symbols);
+    // dead symbols and clusters that were found, not on the ones that fit in
+    // the report. Basing it on the truncated list would make a file's
+    // reachability depend on how many other clusters happened to exist.
+    let unreachable_files =
+        files_wholly_inside_clusters(extractions, &clustered_symbols, peeled_dead);
 
     DeadClusterScan {
         clusters: found,
@@ -579,31 +610,31 @@ pub fn dead_clusters_with(
     }
 }
 
-/// Files every one of whose declared symbols is in a dead cluster.
+/// Files every one of whose declared symbols is dead (in a dead cluster, dead
+/// cycle tail, or peeled dead chain).
 ///
 /// The `File` symbol itself is excluded from the test: it is the node the file
 /// *is*, not something the file declares, and it never joins a call cycle. A
 /// file that declares nothing else is skipped entirely rather than counted
 /// unreachable, because "declares nothing" is not evidence of anything.
 ///
-/// A file the one canonical predicate says is not a liveness candidate is
-/// skipped for the same reason it is skipped by `unwired_candidates`: this is
-/// a *file-level* verdict published as `unreachable_files`, and naming a
-/// fixture, a package marker or a Terraform module in it is the same wrong
-/// answer arriving by a second route. It had one — every symbol in a
-/// `testdata/` module can perfectly well form an abandoned cycle, because that
-/// is what fixture code looks like.
+/// Parse-failed, call-blind, and non-candidate files (`!file_liveness().is_candidate()`)
+/// are excluded so broken, unextracted, or exempt files are never reported.
 fn files_wholly_inside_clusters(
     extractions: &[Extraction],
     clustered: &BTreeSet<String>,
+    peeled_dead: &BTreeSet<String>,
 ) -> Vec<String> {
-    if clustered.is_empty() {
+    if clustered.is_empty() && peeled_dead.is_empty() {
         return Vec::new();
     }
     let mut unreachable: Vec<String> = extractions
         .iter()
         .filter(|ext| {
-            if !ext.file_liveness().is_candidate() {
+            if !ext.file_liveness().is_candidate()
+                || crate::liveness::is_parse_failed_outcome(&ext.parse_outcome)
+                || ext.is_call_blind()
+            {
                 return false;
             }
             let mut declared = ext
@@ -614,7 +645,10 @@ fn files_wholly_inside_clusters(
             if declared.peek().is_none() {
                 return false;
             }
-            declared.all(|symbol| clustered.contains(&symbol.qualified_name))
+            declared.all(|symbol| {
+                clustered.contains(&symbol.qualified_name)
+                    || peeled_dead.contains(&symbol.qualified_name)
+            })
         })
         .map(|ext| ext.file_path.clone())
         .collect();
@@ -676,6 +710,29 @@ fn qualified_cluster_reason(size: usize, shown: usize) -> String {
          reaches it\" is a statement about the resolver rather than about the code, and this \
          is reported at the same tier a single symbol with the same evidence gets"
     );
+    append_sample_note(&mut reason, size, shown);
+    reason
+}
+
+/// The reason for a component containing an exported symbol confined by a
+/// `module_private_proof` (such as Rust `pub(crate)` or Go `internal/`).
+///
+/// Reported at the unconfirmed tier (`DEAD_CLUSTER_QUALIFIED_CONFIDENCE`),
+/// matching single-symbol `exported_unreferenced` handling.
+fn module_private_cluster_reason(size: usize, shown: usize, proof: &str) -> String {
+    let mut reason = if size == 1 {
+        format!(
+            "{} — includes an exported symbol confined to this module ({}: {proof})",
+            recursive_cluster_reason(),
+            crate::EXPORTED_UNREFERENCED
+        )
+    } else {
+        format!(
+            "{size} symbols that reference only each other, reached by nothing outside the \
+             component — includes an exported symbol confined to this module ({}: {proof})",
+            crate::EXPORTED_UNREFERENCED
+        )
+    };
     append_sample_note(&mut reason, size, shown);
     reason
 }

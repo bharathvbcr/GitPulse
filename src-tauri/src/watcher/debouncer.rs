@@ -1,3 +1,4 @@
+use super::common_dir_hub::{CommonDirHub, CommonDirSubscription, RefInterest};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
@@ -46,7 +47,7 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    fn deliver(&self, res: Result<Event, notify::Error>) {
+    pub(crate) fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
@@ -106,6 +107,10 @@ struct Target {
 
 struct State {
     watcher: Option<RecommendedWatcher>,
+    /// Shared `<common_dir>` subscription for linked worktrees (`common != git_dir`).
+    /// Dropped on shutdown so the hub tears down the shared watcher when the last
+    /// worktree unsubscribes.
+    common_sub: Option<CommonDirSubscription>,
     plan: Plan,
     registered: Vec<(PathBuf, RecursiveMode)>,
     /// What the caller last asked for. An evidence-driven widening does not
@@ -299,6 +304,7 @@ impl Registration {
         forwarder: Arc<Forwarder>,
         lifetime: Sender<()>,
         scope: WatchScope,
+        common_sub: Option<CommonDirSubscription>,
     ) -> Result<Arc<Self>, String> {
         let filter = Arc::clone(&forwarder.filter);
         let narrowing = scope == WatchScope::Narrow && target.narrowable;
@@ -325,6 +331,7 @@ impl Registration {
             refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 watcher: None,
+                common_sub,
                 plan: Plan::Whole(None),
                 registered: Vec::new(),
                 requested: scope,
@@ -720,6 +727,7 @@ impl Registration {
             // Before the watcher is dropped: its callbacks hold the other
             // clones, and the loss of the last one is the shutdown receipt.
             drop(lock_or_recover(&self.lifetime).take());
+            drop(state.common_sub.take());
             if let Some(watcher) = state.watcher.take() {
                 drop(watcher);
                 released = true;
@@ -948,7 +956,17 @@ impl RepoFileWatcher {
         let overflow = Arc::new(AtomicBool::new(false));
         let (lifetime, retired) = channel::<()>();
 
-        let filter = EventFilter::new(None, Vec::new(), RecursiveMode::Recursive);
+        let filter = EventFilter::new_with_common(
+            None,
+            Vec::new(),
+            None,
+            RefInterest {
+                tracked_branch: None,
+                base_ref: None,
+                repo_wide: true,
+            },
+            RecursiveMode::Recursive,
+        );
         let forwarder = Arc::new(Forwarder {
             tx,
             overflow: Arc::clone(&overflow),
@@ -961,7 +979,7 @@ impl RepoFileWatcher {
             root_mode: RecursiveMode::Recursive,
             narrowable: false,
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(target, forwarder, lifetime, scope, None)?;
 
         Ok(Self {
             registration,
@@ -1023,28 +1041,51 @@ impl RepoFileWatcher {
         let (lifetime, retired) = channel::<()>();
 
         let mut internal_roots = vec![git_dir.to_path_buf()];
+        let separate_common = common_dir.filter(|common| *common != git_dir && common.exists());
         if let Some(common) = common_dir {
             if !internal_roots.iter().any(|root| root == common) {
                 internal_roots.push(common.to_path_buf());
             }
         }
         let root = worktree_root.filter(|root| *root != git_dir);
-        let filter = EventFilter::new(root, internal_roots, root_mode);
+        let is_linked_worktree = separate_common.is_some();
+        let interest =
+            RefInterest::from_git_dirs(git_dir, common_dir.or(Some(git_dir)), !is_linked_worktree);
+        let filter = EventFilter::new_with_common(
+            root,
+            internal_roots,
+            common_dir.or(Some(git_dir)),
+            interest,
+            root_mode,
+        );
         let forwarder = Arc::new(Forwarder {
             tx,
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
         });
+        let common_sub = match separate_common {
+            Some(common) => {
+                Some(CommonDirHub::global().subscribe(common, &forwarder, filter.ref_interest())?)
+            }
+            None => None,
+        };
         let target = Target {
             git_dir: git_dir.to_path_buf(),
-            common: common_dir.map(Path::to_path_buf),
+            // When CommonDirHub owns the shared `<common_dir>` watch for a linked
+            // worktree, leave it out of the per-worktree watcher so `W` worktrees
+            // do not install `W` duplicate recursive watches on `<common_dir>`.
+            common: if common_sub.is_some() {
+                None
+            } else {
+                common_dir.map(Path::to_path_buf)
+            },
             root: root.map(Path::to_path_buf),
             root_mode,
             narrowable: cfg!(target_os = "macos")
                 && root_mode == RecursiveMode::Recursive
                 && root.is_some(),
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration = Registration::start(target, forwarder, lifetime, scope, common_sub)?;
 
         Ok(Self {
             registration,
