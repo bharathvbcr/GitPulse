@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum CallTypeArgs<'a> {
+    Kotlin(&'a devmap_extract::model::KotlinCallTypeArg),
+    Cpp(&'a devmap_extract::model::CppCallTypeArg),
+}
+
 impl Resolver {
     /// The one indexed `Class`/`Struct` called `name` in a family `family`
     /// admits, or `None` when there is no such type or more than one.
@@ -185,6 +191,19 @@ impl Resolver {
                     reassigned = true;
                     break;
                 }
+                if reference.kind == ReferenceKind::Call
+                    && family == LangFamily::JsTs
+                    && reference
+                        .initializer_shape(&ext.calls)
+                        .is_some_and(|shape| {
+                            matches!(
+                                shape.as_str(),
+                                "$state" | "$state.raw" | "$derived" | "untrack"
+                            )
+                        })
+                {
+                    continue;
+                }
                 match earliest {
                     Some((start, _)) if reference.span.start_byte > start => {}
                     Some((start, _)) if reference.span.start_byte == start => tied = true,
@@ -332,13 +351,32 @@ impl Resolver {
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));
                 match module {
-                    Some((module_file, _)) => self.lookup_in_package(module_file, function),
+                    Some((module_file, _)) => {
+                        if family == LangFamily::JsTs {
+                            self.lookup_module_member_from(
+                                family,
+                                file,
+                                super::rust_site_scope::Site::of(0),
+                                module_file,
+                                function,
+                            )
+                        } else {
+                            self.lookup_in_package(module_file, function)
+                        }
+                    }
                     // `Svc.create()`: a static factory on a type this corpus
                     // declares once.
                     None if self.unique_indexed_type(family, receiver) => {
                         self.unique_type_method(family, receiver, function)
                     }
                     None => {
+                        if family == LangFamily::CStyle {
+                            let ns = receiver.replace('.', "::");
+                            let hits = self.cpp_ns_call_targets(file, &ns, function);
+                            if hits.len() == 1 {
+                                return hits.into_iter().next();
+                            }
+                        }
                         let base_type = self.receiver_type_for(file, scope, receiver, None)?;
                         let key = (family, base_type, function.to_string());
                         self.type_methods.get(&key)?.first().cloned()
@@ -383,6 +421,12 @@ impl Resolver {
             match self.lookup_in_package(file, shape) {
                 Some(found) => Some(found),
                 None => {
+                    if family == LangFamily::CStyle {
+                        let hits = self.cpp_ns_call_targets(file, "", shape);
+                        if hits.len() == 1 {
+                            return hits.into_iter().next();
+                        }
+                    }
                     if family == LangFamily::Swift {
                         if let Some((target_file, target_sym, _)) =
                             self.same_swift_module_target(file, shape, |kind| {
@@ -492,7 +536,7 @@ impl Resolver {
         file: &str,
         scope: Option<&str>,
         shape: &str,
-        call_type_args: Option<&devmap_extract::model::KotlinCallTypeArg>,
+        call_type_args: Option<CallTypeArgs<'_>>,
     ) -> Option<String> {
         let (awaited, shape) = match shape.strip_prefix("await ") {
             Some(rest) => (true, rest),
@@ -507,7 +551,29 @@ impl Resolver {
                 }
             }
         }
-        let (callee_file, callee) = self.resolve_factory_callee(family, file, scope, shape)?;
+        let cpp_cta = match call_type_args {
+            Some(CallTypeArgs::Cpp(cta)) => Some(cta),
+            _ => None,
+        };
+        if family == LangFamily::CStyle
+            && matches!(
+                shape.trim(),
+                "std.make_unique" | "std.make_shared" | "::std.make_unique" | "::std.make_shared"
+            )
+        {
+            return self.cpp_stdlib_smart_ptr_type(file, cpp_cta?);
+        }
+        if family == LangFamily::JsTs && shape.contains("().") {
+            return self.structural_value_nominal_type(file, scope, shape);
+        }
+        let Some((callee_file, callee)) = self.resolve_factory_callee(family, file, scope, shape)
+        else {
+            if family == LangFamily::CStyle && matches!(shape.trim(), "make_unique" | "make_shared")
+            {
+                return self.cpp_stdlib_smart_ptr_type(file, cpp_cta?);
+            }
+            return None;
+        };
         // A Python callable a decorator may wrap returns whatever the decorator
         // makes of it, not what its own annotation says.
         if family == LangFamily::Python
@@ -517,25 +583,49 @@ impl Resolver {
         {
             return None;
         }
-        let written = self
+        let Some(written) = self
             .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
-        let mut nominal = if awaited {
-            Self::admissible_awaited_nominal_type_for(Some(family), written)?
+            .get(&(callee_file.clone(), callee.clone()))
+        else {
+            if family == LangFamily::JsTs {
+                return self.structural_value_nominal_type(file, scope, shape);
+            }
+            return None;
+        };
+        let mut from_call_site = false;
+        let instantiated_cpp: Option<String> = if family == LangFamily::CStyle {
+            if let Some(fact) = self
+                .cpp_template_fn_facts
+                .get(&(callee_file.clone(), callee.clone()))
+            {
+                let (substituted, did_sub) =
+                    Self::cpp_instantiate_template_return(written, &fact.type_params, cpp_cta)?;
+                from_call_site = did_sub;
+                Some(substituted)
+            } else {
+                None
+            }
         } else {
-            Self::admissible_nominal_type_for(Some(family), written)?
+            None
+        };
+        let effective_written = instantiated_cpp.as_deref().unwrap_or(written.as_str());
+        let mut nominal = if awaited {
+            Self::admissible_awaited_nominal_type_for(Some(family), effective_written)?
+        } else {
+            Self::admissible_nominal_type_for(Some(family), effective_written)?
         };
         if nominal == "Self" {
             nominal = self.declaring_type_of(&callee_file, &callee)?.to_string();
         }
-        let mut from_call_site = false;
         if family == LangFamily::Kotlin {
             if let Some(fact) = self
                 .kotlin_fn_facts
                 .get(&(callee_file.clone(), callee.clone()))
             {
                 if let Some(tp_idx) = fact.type_params.iter().position(|tp| tp == &nominal) {
-                    let cta = call_type_args?;
+                    let Some(CallTypeArgs::Kotlin(cta)) = call_type_args else {
+                        return None;
+                    };
                     let instantiated = cta.type_args.get(tp_idx).or_else(|| {
                         fact.class_type_params.iter().find_map(|(arg_idx, tp)| {
                             (tp == &nominal).then(|| {
@@ -622,10 +712,157 @@ impl Resolver {
         if family == LangFamily::Python && callee_file != file {
             nominal = self.python_annotation_class(&callee_file, &nominal)?;
         }
+        let type_check_file = if from_call_site {
+            file
+        } else {
+            callee_file.as_str()
+        };
         (self.unique_indexed_type(family, &nominal)
             || (family == LangFamily::JsTs && self.unique_js_ts_interface(&nominal))
-            || self.names_one_type_in_both(file, &callee_file, &nominal))
+            || self.names_one_type_in_both(file, type_check_file, &nominal))
         .then_some(nominal)
+    }
+
+    /// Resolve `std::make_unique<T>(...)` / `std::make_shared<T>(...)` directly
+    /// from the call-site template type argument when it names a single
+    /// unambiguous in-repo nominal type.
+    fn cpp_stdlib_smart_ptr_type(
+        &self,
+        file: &str,
+        cta: &devmap_extract::model::CppCallTypeArg,
+    ) -> Option<String> {
+        let [only] = cta.type_args.as_slice() else {
+            return None;
+        };
+        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::CStyle), only)?;
+        (self.unique_indexed_type(LangFamily::CStyle, &nominal)
+            || self.names_one_type_in_both(file, file, &nominal))
+        .then_some(nominal)
+    }
+
+    /// Resolve a C++ stdlib smart-pointer factory call (`std::make_unique<T>`,
+    /// `std::make_shared<T>`, or unqualified `make_unique<T>` / `make_shared<T>`)
+    /// to a constructor `Calls -> T` target when `T` is a single admissible
+    /// nominal type that resolves unambiguously in the repository.
+    pub(super) fn resolve_cpp_stdlib_smart_ptr_ctor(
+        &self,
+        ext: &Extraction,
+        call: &ExtractedCall,
+    ) -> Option<Resolution> {
+        if !matches!(call.callee_name.as_str(), "make_unique" | "make_shared") {
+            return None;
+        }
+        if !matches!(
+            call.receiver_expr.as_deref(),
+            None | Some("std") | Some("::std")
+        ) {
+            return None;
+        }
+        let cta = ext
+            .cpp_call_type_args
+            .iter()
+            .find(|cta| cta.start_byte == call.span.start_byte)?;
+        let [only] = cta.type_args.as_slice() else {
+            return None;
+        };
+        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::CStyle), only)?;
+        if let Some((target_file, target_symbol)) = self.lookup_in_package(&ext.file_path, &nominal)
+        {
+            let is_nominal = self.symbol_index.get(&nominal).is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|(path, kind, candidate_family, identity)| {
+                        *path == target_file
+                            && **identity == *target_symbol
+                            && LangFamily::CStyle.admits(*candidate_family)
+                            && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                    })
+            });
+            if is_nominal {
+                return Some(if target_file == ext.file_path {
+                    Resolution::SameFile {
+                        target_symbol,
+                        target_file,
+                    }
+                } else {
+                    Resolution::ImportScoped {
+                        target_symbol,
+                        target_file,
+                        imported_from: format!("std::{}", call.callee_name),
+                    }
+                });
+            }
+        }
+        let candidates = self.symbol_index.get(&nominal)?;
+        let mut hits = candidates.iter().filter(|(_, kind, candidate_family, _)| {
+            LangFamily::CStyle.admits(*candidate_family)
+                && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+        });
+        let (target_file, _, _, target_symbol) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(if target_file == &ext.file_path {
+            Resolution::SameFile {
+                target_symbol: target_symbol.to_string(),
+                target_file: target_file.clone(),
+            }
+        } else {
+            Resolution::ImportScoped {
+                target_symbol: target_symbol.to_string(),
+                target_file: target_file.clone(),
+                imported_from: format!("std::{}", call.callee_name),
+            }
+        })
+    }
+
+    /// Substitute C++ template type parameters in a written return type string
+    /// (e.g. `std::unique_ptr<T>` with `T = Service` -> `std::unique_ptr<Service>`)
+    /// before `CPP_DEREF_TRANSPARENT` unwrapping.
+    ///
+    /// Returns `Some((instantiated, did_substitute))` on success, or `None` to
+    /// abstain when a referenced type parameter is missing a call-site argument
+    /// or participates in a dependent member type (`T::type`).
+    fn cpp_instantiate_template_return(
+        written: &str,
+        type_params: &[String],
+        cta: Option<&devmap_extract::model::CppCallTypeArg>,
+    ) -> Option<(String, bool)> {
+        let mut out = String::with_capacity(written.len());
+        let mut did_sub = false;
+        let bytes = written.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &written[start..i];
+                let prev_is_qualifier = written[..start].trim_end().ends_with("::")
+                    || written[..start].trim_end().ends_with('.');
+                let next_is_qualifier = written[i..].trim_start().starts_with("::");
+                if !prev_is_qualifier {
+                    if let Some(tp_idx) = type_params.iter().position(|tp| tp == ident) {
+                        if next_is_qualifier {
+                            return None;
+                        }
+                        let arg = cta?.type_args.get(tp_idx)?;
+                        out.push_str(arg);
+                        did_sub = true;
+                        continue;
+                    }
+                }
+                out.push_str(ident);
+            } else {
+                let ch = written[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Some((out, did_sub))
     }
 
     pub(super) fn unique_js_ts_interface(&self, name: &str) -> bool {

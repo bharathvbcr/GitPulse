@@ -180,10 +180,17 @@ impl Resolver {
     }
 
     /// The TypeScript sources a NodeNext/Node16 specifier ending in a JavaScript
-    /// extension can mean: `./a.js` is `a.ts` or `a.tsx`, `./a.jsx` is `a.tsx`,
-    /// `./a.mjs` is `a.mts`, `./a.cjs` is `a.cts`. Empty for any other ending.
+    /// or declaration extension can mean: `./a.js` or `./a.d.ts` is `a.ts` or
+    /// `a.tsx`, `./a.jsx` is `a.tsx`, `./a.mjs` or `./a.d.mts` is `a.mts`,
+    /// `./a.cjs` or `./a.d.cts` is `a.cts`. Empty for any other ending.
     pub(super) fn nodenext_source_siblings(base: &str) -> Vec<String> {
-        let (stem, extensions): (&str, &[&str]) = if let Some(stem) = base.strip_suffix(".js") {
+        let (stem, extensions): (&str, &[&str]) = if let Some(stem) = base.strip_suffix(".d.ts") {
+            (stem, &[".ts", ".tsx"])
+        } else if let Some(stem) = base.strip_suffix(".d.mts") {
+            (stem, &[".mts"])
+        } else if let Some(stem) = base.strip_suffix(".d.cts") {
+            (stem, &[".cts"])
+        } else if let Some(stem) = base.strip_suffix(".js") {
             (stem, &[".ts", ".tsx"])
         } else if let Some(stem) = base.strip_suffix(".jsx") {
             (stem, &[".tsx"])
@@ -256,13 +263,59 @@ impl Resolver {
             .max_by_key(|(package, _)| package.name.len())
     }
 
+    /// Target paths `package.subpath_exports` maps `subpath` to: exact key
+    /// match (`"./v4"`) first, else the longest-prefix single-star wildcard
+    /// pattern (`"./*"`, `"./v4/*"`) with `*` substituted.
+    fn workspace_subpath_targets(
+        package: &devmap_extract::workspaces::WorkspacePackage,
+        subpath: &str,
+    ) -> Vec<String> {
+        let export_key = format!("./{subpath}");
+        if let Some(targets) = package.subpath_exports.get(&export_key) {
+            return targets.clone();
+        }
+        let mut best: Option<(usize, usize, &str, &Vec<String>)> = None;
+        for (pattern, targets) in &package.subpath_exports {
+            let Some((prefix, suffix)) = pattern.split_once('*') else {
+                continue;
+            };
+            if suffix.contains('*') {
+                continue;
+            }
+            let Some(star) = export_key
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+            else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some((best_prefix, best_suffix, _, _)) => {
+                    (prefix.len(), suffix.len()) > (best_prefix, best_suffix)
+                }
+            };
+            if better {
+                best = Some((prefix.len(), suffix.len(), star, targets));
+            }
+        }
+        match best {
+            Some((_, _, star, targets)) => targets
+                .iter()
+                .map(|target| target.replacen('*', star, 1))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// The indexed file a workspace package specifier names.
     ///
     /// The package root asks the manifest's own entries first (`types`, `module`,
     /// `main`, `exports["."]`), then the conventional source entries — a
     /// `main` of `dist/index.js` is the build output of `src/index.ts`, and
-    /// the tree holds the source. A subpath is tried under the package
-    /// directory and under its `src/`.
+    /// the tree holds the source. A subpath consults `exports` subpath mappings
+    /// (exact and single-star wildcards, mapping build-output targets such as
+    /// `dist/*.js` to indexed sources) before falling back to `subpath` and
+    /// `src/<subpath>`.
     pub(super) fn resolve_workspace_package(&self, specifier: &str) -> Option<String> {
         let (package, subpath) = self.workspace_package_for(specifier)?;
         let join = |relative: &str| {
@@ -273,15 +326,42 @@ impl Resolver {
                 Self::normalize_rel(&package.dir, relative)
             }
         };
+        let push_target_bases = |target: &str, bases: &mut Vec<String>| {
+            let rel = target.trim_start_matches("./");
+            if let Some(joined) = join(rel) {
+                bases.push(joined);
+            }
+            for build_prefix in ["dist/esm/", "dist/cjs/", "dist/", "build/", "lib/"] {
+                if let Some(rest) = rel.strip_prefix(build_prefix) {
+                    if let Some(src_joined) = join(&format!("src/{rest}")) {
+                        bases.push(src_joined);
+                    }
+                    if let Some(root_joined) = join(rest) {
+                        bases.push(root_joined);
+                    }
+                    return;
+                }
+            }
+            if !rel.starts_with("src/") {
+                if let Some(src_joined) = join(&format!("src/{rel}")) {
+                    bases.push(src_joined);
+                }
+            }
+        };
         let mut bases: Vec<String> = Vec::new();
         if subpath.is_empty() {
-            bases.extend(package.entries.iter().filter_map(|entry| join(entry)));
+            for entry in &package.entries {
+                push_target_bases(entry, &mut bases);
+            }
             bases.extend(
                 ["src/index", "index"]
                     .iter()
                     .filter_map(|entry| join(entry)),
             );
         } else {
+            for target in Self::workspace_subpath_targets(package, subpath) {
+                push_target_bases(&target, &mut bases);
+            }
             bases.extend(
                 [subpath.to_string(), format!("src/{subpath}")]
                     .iter()

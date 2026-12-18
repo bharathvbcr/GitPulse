@@ -71,6 +71,7 @@ impl EvidenceRole {
 pub struct EvidenceUnit {
     #[serde(flatten)]
     pub hit: SymbolHit,
+    #[serde(skip_serializing)]
     pub qualified_name: String,
     pub role: EvidenceRole,
     /// Qualified names of other hits this one calls, over admitted edges.
@@ -95,10 +96,30 @@ pub struct EvidenceFile {
     pub units: Vec<EvidenceUnit>,
 }
 
+/// Maximum number of deduplicated files emitted in [`EvidencePack::ranked_files`].
+pub const EVIDENCE_MAX_RANKED_FILES: usize = 100;
+
+/// Lightweight file-level entry in the full un-truncated ranking of an
+/// [`EvidencePack`], independent of the verbatim snippet token budget.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankedEvidenceFile {
+    pub file_path: String,
+    pub role: EvidenceRole,
+    /// Best score among this file's ranked symbols.
+    pub score: f32,
+    /// Up to 3 highest-ranked symbol names in this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_symbols: Vec<String>,
+}
+
 /// An `ask` answer grouped by file. Envelope fields are `ask`'s, unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidencePack {
     pub files: Vec<EvidenceFile>,
+    /// Full deduplicated file-level ranking before snippet token budgeting,
+    /// capped at [`EVIDENCE_MAX_RANKED_FILES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranked_files: Vec<RankedEvidenceFile>,
     /// Test files reaching the implementation hits over inbound call edges,
     /// nearest first, excluding test files already in `files`. Its own
     /// counters and `walk_incomplete` describe it; they are not the hits'.
@@ -181,17 +202,22 @@ pub fn assemble(
     let mut units: Vec<EvidenceUnit> = items
         .into_iter()
         .zip(qualified.iter().cloned())
-        .map(|(hit, qualified_name)| EvidenceUnit {
-            role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
-                EvidenceRole::Test
-            } else {
-                EvidenceRole::Implementation
-            },
-            hit,
-            qualified_name,
-            calls: Vec::new(),
-            called_by: Vec::new(),
-            contained_in: None,
+        .map(|(mut hit, qualified_name)| {
+            if hit.qualified_name.is_empty() {
+                hit.qualified_name = qualified_name.clone();
+            }
+            EvidenceUnit {
+                role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
+                    EvidenceRole::Test
+                } else {
+                    EvidenceRole::Implementation
+                },
+                hit,
+                qualified_name,
+                calls: Vec::new(),
+                called_by: Vec::new(),
+                contained_in: None,
+            }
         })
         .collect();
 
@@ -248,6 +274,7 @@ pub fn assemble(
 
     Ok(EvidencePack {
         files,
+        ranked_files: Vec::new(),
         related_tests,
         coverage_gap: None,
         source_freshness,
@@ -262,6 +289,54 @@ pub fn assemble(
         scope,
         recovery,
     })
+}
+
+/// Build the full deduplicated file-level ranking from the complete ranked
+/// symbol order before snippet token budgeting.
+pub fn build_ranked_files(
+    symbols: &[devmap_store::StoredSymbol],
+    ordered: &[(usize, f32)],
+    test_symbols: &HashSet<String>,
+    limit: usize,
+) -> Vec<RankedEvidenceFile> {
+    let mut by_file_idx: HashMap<&str, usize> = HashMap::new();
+    let mut ranked: Vec<RankedEvidenceFile> = Vec::new();
+    let mut all_test: Vec<bool> = Vec::new();
+
+    for &(pos, score) in ordered {
+        let sym = &symbols[pos];
+        let sym_is_test = is_test_path(&sym.path) || test_symbols.contains(&sym.qualified_name);
+        if let Some(&idx) = by_file_idx.get(sym.path.as_str()) {
+            let entry = &mut ranked[idx];
+            if score > entry.score {
+                entry.score = score;
+            }
+            if entry.top_symbols.len() < 3 && !entry.top_symbols.contains(&sym.name) {
+                entry.top_symbols.push(sym.name.clone());
+            }
+            if !sym_is_test {
+                all_test[idx] = false;
+                entry.role = EvidenceRole::Implementation;
+            }
+        } else if ranked.len() < limit {
+            let idx = ranked.len();
+            by_file_idx.insert(sym.path.as_str(), idx);
+            let file_is_test = is_test_path(&sym.path) || sym_is_test;
+            all_test.push(file_is_test);
+            ranked.push(RankedEvidenceFile {
+                file_path: sym.path.clone(),
+                role: if file_is_test {
+                    EvidenceRole::Test
+                } else {
+                    EvidenceRole::Implementation
+                },
+                score,
+                top_symbols: vec![sym.name.clone()],
+            });
+        }
+    }
+
+    ranked
 }
 
 /// Attach the admitted call edges whose two ends are both hits.
@@ -421,6 +496,7 @@ mod tests {
     fn hit(path: &str, name: &str, span: (u32, u32), source: &str, score: f32) -> SymbolHit {
         SymbolHit {
             symbol_name: name.to_string(),
+            qualified_name: format!("{path}::{name}"),
             file_path: path.to_string(),
             kind: "function".to_string(),
             span,

@@ -558,7 +558,12 @@ fn collect_unresolved_handoffs(
                 .unwrap_or_default();
             path == sub_area || path.starts_with(&format!("{sub_area}/"))
         };
-        for sub in subsystems {
+        let empty_aux = Vec::new();
+        let aux_areas = graph
+            .get("auxiliary_areas")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty_aux);
+        for sub in subsystems.iter().chain(aux_areas.iter()) {
             let raw_area = sub
                 .get("area")
                 .or_else(|| sub.get("id"))

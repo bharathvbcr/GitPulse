@@ -136,6 +136,26 @@ pub(crate) fn extract_field_type(
             None => return None,
         }
     };
+    // A Rust collection field (`Vec<T>`, `VecDeque<T>`, `HashSet<T>`,
+    // `BTreeSet<T>`, `&[T]`, `[T; N]`, through `&`/`Arc`/`Rc`/`Box`) records
+    // its element type in its own slot (`model::RUST_ELEMENT_SLOT`) before the
+    // nominal-type early return below so slice/array fields are covered too.
+    if lang == "rust" {
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            let raw_ty = get_node_text(ty_node, source);
+            if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
+                references.push(ExtractedReference {
+                    name: elem.to_string(),
+                    kind: ReferenceKind::Type,
+                    span: node_span(node),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_ELEMENT_SLOT)),
+                    receiver_expr: None,
+                    access_mode: None,
+                });
+            }
+        }
+    }
     // Both halves are gated on the type resolving, which is the original Go
     // arm's shape and not an accident of it: a package qualifier with no type
     // beside it says a field came from somewhere without saying what it is, and
@@ -145,7 +165,9 @@ pub(crate) fn extract_field_type(
     // Go names a foreign type through its package (`*pkg.Lease`), and that is
     // the half saying which file the type lives in. `declared_types` namespaces
     // it under `@mod` rather than `@type`, so the two cannot overwrite.
-    if let Some(qualifier) = field.qualifier.filter(|q| !q.is_empty()) {
+    let qualifier = field.qualifier.filter(|q| !q.is_empty());
+    let has_qualifier = qualifier.is_some();
+    if let Some(qualifier) = qualifier {
         references.push(ExtractedReference {
             name: qualifier,
             kind: ReferenceKind::TypeQualifier,
@@ -181,6 +203,9 @@ pub(crate) fn extract_field_type(
         if let Some(target) = node
             .child_by_field_name("type")
             .and_then(|ty| crate::treesitter::rust_weak_target(ty, source))
+            .filter(|target| {
+                !crate::treesitter::rust_is_enclosing_type_parameter(node, source, target)
+            })
         {
             references.push(ExtractedReference {
                 name: target,
@@ -212,6 +237,12 @@ pub(crate) fn extract_field_type(
                 access_mode: None,
             });
         }
+    }
+    if lang == "rust"
+        && !has_qualifier
+        && crate::treesitter::rust_is_enclosing_type_parameter(node, source, &type_name)
+    {
+        return Some(());
     }
     references.push(ExtractedReference {
         name: type_name,
@@ -359,7 +390,8 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
             name: get_child_text(node, "name", source)?,
             type_name: node
                 .child_by_field_name("type")
-                .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0)),
+                .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0))
+                .filter(|name| !crate::treesitter::is_rust_primitive_or_slice_type(name)),
             qualifier: node
                 .child_by_field_name("type")
                 .and_then(|ty| crate::treesitter::rust_type_qualifier(ty, source, 0)),
@@ -514,7 +546,7 @@ fn c_field(node: Node, source: &str) -> Option<FieldType> {
 
 /// Whether a C/C++/CUDA type node names no nominal user type: builtins,
 /// `auto`, anonymous aggregates, or a deref-transparent wrapper around one.
-fn c_type_is_refused(ty: Node, source: &str) -> bool {
+pub(crate) fn c_type_is_refused(ty: Node, source: &str) -> bool {
     match ty.kind() {
         "primitive_type" | "sized_type_specifier" | "placeholder_type_specifier" => true,
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
@@ -810,6 +842,8 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
 /// Read a TypeScript or TSX field declaration:
 /// - `public_field_definition`: class field (`private svc: Service;`)
 /// - `property_signature`: direct member of an `interface_body` (`svc: Service;`)
+///   or of an `object_type` directly inside a `type_alias_declaration`
+///   (`type Foo = { svc: Service };`)
 /// - `required_parameter` / `optional_parameter`: constructor parameter property
 ///   carrying an accessibility, `readonly`, or `override` modifier inside a
 ///   `constructor(...)` parameter list.
@@ -820,7 +854,13 @@ fn ts_field(node: Node, source: &str) -> Option<FieldType> {
             node.child_by_field_name("type"),
         ),
         "property_signature" => {
-            if !bounded_parent(node).is_some_and(|parent| parent.kind() == "interface_body") {
+            let in_named_owner = bounded_parent(node).is_some_and(|parent| {
+                parent.kind() == "interface_body"
+                    || (parent.kind() == "object_type"
+                        && bounded_parent(parent)
+                            .is_some_and(|grand| grand.kind() == "type_alias_declaration"))
+            });
+            if !in_named_owner {
                 return None;
             }
             (
@@ -1121,6 +1161,7 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
             | "struct_declaration"
             | "record_declaration"
             | "interface_declaration"
+            | "type_alias_declaration"
             | "object_declaration"
             | "trait_item"
             | "contract_declaration"

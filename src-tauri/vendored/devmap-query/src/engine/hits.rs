@@ -156,6 +156,7 @@ pub(super) fn hit_from_stored(
         capped_file_as_lead(&row.kind, cap_source_span(source_span, token_budget));
     SymbolHit {
         symbol_name: row.name,
+        qualified_name: row.qualified_name,
         file_path: row.path,
         kind: row.kind,
         span,

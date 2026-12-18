@@ -70,6 +70,8 @@ pub(crate) struct Binders<'tree, 'src> {
     source: &'src str,
     /// Block id → that block's `let`s; see [`BlockLets`].
     blocks: HashMap<usize, BlockLets<'tree>>,
+    /// Lazily computed `[vec_shadowed, format_shadowed]` for the file.
+    shadowed_prelude_macros: Option<[bool; 2]>,
 }
 
 impl<'tree, 'src> Binders<'tree, 'src> {
@@ -77,7 +79,27 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         Self {
             source,
             blocks: HashMap::new(),
+            shadowed_prelude_macros: None,
         }
+    }
+
+    fn prelude_macro_is_shadowed(&mut self, use_node: Node<'tree>, name: &str) -> bool {
+        let idx = match name {
+            "vec" => 0,
+            "format" => 1,
+            _ => return true,
+        };
+        let flags = *self.shadowed_prelude_macros.get_or_insert_with(|| {
+            if !self.source.contains("macro_rules!") && !self.source.contains("use ") {
+                return [false, false];
+            }
+            let mut root = use_node;
+            while let Some(parent) = bounded_parent(root) {
+                root = parent;
+            }
+            file_shadows_prelude_macros(root, self.source)
+        });
+        flags[idx]
     }
 
     /// The nominal type `name` has at `use_node`, when its binder states it.
@@ -94,13 +116,23 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         name: &str,
         scope: Node<'tree>,
     ) -> Option<String> {
-        type_of_local(self, use_node, name, scope, 0).and_then(|ty| {
-            rust_type_name(ty, self.source, 0).or_else(|| {
-                // A `vec![Hidden]` element is written as a value expression,
-                // and a capitalised identifier there names the type.
-                (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+        type_of_local(self, use_node, name, scope, 0)
+            .and_then(|ty| {
+                rust_type_name(ty, self.source, 0).or_else(|| {
+                    // A `vec![Hidden]` element is written as a value expression,
+                    // and a capitalised identifier there names the type.
+                    (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+                })
             })
-        })
+            .or_else(|| {
+                if !is_plain_ident(name) {
+                    return None;
+                }
+                match binder_of(self, use_node, name, scope)? {
+                    Binder::Value(value) => direct_prelude_value_type(self, use_node, value),
+                    _ => None,
+                }
+            })
     }
 
     /// What the binder says about `name` that only the whole corpus can turn
@@ -214,6 +246,100 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         }
     }
 
+    /// The collection expression chain (`ext.calls`, `self.items`, etc.) that
+    /// `name` iterates over when its binder is a `for` loop or an iterator
+    /// closure whose element type could not be determined locally.
+    ///
+    /// Populates `LocalBinding::element_of` so the resolver can evaluate the
+    /// collection's raw field/chain type and peel its collection wrapper.
+    pub(crate) fn binder_element_of(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> Option<String> {
+        if !is_plain_ident(name) {
+            return None;
+        }
+        let source = self.source;
+        match binder_of(self, use_node, name, scope)? {
+            Binder::Loop(iterable) => loop_element_of(iterable, source),
+            Binder::ClosureParam(closure, index) => closure_element_of(closure, index, source),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` at `use_node` is bound by a local `let`, `for`, `match`,
+    /// `if let`/`while let`, or closure parameter inside `scope` (rather than
+    /// `scope`'s own parameter), shadowing any parameter-level `declared_type`.
+    pub(crate) fn binder_shadows_param(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> bool {
+        if !is_plain_ident(name) {
+            return false;
+        }
+        let source = self.source;
+        let mut child = use_node;
+        for _ in 0..MAX_CLIMB {
+            let Some(parent) = bounded_parent(child) else {
+                return false;
+            };
+            if parent.id() == scope.id() {
+                return false;
+            }
+            match parent.kind() {
+                "block" => {
+                    if self.preceding_let(parent, child, name).is_some() {
+                        return true;
+                    }
+                }
+                "for_expression" => {
+                    if parent
+                        .child_by_field_name("body")
+                        .is_some_and(|b| b.id() == child.id())
+                        && parent
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "closure_expression" => {
+                    if parent
+                        .child_by_field_name("parameters")
+                        .is_some_and(|p| pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "match_arm" => {
+                    if parent
+                        .child_by_field_name("pattern")
+                        .is_some_and(|p| p.id() != child.id() && pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "if_expression" | "while_expression" => {
+                    if let Some(cond) = parent.child_by_field_name("condition") {
+                        if cond.id() != child.id()
+                            && matches!(cond.kind(), "let_condition" | "let_chain")
+                            && pattern_mentions(cond, name, source)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            child = parent;
+        }
+        false
+    }
+
     /// The last `let` in `block` before `child` that binds `name`.
     ///
     /// `Some(None)` is a `let` that binds the name in a shape this pass does
@@ -305,8 +431,106 @@ fn wrapped_value_hint(call: Node, source: &str) -> Option<String> {
     None
 }
 
+/// Whether the file declares a local `macro_rules! vec` / `format` or imports
+/// `vec` / `format` from a non-stdlib path. Bounded to avoid adversarial trees;
+/// if the walk cap is reached, fails closed (`[true, true]`).
+fn file_shadows_prelude_macros(root: Node, source: &str) -> [bool; 2] {
+    let mut flags = [false, false];
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 8192 {
+            return [true, true];
+        }
+        match node.kind() {
+            "macro_definition" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    match get_node_text(name_node, source).trim() {
+                        "vec" => flags[0] = true,
+                        "format" => flags[1] = true,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            "use_declaration" => {
+                let text = get_node_text(node, source);
+                let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let is_stdlib = compact.starts_with("usestd::")
+                    || compact.starts_with("usealloc::")
+                    || compact.starts_with("use::std::")
+                    || compact.starts_with("use::alloc::")
+                    || compact.starts_with("pubusestd::")
+                    || compact.starts_with("pubusealloc::");
+                if !is_stdlib {
+                    let has_ident = |ident: &str| {
+                        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|tok| tok == ident)
+                    };
+                    if has_ident("vec") {
+                        flags[0] = true;
+                    }
+                    if has_ident("format") {
+                        flags[1] = true;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if flags[0] && flags[1] {
+            return flags;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    flags
+}
+
+/// Prelude type of a direct `vec!`, `format!`, or string literal initializer.
+///
+/// Only assigns `Vec` or `String` when the macro is confirmed to originate from
+/// the Rust prelude (`vec!`/`format!` with no local macro or non-stdlib import
+/// shadowing it) or an explicit `std::`/`alloc::` path.
+fn direct_prelude_value_type<'tree>(
+    binders: &mut Binders<'tree, '_>,
+    use_node: Node<'tree>,
+    value: Node<'tree>,
+) -> Option<String> {
+    match value.kind() {
+        "string_literal" | "raw_string_literal" => Some("str".to_string()),
+        "macro_invocation" => {
+            let macro_node = value.child_by_field_name("macro")?;
+            let macro_text = get_node_text(macro_node, binders.source);
+            let compact: String = macro_text.chars().filter(|c| !c.is_whitespace()).collect();
+            match compact.as_str() {
+                "std::vec" | "alloc::vec" | "::std::vec" | "::alloc::vec" => {
+                    Some("Vec".to_string())
+                }
+                "std::format" | "alloc::format" | "::std::format" | "::alloc::format" => {
+                    Some("String".to_string())
+                }
+                "vec" => {
+                    (!binders.prelude_macro_is_shadowed(use_node, "vec")).then(|| "Vec".to_string())
+                }
+                "format" => (!binders.prelude_macro_is_shadowed(use_node, "format"))
+                    .then(|| "String".to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `T::f()` / `T::f()?` for a call written `path::T::f(..)`, and `f()` /
 /// `m::f()` (each optionally under `?`) for a free function's value.
+///
+/// Preserves explicit `std::`/`core::`/`alloc::` crate prefixes on associated
+/// type calls (e.g. `std::process::Command::new()`) so the resolver retains the
+/// stdlib module origin on the originating binding.
 fn associated_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<String> {
     if call.kind() != "call_expression" {
         return None;
@@ -328,17 +552,36 @@ fn associated_call_hint(call: Node, unwrapped: bool, source: &str) -> Option<Str
     if !is_plain_ident(&method) {
         return None;
     }
-    let type_name = path.rsplit("::").next()?.trim();
-    let type_name = type_name.split('<').next()?.trim();
+    let trimmed = path.trim();
+    let normalized = trimmed.strip_prefix("::").unwrap_or(trimmed);
+    let mut segments: Vec<&str> = normalized.split("::").map(str::trim).collect();
+    if segments.last().is_some_and(|seg| seg.starts_with('<')) {
+        segments.pop();
+    }
+    let raw_last = segments.pop()?;
+    let type_name = raw_last.split('<').next()?.trim();
     // A type is capitalised: `T::f()`. Anything else is a module path to a free
     // function (`sub::f()`, `crate::m::f()`), kept whole so the resolver can
     // place the module.
     if type_name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return is_plain_ident(type_name).then(|| format!("{type_name}::{method}(){suffix}"));
+        if !is_plain_ident(type_name) {
+            return None;
+        }
+        if !segments.is_empty()
+            && segments.iter().all(|seg| is_plain_ident(seg))
+            && matches!(segments[0], "std" | "core" | "alloc")
+        {
+            return Some(format!(
+                "{}::{type_name}::{method}(){suffix}",
+                segments.join("::")
+            ));
+        }
+        return Some(format!("{type_name}::{method}(){suffix}"));
     }
-    path.split("::")
+    normalized
+        .split("::")
         .all(is_plain_ident)
-        .then(|| format!("{path}::{method}(){suffix}"))
+        .then(|| format!("{normalized}::{method}(){suffix}"))
 }
 
 /// `|f|k|p` for parameter `p` of a closure that is argument `k` of `f(..)`.
@@ -515,9 +758,7 @@ fn binder_of<'tree>(
                 let body = parent.child_by_field_name("body")?;
                 if body.id() == child.id() && pattern_mentions(pattern, name, source) {
                     let value = parent.child_by_field_name("value")?;
-                    return (pattern.kind() == "identifier"
-                        && get_node_text(pattern, source) == name)
-                        .then_some(Binder::Loop(value));
+                    return simple_pattern_is(pattern, name, source).then_some(Binder::Loop(value));
                 }
             }
             "closure_expression" => {
@@ -890,6 +1131,114 @@ fn plain_chain(node: Node, source: &str, depth: usize) -> Option<String> {
     }
 }
 
+/// Iterator adapters that preserve the yielded item type without transforming it.
+const ITEM_PRESERVING_ADAPTERS: &[&str] = &[
+    "filter",
+    "take_while",
+    "skip_while",
+    "skip",
+    "take",
+    "rev",
+    "inspect",
+    "peekable",
+    "by_ref",
+    "step_by",
+    "cloned",
+    "copied",
+];
+
+/// Zero-argument iterator constructors (standard library and Rayon parallel iterators).
+const ITER_METHODS: &[&str] = &[
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "par_iter",
+    "par_iter_mut",
+    "into_par_iter",
+];
+
+/// Whether `closure` is the item-receiving argument of an iterator adapter call
+/// and `param` is the item parameter. Returns the call's receiver expression
+/// and the call node itself when true.
+fn closure_adapter_receiver<'tree>(
+    closure: Node<'tree>,
+    param: usize,
+    source: &str,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
+    let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
+    let (receiver, method, _) = method_call(call, source)?;
+    let mut cursor = arguments.walk();
+    let arg = arguments
+        .named_children(&mut cursor)
+        .filter(|child| !child.kind().ends_with("comment"))
+        .position(|child| child.id() == closure.id())?;
+    let receives_item = match method.as_str() {
+        "filter" | "take_while" | "skip_while" | "map" | "for_each" | "any" | "all" | "find"
+        | "position" | "filter_map" | "flat_map" | "inspect" | "find_map" | "max_by_key"
+        | "min_by_key" | "try_for_each" | "find_any" | "find_first" => arg == 0 && param == 0,
+        "fold" => arg == 1 && param == 1,
+        _ => false,
+    };
+    receives_item.then_some((receiver, call))
+}
+
+/// Peel item-preserving iterator adapters from `chain`, stopping at `iter*` /
+/// `par_iter*` (which is left for the caller to unwrap) or a non-call base.
+/// Returns `None` if a type-changing adapter (such as `map` or `flat_map`) or
+/// an unrecognized method appears in the chain.
+fn peel_iter_adapters<'tree>(mut chain: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    for _ in 0..MAX_PEEL {
+        let Some((inner, adapter, args)) = method_call(chain, source) else {
+            return Some(chain);
+        };
+        if ITEM_PRESERVING_ADAPTERS.contains(&adapter.as_str()) {
+            chain = inner;
+            continue;
+        }
+        if args.named_child_count() != 0 || !ITER_METHODS.contains(&adapter.as_str()) {
+            return None;
+        }
+        return Some(chain);
+    }
+    None
+}
+
+/// Strip leading `&`/`&mut`, parentheses, item-preserving iterator adapters,
+/// and zero-arg `iter*`/`par_iter*` from a loop iterable, returning the
+/// underlying `plain_chain` (`ext.calls`, `self.items`, etc.).
+fn loop_element_of(iterable: Node, source: &str) -> Option<String> {
+    let mut collection = peel_iter_adapters(iterable, source)?;
+    for _ in 0..MAX_PEEL {
+        if matches!(
+            collection.kind(),
+            "reference_expression" | "parenthesized_expression"
+        ) {
+            collection = collection
+                .child_by_field_name("value")
+                .or_else(|| collection.named_child(0))?;
+            continue;
+        }
+        if let Some((receiver, method, args)) = method_call(collection, source) {
+            if args.named_child_count() != 0 || !ITER_METHODS.contains(&method.as_str()) {
+                return None;
+            }
+            collection = receiver;
+            continue;
+        }
+        break;
+    }
+    plain_chain(collection, source, 0)
+}
+
+/// Collection `plain_chain` for an iterator closure parameter (e.g.
+/// `self.batches.par_iter().filter(..).for_each(|b| ..)` -> `"self.batches"`).
+fn closure_element_of(closure: Node, param: usize, source: &str) -> Option<String> {
+    let (receiver, _) = closure_adapter_receiver(closure, param, source)?;
+    let chain = peel_iter_adapters(receiver, source)?;
+    loop_element_of(chain, source)
+}
+
 /// The element a `for` loop binds over a local collection.
 fn loop_element<'tree>(
     binders: &mut Binders<'tree, '_>,
@@ -902,9 +1251,7 @@ fn loop_element<'tree>(
     if collection.kind() == "reference_expression" {
         collection = collection.child_by_field_name("value")?;
     } else if let Some((receiver, method, args)) = method_call(collection, source) {
-        if args.named_child_count() != 0
-            || !matches!(method.as_str(), "iter" | "iter_mut" | "into_iter")
-        {
+        if args.named_child_count() != 0 || !ITER_METHODS.contains(&method.as_str()) {
             return None;
         }
         collection = receiver;
@@ -922,8 +1269,10 @@ fn loop_element<'tree>(
         type_of_local(binders, collection, &local, scope, hops + 1)?,
         source,
     )?;
-    if ty.kind() == "array_type" {
-        return ty.child_by_field_name("element");
+    if matches!(ty.kind(), "array_type" | "slice_type") {
+        return ty
+            .child_by_field_name("element")
+            .or_else(|| ty.named_child(0));
     }
     single_argument_of(ty, &["Vec", "VecDeque", "HashSet", "BTreeSet"], source)
 }
@@ -978,59 +1327,12 @@ fn closure_element<'tree>(
     hops: usize,
 ) -> Option<Node<'tree>> {
     let source = binders.source;
-    let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
-    let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
-    let (receiver, method, _) = method_call(call, source)?;
-    let mut cursor = arguments.walk();
-    let arg = arguments
-        .named_children(&mut cursor)
-        .filter(|child| !child.kind().ends_with("comment"))
-        .position(|child| child.id() == closure.id())?;
-    let receives_item = match method.as_str() {
-        "filter" | "take_while" | "skip_while" | "map" | "for_each" | "any" | "all" | "find"
-        | "position" | "filter_map" | "flat_map" | "inspect" | "find_map" | "max_by_key"
-        | "min_by_key" => arg == 0 && param == 0,
-        "fold" => arg == 1 && param == 1,
-        _ => false,
-    };
-    if !receives_item {
-        return None;
-    }
+    let (receiver, call) = closure_adapter_receiver(closure, param, source)?;
     let mut scope = bounded_parent(call)?;
     while scope.kind() != "function_item" {
         scope = bounded_parent(scope)?;
     }
-    let mut chain = receiver;
-    for _ in 0..MAX_PEEL {
-        let Some((inner, adapter, args)) = method_call(chain, source) else {
-            break;
-        };
-        if matches!(
-            adapter.as_str(),
-            "filter"
-                | "take_while"
-                | "skip_while"
-                | "skip"
-                | "take"
-                | "rev"
-                | "inspect"
-                | "peekable"
-                | "by_ref"
-                | "step_by"
-                | "cloned"
-                | "copied"
-        ) {
-            chain = inner;
-            continue;
-        }
-        // `v.iter()` and friends are `loop_element`'s own subject.
-        if args.named_child_count() != 0
-            || !matches!(adapter.as_str(), "iter" | "iter_mut" | "into_iter")
-        {
-            return None;
-        }
-        break;
-    }
+    let chain = peel_iter_adapters(receiver, source)?;
     loop_element(binders, chain, scope, hops)
 }
 

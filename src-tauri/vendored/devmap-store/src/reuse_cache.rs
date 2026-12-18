@@ -14,12 +14,17 @@ use std::path::{Path, PathBuf};
 
 use devmap_analyze::AnalysisStatus;
 use devmap_extract::model::Extraction;
+use devmap_resolve::lsp::{
+    compute_file_site_keys, resolve_server_binary, site_is_lsp_eligible, LspFileEnrichment,
+    LspSiteKey, LSP_SERVERS,
+};
 use devmap_resolve::resolver::{
     resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
-    ReusedFileResolution,
+    ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
 };
-use devmap_resolve::{LimitPolicy, ResolutionLimits, Resolver};
+use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Store;
@@ -29,8 +34,40 @@ const REUSE_BLOB_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// A reuse blob's file name: its JSON in a checksummed zstd frame.
 const REUSE_BLOB_SUFFIX: &str = ".json.zst";
 
+/// File-scoped cached LSP enrichment for one unchanged source file.
+///
+/// Keyed by `(file_path, content_hash, server_binary, server_version,
+/// binary_sha256, index_deps, target_file_hashes)` so any edit to the file,
+/// any cross-file resolver index bucket the file queried, any target file named
+/// by its cached LSP edges, or any change to the installed language server
+/// binary invalidates the blob and forces a fresh syntax + LSP pass for that
+/// file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LspFileReuseBlob {
+    pub file_path: String,
+    pub content_hash: u64,
+    pub server_binary: String,
+    pub server_version: String,
+    pub binary_sha256: String,
+    pub index_deps: Vec<(u64, u64)>,
+    pub target_file_hashes: BTreeMap<String, u64>,
+    pub edges: Vec<ResolvedEdge>,
+    pub resolved_site_keys: Vec<LspSiteKey>,
+}
+
+/// Counts of cached LSP edges and sites re-applied during an incremental
+/// `--lsp` build or daemon drain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LspReuseApplied {
+    pub files_reused: usize,
+    pub edges_reused: usize,
+    pub sites_reused: usize,
+}
+
 pub struct LoadedReuse {
     pub files: BTreeMap<String, ReusedFileResolution>,
+    pub lsp_files: BTreeMap<String, LspFileReuseBlob>,
     pub usage: Option<ResolutionBudgetUsage>,
     pub diagnostics: Vec<String>,
 }
@@ -39,10 +76,36 @@ pub fn reuse_dir(repo: &Path) -> PathBuf {
     devmap_extract::paths::state_dir(repo).join(resolution_reuse_dir_name())
 }
 
+pub fn lsp_reuse_dir(repo: &Path) -> PathBuf {
+    devmap_extract::paths::state_dir(repo).join(lsp_reuse_dir_name())
+}
+
+fn lsp_reuse_dir_name() -> String {
+    format!("lsp-reuse-{RESOLUTION_REUSE_EPOCH}-zst1")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn reuse_blob_stem(file_path: &str) -> String {
@@ -117,14 +180,44 @@ pub fn load_resolution_reuse(
     disabled_rung: bool,
     limits: &ResolutionLimits,
 ) -> anyhow::Result<LoadedReuse> {
+    load_resolution_reuse_with_path(
+        repo,
+        store,
+        resolver,
+        extractions,
+        change_state,
+        full,
+        lsp,
+        None,
+        disabled_rung,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_resolution_reuse_with_path(
+    repo: &Path,
+    store: &Store,
+    resolver: &Resolver,
+    extractions: &[Extraction],
+    change_state: Option<&ChangedFileState>,
+    full: bool,
+    lsp: bool,
+    lsp_path_override: Option<&std::ffi::OsStr>,
+    disabled_rung: bool,
+    limits: &ResolutionLimits,
+) -> anyhow::Result<LoadedReuse> {
     let mut loaded = LoadedReuse {
         files: BTreeMap::new(),
+        lsp_files: BTreeMap::new(),
         usage: None,
         diagnostics: Vec::new(),
     };
-    // `--full`, `--lsp`, a cold build, and an extractor-upgrade build all
-    // resolve every file.
-    let Some(state) = change_state.filter(|state| state.can_reuse && !full && !lsp) else {
+    // `--full`, a cold build, and an extractor-upgrade build resolve every
+    // file. `--lsp` reuses unchanged files whose syntax blob is valid and
+    // either has no LSP-eligible covered sites or also carries a valid
+    // file-scoped LSP sidecar blob.
+    let Some(state) = change_state.filter(|state| state.can_reuse && !full) else {
         return Ok(loaded);
     };
     if disabled_rung {
@@ -206,11 +299,79 @@ pub fn load_resolution_reuse(
         })
         .collect();
 
+    let extraction_hashes: BTreeMap<&str, u64> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.content_hash))
+        .collect();
+    let lsp_dir = lsp.then(|| lsp_reuse_dir(repo));
+    let env_path = (lsp && lsp_path_override.is_none())
+        .then(|| std::env::var_os("PATH"))
+        .flatten();
+    let path_var = lsp_path_override.or(env_path.as_deref());
+    // Cache `(effective_binary_name, binary_sha256)` per primary server binary
+    // so each installed language server binary is hashed at most once per build.
+    let mut server_identity_cache: BTreeMap<&'static str, Option<(String, String)>> =
+        BTreeMap::new();
+
     for (file_path, result) in outcomes.into_iter().flatten() {
         match result {
             Ok(file) => {
-                if resolver.dependencies_match(&file.index_deps) {
+                if !resolver.dependencies_match(&file.index_deps) {
+                    continue;
+                }
+                if !lsp {
                     loaded.files.insert(file_path.to_string(), file);
+                    continue;
+                }
+                let covering_spec = LSP_SERVERS
+                    .iter()
+                    .copied()
+                    .find(|spec| spec.covers_path(file_path));
+                let has_eligible_site =
+                    covering_spec.is_some() && file.unresolved.iter().any(site_is_lsp_eligible);
+                if !has_eligible_site {
+                    // No unresolved site in this file will be queried against a
+                    // language server, so syntax reuse alone is exact.
+                    loaded.files.insert(file_path.to_string(), file);
+                    continue;
+                }
+                let spec = covering_spec.expect("checked above");
+                let server_identity = server_identity_cache
+                    .entry(spec.binary)
+                    .or_insert_with(|| {
+                        let (effective, resolved) =
+                            resolve_server_binary(spec, path_var, repo).ok()?;
+                        let hash = sha256_file(resolved.path()).ok()?;
+                        Some((effective.binary.to_string(), hash))
+                    })
+                    .as_ref();
+                let Some((effective_binary, binary_sha256)) = server_identity else {
+                    // Server is missing or refused: do not reuse syntax blob so
+                    // the live LSP pass sees this file and reports its status.
+                    continue;
+                };
+                let Some(lsp_dir) = lsp_dir.as_ref() else {
+                    continue;
+                };
+                match read_lsp_reuse_blob(lsp_dir, file_path, file.content_hash) {
+                    Ok(blob)
+                        if blob.file_path == file_path
+                            && blob.server_binary == *effective_binary
+                            && blob.binary_sha256 == *binary_sha256
+                            && resolver.dependencies_match(&blob.index_deps)
+                            && blob.target_file_hashes.iter().all(|(target, hash)| {
+                                extraction_hashes.get(target.as_str()) == Some(hash)
+                            }) =>
+                    {
+                        loaded.files.insert(file_path.to_string(), file);
+                        loaded.lsp_files.insert(file_path.to_string(), blob);
+                    }
+                    Ok(_) | Err(_) => {
+                        // Missing, stale, or invalid LSP sidecar: omit from
+                        // `loaded.files` so syntax resolution re-runs with
+                        // `UnresolvedReference::site: Some(...)` and the live
+                        // LSP pass queries this file.
+                    }
                 }
             }
             Err(error) => loaded
@@ -353,6 +514,210 @@ fn read_reuse_blob(
         ));
     }
     Ok(parsed)
+}
+
+fn read_lsp_reuse_blob(
+    dir: &Path,
+    file_path: &str,
+    content_hash: u64,
+) -> Result<LspFileReuseBlob, String> {
+    let path = reuse_blob_path(dir, file_path);
+    let meta = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", path.display()));
+    }
+    if meta.len() > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{} is {} bytes, over the {} byte cap",
+            path.display(),
+            meta.len(),
+            REUSE_BLOB_MAX_BYTES
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{} is {} bytes, over the {} byte cap",
+            path.display(),
+            bytes.len(),
+            REUSE_BLOB_MAX_BYTES
+        ));
+    }
+    let json = crate::inflate_json_frame(&bytes, &path.display().to_string())?;
+    if json.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{} decompresses to {} bytes, over the {} byte cap",
+            path.display(),
+            json.len(),
+            REUSE_BLOB_MAX_BYTES
+        ));
+    }
+    let parsed: LspFileReuseBlob =
+        serde_json::from_str(&json).map_err(|error| format!("{}: {error}", path.display()))?;
+    if parsed.content_hash != content_hash {
+        return Err(format!(
+            "{} content hash {:x} does not match the file {:x}",
+            path.display(),
+            parsed.content_hash,
+            content_hash
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Apply cached file-scoped LSP edges to `resolution` and remove the
+/// corresponding resolved sites from `resolution.unresolved`.
+pub fn apply_reused_lsp_blobs(
+    resolution: &mut ResolutionResult,
+    reused_lsp: &BTreeMap<String, LspFileReuseBlob>,
+) -> LspReuseApplied {
+    if reused_lsp.is_empty() {
+        return LspReuseApplied::default();
+    }
+    let mut resolved_keys: BTreeMap<&str, BTreeSet<&LspSiteKey>> = BTreeMap::new();
+    let mut edges_reused = 0usize;
+    for (file_path, blob) in reused_lsp {
+        if !blob.resolved_site_keys.is_empty() {
+            resolved_keys.insert(file_path.as_str(), blob.resolved_site_keys.iter().collect());
+        }
+        edges_reused += blob.edges.len();
+        resolution.edges.extend(blob.edges.iter().cloned());
+    }
+    let mut sites_reused = 0usize;
+    if !resolved_keys.is_empty() {
+        let site_keys = compute_file_site_keys(&resolution.unresolved);
+        let mut keep = Vec::with_capacity(resolution.unresolved.len());
+        for (site, key) in resolution.unresolved.drain(..).zip(site_keys) {
+            let matched = resolved_keys
+                .get(site.source_file.as_str())
+                .is_some_and(|keys| keys.contains(&key));
+            if matched {
+                sites_reused += 1;
+            } else {
+                keep.push(site);
+            }
+        }
+        resolution.unresolved = keep;
+    }
+    LspReuseApplied {
+        files_reused: reused_lsp.len(),
+        edges_reused,
+        sites_reused,
+    }
+}
+
+/// Persist freshly computed per-file LSP enrichment blobs and prune blobs for
+/// removed files.
+pub fn persist_lsp_reuse(
+    repo: &Path,
+    extractions: &[Extraction],
+    produced: &BTreeMap<String, ReusedFileResolution>,
+    file_enrichments: &BTreeMap<String, LspFileEnrichment>,
+) -> Result<(), String> {
+    let dir = lsp_reuse_dir(repo);
+    if file_enrichments.is_empty() && !dir.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let extraction_hashes: BTreeMap<&str, u64> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.content_hash))
+        .collect();
+    let mut binary_hashes: BTreeMap<&Path, String> = BTreeMap::new();
+    let mut blobs: Vec<(&str, LspFileReuseBlob)> = Vec::with_capacity(file_enrichments.len());
+    for (file_path, enrichment) in file_enrichments {
+        let Some(&content_hash) = extraction_hashes.get(file_path.as_str()) else {
+            continue;
+        };
+        let Some(reused_syntax) = produced.get(file_path) else {
+            continue;
+        };
+        let binary_sha256 = match binary_hashes.get(enrichment.binary_path.as_path()) {
+            Some(hash) => hash.clone(),
+            None => {
+                let hash = sha256_file(&enrichment.binary_path)?;
+                binary_hashes.insert(enrichment.binary_path.as_path(), hash.clone());
+                hash
+            }
+        };
+        let mut target_file_hashes = BTreeMap::new();
+        for edge in &enrichment.edges {
+            if let Some(&target_hash) = extraction_hashes.get(edge.target_file.as_str()) {
+                target_file_hashes.insert(edge.target_file.clone(), target_hash);
+            }
+        }
+        blobs.push((
+            file_path.as_str(),
+            LspFileReuseBlob {
+                file_path: file_path.clone(),
+                content_hash,
+                server_binary: enrichment.server_binary.clone(),
+                server_version: enrichment.server_version.clone(),
+                binary_sha256,
+                index_deps: reused_syntax.index_deps.clone(),
+                target_file_hashes,
+                edges: enrichment.edges.clone(),
+                resolved_site_keys: enrichment.resolved_site_keys.clone(),
+            },
+        ));
+    }
+    let failures: Vec<String> = blobs
+        .par_iter()
+        .filter_map(|(file_path, blob)| write_lsp_reuse_blob(&dir, file_path, blob).err())
+        .collect();
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    prune_reuse_blobs(&dir, extractions)
+        .map_err(|error| format!("could not prune stale LSP reuse blobs: {error}"))?;
+    remove_old_lsp_reuse_epochs(repo).map_err(|error| {
+        format!(
+            "the current LSP reuse cache was written, but an older epoch could not be removed: {error}"
+        )
+    })?;
+    Ok(())
+}
+
+fn write_lsp_reuse_blob(
+    dir: &Path,
+    file_path: &str,
+    blob: &LspFileReuseBlob,
+) -> Result<(), String> {
+    let json = serde_json::to_string(blob)
+        .map_err(|error| format!("{file_path}: could not encode LSP reuse blob: {error}"))?;
+    if json.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{file_path}: encoded LSP reuse blob is {} bytes, over the {} byte cap",
+            json.len(),
+            REUSE_BLOB_MAX_BYTES
+        ));
+    }
+    let frame = crate::compress_json_frame(&json)
+        .map_err(|error| format!("{file_path}: could not compress LSP reuse blob: {error}"))?;
+    write_atomic(&reuse_blob_path(dir, file_path), &frame)
+        .map_err(|error| format!("{file_path}: {error}"))
+}
+
+fn remove_old_lsp_reuse_epochs(repo: &Path) -> std::io::Result<()> {
+    let state = devmap_extract::paths::state_dir(repo);
+    let current = lsp_reuse_dir_name();
+    let entries = match std::fs::read_dir(&state) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("lsp-reuse-") && name != current && entry.path().is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn reuse_must_fall_back(
@@ -836,5 +1201,147 @@ mod tests {
                 "expected deterministic ordering for {expected_path}, got: {diag}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lsp_reuse_blob_reuses_valid_edges_and_invalidates_on_binary_or_target_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir("lsp-reuse-unit");
+        let repo = root.join("repo");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_pyright = bin_dir.join("pyright");
+        std::fs::write(&fake_pyright, "#!/bin/sh\n# v1\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_pyright, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db = root.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+
+        let target_src = "class Engine:\n    def run(self):\n        return 1\n";
+        let caller_src = "def invoke(e):\n    return e.run()\n";
+        let exts = vec![
+            devmap_extract::extract_file("src/engine.py", target_src),
+            devmap_extract::extract_file("src/caller.py", caller_src),
+        ];
+        let limits = ResolutionLimits::default();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&exts);
+        let outcome = resolver
+            .resolve_all_with_limits_reusing(&exts, limits, BTreeMap::new())
+            .unwrap();
+        let analysis =
+            devmap_analyze::analyze_with_discovery(&exts, &outcome.result, Default::default());
+        let gen_id = store
+            .save_generation(&exts, &outcome.result, &analysis)
+            .unwrap();
+        persist_resolution_reuse(
+            &repo,
+            &store,
+            gen_id,
+            &exts,
+            &outcome.produced,
+            true,
+            &limits,
+            outcome.budget,
+        )
+        .unwrap();
+
+        let site_keys = compute_file_site_keys(&outcome.result.unresolved);
+        let caller_key = outcome
+            .result
+            .unresolved
+            .iter()
+            .zip(site_keys)
+            .find(|(s, _)| s.source_file == "src/caller.py" && s.callee_name == "run")
+            .map(|(_, k)| k)
+            .expect("expected unresolved e.run() site");
+        let lsp_edge = ResolvedEdge::resolved(
+            "src/caller.py".into(),
+            "src/engine.py".into(),
+            "src/caller.py::invoke".into(),
+            "src/engine.py::Engine.run".into(),
+            devmap_extract::model::EdgeKind::Calls,
+            Arc::new(Resolution::LanguageServer {
+                target_symbol: "src/engine.py::Engine.run".into(),
+                target_file: "src/engine.py".into(),
+                server: "pyright".into(),
+                server_version: "pyright 1.0".into(),
+            }),
+            Some("lsp:pyright@pyright 1.0".into()),
+        );
+        let mut enrichments = BTreeMap::new();
+        enrichments.insert(
+            "src/caller.py".to_string(),
+            LspFileEnrichment {
+                server_binary: "pyright".into(),
+                server_version: "pyright 1.0".into(),
+                binary_path: fake_pyright.clone(),
+                edges: vec![lsp_edge],
+                resolved_site_keys: vec![caller_key],
+            },
+        );
+        persist_lsp_reuse(&repo, &exts, &outcome.produced, &enrichments).unwrap();
+
+        let state = ChangedFileState {
+            changed: BTreeSet::new(),
+            can_reuse: true,
+            can_narrow_write: true,
+        };
+        let loaded = load_resolution_reuse_with_path(
+            &repo,
+            &store,
+            &resolver,
+            &exts,
+            Some(&state),
+            false,
+            true,
+            Some(bin_dir.as_os_str()),
+            false,
+            &limits,
+        )
+        .unwrap();
+        assert!(loaded.files.contains_key("src/caller.py"));
+        assert!(loaded.lsp_files.contains_key("src/caller.py"));
+
+        // Apply cached LSP blob and verify the edge is added and site removed.
+        let mut reused_res = outcome.result.clone();
+        let applied = apply_reused_lsp_blobs(&mut reused_res, &loaded.lsp_files);
+        assert_eq!(applied.files_reused, 1);
+        assert_eq!(applied.edges_reused, 1);
+        assert_eq!(applied.sites_reused, 1);
+        assert!(reused_res.edges.iter().any(|e| matches!(
+            e.resolution.as_deref(),
+            Some(Resolution::LanguageServer { .. })
+        )));
+
+        // Modifying the server binary invalidates the cached LSP blob and
+        // forces syntax + LSP re-resolution for src/caller.py.
+        std::fs::write(&fake_pyright, "#!/bin/sh\n# v2 upgraded\nexit 0\n").unwrap();
+        let after_upgrade = load_resolution_reuse_with_path(
+            &repo,
+            &store,
+            &resolver,
+            &exts,
+            Some(&state),
+            false,
+            true,
+            Some(bin_dir.as_os_str()),
+            false,
+            &limits,
+        )
+        .unwrap();
+        assert!(
+            !after_upgrade.lsp_files.contains_key("src/caller.py"),
+            "upgraded server binary must invalidate LSP reuse blob"
+        );
+        assert!(
+            !after_upgrade.files.contains_key("src/caller.py"),
+            "file with invalidated LSP blob must re-run syntax resolution to populate site spans"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

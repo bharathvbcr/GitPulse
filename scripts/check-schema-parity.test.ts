@@ -460,6 +460,15 @@ pub const TOOL_NAMES: &[&str] = &[
   it("parses upstream's TOOLS table and skips commented entries", () => {
     expect(upstreamToolNames(UPSTREAM_SRC)).toEqual(["devmap_status", "devmap_search", "devmap_ask"]);
   });
+  it("parses upstream's ToolDef table, whose entries carry nested slices", () => {
+    const toolDefs = `const TOOLS: &[ToolDef] = &[
+    ToolDef { name: "devmap_status", cmd: "status", narrowing_params: &["summary"], budget_note: None },
+    // ToolDef { name: "devmap_commented", cmd: "x", narrowing_params: &[] },
+    ToolDef { name: "devmap_search", cmd: "search", blurb: "a ] in a string", narrowing_params: &["budget", "paths"] },
+];
+pub const TOOL_NAMES: &[&str] = &[];`;
+    expect(upstreamToolNames(toolDefs)).toEqual(["devmap_status", "devmap_search"]);
+  });
   it("parses GitPulse's TOOL_NAMES and skips doc comments", () => {
     expect(gitpulseToolNames(GITPULSE_SRC)).toEqual(["devmap_search", "devmap_status"]);
   });

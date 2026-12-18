@@ -1175,7 +1175,7 @@ const GIT_BOUNDS: devmap_extract::subprocess::Bounds = devmap_extract::subproces
 /// Run git in `root` under bounds. Every failure (spawn, deadline, non-success,
 /// output cap) is an `Err`: a git that could not answer must never read as an
 /// empty change set.
-fn run_git_checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn run_git_checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     run_git_within(root, args, GIT_BOUNDS.deadline)
 }
 
@@ -1781,6 +1781,7 @@ struct CachedDeadAnalysis {
     generation: u32,
     analysis: Option<devmap_analyze::model::AnalysisDisclosure>,
     dead_clusters: Option<devmap_analyze::DeadClusterScan>,
+    unwired: Option<devmap_analyze::UnwiredScan>,
     /// All non-exempt dead rows, sorted identically to `Store::dead_symbols_page_in`
     /// (`confidence DESC, file_path ASC, symbol_name ASC, ordinal ASC`).
     non_exempt_rows: Vec<devmap_analyze::DeadSymbolReport>,
@@ -1820,6 +1821,15 @@ fn dead_row_kinds(
     kinds.sort();
     kinds.dedup();
     kinds
+}
+
+/// Outcome of checking a relative path against the active stacked overlay
+/// before consulting the base generation's precomputed file metadata.
+pub(crate) enum OverlayFileOverride<'a> {
+    Tombstoned,
+    InvalidPath,
+    Added(&'a Extraction),
+    FallbackBase(String),
 }
 
 pub struct StackedStore {
@@ -2037,56 +2047,11 @@ impl StackedStore {
         ))
     }
 
-    /// Why the base's unwired-file scan is not reported over this lane, or
-    /// `None` when the delta changes nothing. The scan is a whole-graph pass
-    /// over the base; a delta that adds or removes imports or files makes the
-    /// base's unwired list stale, so it is dropped rather than passed through.
+    /// Legacy hook retained for API compatibility. Unwired candidates are now
+    /// recomputed over the merged graph on dirty stacked lanes inside
+    /// `recompute_dead_analysis`, so this always returns `None`.
     pub fn unwired_dropped_reason(&self) -> Option<String> {
-        let delta = self.delta_files_summary()?;
-        Some(format!(
-            "unwired candidates are not reported over this lane: the base's unwired scan cannot see the stacked delta, which {delta}; run `devmap build` for the unwired-file list"
-        ))
-    }
-
-    /// "edits or adds N file(s) (..) and deletes M (..)" for the delta, or
-    /// `None` when it changes nothing.
-    fn delta_files_summary(&self) -> Option<String> {
-        if !self.has_delta_changes() {
-            return None;
-        }
-        let mut edited: Vec<String> = self
-            .overlay
-            .modified_files
-            .keys()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let mut deleted: Vec<String> = self
-            .overlay
-            .tombstoned_files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        edited.sort();
-        deleted.sort();
-        let name = |files: &[String]| {
-            let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
-            format!(
-                "{}{}",
-                shown.join(", "),
-                if files.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                }
-            )
-        };
-        Some(format!(
-            "edits or adds {} file(s) ({}) and deletes {} ({})",
-            edited.len(),
-            name(&edited),
-            deleted.len(),
-            name(&deleted)
-        ))
+        None
     }
 
     /// What a lane answer may be missing, or `None` when it is complete.
@@ -2839,6 +2804,20 @@ impl StackedStore {
         Ok(out)
     }
 
+    pub(crate) fn overlay_file_override(&self, rel_path: &str) -> OverlayFileOverride<'_> {
+        let Ok(normalized) = normalize_rel_path(rel_path) else {
+            return OverlayFileOverride::InvalidPath;
+        };
+        let p = Path::new(&normalized);
+        if self.overlay.is_file_tombstoned(p) {
+            return OverlayFileOverride::Tombstoned;
+        }
+        if let Some(ext) = self.overlay.added_extractions.get(&normalized) {
+            return OverlayFileOverride::Added(ext);
+        }
+        OverlayFileOverride::FallbackBase(normalized)
+    }
+
     pub fn latest_file(&self, rel_path: &str) -> Result<Option<StoredFile>> {
         let Ok(normalized) = normalize_rel_path(rel_path) else {
             return Ok(None);
@@ -3196,6 +3175,69 @@ impl StackedStore {
         Ok(Some(self.merge_indexed_files(generation, base_files)))
     }
 
+    /// Merged per-generation kind summary without loading base symbol rows or
+    /// payloads — excludes tombstoned/modified base files and adds delta
+    /// worktree extractions.
+    pub(crate) fn generation_kind_stats(
+        &self,
+        allowed_paths: Option<&HashSet<String>>,
+        allowed_kinds: Option<&HashSet<String>>,
+    ) -> Result<Option<devmap_store::GenerationKindStats>> {
+        let Some((analysis, base_counts)) = self.base.generation_path_kind_counts()? else {
+            return Ok(None);
+        };
+        let mut present_kinds = std::collections::BTreeSet::new();
+        let mut total_symbols: u64 = 0;
+        let mut scoped_symbols: u64 = 0;
+        let mut total_files: HashSet<String> = HashSet::new();
+        let mut scoped_files: HashSet<String> = HashSet::new();
+
+        for (path, kind, count) in base_counts {
+            let p = Path::new(&path);
+            if self.overlay.is_file_tombstoned(p) || self.overlay.modified_files.contains_key(p) {
+                continue;
+            }
+            let c = u64::from(count);
+            total_symbols = total_symbols.saturating_add(c);
+            total_files.insert(path.clone());
+            if allowed_paths.is_none_or(|paths| paths.contains(&path)) {
+                present_kinds.insert(kind.clone());
+                if allowed_kinds.is_none_or(|kinds| kinds.contains(&kind)) {
+                    scoped_symbols = scoped_symbols.saturating_add(c);
+                    scoped_files.insert(path);
+                }
+            }
+        }
+
+        for (path, ext) in &self.overlay.added_extractions {
+            if ext.symbols.is_empty() {
+                continue;
+            }
+            total_files.insert(path.clone());
+            let in_path_scope = allowed_paths.is_none_or(|paths| paths.contains(path));
+            for sym in &ext.symbols {
+                total_symbols = total_symbols.saturating_add(1);
+                if in_path_scope {
+                    let kind = sym.kind.as_str();
+                    present_kinds.insert(kind.to_string());
+                    if allowed_kinds.is_none_or(|kinds| kinds.contains(kind)) {
+                        scoped_symbols = scoped_symbols.saturating_add(1);
+                        scoped_files.insert(path.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(Some(devmap_store::GenerationKindStats {
+            present_kinds,
+            total_symbols: u32::try_from(total_symbols).unwrap_or(u32::MAX),
+            total_symbol_files: u32::try_from(total_files.len()).unwrap_or(u32::MAX),
+            scoped_symbols: u32::try_from(scoped_symbols).unwrap_or(u32::MAX),
+            scoped_kind_files: u32::try_from(scoped_files.len()).unwrap_or(u32::MAX),
+            analysis,
+        }))
+    }
+
     /// Merge base `ask_fts` BM25 candidates with delta worktree extractions,
     /// filtering out tombstoned/modified base files and scoring delta symbols
     /// on the same BM25 scale.
@@ -3204,19 +3246,29 @@ impl StackedStore {
         query_terms: &[String],
         coverage_probe_terms: &[String],
         limit: usize,
-        allowed_paths: Option<&HashSet<String>>,
+        opts: devmap_store::AskFtsOptions<'_>,
     ) -> Result<Option<devmap_store::AskFtsPage>> {
         use devmap_store::ask_fts::{
-            bm25_score_columns, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS,
+            bm25_score_columns_with_body, extract_symbol_body_tokens, tokenize_for_fts,
+            MAX_ASK_FTS_DOCSTRING_TOKENS,
         };
 
+        let allowed_paths = opts.allowed_paths;
+        let allowed_kinds = opts.allowed_kinds;
+        let names_only = opts.names_only;
+
         let base_limit = limit.saturating_add(self.overlay.modified_files.len() * 16 + 64);
+        let base_opts = devmap_store::AskFtsOptions {
+            allowed_paths,
+            allowed_kinds,
+            names_only,
+            need_bm25_stats: true,
+        };
         let Some(mut page) = self.base.ask_fts_candidates(
             query_terms,
             coverage_probe_terms,
             base_limit,
-            allowed_paths,
-            true,
+            base_opts,
         )?
         else {
             return Ok(None);
@@ -3251,21 +3303,60 @@ impl StackedStore {
             if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
                 continue;
             }
-            delta_scoped_symbols = delta_scoped_symbols.saturating_add(sym_count);
+            let is_secret = devmap_extract::secret::is_secret_path(path);
+            let file_source = if names_only || is_secret {
+                None
+            } else {
+                ext.source_code
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| std::fs::read_to_string(self.worktree_root.join(path)).ok())
+            };
+
+            let has_non_file_symbols = ext
+                .symbols
+                .iter()
+                .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
 
             for sym in &ext.symbols {
+                if allowed_kinds.is_some_and(|kinds| !kinds.contains(sym.kind.as_str())) {
+                    continue;
+                }
+                delta_scoped_symbols = delta_scoped_symbols.saturating_add(1);
+
                 let name_tokens = tokenize_for_fts(&sym.name, None);
                 let qualified_name_tokens = tokenize_for_fts(&sym.qualified_name, None);
-                let docstring_tokens = sym
-                    .docstring
-                    .as_deref()
-                    .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
-                    .unwrap_or_default();
+                let docstring_tokens = if names_only {
+                    String::new()
+                } else {
+                    sym.docstring
+                        .as_deref()
+                        .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
+                        .unwrap_or_default()
+                };
+                let body_tokens = if names_only
+                    || (sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols)
+                {
+                    String::new()
+                } else {
+                    file_source
+                        .as_deref()
+                        .map(|src| {
+                            extract_symbol_body_tokens(src, sym.span.start_byte, sym.span.end_byte)
+                        })
+                        .unwrap_or_default()
+                };
 
                 // Record any coverage probe terms present in delta symbols.
                 if !coverage_probe_terms.is_empty() {
                     let mut term_set: HashSet<&str> = HashSet::new();
-                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                    for col in [
+                        &name_tokens,
+                        &qualified_name_tokens,
+                        &docstring_tokens,
+                        &body_tokens,
+                    ] {
                         for tok in col.split_whitespace() {
                             term_set.insert(tok);
                         }
@@ -3277,14 +3368,16 @@ impl StackedStore {
                     }
                 }
 
-                let score = bm25_score_columns(
+                let score = bm25_score_columns_with_body(
                     query_terms,
                     &name_tokens,
                     &qualified_name_tokens,
                     &docstring_tokens,
+                    &body_tokens,
                     total_docs,
                     avg_doc_len,
                     &page.doc_freqs,
+                    names_only,
                 );
                 if score > 0.0 {
                     delta_matches = delta_matches.saturating_add(1);
@@ -3303,6 +3396,7 @@ impl StackedStore {
                         name_tokens,
                         qualified_name_tokens,
                         docstring_tokens,
+                        body_tokens,
                     });
                 }
             }
@@ -3328,6 +3422,53 @@ impl StackedStore {
         page.scoped_symbols = page.scoped_symbols.saturating_add(delta_scoped_symbols);
         page.repo_root = Some(self.worktree_root.to_string_lossy().into_owned());
         Ok(Some(page))
+    }
+
+    pub(crate) fn symbols_by_qualified_names_in_generation(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> Result<Vec<StoredSymbol>> {
+        if qualified_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = qualified_names.iter().map(String::as_str).collect();
+        let mut out = self
+            .base
+            .symbols_by_qualified_names_in_generation(generation, qualified_names)?;
+        out.retain(|sym| {
+            let p = Path::new(&sym.path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&sym.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            let Some(ext) = self.overlay.added_extractions.get(path) else {
+                continue;
+            };
+            for sym in &ext.symbols {
+                if wanted.contains(sym.qualified_name.as_str()) {
+                    out.push(StoredSymbol {
+                        name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind.as_str().to_string(),
+                        path: path.clone(),
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        content_hash: ext.content_hash,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+        });
+        Ok(out)
     }
 
     pub fn latest_test_entry_symbols(&self) -> Result<HashSet<String>> {
@@ -3509,10 +3650,14 @@ impl StackedStore {
             }),
         });
 
+        let unwired = devmap_analyze::unwired_candidates(&extractions, &resolution.edges);
+        cancel.check()?;
+
         let built = Arc::new(CachedDeadAnalysis {
             generation,
             analysis,
             dead_clusters: Some(dead_clusters),
+            unwired: Some(unwired),
             non_exempt_rows,
             non_exempt_kinds,
             total_non_exempt,
@@ -3547,16 +3692,13 @@ impl StackedStore {
         let Some(cached) = self.recompute_dead_analysis(cancel)? else {
             return Ok(None);
         };
-        // The unwired scan needs the base's manifest and entry roots and is not
-        // recomputed over the merged graph; the engine reports
-        // `unwired_dropped_reason` for a dirty lane instead.
         let Some(f) = filter.filter(|f| !f.is_empty()) else {
             let rows = cached.non_exempt_rows.iter().take(limit).cloned().collect();
             return Ok(Some(DeadPage {
                 generation: cached.generation,
                 analysis: cached.analysis.clone(),
                 dead_clusters: cached.dead_clusters.clone(),
-                unwired: None,
+                unwired: cached.unwired.clone(),
                 rows,
                 total_non_exempt: cached.total_non_exempt,
                 excluded: cached.excluded.clone(),
@@ -3617,16 +3759,25 @@ impl StackedStore {
                 .map(|((lang, reason), count)| (lang, reason, count)),
         );
         let mut dead_clusters = cached.dead_clusters.clone();
+        let mut unwired = cached.unwired.clone();
         if !f.paths.is_empty() || !f.languages.is_empty() {
             if let Some(ref mut scan) = dead_clusters {
                 scan.unreachable_files.retain(|path| file_matches(path));
+            }
+            if let Some(ref mut scan) = unwired {
+                scan.retain_paths(file_matches);
+            }
+        }
+        if f.min_confidence > 0.0 {
+            if let Some(ref mut scan) = unwired {
+                scan.filter_by_confidence(f.min_confidence);
             }
         }
         Ok(Some(DeadPage {
             generation: cached.generation,
             analysis: cached.analysis.clone(),
             dead_clusters,
-            unwired: None,
+            unwired,
             rows,
             total_non_exempt,
             excluded,
@@ -3807,20 +3958,85 @@ impl StackedStore {
     }
 
     /// Read base generation architecture merged with per-worktree `delta.sqlite`
-    /// overrides (dirty files, tombstones, and cross-subsystem delta edges).
+    /// overrides (dirty files, tombstones, and language-aware resolved edges).
     pub fn latest_architecture(&self) -> Result<Option<devmap_store::StoredArchitecture>> {
+        self.latest_architecture_with_cancel(&crate::cancel::Cancel::new())
+    }
+
+    /// Read base generation architecture merged with per-worktree `delta.sqlite`
+    /// overrides using the stacked language-aware edge resolver, honoring
+    /// cooperative query cancellation.
+    pub fn latest_architecture_with_cancel(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<devmap_store::StoredArchitecture>> {
         let Some(base_arch) = self.base.latest_architecture()? else {
             return Ok(None);
         };
         let Some(delta) = self.delta.as_ref() else {
-            return Ok(Some(base_arch));
+            if !self.has_delta_changes() {
+                return Ok(Some(base_arch));
+            }
+            let overrides = self.architecture_overrides_from_overlay();
+            return if let Some((_, merged_edges)) = self.generation_edges_with_id(cancel)? {
+                Ok(Some(
+                    crate::architecture::merge_architecture_with_resolved_edges(
+                        base_arch,
+                        &overrides,
+                        &merged_edges,
+                    ),
+                ))
+            } else {
+                Ok(Some(base_arch))
+            };
         };
-        let overrides = delta.load_architecture_overrides()?;
+        let mut overrides = delta.load_architecture_overrides()?;
+        // Backward compatibility for legacy 3-table `delta.sqlite` files that
+        // predate `delta_file_subsystems`: synthesize file-subsystem records
+        // from the in-memory overlay extractions for any dirty non-tombstoned
+        // files missing from `overrides.file_subsystems`.
+        if !self.overlay.added_extractions.is_empty() {
+            let existing: HashSet<&str> = overrides
+                .file_subsystems
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect();
+            let tombstoned: HashSet<&str> = overrides
+                .tombstoned_paths
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut missing = Vec::new();
+            for (path, ext) in &self.overlay.added_extractions {
+                if !existing.contains(path.as_str()) && !tombstoned.contains(path.as_str()) {
+                    let subsystem_id = devmap_store::architecture::subsystem_id_for_path(path);
+                    let (layer_name, _) =
+                        devmap_store::architecture::infer_layer(&subsystem_id, &[path.as_str()]);
+                    missing.push(devmap_store::DeltaFileSubsystemRecord {
+                        path: path.clone(),
+                        subsystem_id,
+                        layer_name: layer_name.to_string(),
+                        is_entry_point: devmap_store::architecture::is_entry_point_extraction(ext),
+                        symbol_count: ext.symbols.len() as u32,
+                    });
+                }
+            }
+            overrides.file_subsystems.extend(missing);
+        }
         if overrides.dirty_paths.is_empty()
             && overrides.file_subsystems.is_empty()
             && overrides.subsystem_edges.is_empty()
         {
             return Ok(Some(base_arch));
+        }
+        if let Some((_, merged_edges)) = self.generation_edges_with_id(cancel)? {
+            return Ok(Some(
+                crate::architecture::merge_architecture_with_resolved_edges(
+                    base_arch,
+                    &overrides,
+                    &merged_edges,
+                ),
+            ));
         }
         let snapshot = delta.load_snapshot()?;
         Ok(Some(crate::architecture::merge_architecture_with_delta(
@@ -3831,25 +4047,42 @@ impl StackedStore {
         )))
     }
 
-    /// Execute a live, filtered, token-budgeted architecture query over this
-    /// stacked worktree lane.
-    pub fn architecture(
-        &self,
-        query: &crate::architecture::ArchitectureQuery,
-    ) -> Result<crate::architecture::ArchitectureReport> {
-        let Some(merged) = self.latest_architecture()? else {
-            return Ok(crate::architecture::ArchitectureReport::unavailable(
-                "no persisted generation is available",
-            ));
-        };
-        let mut report = crate::architecture::build_architecture_report(merged, query);
-        if self.has_delta_changes() {
-            report.source_freshness = self.delta_source_freshness();
-        } else {
-            report.source_freshness =
-                crate::model::SourceFreshness::from_store(self.base.query_source_freshness());
+    fn architecture_overrides_from_overlay(&self) -> devmap_store::DeltaArchitectureOverrides {
+        let mut dirty_paths: BTreeSet<String> = BTreeSet::new();
+        let mut tombstoned_paths: BTreeSet<String> = BTreeSet::new();
+        for p in &self.overlay.tombstoned_files {
+            if let Some(s) = p.to_str() {
+                dirty_paths.insert(s.to_string());
+                tombstoned_paths.insert(s.to_string());
+            }
         }
-        Ok(report)
+        for p in self.overlay.modified_files.keys() {
+            if let Some(s) = p.to_str() {
+                dirty_paths.insert(s.to_string());
+            }
+        }
+        let mut file_subsystems = Vec::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            dirty_paths.insert(path.clone());
+            if !tombstoned_paths.contains(path) {
+                let subsystem_id = devmap_store::architecture::subsystem_id_for_path(path);
+                let (layer_name, _) =
+                    devmap_store::architecture::infer_layer(&subsystem_id, &[path.as_str()]);
+                file_subsystems.push(devmap_store::DeltaFileSubsystemRecord {
+                    path: path.clone(),
+                    subsystem_id,
+                    layer_name: layer_name.to_string(),
+                    is_entry_point: devmap_store::architecture::is_entry_point_extraction(ext),
+                    symbol_count: ext.symbols.len() as u32,
+                });
+            }
+        }
+        devmap_store::DeltaArchitectureOverrides {
+            file_subsystems,
+            subsystem_edges: Vec::new(),
+            tombstoned_paths: tombstoned_paths.into_iter().collect(),
+            dirty_paths: dirty_paths.into_iter().collect(),
+        }
     }
 
     pub fn latest_clone_block_candidates(&self) -> Result<Vec<devmap_analyze::CloneCandidate>> {
@@ -3869,6 +4102,7 @@ impl StackedStore {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
                 for block in &ext.clone_blocks {
                     candidates.push(devmap_analyze::CloneCandidate {
+                        repo: None,
                         file_path: path.clone(),
                         symbol_name: block.owner_name.clone(),
                         qualified_name: block.owner_qualified_name.clone(),
@@ -3889,21 +4123,31 @@ impl StackedStore {
     }
 
     pub fn latest_symbol_sizes(&self) -> Result<(Vec<devmap_analyze::SymbolSizeRecord>, usize)> {
-        let (mut records, unrecognized) = self.base.latest_symbol_sizes()?;
         if !self.has_delta_changes() {
-            return Ok((records, unrecognized));
+            return Ok(self.base.latest_symbol_sizes()?);
         }
-        records.retain(|rec| {
-            let p = Path::new(&rec.file_path);
-            !self.overlay.is_file_tombstoned(p)
-                && !self.overlay.modified_files.contains_key(p)
-                && !self.overlay.is_symbol_tombstoned(&rec.qualified_name)
-        });
+        let mut excluded_paths: HashSet<&str> = HashSet::new();
+        for path in &self.overlay.tombstoned_files {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        for path in self.overlay.modified_files.keys() {
+            if let Some(s) = path.to_str() {
+                excluded_paths.insert(s);
+            }
+        }
+        let (mut records, unrecognized) =
+            self.base.latest_symbol_sizes_excluding(&excluded_paths)?;
+        records.retain(|rec| !self.overlay.is_symbol_tombstoned(&rec.qualified_name));
         let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
         dirty_paths.sort();
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
                 for sym in &ext.symbols {
+                    if sym.kind == devmap_extract::model::SymbolKind::File {
+                        continue;
+                    }
                     records.push(devmap_analyze::SymbolSizeRecord {
                         file_path: path.clone(),
                         symbol_name: sym.name.clone(),
@@ -4757,6 +5001,273 @@ fn extraction_has_reexports(ext: &Extraction) -> bool {
             || !ext.exports.is_empty())
 }
 
+fn rust_crate_src_root(from_path: &str) -> String {
+    let mut dir = parent_dir_str(from_path);
+    loop {
+        if dir == "src" || dir.ends_with("/src") {
+            return dir.to_string();
+        }
+        match dir.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => dir = parent,
+            _ => return String::new(),
+        }
+    }
+}
+
+fn resolve_rust_specifier_to_live_file(
+    from_path: &str,
+    spec: &str,
+    live_files: &HashSet<&str>,
+) -> Option<String> {
+    let clean = spec.trim().trim_start_matches("::");
+    if clean.is_empty() {
+        return None;
+    }
+    let head = clean.split("::").next().unwrap_or("");
+    if matches!(head, "std" | "core" | "alloc" | "proc_macro" | "test") {
+        return None;
+    }
+
+    let join_rel = |base: &str, rel: &str| -> String {
+        if base.is_empty() || base == "." {
+            rel.to_string()
+        } else {
+            format!("{base}/{rel}")
+        }
+    };
+
+    if clean == "self" {
+        return None;
+    }
+    if clean == "crate" {
+        let root = rust_crate_src_root(from_path);
+        for cand in [join_rel(&root, "lib.rs"), join_rel(&root, "main.rs")] {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    if clean == "super" {
+        let dir = parent_dir_str(from_path);
+        let file_name = Path::new(from_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let target_dir = if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+            parent_dir_str(dir)
+        } else {
+            dir
+        };
+        let mut cands = Vec::new();
+        if !target_dir.is_empty() {
+            cands.push(format!("{target_dir}/mod.rs"));
+            cands.push(format!("{target_dir}.rs"));
+            cands.push(format!("{target_dir}/lib.rs"));
+            cands.push(format!("{target_dir}/main.rs"));
+        } else {
+            cands.push("lib.rs".to_string());
+            cands.push("main.rs".to_string());
+        }
+        for cand in cands {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+
+    if let Some(crate_tail) = clean.strip_prefix("crate::") {
+        let root = rust_crate_src_root(from_path);
+        let mut parts: Vec<&str> = crate_tail.split("::").filter(|p| !p.is_empty()).collect();
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            for cand in [
+                join_rel(&root, &format!("{rel}.rs")),
+                join_rel(&root, &format!("{rel}/mod.rs")),
+            ] {
+                if cand != from_path && live_files.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+            parts.pop();
+        }
+        return None;
+    }
+
+    if clean.starts_with("self::") || clean.starts_with("super::") {
+        let mut tail = clean;
+        let mut hops = 0usize;
+        let file_name = Path::new(from_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_dir_mod = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs");
+        let mut base = if let Some(stripped) = tail.strip_prefix("self::") {
+            tail = stripped;
+            if is_dir_mod {
+                parent_dir_str(from_path).to_string()
+            } else {
+                from_path
+                    .strip_suffix(".rs")
+                    .unwrap_or(from_path)
+                    .to_string()
+            }
+        } else {
+            while let Some(stripped) = tail.strip_prefix("super::") {
+                hops += 1;
+                tail = stripped;
+            }
+            let mut d = parent_dir_str(from_path).to_string();
+            let climbs = if is_dir_mod {
+                hops
+            } else {
+                hops.saturating_sub(1)
+            };
+            for _ in 0..climbs {
+                d = parent_dir_str(&d).to_string();
+            }
+            d
+        };
+        let _ = &mut base;
+        let mut parts: Vec<&str> = tail.split("::").filter(|p| !p.is_empty()).collect();
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            if let Some(norm) = devmap_resolve::importpath::normalize_rel(&base, &rel) {
+                for cand in [format!("{norm}.rs"), format!("{norm}/mod.rs")] {
+                    if cand != from_path && live_files.contains(cand.as_str()) {
+                        return Some(cand);
+                    }
+                }
+            }
+            parts.pop();
+        }
+        return None;
+    }
+
+    // Workspace crate import (`other_crate::mod::item`): look for a live crate
+    // root whose directory name matches `head` (with `_` or `-`).
+    let (crate_head, crate_tail) = clean.split_once("::").unwrap_or((clean, ""));
+    let hyphen_head = crate_head.replace('_', "-");
+    let mut crate_roots: BTreeSet<String> = BTreeSet::new();
+    for &lf in live_files {
+        if let Some(prefix) = lf
+            .strip_suffix("/src/lib.rs")
+            .or_else(|| lf.strip_suffix("/src/main.rs"))
+        {
+            let dir_name = prefix.rsplit('/').next().unwrap_or(prefix);
+            if dir_name == crate_head || dir_name == hyphen_head {
+                crate_roots.insert(format!("{prefix}/src"));
+            }
+        }
+    }
+    if crate_roots.len() == 1 {
+        let root = crate_roots.into_iter().next().unwrap();
+        let mut parts: Vec<&str> = if crate_tail.is_empty() {
+            Vec::new()
+        } else {
+            crate_tail.split("::").filter(|p| !p.is_empty()).collect()
+        };
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            for cand in [
+                join_rel(&root, &format!("{rel}.rs")),
+                join_rel(&root, &format!("{rel}/mod.rs")),
+            ] {
+                if cand != from_path && live_files.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+            parts.pop();
+        }
+        for cand in [join_rel(&root, "lib.rs"), join_rel(&root, "main.rs")] {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_jsts_relative_to_live_file(
+    from_path: &str,
+    language: &str,
+    spec: &str,
+    live_files: &HashSet<&str>,
+) -> Option<String> {
+    let from_dir = parent_dir_str(from_path);
+    let base = devmap_resolve::importpath::normalize_rel(from_dir, spec)?;
+    let nodenext_siblings = |b: &str| -> Vec<String> {
+        let pairs: &[(&str, &[&str])] = &[
+            (".js", &[".ts", ".tsx"]),
+            (".jsx", &[".tsx", ".ts"]),
+            (".mjs", &[".mts"]),
+            (".cjs", &[".cts"]),
+        ];
+        for (ext, repls) in pairs {
+            if let Some(stem) = b.strip_suffix(ext) {
+                return repls.iter().map(|r| format!("{stem}{r}")).collect();
+            }
+        }
+        Vec::new()
+    };
+    let from_ts = matches!(language, "typescript" | "tsx");
+    if from_ts {
+        for cand in nodenext_siblings(&base) {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    for suffix in [
+        "",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.mts",
+        "/index.cts",
+        "/index.js",
+        "/index.jsx",
+        "/index.mjs",
+        "/index.cjs",
+    ] {
+        let cand = format!("{base}{suffix}");
+        if cand != from_path && live_files.contains(cand.as_str()) {
+            return Some(cand);
+        }
+    }
+    if !from_ts {
+        for cand in nodenext_siblings(&base) {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn go_specifier_matches_file(specifier: &str, candidate_path: &str) -> bool {
+    if !candidate_path.ends_with(".go") || candidate_path.ends_with("_test.go") {
+        return false;
+    }
+    let spec = specifier.trim().trim_matches('"').trim_matches('/');
+    if spec.is_empty() {
+        return false;
+    }
+    let cand_dir = parent_dir_str(candidate_path);
+    if cand_dir.is_empty() || cand_dir == "." {
+        return false;
+    }
+    spec == cand_dir || spec.ends_with(&format!("/{cand_dir}"))
+}
+
 fn resolve_module_specifier_to_live_file(
     from_path: &str,
     language: &str,
@@ -4765,17 +5276,59 @@ fn resolve_module_specifier_to_live_file(
     live_files: &HashSet<&str>,
     base_scope_paths: &[String],
 ) -> Option<String> {
-    let spec = specifier.trim();
+    let spec = specifier.trim().trim_matches(|c| c == '\'' || c == '"');
     if spec.is_empty() {
         return None;
     }
+    // 1. Table-driven language rules from `devmap_resolve::importpath::IMPORT_PATH_RULES`.
     if let Some(rule) = devmap_resolve::importpath::rule_for(language) {
+        let clean = devmap_resolve::importpath::strip_dart_package_prefix(spec)
+            .filter(|_| language == "dart")
+            .unwrap_or(spec);
         let from_dir = parent_dir_str(from_path);
-        for candidate in devmap_resolve::importpath::candidates(rule, from_dir, spec) {
+        for candidate in devmap_resolve::importpath::candidates(rule, from_dir, clean) {
             if candidate != from_path && live_files.contains(candidate.as_str()) {
                 return Some(candidate);
             }
         }
+    }
+    // 2. Rust `::` module paths (`crate::`, `self::`, `super::`, workspace crates).
+    if language == "rust" {
+        return resolve_rust_specifier_to_live_file(from_path, spec, live_files);
+    }
+    // 3. JS/TS relative specifiers (do not fall through to suffix matching for
+    //    missing relative paths or scoped external packages).
+    if LangFamily::from_lang(language) == LangFamily::JsTs {
+        if spec.starts_with("./") || spec.starts_with("../") {
+            return resolve_jsts_relative_to_live_file(from_path, language, spec, live_files);
+        }
+        if spec.starts_with('@') {
+            return None;
+        }
+    }
+    // 4. Go imports name packages rather than individual files; full builds emit
+    //    `package:<dir>/<pkg>` targets (not file paths) for non-main packages,
+    //    and external stdlib/module imports must never match repo files.
+    if language == "go" {
+        return None;
+    }
+    // 5. Python relative dot-prefix imports.
+    if language == "python" && spec.starts_with('.') {
+        let dots = spec.chars().take_while(|c| *c == '.').count();
+        let from_dir = parent_dir_str(from_path);
+        let tail = spec[dots..].replace('.', "/");
+        let climb = "../".repeat(dots - 1);
+        let base = devmap_resolve::importpath::normalize_rel(from_dir, &format!("{climb}{tail}"))?;
+        let cands = if base.is_empty() {
+            vec!["__init__.py".to_string()]
+        } else if tail.is_empty() {
+            vec![format!("{base}/__init__.py")]
+        } else {
+            vec![format!("{base}.py"), format!("{base}/__init__.py")]
+        };
+        return cands
+            .into_iter()
+            .find(|c| c != from_path && live_files.contains(c.as_str()));
     }
     let mut matched: BTreeSet<String> = BTreeSet::new();
     for other_path in overlay.added_extractions.keys() {
@@ -5282,6 +5835,8 @@ fn resolve_delta_stored_edges_with_affected(
                         cand_qual.contains(&format!("{r}.{callee}"))
                             || cand_qual.contains(&format!("{r}::{callee}"))
                             || Path::new(cand_file).file_stem().and_then(|s| s.to_str()) == Some(r)
+                            || (caller_family == LangFamily::Go
+                                && parent_dir_str(cand_file).rsplit('/').next() == Some(r))
                     })
                     .cloned()
                     .collect();
@@ -5393,13 +5948,16 @@ fn resolve_delta_stored_edges_with_affected(
                 .iter()
                 .filter(|(cand_file, _)| {
                     Path::new(cand_file).parent() == Path::new(rel_path).parent()
-                        || explicit_specs
-                            .iter()
-                            .any(|spec| specifier_matches_path(spec, cand_file))
-                        || ext
-                            .imports
-                            .iter()
-                            .any(|imp| specifier_matches_path(&imp.module_specifier, cand_file))
+                        || explicit_specs.iter().any(|spec| {
+                            specifier_matches_path(spec, cand_file)
+                                || (caller_family == LangFamily::Go
+                                    && go_specifier_matches_file(spec, cand_file))
+                        })
+                        || ext.imports.iter().any(|imp| {
+                            specifier_matches_path(&imp.module_specifier, cand_file)
+                                || (caller_family == LangFamily::Go
+                                    && go_specifier_matches_file(&imp.module_specifier, cand_file))
+                        })
                 })
                 .collect();
 
@@ -5463,6 +6021,12 @@ fn resolve_delta_stored_edges_with_affected(
                 confidence: 1.0,
                 resolution: Some("ImportScoped".to_string()),
             });
+            continue;
+        }
+        if matches!(ext.language.as_str(), "rust" | "go")
+            || (LangFamily::from_lang(&ext.language) == LangFamily::JsTs
+                && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('@')))
+        {
             continue;
         }
         let mut candidate_specs = vec![spec.to_string()];
@@ -6273,9 +6837,12 @@ fn sha256_str_hex(text: &str) -> String {
 }
 
 const MAX_CONFLICT_DELTA_FILES: usize = 10_000;
+#[cfg(feature = "parse")]
+const MAX_CONFLICT_DELTA_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictDeltaKind {
+    Added,
     Modified,
     Deleted,
 }
@@ -6297,21 +6864,148 @@ fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
                 }
             }
             if let Ok(new_path) = std::str::from_utf8(new_raw) {
-                out.push((new_path.to_string(), ConflictDeltaKind::Modified));
+                out.push((new_path.to_string(), ConflictDeltaKind::Added));
             }
         } else {
             let Some(path_raw) = iter.next() else { break };
             if let Ok(path) = std::str::from_utf8(path_raw) {
-                let kind = if code == b'D' {
-                    ConflictDeltaKind::Deleted
-                } else {
-                    ConflictDeltaKind::Modified
+                let kind = match code {
+                    b'A' => ConflictDeltaKind::Added,
+                    b'D' => ConflictDeltaKind::Deleted,
+                    _ => ConflictDeltaKind::Modified,
                 };
                 out.push((path.to_string(), kind));
             }
         }
     }
     out
+}
+
+#[cfg(feature = "parse")]
+fn read_target_file_text(
+    git_dir: &Path,
+    is_worktree: bool,
+    target: &str,
+    rel_path: &str,
+) -> Option<String> {
+    let bytes = if is_worktree {
+        let full_path = git_dir.join(rel_path);
+        let meta = fs::metadata(&full_path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_CONFLICT_DELTA_FILE_BYTES as u64 {
+            return None;
+        }
+        fs::read(&full_path).ok()?
+    } else {
+        let spec = format!("{target}:{rel_path}");
+        let out = run_git_checked(git_dir, &["show", &spec]).ok()?;
+        if out.len() > MAX_CONFLICT_DELTA_FILE_BYTES {
+            return None;
+        }
+        out
+    };
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(feature = "parse")]
+fn extract_target_delta_for_added(
+    rel_path: &str,
+    target_source: &str,
+    delta: &mut crate::overlay::TargetConflictDelta,
+) {
+    let extraction = devmap_extract::extract_file(rel_path, target_source);
+    for sym in &extraction.symbols {
+        if sym.kind == devmap_extract::model::SymbolKind::File {
+            continue;
+        }
+        let qualified_name = if sym.qualified_name.is_empty() {
+            sym.name.clone()
+        } else {
+            sym.qualified_name.clone()
+        };
+        if !qualified_name.is_empty() {
+            delta
+                .delta_symbols
+                .insert(crate::overlay::SemanticSymbolRef {
+                    file_path: rel_path.to_string(),
+                    qualified_name,
+                });
+        }
+    }
+    for edge in extract_delta_edges(rel_path, &extraction) {
+        if edge.edge_kind == "Calls" {
+            delta
+                .delta_call_edges
+                .push(crate::overlay::ConflictDeltaCallEdge {
+                    caller_file: rel_path.to_string(),
+                    caller_symbol: edge.source_symbol,
+                    callee_target: edge.target_symbol,
+                });
+        }
+    }
+}
+
+#[cfg(feature = "parse")]
+fn extract_target_delta_for_modified(
+    rel_path: &str,
+    base_source: &str,
+    target_source: &str,
+    delta: &mut crate::overlay::TargetConflictDelta,
+) {
+    let base_ext = devmap_extract::extract_file(rel_path, base_source);
+    let target_ext = devmap_extract::extract_file(rel_path, target_source);
+
+    let base_syms: HashSet<String> = base_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind != devmap_extract::model::SymbolKind::File)
+        .map(|s| {
+            if s.qualified_name.is_empty() {
+                s.name.clone()
+            } else {
+                s.qualified_name.clone()
+            }
+        })
+        .collect();
+    for sym in &target_ext.symbols {
+        if sym.kind == devmap_extract::model::SymbolKind::File {
+            continue;
+        }
+        let qualified_name = if sym.qualified_name.is_empty() {
+            sym.name.clone()
+        } else {
+            sym.qualified_name.clone()
+        };
+        if !qualified_name.is_empty() && !base_syms.contains(&qualified_name) {
+            delta
+                .delta_symbols
+                .insert(crate::overlay::SemanticSymbolRef {
+                    file_path: rel_path.to_string(),
+                    qualified_name,
+                });
+        }
+    }
+
+    let base_calls: BTreeSet<(String, String)> = extract_delta_edges(rel_path, &base_ext)
+        .into_iter()
+        .filter(|e| e.edge_kind == "Calls")
+        .map(|e| (e.source_symbol, e.target_symbol))
+        .collect();
+    for edge in extract_delta_edges(rel_path, &target_ext) {
+        if edge.edge_kind == "Calls"
+            && !base_calls.contains(&(edge.source_symbol.clone(), edge.target_symbol.clone()))
+        {
+            delta
+                .delta_call_edges
+                .push(crate::overlay::ConflictDeltaCallEdge {
+                    caller_file: rel_path.to_string(),
+                    caller_symbol: edge.source_symbol,
+                    callee_target: edge.target_symbol,
+                });
+        }
+    }
 }
 
 fn candidate_names_for_stored_symbol(rel_path: &str, row: &StoredSymbol) -> Vec<String> {
@@ -6371,24 +7065,58 @@ fn insert_file_wide_nodes(
     }
 }
 
-fn collect_target_dirty_nodes(
+pub(crate) struct TargetDirtyCollection {
+    pub(crate) merge_base_sha: String,
+    pub(crate) dirty: RoaringBitmap,
+    pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    pub(crate) delta: crate::overlay::TargetConflictDelta,
+    pub(crate) touched_files: std::collections::BTreeSet<String>,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
     base_ref: &str,
     target: &str,
-) -> Result<(
-    RoaringBitmap,
-    HashMap<u32, crate::overlay::SemanticSymbolRef>,
-    bool,
-)> {
+) -> Result<TargetDirtyCollection> {
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
 
+    let merge_base_sha = if is_worktree {
+        let mb_bytes =
+            run_git_checked(git_dir, &["merge-base", base_ref, "HEAD"]).with_context(|| {
+                format!(
+                    "failed to compute merge-base between {base_ref} and worktree HEAD at {target}"
+                )
+            })?;
+        String::from_utf8(mb_bytes)
+            .context("git merge-base returned non-UTF-8 output")?
+            .trim()
+            .to_string()
+    } else {
+        // Verify branch/rev exists before computing merge-base.
+        let verify_spec = format!("{target}^{{commit}}");
+        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+            .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let mb_bytes =
+            run_git_checked(repo_root, &["merge-base", base_ref, target]).with_context(|| {
+                format!("failed to compute merge-base between {base_ref} and {target}")
+            })?;
+        String::from_utf8(mb_bytes)
+            .context("git merge-base returned non-UTF-8 output")?
+            .trim()
+            .to_string()
+    };
+
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
     if is_worktree {
-        let diff_out = run_git_checked(git_dir, &["diff", "--name-status", "-z", base_ref, "--"])?;
+        let diff_out = run_git_checked(
+            git_dir,
+            &["diff", "--name-status", "-z", &merge_base_sha, "--"],
+        )?;
         for (p, k) in parse_nul_name_status(&diff_out) {
             delta_map.insert(p, k);
         }
@@ -6398,18 +7126,14 @@ fn collect_target_dirty_nodes(
         ) {
             for raw in untracked.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 if let Ok(p) = std::str::from_utf8(raw) {
-                    delta_map.insert(p.to_string(), ConflictDeltaKind::Modified);
+                    delta_map.insert(p.to_string(), ConflictDeltaKind::Added);
                 }
             }
         }
     } else {
-        // Verify branch/rev exists before diffing.
-        let verify_spec = format!("{target}^{{commit}}");
-        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
-            .with_context(|| format!("target revision or worktree not found: {target}"))?;
         let diff_out = run_git_checked(
             repo_root,
-            &["diff", "--name-status", "-z", base_ref, target, "--"],
+            &["diff", "--name-status", "-z", &merge_base_sha, target, "--"],
         )?;
         for (p, k) in parse_nul_name_status(&diff_out) {
             delta_map.insert(p, k);
@@ -6433,25 +7157,68 @@ fn collect_target_dirty_nodes(
 
     let mut dirty = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
+    let mut delta = crate::overlay::TargetConflictDelta::default();
+    let touched_files: std::collections::BTreeSet<String> =
+        deltas.iter().map(|(p, _)| p.clone()).collect();
 
     for (rel_path, kind) in deltas {
+        if kind == ConflictDeltaKind::Added {
+            delta.added_files.insert(rel_path.clone());
+            #[cfg(feature = "parse")]
+            if let Some(target_source) =
+                read_target_file_text(git_dir, is_worktree, target, &rel_path)
+            {
+                extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
+            }
+            continue;
+        }
+
         let rows = store
             .latest_symbols_for_file(&rel_path)
             .ok()
             .flatten()
             .map(|page| page.rows)
             .unwrap_or_default();
-        if kind == ConflictDeltaKind::Deleted || rows.is_empty() {
+        if kind == ConflictDeltaKind::Deleted {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         }
 
-        let spec = format!("{base_ref}:{rel_path}");
-        let Ok(blob_bytes) = run_git_checked(git_dir, &["show", &spec]) else {
+        let spec = format!("{merge_base_sha}:{rel_path}");
+        let base_source_opt = run_git_checked(git_dir, &["show", &spec])
+            .ok()
+            .and_then(|bytes| {
+                if bytes.contains(&0) {
+                    None
+                } else {
+                    String::from_utf8(bytes).ok()
+                }
+            });
+
+        #[cfg(feature = "parse")]
+        if let Some(target_source) = read_target_file_text(git_dir, is_worktree, target, &rel_path)
+        {
+            match base_source_opt.as_deref() {
+                Some(base_source) => {
+                    extract_target_delta_for_modified(
+                        &rel_path,
+                        base_source,
+                        &target_source,
+                        &mut delta,
+                    );
+                }
+                None => {
+                    extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
+                }
+            }
+        }
+
+        if rows.is_empty() {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
-        };
-        let Ok(base_source) = std::str::from_utf8(&blob_bytes) else {
+        }
+
+        let Some(base_source) = base_source_opt.as_deref() else {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         };
@@ -6463,7 +7230,7 @@ fn collect_target_dirty_nodes(
                     "diff",
                     "--unified=0",
                     "--no-color",
-                    base_ref,
+                    &merge_base_sha,
                     "--",
                     &rel_path,
                 ],
@@ -6475,7 +7242,7 @@ fn collect_target_dirty_nodes(
                     "diff",
                     "--unified=0",
                     "--no-color",
-                    base_ref,
+                    &merge_base_sha,
                     target,
                     "--",
                     &rel_path,
@@ -6520,16 +7287,61 @@ fn collect_target_dirty_nodes(
         }
     }
 
-    Ok((dirty, node_symbols, truncated))
+    Ok(TargetDirtyCollection {
+        merge_base_sha,
+        dirty,
+        node_symbols,
+        delta,
+        touched_files,
+        truncated,
+    })
+}
+
+/// Verifies that `store`'s latest indexed generation matches the resolved `base_sha`.
+///
+/// Returns `Ok(())` only when the store records a concrete commit SHA equal to `base_sha`.
+/// Otherwise returns an explanatory degradation reason naming the expected base commit (and
+/// the mismatched indexed commit when present) so callers fail closed instead of intersecting
+/// base diff hunks against shifted symbol byte spans from another commit.
+pub(crate) fn verify_store_matches_base_sha(
+    store: &Store,
+    base_sha: &str,
+) -> std::result::Result<(), String> {
+    let indexed_raw = match store.latest_generation_head_sha() {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(format!(
+                "failed to read indexed commit SHA from DevMap store while verifying base commit '{base_sha}': {err}"
+            ));
+        }
+    };
+    let Some(raw) = indexed_raw else {
+        return Err(format!(
+            "DevMap store has no recorded indexed commit SHA; rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    };
+    let indexed_sha = raw.trim();
+    if indexed_sha.is_empty() || indexed_sha == "unknown" || indexed_sha == "unavailable" {
+        return Err(format!(
+            "DevMap store indexed commit SHA is missing or unavailable ('{indexed_sha}'); rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    }
+    if indexed_sha != base_sha {
+        return Err(format!(
+            "DevMap store is indexed at commit '{indexed_sha}', which does not match base commit '{base_sha}'; rebuild index at '{base_sha}' with `devmap build`"
+        ));
+    }
+    Ok(())
 }
 
 /// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
 ///
 /// Each target (`target_a`, `target_b`) may be either a git branch/revision name or a
-/// worktree directory path. Diffs each target against the base snapshot's `head_sha`
-/// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
-/// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
-/// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+/// worktree directory path. Computes each target's merge-base with `base_ref` (or the base
+/// snapshot's `head_sha`), intersects `--unified=0` diff hunks with innermost indexed symbol
+/// spans, parses added and modified files on-demand into delta symbols and call edges, and
+/// checks direct overlaps (including path-level add/add collisions) plus 1-hop caller/callee
+/// adjacency.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -6538,61 +7350,152 @@ pub fn query_semantic_conflicts(
     base_ref: Option<&str>,
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
-    let resolved_base = base_ref
+    crate::engine::StoreQueryEngine::new(store)
+        .semantic_conflicts(repo_root, target_a, target_b, base_ref, limit)
+}
+
+pub(crate) fn query_semantic_conflicts_inner(
+    engine: &crate::engine::StoreQueryEngine<'_>,
+    repo_root: &Path,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    let store = engine.store();
+    let explicit_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .latest_generation_head_sha()
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            run_git_checked(repo_root, &["rev-parse", "HEAD"])
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .map(str::to_owned);
+    let indexed_head = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let current_head = run_git_checked(repo_root, &["rev-parse", "HEAD"])
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let head_drifted = explicit_base.is_none()
+        && matches!(
+            (indexed_head.as_deref(), current_head.as_deref()),
+            (Some(indexed), Some(current)) if indexed != current
+        );
+    let candidate_base = explicit_base.or(indexed_head).or(current_head);
+    let has_built_generation = store.latest_generation_id().ok().flatten().is_some();
 
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
-            target_a,
-            target_b,
-            resolved_base,
-            "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
-        ));
+    let apply_head_drift = |report: &mut crate::overlay::SemanticConflictsReport| {
+        if head_drifted {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+            report.verified = false;
+        }
     };
 
-    let Some(base_sha) = resolved_base else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            candidate_base,
+            "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
+        );
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Degraded;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        return Ok(report);
+    };
+
+    let Some(raw_base) = candidate_base else {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             "base revision could not be resolved for semantic conflict comparison",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
 
-    let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let (bits_a, syms_a, trunc_a) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
-    let (bits_b, syms_b, trunc_b) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+    let verify_base_spec = format!("{raw_base}^{{commit}}");
+    let Ok(resolved_base_bytes) =
+        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_base_spec])
+    else {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            None,
+            format!(
+                "base revision '{raw_base}' could not be resolved for semantic conflict comparison"
+            ),
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
+    };
+    let Some(base_sha) = String::from_utf8(resolved_base_bytes)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            None,
+            format!("base revision '{raw_base}' resolved to an invalid commit SHA"),
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
+    };
 
-    Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
+    if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            Some(base_sha),
+            reason,
+        );
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
+    }
+
+    let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
+    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
+    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+
+    #[cfg(feature = "parse")]
+    let diagnostic_note: Option<String> = None;
+    #[cfg(not(feature = "parse"))]
+    let diagnostic_note: Option<String> = Some(
+        "devmap-query built without `parse` feature; using base CSR graph and path-level add/add conflict detection only"
+            .to_string(),
+    );
+
+    let mut report = crate::overlay::compare_dirty_bitmaps_with_csr_and_deltas(
         target_a,
         target_b,
         Some(base_sha),
-        &bits_a,
-        &syms_a,
-        &bits_b,
-        &syms_b,
+        Some(col_a.merge_base_sha),
+        Some(col_b.merge_base_sha),
+        &col_a.dirty,
+        &col_a.node_symbols,
+        &col_a.delta,
+        &col_b.dirty,
+        &col_b.node_symbols,
+        &col_b.delta,
         &csr_reader,
         limit,
-        trunc_a || trunc_b,
-    ))
+        col_a.truncated || col_b.truncated,
+        diagnostic_note,
+    );
+    apply_head_drift(&mut report);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -13588,9 +14491,19 @@ mod tests {
         let mut stacked = StackedStore::open(&lane).unwrap();
         stacked.sync_worktree().unwrap();
 
-        let report = stacked
+        let report = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
             .architecture(&crate::ArchitectureQuery::default())
             .expect("stacked architecture after add");
+        assert!(
+            report
+                .source_freshness
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("answered over immutable base generation")),
+            "expected delta source_freshness stamp: {:?}",
+            report.source_freshness
+        );
         assert!(
             report
                 .subsystems
@@ -13609,15 +14522,404 @@ mod tests {
         // Delete `api/handler.ts` in the worktree and sync -> `api` subsystem disappears.
         fs::remove_file(lane.join("api/handler.ts")).unwrap();
         stacked.sync_file_from_disk("api/handler.ts").unwrap();
-        let after_delete = stacked
+        let after_delete = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
             .architecture(&crate::ArchitectureQuery::default())
             .expect("stacked architecture after delete");
+        assert!(
+            after_delete
+                .source_freshness
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("answered over immutable base generation")),
+            "expected delta source_freshness stamp: {:?}",
+            after_delete.source_freshness
+        );
         assert!(
             !after_delete
                 .subsystems
                 .iter()
                 .any(|s| s.subsystem_id == "api"),
             "tombstoned `api` subsystem should be absent: {after_delete:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    fn full_build_architecture_report(
+        worktree_root: &Path,
+        rel_paths: &[&str],
+    ) -> crate::ArchitectureReport {
+        let extractions: Vec<Extraction> = rel_paths
+            .iter()
+            .map(|rel| {
+                let src = fs::read_to_string(worktree_root.join(rel)).unwrap();
+                devmap_extract::extract_file(rel, &src)
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let db = worktree_root.join(".full-build-parity.sqlite");
+        let _ = fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(worktree_root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let report = crate::StoreQueryEngine::new(&store)
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let _ = fs::remove_file(&db);
+        report
+    }
+
+    #[cfg(feature = "parse")]
+    fn edge_signature(report: &crate::ArchitectureReport) -> Vec<(String, String, u32)> {
+        let mut sig: Vec<(String, String, u32)> = report
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.source_subsystem.clone(),
+                    e.target_subsystem.clone(),
+                    e.edge_count,
+                )
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_matches_full_build_for_rust_go_and_typescript() {
+        // 1. Rust: dirty edit adds `use crate::store::fetch_row;` + `use std::collections::HashMap;`
+        //    and calls clean base-generation `fetch_row()`.
+        {
+            let root = temp_repo_dir("arch-parity-rust");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src/api")).unwrap();
+            fs::create_dir_all(anchor.join("src/store")).unwrap();
+            fs::write(anchor.join("src/lib.rs"), "pub mod api;\npub mod store;\n").unwrap();
+            fs::write(
+                anchor.join("src/store/mod.rs"),
+                "pub fn fetch_row() -> i32 { 42 }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("src/api/mod.rs"),
+                "pub fn handle() -> i32 { 0 }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(
+                &anchor,
+                &["src/lib.rs", "src/store/mod.rs", "src/api/mod.rs"],
+            );
+
+            let lane = add_lane(&anchor, &root, "lane-rust");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("src/api/mod.rs"),
+                "use std::collections::HashMap;\nuse crate::store::fetch_row;\npub fn handle() -> i32 {\n    let _m: HashMap<String, i32> = HashMap::new();\n    fetch_row()\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live rust architecture");
+            let full = full_build_architecture_report(
+                &lane,
+                &["src/lib.rs", "src/store/mod.rs", "src/api/mod.rs"],
+            );
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "Rust live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                live.edges
+                    .iter()
+                    .any(|e| e.source_subsystem == "src/api" && e.target_subsystem == "src/store"),
+                "expected src/api -> src/store edge in Rust live report: {live:#?}"
+            );
+            assert!(
+                !live
+                    .edges
+                    .iter()
+                    .any(|e| e.target_subsystem.contains("std")),
+                "external std import leaked into Rust edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // 2. Go: dirty edit imports `encoding/json`, `github.com/pkg/errors`, and
+        //    internal `example.com/app/internal/store`, calling clean base `store.FetchRow()`.
+        {
+            let root = temp_repo_dir("arch-parity-go");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("api")).unwrap();
+            fs::create_dir_all(anchor.join("internal/store")).unwrap();
+            fs::write(
+                anchor.join("internal/store/db.go"),
+                "package store\n\nfunc FetchRow() int { return 42 }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("api/handler.go"),
+                "package api\n\nfunc Handle() int { return 0 }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(&anchor, &["internal/store/db.go", "api/handler.go"]);
+
+            let lane = add_lane(&anchor, &root, "lane-go");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("api/handler.go"),
+                "package api\n\nimport (\n\t\"encoding/json\"\n\t\"github.com/pkg/errors\"\n\t\"example.com/app/internal/store\"\n)\n\nfunc Handle() int {\n\t_, _ = json.Marshal(errors.New(\"x\"))\n\treturn store.FetchRow()\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live go architecture");
+            let full =
+                full_build_architecture_report(&lane, &["internal/store/db.go", "api/handler.go"]);
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "Go live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                live.edges.iter().any(|e| {
+                    e.source_subsystem == "api" && e.target_subsystem == "internal/store"
+                }),
+                "expected api -> internal/store edge in Go live report: {live:#?}"
+            );
+            assert!(
+                !live.edges.iter().any(|e| {
+                    e.target_subsystem.contains("encoding")
+                        || e.target_subsystem.contains("github.com")
+                }),
+                "external Go imports leaked into edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // 3. TypeScript: dirty edit imports `@types/node` (external) and `../store/db`
+        //    (clean base file) and calls `fetchRow()`.
+        {
+            let root = temp_repo_dir("arch-parity-ts");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("api")).unwrap();
+            fs::create_dir_all(anchor.join("store")).unwrap();
+            fs::write(
+                anchor.join("store/db.ts"),
+                "export function fetchRow(): number { return 42; }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("api/handler.ts"),
+                "export function handle(): number { return 0; }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(&anchor, &["store/db.ts", "api/handler.ts"]);
+
+            let lane = add_lane(&anchor, &root, "lane-ts");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("api/handler.ts"),
+                "import type { Buffer } from '@types/node';\nimport { fetchRow } from '../store/db';\nexport function handle(): number {\n  const _b: Buffer | null = null;\n  return fetchRow();\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live ts architecture");
+            let full = full_build_architecture_report(&lane, &["store/db.ts", "api/handler.ts"]);
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "TS live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                !live
+                    .edges
+                    .iter()
+                    .any(|e| e.target_subsystem.contains("@types")),
+                "external TS import leaked into edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_exact_accounting_over_eight_edges_zero_drift() {
+        let root = temp_repo_dir("arch-parity-hub-over8");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("store")).unwrap();
+
+        let mut tracked: Vec<String> = Vec::new();
+        let mut hub_imports = String::new();
+        let mut hub_body = String::from("export function runHub(): number {\n  return 0");
+        // Create 12 distinct store files so `api/hub.ts -> store/*` has 24 base edges
+        // (12 Imports + 12 Calls) and 12 distinct file pairs (> MAX_SAMPLE_SUBSYSTEM_EDGES = 8).
+        for i in 1..=12 {
+            let rel = format!("store/mod_{i:02}.ts");
+            fs::write(
+                anchor.join(&rel),
+                format!("export function fn_{i:02}(): number {{ return {i}; }}\n"),
+            )
+            .unwrap();
+            tracked.push(rel);
+            hub_imports.push_str(&format!(
+                "import {{ fn_{i:02} }} from '../store/mod_{i:02}';\n"
+            ));
+            hub_body.push_str(&format!(" + fn_{i:02}()"));
+        }
+        hub_body.push_str(";\n}\n");
+        fs::write(
+            anchor.join("api/hub.ts"),
+            format!("{hub_imports}{hub_body}"),
+        )
+        .unwrap();
+        tracked.push("api/hub.ts".to_string());
+        // Keep a second clean file in `api` so `api` remains active even after `hub.ts` is deleted.
+        fs::write(
+            anchor.join("api/keep.ts"),
+            "import { fn_01 } from '../store/mod_01';\nexport function keep(): number { return fn_01(); }\n",
+        )
+        .unwrap();
+        tracked.push("api/keep.ts".to_string());
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let tracked_refs: Vec<&str> = tracked.iter().map(String::as_str).collect();
+        index_tree(&anchor, &tracked_refs);
+
+        let lane = add_lane(&anchor, &root, "lane-hub");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Refactor `api/hub.ts` down from 12 targets (24 edges) to 2 targets (4 edges).
+        fs::write(
+            lane.join("api/hub.ts"),
+            "import { fn_01 } from '../store/mod_01';\nimport { fn_02 } from '../store/mod_02';\nexport function runHub(): number {\n  return fn_01() + fn_02();\n}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let live_after_edit = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .expect("live architecture after hub edit");
+        let full_after_edit = full_build_architecture_report(&lane, &tracked_refs);
+        assert_eq!(
+            edge_signature(&live_after_edit),
+            edge_signature(&full_after_edit),
+            "hub refactor (>8 edges) drifted vs full build"
+        );
+
+        // Now delete `api/hub.ts` completely -> only `api/keep.ts` edges remain.
+        fs::remove_file(lane.join("api/hub.ts")).unwrap();
+        stacked.sync_file_from_disk("api/hub.ts").unwrap();
+        let remaining_refs: Vec<&str> = tracked
+            .iter()
+            .filter(|p| p.as_str() != "api/hub.ts")
+            .map(String::as_str)
+            .collect();
+        let live_after_delete = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .expect("live architecture after hub delete");
+        let full_after_delete = full_build_architecture_report(&lane, &remaining_refs);
+        assert_eq!(
+            edge_signature(&live_after_delete),
+            edge_signature(&full_after_delete),
+            "hub deletion (>8 edges) drifted vs full build"
         );
 
         let _ = remove_readonly_tree(&root);
@@ -13858,6 +15160,554 @@ pub fn entry() -> i32 {
         let _ = remove_readonly_tree(&root);
     }
 
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_lagging_branches_produce_zero_false_conflicts_from_main_commits() {
+        let root = temp_repo_dir("sem-lagging-branches");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    1
+}
+
+pub fn beta() -> i32 {
+    2
+}
+
+pub fn gamma() -> i32 {
+    3
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let fork_sha = String::from_utf8(run_git_checked(&anchor, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Fork branch-a and branch-b before main advances.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("    1\n", "    10\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("    2\n", "    20\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
+
+        // Advance main with an unrelated commit touching gamma(), then index main.
+        run_git_ok(&anchor, &["checkout", "main"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("    3\n", "    300\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "main edits gamma"]);
+        let main_sha = String::from_utf8(run_git_checked(&anchor, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(fork_sha, main_sha);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert_eq!(report.status, "clean", "unexpected conflicts: {report:?}");
+        assert!(report.verified);
+        assert_eq!(report.has_conflicts, Some(false));
+        assert_eq!(report.direct_dirty_node_overlap, 0);
+        assert_eq!(report.caller_callee_linked_nodes, 0);
+        assert_eq!(report.merge_base_a.as_deref(), Some(fork_sha.as_str()));
+        assert_eq!(report.merge_base_b.as_deref(), Some(fork_sha.as_str()));
+        assert_eq!(report.base_head_sha.as_deref(), Some(main_sha.as_str()));
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_lagging_worktrees_diff_against_merge_base() {
+        let root = temp_repo_dir("sem-lagging-worktrees");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    1
+}
+
+pub fn beta() -> i32 {
+    2
+}
+
+pub fn gamma() -> i32 {
+    3
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let fork_sha = String::from_utf8(run_git_checked(&anchor, &["rev-parse", "HEAD"]).unwrap())
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create lagging worktrees before main advances.
+        let lane_a = add_lane(&anchor, &root, "lane-a");
+        let lane_b = add_lane(&anchor, &root, "lane-b");
+
+        // Advance main with an unrelated commit touching gamma(), then index main.
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("    3\n", "    300\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "main edits gamma"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Disjoint uncommitted edits in each lagging worktree.
+        fs::write(
+            lane_a.join("src/shared.rs"),
+            base_src.replace("    1\n", "    11\n"),
+        )
+        .unwrap();
+        fs::write(
+            lane_b.join("src/shared.rs"),
+            base_src.replace("    2\n", "    22\n"),
+        )
+        .unwrap();
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            lane_a.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            Some("main"),
+            16,
+        )
+        .unwrap();
+
+        assert_eq!(report.status, "clean", "unexpected conflicts: {report:?}");
+        assert!(report.verified);
+        assert_eq!(report.has_conflicts, Some(false));
+        assert_eq!(report.direct_dirty_node_overlap, 0);
+        assert_eq!(report.caller_callee_linked_nodes, 0);
+        assert_eq!(report.merge_base_a.as_deref(), Some(fork_sha.as_str()));
+        assert_eq!(report.merge_base_b.as_deref(), Some(fork_sha.as_str()));
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_detects_add_add_new_file_caller_and_new_call_edge() {
+        let root = temp_repo_dir("sem-overlay-deltas");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+";
+        let other_src = "\
+use crate::callee::helper;
+
+pub fn pre_existing_caller() -> i32 {
+    helper() + 1
+}
+
+pub fn existing_independent() -> i32 {
+    2
+}
+";
+        fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+        fs::write(anchor.join("src/other.rs"), other_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/other.rs"]);
+
+        // 1. Concurrent add/add on the same new file path.
+        run_git_ok(&anchor, &["checkout", "-b", "add-a"]);
+        fs::write(
+            anchor.join("src/new_shared.rs"),
+            "pub fn from_a() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "src/new_shared.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "add new_shared in a"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "add-b"]);
+        fs::write(
+            anchor.join("src/new_shared.rs"),
+            "pub fn from_b() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "src/new_shared.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "add new_shared in b"]);
+
+        // 2. Branch modifying helper() vs branch adding a brand-new file calling helper().
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "edit-helper"]);
+        fs::write(
+            anchor.join("src/callee.rs"),
+            callee_src.replace("    1\n", "    42\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "modify helper"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "new-file-caller"]);
+        fs::write(
+            anchor.join("src/new_caller.rs"),
+            "use crate::callee::helper;\npub fn run_new() -> i32 {\n    helper() + 5\n}\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "src/new_caller.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "add new_caller calling helper"]);
+
+        // 3. Branch adding a new call to helper() inside existing_independent() in src/other.rs.
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "new-edge-existing-file"]);
+        fs::write(
+            anchor.join("src/other.rs"),
+            other_src.replace("    2\n", "    helper() + 2\n"),
+        )
+        .unwrap();
+        run_git_ok(
+            &anchor,
+            &[
+                "commit",
+                "-am",
+                "add call to helper in existing_independent",
+            ],
+        );
+
+        // 4. Branch editing existing_independent() WITHOUT adding a call to helper().
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "safe-edit-existing-file"]);
+        fs::write(
+            anchor.join("src/other.rs"),
+            other_src.replace("    2\n", "    200\n"),
+        )
+        .unwrap();
+        run_git_ok(
+            &anchor,
+            &["commit", "-am", "edit existing_independent safely"],
+        );
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+
+        // Check 1: add/add collision.
+        let add_add =
+            query_semantic_conflicts(&anchor, &store, "add-a", "add-b", Some("main"), 16).unwrap();
+        assert_eq!(add_add.status, "conflicts", "{add_add:?}");
+        assert!(add_add.verified);
+        assert_eq!(add_add.has_conflicts, Some(true));
+        assert!(
+            add_add
+                .direct_symbols
+                .iter()
+                .any(|s| s.file_path == "src/new_shared.rs"),
+            "expected add/add collision for src/new_shared.rs: {add_add:?}"
+        );
+
+        // Check 2: new file calling modified helper().
+        let new_file_call = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "edit-helper",
+            "new-file-caller",
+            Some("main"),
+            16,
+        )
+        .unwrap();
+        assert_eq!(new_file_call.status, "conflicts", "{new_file_call:?}");
+        assert!(new_file_call.verified);
+        assert_eq!(new_file_call.has_conflicts, Some(true));
+        assert!(
+            new_file_call.caller_callee_links.iter().any(|l| {
+                l.caller_file == "src/new_caller.rs"
+                    && l.caller_symbol.ends_with("run_new")
+                    && l.callee_symbol.ends_with("helper")
+            }),
+            "expected run_new -> helper link: {new_file_call:?}"
+        );
+
+        // Check 3: newly added call edge inside existing file.
+        let new_edge = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "edit-helper",
+            "new-edge-existing-file",
+            Some("main"),
+            16,
+        )
+        .unwrap();
+        assert_eq!(new_edge.status, "conflicts", "{new_edge:?}");
+        assert!(new_edge.verified);
+        assert_eq!(new_edge.has_conflicts, Some(true));
+        assert!(
+            new_edge.caller_callee_links.iter().any(|l| {
+                l.caller_file == "src/other.rs"
+                    && l.caller_symbol.ends_with("existing_independent")
+                    && l.callee_symbol.ends_with("helper")
+            }),
+            "expected existing_independent -> helper link: {new_edge:?}"
+        );
+
+        // Check 4: editing existing_independent() without calling helper() must not false-positive
+        // on the untouched pre_existing_caller() in the same file.
+        let safe_edit = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "edit-helper",
+            "safe-edit-existing-file",
+            Some("main"),
+            16,
+        )
+        .unwrap();
+        assert_eq!(
+            safe_edit.status, "clean",
+            "untouched pre_existing_caller must not cause a false conflict: {safe_edit:?}"
+        );
+        assert_eq!(safe_edit.has_conflicts, Some(false));
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_degraded_on_missing_csr_and_unresolved_base_ref() {
+        let root = temp_repo_dir("sem-degraded");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+
+        // 1. Store without CSR sidecar -> degraded, verified=false, has_conflicts=None.
+        let db = store_path(&anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let missing_csr =
+            query_semantic_conflicts(&anchor, &store, "main", "HEAD", Some("main"), 16).unwrap();
+        assert_eq!(missing_csr.status, "degraded");
+        assert!(!missing_csr.verified);
+        assert_eq!(missing_csr.has_conflicts, None);
+        assert!(!missing_csr.csr_graph_available);
+        assert!(missing_csr.degraded_reason.is_some());
+        drop(store);
+
+        // 2. Store with CSR sidecar, but unresolved base_ref -> degraded, verified=false, has_conflicts=None.
+        index_tree(&anchor, &["src/lib.rs"]);
+        let store = Store::open(&db).unwrap();
+        let bad_base = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "main",
+            "HEAD",
+            Some("refs/heads/nonexistent-base-ref"),
+            16,
+        )
+        .unwrap();
+        assert_eq!(bad_base.status, "degraded");
+        assert!(!bad_base.verified);
+        assert_eq!(bad_base.has_conflicts, None);
+        assert!(bad_base.degraded_reason.is_some());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_index_health_unbuilt_degraded_and_head_drift() {
+        use crate::model::IndexState;
+
+        let root = temp_repo_dir("sem-health-states");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+
+        // 1. Unbuilt store -> IndexState::Unbuilt, recovery_action, verified == false.
+        let db = store_path(&anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let unbuilt_store = Store::open(&db).unwrap();
+        let unbuilt =
+            query_semantic_conflicts(&anchor, &unbuilt_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(unbuilt.index_state, IndexState::Unbuilt);
+        assert!(!unbuilt.verified);
+        assert!(
+            unbuilt
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "unbuilt store must attach recovery_action: {unbuilt:?}"
+        );
+        drop(unbuilt_store);
+
+        // Build index at initial commit.
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        // 2. HEAD advances past the indexed commit with base_ref omitted ->
+        //    IndexState::Stale, verified == false, recovery_action.
+        run_git_ok(&anchor, &["commit", "--allow-empty", "-m", "advance head"]);
+        let stale_store = Store::open(&db).unwrap();
+        let stale =
+            query_semantic_conflicts(&anchor, &stale_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(
+            stale.index_state,
+            IndexState::Stale,
+            "HEAD drift with omitted base_ref must stamp IndexState::Stale: {stale:?}"
+        );
+        assert!(!stale.verified);
+        assert!(
+            stale
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "stale HEAD drift must attach recovery_action: {stale:?}"
+        );
+        drop(stale_store);
+
+        // 3. Built store with missing/unreadable CSR sidecar ->
+        //    IndexState::Degraded, verified == false, recovery_action.
+        let degraded_store = Store::open_read_only(&db).unwrap();
+        let _ = fs::remove_file(Store::csr_sidecar_path(&db));
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+        raw.execute("DROP VIEW generation_edges", []).unwrap();
+        drop(raw);
+        let degraded =
+            query_semantic_conflicts(&anchor, &degraded_store, "main", "HEAD", Some("main"), 16)
+                .unwrap();
+        assert_eq!(
+            degraded.index_state,
+            IndexState::Degraded,
+            "built store with missing CSR sidecar must stamp IndexState::Degraded: {degraded:?}"
+        );
+        assert!(!degraded.verified);
+        assert!(
+            degraded
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
+        let root = temp_repo_dir("sem-base-sha-mismatch");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        let base_sha = git_head(&anchor);
+
+        // PR branch A prepends a large block, shifting symbol byte offsets relative to base.
+        run_git_ok(&anchor, &["checkout", "-b", "pr-a"]);
+        let head_src = format!(
+            "pub fn spacer() -> i32 {{\n    let a = 100;\n    let b = 200;\n    a + b\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        fs::write(anchor.join("src/shared.rs"), head_src).unwrap();
+        run_git_ok(
+            &anchor,
+            &["commit", "-am", "pr-a shifts offsets and edits alpha"],
+        );
+        let head_sha = git_head(&anchor);
+
+        // Sibling PR branch B edits alpha() from base.
+        run_git_ok(&anchor, &["checkout", &base_sha]);
+        run_git_ok(&anchor, &["checkout", "-b", "pr-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "pr-b edits alpha"]);
+
+        // Index the store at PR-A's head commit (mismatched vs base_sha).
+        run_git_ok(&anchor, &["checkout", &head_sha]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "pr-a", "pr-b", Some(&base_sha), 16).unwrap();
+
+        assert_eq!(
+            report.status, "degraded",
+            "expected degraded report: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(
+            report.index_state,
+            crate::model::IndexState::Stale,
+            "a built store indexed at another commit must stamp IndexState::Stale: {report:?}"
+        );
+        assert!(
+            report
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "a base-SHA mismatch must attach recovery_action: {report:?}"
+        );
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be set");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed head ({head_sha}) and base ({base_sha}): {reason}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
     #[cfg(all(feature = "parse", unix))]
     #[test]
     fn graph_core_for_stacked_merges_route_additions_edits_tombstones_and_honors_cancel() {
@@ -13944,6 +15794,200 @@ pub fn entry() -> i32 {
             "expected QueryCancelled, got: {err:#}"
         );
 
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn cypher_run_from_stacked_merges_edits_additions_tombstones_and_honors_cancel() {
+        let (root, _anchor, lane) = lane_over(
+            "cypher-stacked-overlay",
+            &[
+                (
+                    "alpha.py",
+                    "def keep_base():\n    return 1\n\ndef old_caller():\n    return gone_helper()\n",
+                ),
+                (
+                    "removed.py",
+                    "def gone_helper():\n    return 42\n",
+                ),
+            ],
+        );
+
+        // Modify alpha.py (replace old_caller with updated_caller calling fresh_target),
+        // add delta_mod.py (defining fresh_target and a Flask route), and delete removed.py.
+        fs::write(
+            lane.join("alpha.py"),
+            "from delta_mod import fresh_target\n\ndef keep_base():\n    return 1\n\ndef updated_caller():\n    return fresh_target()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("delta_mod.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\ndef fresh_target():\n    return 7\n\n@app.get('/delta-route')\ndef handle_delta():\n    return fresh_target()\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("removed.py")).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let cancel = crate::Cancel::new();
+        let node_res =
+            crate::cypher::run_from_stacked(&stacked, "MATCH (a) RETURN a LIMIT 200", 200, &cancel)
+                .unwrap();
+        assert_eq!(node_res["ok"], serde_json::json!(true), "{node_res}");
+        let names: Vec<&str> = node_res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["a_name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"keep_base"),
+            "untouched symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"updated_caller"),
+            "modified symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"fresh_target"),
+            "added symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"GET /delta-route"),
+            "added route missing: {names:?}"
+        );
+        assert!(
+            !names.contains(&"old_caller"),
+            "replaced base symbol should be excluded: {names:?}"
+        );
+        assert!(
+            !names.contains(&"gone_helper"),
+            "deleted file symbol should be excluded: {names:?}"
+        );
+
+        let edge_res = crate::cypher::run_from_stacked(
+            &stacked,
+            "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 200",
+            200,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(edge_res["ok"], serde_json::json!(true), "{edge_res}");
+        let call_pairs: Vec<(&str, &str)> = edge_res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| Some((r["a_name"].as_str()?, r["b_name"].as_str()?)))
+            .collect();
+        assert!(
+            call_pairs.contains(&("updated_caller", "fresh_target")),
+            "delta call edge missing: {call_pairs:?}"
+        );
+        assert!(
+            !call_pairs
+                .iter()
+                .any(|(a, b)| *a == "old_caller" || *b == "gone_helper"),
+            "deleted/replaced call edge should not remain: {call_pairs:?}"
+        );
+
+        // Pre-tripped Cancel must fail with QueryCancelled.
+        let tripped = crate::Cancel::new();
+        tripped.cancel();
+        let err =
+            crate::cypher::run_from_stacked(&stacked, "MATCH (a) RETURN a LIMIT 50", 50, &tripped)
+                .expect_err("cancelled stacked cypher query must fail");
+        assert!(
+            err.downcast_ref::<crate::QueryCancelled>().is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn cypher_run_from_stacked_matches_standalone_run_from_store_byte_identically() {
+        let (root, _anchor, lane) = lane_over(
+            "cypher-stacked-parity",
+            &[
+                ("a_untouched.py", "def stable_fn():\n    return 10\n"),
+                ("b_modified.py", "def before_edit():\n    return 1\n"),
+                ("c_deleted.py", "def doomed_fn():\n    return 0\n"),
+            ],
+        );
+
+        // Apply edits, additions, and deletion to the stacked lane.
+        fs::write(
+            lane.join("b_modified.py"),
+            "from d_added import added_callee\n\ndef after_edit():\n    return added_callee()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("d_added.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\ndef added_callee():\n    return 99\n\n@app.post('/items')\ndef create_item():\n    return added_callee()\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("c_deleted.py")).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Build a fresh standalone store over the exact same final file tree.
+        let standalone_root = root.join("standalone");
+        fs::create_dir_all(&standalone_root).unwrap();
+        for name in ["a_untouched.py", "b_modified.py", "d_added.py"] {
+            fs::copy(lane.join(name), standalone_root.join(name)).unwrap();
+        }
+        let standalone_db = standalone_root.join(".devmap/devmap.sqlite");
+        fs::create_dir_all(standalone_db.parent().unwrap()).unwrap();
+        let standalone_store = Store::open(&standalone_db).unwrap();
+        let extractions = devmap_extract::extract_tree(&standalone_root).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        standalone_store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(standalone_root.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let cancel = crate::Cancel::new();
+        for query in [
+            "MATCH (a) RETURN a LIMIT 200",
+            "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 200",
+            "MATCH (a)-[r:handles_route]->(b) RETURN a, b LIMIT 200",
+        ] {
+            let stacked_out =
+                crate::cypher::run_from_stacked(&stacked, query, 200, &cancel).unwrap();
+            let standalone_out =
+                crate::cypher::run_from_store(&standalone_store, query, 200, &cancel).unwrap();
+            assert_eq!(
+                serde_json::to_string(&stacked_out["rows"]).unwrap(),
+                serde_json::to_string(&standalone_out["rows"]).unwrap(),
+                "rows mismatch for query `{query}`"
+            );
+            assert_eq!(
+                stacked_out["shown"], standalone_out["shown"],
+                "shown mismatch for query `{query}`"
+            );
+            assert_eq!(
+                stacked_out["total"], standalone_out["total"],
+                "total mismatch for query `{query}`"
+            );
+        }
+
+        drop(standalone_store);
         drop(stacked);
         let _ = remove_readonly_tree(&root);
     }

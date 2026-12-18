@@ -637,7 +637,7 @@ impl Resolver {
     }
 
     /// Lookup visible callable/type targets in `ns_path` for `name`.
-    fn cpp_ns_call_targets(
+    pub(super) fn cpp_ns_call_targets(
         &self,
         caller_file: &str,
         ns_path: &str,

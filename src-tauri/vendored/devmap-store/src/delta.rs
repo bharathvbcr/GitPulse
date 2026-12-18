@@ -81,6 +81,36 @@ CREATE TABLE IF NOT EXISTS delta_subsystem_edges (
 
 CREATE INDEX IF NOT EXISTS idx_delta_subsystem_edges_path
     ON delta_subsystem_edges(path);
+
+CREATE TABLE IF NOT EXISTS delta_scoped_attribution_buckets (
+    path           TEXT NOT NULL,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (path, scope_kind, scope_id, callee_name),
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_scoped_buckets_lookup
+    ON delta_scoped_attribution_buckets(scope_kind, scope_id, callee_name);
+"#;
+
+const DELTA_ATTRIBUTION_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_scoped_attribution_buckets (
+    path           TEXT NOT NULL,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (path, scope_kind, scope_id, callee_name),
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_scoped_buckets_lookup
+    ON delta_scoped_attribution_buckets(scope_kind, scope_id, callee_name);
 "#;
 
 const DELTA_ARCH_DDL: &str = r#"
@@ -166,6 +196,17 @@ pub struct DeltaArchitectureOverrides {
     pub subsystem_edges: Vec<DeltaSubsystemEdgeRecord>,
     pub tombstoned_paths: Vec<String>,
     pub dirty_paths: Vec<String>,
+}
+
+/// One file-attributed bucket row persisted in `delta_scoped_attribution_buckets`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaScopedAttributionBucketRecord {
+    pub path: String,
+    pub scope_kind: crate::scoped_attribution::AttributionScopeKind,
+    pub scope_id: String,
+    pub callee_name: String,
+    pub sites: Vec<crate::scoped_attribution::ScopedAttributionSite>,
+    pub overflow_count: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1153,6 +1194,117 @@ impl DeltaStore {
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    /// Replace all precomputed scoped attribution buckets contributed by
+    /// `rel_path` in `delta.sqlite`. Calling this with an empty slice removes
+    /// any previous buckets for `rel_path`.
+    pub fn replace_scoped_attribution_buckets(
+        &self,
+        rel_path: &str,
+        buckets: &std::collections::BTreeMap<
+            crate::scoped_attribution::ScopedBucketKey,
+            crate::scoped_attribution::ScopedAttributionBucket,
+        >,
+    ) -> Result<()> {
+        tag_damage(
+            &self.path,
+            self.replace_scoped_attribution_buckets_untagged(rel_path, buckets),
+        )
+    }
+
+    fn replace_scoped_attribution_buckets_untagged(
+        &self,
+        rel_path: &str,
+        buckets: &std::collections::BTreeMap<
+            crate::scoped_attribution::ScopedBucketKey,
+            crate::scoped_attribution::ScopedAttributionBucket,
+        >,
+    ) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        conn.execute_batch(DELTA_ATTRIBUTION_DDL)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM delta_scoped_attribution_buckets WHERE path = ?1",
+            params![rel_path],
+        )?;
+        if !buckets.is_empty() {
+            let mut insert = tx.prepare(
+                "INSERT OR REPLACE INTO delta_scoped_attribution_buckets
+                 (path, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (key, bucket) in buckets {
+                let sites_json = serde_json::to_string(&bucket.sites)?;
+                insert.execute(params![
+                    rel_path,
+                    key.scope_kind.as_str(),
+                    key.scope_id,
+                    key.callee_name,
+                    sites_json,
+                    i64::from(bucket.overflow_count),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load all scoped attribution bucket rows recorded in `delta.sqlite`.
+    /// Returns an empty vector on older `delta.sqlite` files that predate
+    /// `delta_scoped_attribution_buckets`.
+    pub fn load_scoped_attribution_buckets(
+        &self,
+    ) -> Result<Vec<DeltaScopedAttributionBucketRecord>> {
+        tag_damage(&self.path, self.load_scoped_attribution_buckets_untagged())
+    }
+
+    fn load_scoped_attribution_buckets_untagged(
+        &self,
+    ) -> Result<Vec<DeltaScopedAttributionBucketRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let has_table: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_scoped_attribution_buckets'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_table == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT path, scope_kind, scope_id, callee_name, sites_json, overflow_count
+               FROM delta_scoped_attribution_buckets
+              ORDER BY path, scope_kind, scope_id, callee_name",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let kind_str: String = row.get(1)?;
+            let Some(scope_kind) =
+                crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
+            else {
+                continue;
+            };
+            let sites_json: String = row.get(4)?;
+            let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
+                serde_json::from_str(&sites_json)?;
+            let overflow_count: i64 = row.get(5)?;
+            out.push(DeltaScopedAttributionBucketRecord {
+                path: row.get(0)?,
+                scope_kind,
+                scope_id: row.get(2)?,
+                callee_name: row.get(3)?,
+                sites,
+                overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Record one live file's subsystem row and the subsystem edges its imports
@@ -1184,15 +1336,7 @@ fn insert_file_architecture(
     for edge in edges {
         if edge.edge_kind == "Imports" {
             let target_file =
-                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol)
-                    .or_else(|| {
-                        let cleaned = edge
-                            .target_symbol
-                            .replace('\\', "/")
-                            .trim_start_matches('/')
-                            .to_string();
-                        cleaned.contains('/').then_some(cleaned)
-                    });
+                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol);
             if let Some(target_file) = target_file {
                 let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
                 if target_subsystem != subsystem_id

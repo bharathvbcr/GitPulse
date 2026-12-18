@@ -117,7 +117,18 @@ fn scenario(modules: usize) -> Vec<Step> {
 
 fn write_step(store: &Store, step: &Step) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
-    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, step.opts.clone())
+    let mut opts = step.opts.clone();
+    if opts.architecture.is_none()
+        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
+    {
+        opts.architecture = Some(crate::architecture::derive_generation_architecture(
+            0,
+            &step.extractions,
+            &resolution,
+            &analysis,
+        ));
+    }
+    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, opts)
 }
 
 /// Every row of every table the write path fills, as one sorted list of
@@ -137,6 +148,7 @@ fn dump(store: &Store) -> Vec<(String, Vec<String>)> {
                                  'extraction_cache_v4', 'pending_state', 'pending_paths')
                 AND name NOT LIKE 'nodes_fts\\_%' ESCAPE '\\'
                 AND name NOT LIKE 'ask_fts\\_%' ESCAPE '\\'
+                AND name NOT LIKE 'ask_body_fts\\_%' ESCAPE '\\'
               ORDER BY name",
         )
         .unwrap()
@@ -354,12 +366,23 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 
 fn write_step_tuned(store: &Store, step: &Step, tuning: &PayloadTuning) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
+    let mut opts = step.opts.clone();
+    if opts.architecture.is_none()
+        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
+    {
+        opts.architecture = Some(crate::architecture::derive_generation_architecture(
+            0,
+            &step.extractions,
+            &resolution,
+            &analysis,
+        ));
+    }
     store
         .save_generation_tuned(
             &step.extractions,
             &resolution,
             &analysis,
-            step.opts.clone(),
+            opts,
             "unknown",
             tuning,
         )
@@ -670,11 +693,18 @@ fn pool_blocked_write(blockers_take_mutex: bool) -> std::result::Result<u32, Str
         std::thread::spawn(move || {
             // Raised only once somebody holds the mutex, which can only be the
             // writer: both pool workers are still spinning on the flag.
+            // The probe's own guard is dropped before it sleeps: holding it
+            // across the sleep kept the mutex taken almost all the time, and
+            // the writer's blocking lock could lose every wake-up to it.
             loop {
-                match store.conn.try_lock() {
-                    Err(std::sync::TryLockError::WouldBlock) => break,
-                    _ => std::thread::sleep(Duration::from_millis(1)),
+                let held_by_someone_else = matches!(
+                    store.conn.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                if held_by_someone_else {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
             go.store(true, Ordering::SeqCst);
         });

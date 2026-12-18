@@ -93,6 +93,9 @@ pub(super) struct CSharpIndex {
     /// Every dotted namespace path declared in any indexed C# file (plus all
     /// dotted prefixes: `"A.B"` inserts `"A"` and `"A.B"`).
     known_namespaces: TrackedSet<String>,
+    /// Exact declared namespace path (`"MyApp.Services"`) -> sorted set of
+    /// indexed `.cs` files that declare that namespace.
+    namespace_files: TrackedMap<String, BTreeSet<String>>,
     /// `(namespace_path, bare_type_name)` -> `(file, qualified_name, kind)`.
     /// `namespace_path` is `""` for global-namespace types.
     ns_types: TrackedMap<(String, String), Vec<CSharpTarget>>,
@@ -112,6 +115,7 @@ impl Default for CSharpIndex {
     fn default() -> Self {
         Self {
             known_namespaces: TrackedSet::new(TableId::CSharpKnownNamespaces),
+            namespace_files: TrackedMap::new(TableId::CSharpNamespaceFiles),
             ns_types: TrackedMap::new(TableId::CSharpNsTypes),
             type_by_fqn: TrackedMap::new(TableId::CSharpTypeByFqn),
             type_members: TrackedMap::new(TableId::CSharpTypeMembers),
@@ -124,6 +128,7 @@ impl Default for CSharpIndex {
 impl CSharpIndex {
     pub(super) fn clear(&mut self) {
         self.known_namespaces.clear();
+        self.namespace_files.clear();
         self.ns_types.clear();
         self.type_by_fqn.clear();
         self.type_members.clear();
@@ -133,6 +138,7 @@ impl CSharpIndex {
 
     pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
         self.known_namespaces.write_fingerprints(out);
+        self.namespace_files.write_fingerprints(out);
         self.ns_types.write_fingerprints(out);
         self.type_by_fqn.write_fingerprints(out);
         self.type_members.write_fingerprints(out);
@@ -308,6 +314,13 @@ impl Resolver {
                 }
             }
             for scope in &ext.csharp_namespace_scopes {
+                if !scope.path.is_empty() {
+                    self.csharp_index
+                        .namespace_files
+                        .entry(scope.path.clone())
+                        .or_default()
+                        .insert(ext.file_path.clone());
+                }
                 let mut cur = scope.path.as_str();
                 while !cur.is_empty() {
                     self.csharp_index.known_namespaces.insert(cur.to_string());
@@ -415,6 +428,38 @@ impl Resolver {
                 }
             }
         }
+    }
+
+    /// Resolve a C# `using` specifier (`using Ns;`, `using static Type;`,
+    /// `using Alias = Target;`, `global using ...;`) to the sorted set of
+    /// indexed `.cs` files declaring that type FQN or namespace, excluding
+    /// `current_file` itself. External namespaces/types return an empty list.
+    pub(super) fn resolve_csharp_import(&self, current_file: &str, specifier: &str) -> Vec<String> {
+        let trimmed = specifier.trim();
+        let stripped = trimmed
+            .strip_prefix("global::")
+            .unwrap_or(trimmed)
+            .replace("::", ".");
+        let target = stripped.trim_matches('.');
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        if let Some(types) = self.csharp_index.type_by_fqn.get(target) {
+            for (file, _, _) in types {
+                if file != current_file {
+                    files.insert(file.clone());
+                }
+            }
+        }
+        if let Some(ns_files) = self.csharp_index.namespace_files.get(target) {
+            for file in ns_files {
+                if file != current_file {
+                    files.insert(file.clone());
+                }
+            }
+        }
+        files.into_iter().collect()
     }
 
     fn csharp_project_globals(&self, ext: &Extraction) -> Option<&CSharpProjectGlobalUsings> {

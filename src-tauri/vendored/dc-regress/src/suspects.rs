@@ -122,12 +122,30 @@ pub fn suspects_bounded<G: CodeGraph>(
     let mut unavailable: Vec<Unavailable> = Vec::new();
 
     // 1. What does the symptom name?
-    let targets = graph.resolve_symptom(symptom);
+    let mut targets = graph.resolve_symptom(symptom);
+    targets.sort();
+    targets.dedup();
     if targets.is_empty() {
         return SuspectReport::refused(
             symptom.to_string(),
             vec![Unavailable::SymptomNotFound {
                 symptom: symptom.to_string(),
+            }],
+        );
+    }
+    if targets.len() > 1 {
+        let total = targets.len();
+        let candidates: Vec<String> = targets
+            .into_iter()
+            .take(crate::MAX_LISTED_ALTERNATIVES)
+            .collect();
+        let omitted = total.saturating_sub(candidates.len());
+        return SuspectReport::refused(
+            symptom.to_string(),
+            vec![Unavailable::SymptomAmbiguous {
+                symptom: symptom.to_string(),
+                candidates,
+                omitted,
             }],
         );
     }
@@ -355,6 +373,7 @@ pub fn suspects_bounded<G: CodeGraph>(
         blamed_symbols,
         unavailable,
     )
+    .with_resolved_targets(targets)
 }
 
 #[cfg(test)]

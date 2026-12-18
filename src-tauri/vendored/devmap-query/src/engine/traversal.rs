@@ -3,11 +3,13 @@ use super::{
 };
 use crate::access::AccessAccounting;
 use crate::cancel::Cancel;
-use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes};
+use crate::model::{
+    BlastBandCursor, BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNamesakes,
+};
 use devmap_analyze::traversal::TraversalStop;
 use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 
 /// Every node a walk reached, with the file it was reached in: its starts and
@@ -179,6 +181,38 @@ pub(super) fn indexed_traversed_edges(
     Ok(crate::access::narrow(edges, access_modes))
 }
 
+/// Sort traversed edges by shortest hop depth from the traversal starts,
+/// breaking ties by `(confidence DESC, source_file ASC, target_file ASC, source_symbol ASC)`.
+///
+/// For reverse (`impact`) walks, an edge's hop depth is one past the shortest
+/// distance to its `target_symbol` (so direct callers of a depth-0 seed sit at
+/// hop 1). For forward (`trace`) walks, it is one past the shortest distance to
+/// its `source_symbol` (so direct callees of a depth-0 seed sit at hop 1).
+pub(super) fn sort_traversed_edges_by_hop_depth(
+    edges: &mut [ResolvedEdge],
+    node_depths: &BTreeMap<String, usize>,
+    reverse: bool,
+) {
+    let hop_depth = |edge: &ResolvedEdge| -> usize {
+        let from = if reverse {
+            edge.target_symbol.as_str()
+        } else {
+            edge.source_symbol.as_str()
+        };
+        node_depths
+            .get(from)
+            .map_or(usize::MAX, |depth| depth.saturating_add(1))
+    };
+    edges.sort_by(|a, b| {
+        hop_depth(a)
+            .cmp(&hop_depth(b))
+            .then_with(|| b.confidence.0.total_cmp(&a.confidence.0))
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.target_file.cmp(&b.target_file))
+            .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+    });
+}
+
 /// Traversal starts, found through the index rather than by scanning.
 ///
 /// For path and `file::symbol` queries this is identical to the
@@ -234,6 +268,41 @@ pub(super) fn indexed_traversal_starts(
     min_confidence: f32,
     cancel: &Cancel,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    let (starts, check_ambiguity) =
+        indexed_traversal_starts_inner(index, target, reverse, min_confidence, cancel)?;
+    if check_ambiguity {
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(starts)
+}
+
+/// Validate one `trace_between` endpoint across both outbound and inbound edge
+/// tables using the exact same bare-name disambiguation rule as `impact`,
+/// single-target `trace`, `neighbors`, and `affected_tests`.
+pub(super) fn refuse_ambiguous_endpoint(
+    index: &GenerationEdges,
+    target: &str,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<()> {
+    let (mut starts, check_out) =
+        indexed_traversal_starts_inner(index, target, false, min_confidence, cancel)?;
+    let (in_starts, check_in) =
+        indexed_traversal_starts_inner(index, target, true, min_confidence, cancel)?;
+    if check_out || check_in {
+        starts.extend(in_starts);
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(())
+}
+
+fn indexed_traversal_starts_inner(
+    index: &GenerationEdges,
+    target: &str,
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<(String, String)>, bool)> {
     let query = crate::query_match::classify(target);
     let mut ids: Vec<u32> = Vec::new();
     let mut symbol_fallback = false;
@@ -331,10 +400,155 @@ pub(super) fn indexed_traversal_starts(
         .collect();
     // Bare names only. A file seed expanding to every member, or a qualified
     // `file::symbol`, is a deliberate scope — unioning those is correct.
-    if symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_)) {
-        refuse_ambiguous(target, &starts)?;
+    let check_ambiguity =
+        symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
+    Ok((starts, check_ambiguity))
+}
+
+/// Resolves traversal starts for a batch of targets against `index` in a single
+/// pass over `index.symbols(reverse)` for all `StartQuery::Qualified` targets,
+/// falling back to [`indexed_traversal_starts`] for any non-qualified target.
+///
+/// Mathematically identical to calling [`indexed_traversal_starts`] for each
+/// target in order, while avoiding `O(targets * |symbols|)` linear scans when
+/// `explore` fans out across up to 20 definitions or `blast_walk` seeds from
+/// many targets.
+pub(super) fn indexed_traversal_starts_batch(
+    index: &GenerationEdges,
+    targets: &[&str],
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<Vec<Vec<(String, String)>>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(starts)
+    if targets.len() == 1 {
+        return Ok(vec![indexed_traversal_starts(
+            index,
+            targets[0],
+            reverse,
+            min_confidence,
+            cancel,
+        )?]);
+    }
+
+    struct QualifiedTarget<'a> {
+        index: usize,
+        trimmed: &'a str,
+        symbol: &'a str,
+    }
+
+    let mut qualified: Vec<QualifiedTarget<'_>> = Vec::new();
+    let mut qualified_by_leaf: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut non_qualified: Vec<usize> = Vec::new();
+
+    for (ti, target) in targets.iter().enumerate() {
+        match crate::query_match::classify(target) {
+            crate::query_match::StartQuery::Qualified { symbol, .. } => {
+                let qi = qualified.len();
+                let leaf = symbol.rsplit('.').next().unwrap_or(symbol);
+                qualified.push(QualifiedTarget {
+                    index: ti,
+                    trimmed: target.trim(),
+                    symbol,
+                });
+                qualified_by_leaf.entry(leaf).or_default().push(qi);
+            }
+            _ => non_qualified.push(ti),
+        }
+    }
+
+    let mut results: Vec<Option<Vec<(String, String)>>> = vec![None; targets.len()];
+
+    if !qualified.is_empty() {
+        let mut per_q_ids: Vec<Vec<u32>> = vec![Vec::new(); qualified.len()];
+        let mut per_q_matched_file_or_mod: Vec<bool> = vec![false; qualified.len()];
+
+        for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
+            cancel.check_every(checked)?;
+            let tail = candidate.rsplit("::").next().unwrap_or(candidate);
+            let leaf = tail.rsplit('.').next().unwrap_or(tail);
+            let bare = leaf.trim_start_matches(['-', '+']);
+
+            let check_bucket =
+                |bucket: &[usize],
+                 per_q_ids: &mut [Vec<u32>],
+                 per_q_matched_file_or_mod: &mut [bool]| {
+                    for &qi in bucket {
+                        let qt = &qualified[qi];
+                        if !crate::query_match::symbol_matches(candidate, qt.symbol) {
+                            continue;
+                        }
+                        for &id in group {
+                            let path = if reverse {
+                                index.target_file(id)
+                            } else {
+                                index.source_file(id)
+                            };
+                            if crate::query_match::qualified_file_or_module_matches(
+                                qt.trimmed, candidate, path,
+                            ) {
+                                per_q_matched_file_or_mod[qi] = true;
+                                per_q_ids[qi].push(id);
+                            } else if crate::query_match::scoped_symbol_matches(
+                                candidate, qt.trimmed,
+                            ) {
+                                per_q_ids[qi].push(id);
+                            }
+                        }
+                    }
+                };
+
+            if let Some(bucket) = qualified_by_leaf.get(leaf) {
+                check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+            }
+            if bare != leaf {
+                if let Some(bucket) = qualified_by_leaf.get(bare) {
+                    check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+                }
+            }
+        }
+
+        for (qi, qt) in qualified.iter().enumerate() {
+            let mut ids = std::mem::take(&mut per_q_ids[qi]);
+            let symbol_fallback = !ids.is_empty() && !per_q_matched_file_or_mod[qi];
+            ids.retain(|id| index.admits(*id, min_confidence));
+            ids.sort_unstable();
+            let starts: Vec<(String, String)> = ids
+                .into_iter()
+                .map(|id| {
+                    if reverse {
+                        (
+                            index.target_symbol(id).to_string(),
+                            index.target_file(id).to_string(),
+                        )
+                    } else {
+                        (
+                            index.source_symbol(id).to_string(),
+                            index.source_file(id).to_string(),
+                        )
+                    }
+                })
+                .collect();
+            if symbol_fallback {
+                refuse_ambiguous(targets[qt.index], &starts)?;
+            }
+            results[qt.index] = Some(starts);
+        }
+    }
+
+    for ti in non_qualified {
+        results[ti] = Some(indexed_traversal_starts(
+            index,
+            targets[ti],
+            reverse,
+            min_confidence,
+            cancel,
+        )?);
+    }
+
+    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
 }
 
 /// What an answer says about a component its bare name did not reach.
@@ -479,157 +693,6 @@ pub(crate) fn bounded_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<u
     (dist <= max_dist).then_some(dist)
 }
 
-fn split_candidate_needle(target: &str) -> (Option<String>, String) {
-    let trimmed = target.trim();
-    match trimmed.rsplit_once("::") {
-        Some((prefix, sym)) if !sym.trim().is_empty() => (
-            Some(prefix.trim().to_lowercase()),
-            sym.trim().to_lowercase(),
-        ),
-        _ => (None, trimmed.to_lowercase()),
-    }
-}
-
-fn score_symbol_name(candidate: &str, sym_needle: &str) -> u32 {
-    if sym_needle.is_empty() || candidate.is_empty() {
-        return 0;
-    }
-    let sym_lower = candidate.to_lowercase();
-    let tail_lower = sym_lower
-        .rsplit("::")
-        .next()
-        .unwrap_or(&sym_lower)
-        .rsplit('.')
-        .next()
-        .unwrap_or(&sym_lower);
-    if sym_lower == sym_needle || tail_lower == sym_needle {
-        return 1000;
-    }
-    let needle_chars = sym_needle.chars().count();
-    let tail_chars = tail_lower.chars().count();
-    let len_penalty = u32::try_from(tail_chars.abs_diff(needle_chars).min(50)).unwrap_or(50);
-    if sym_lower.starts_with(sym_needle)
-        || tail_lower.starts_with(sym_needle)
-        || (tail_chars >= 3 && sym_needle.starts_with(tail_lower))
-    {
-        return 800u32.saturating_sub(len_penalty);
-    }
-    if (needle_chars >= 3 && (sym_lower.contains(sym_needle) || tail_lower.contains(sym_needle)))
-        || (tail_chars >= 3 && sym_needle.contains(tail_lower))
-    {
-        return 600u32.saturating_sub(len_penalty);
-    }
-    if needle_chars >= 3 {
-        let max_dist = (needle_chars / 3).clamp(1, 3);
-        let dist = bounded_levenshtein(tail_lower, sym_needle, max_dist)
-            .or_else(|| bounded_levenshtein(&sym_lower, sym_needle, max_dist));
-        if let Some(d) = dist {
-            return match d {
-                1 => 500u32.saturating_sub(len_penalty),
-                2 => 350u32.saturating_sub(len_penalty),
-                _ => 200u32.saturating_sub(len_penalty),
-            };
-        }
-    }
-    0
-}
-
-fn file_hint_bonus(file: &str, file_hint: Option<&str>) -> u32 {
-    let Some(hint) = file_hint else {
-        return 0;
-    };
-    if hint.is_empty() {
-        return 0;
-    }
-    let file_lower = file.to_lowercase();
-    if file_lower == hint || file_lower.ends_with(hint) || file_lower.contains(hint) {
-        100
-    } else {
-        0
-    }
-}
-
-fn top_scored_candidates(scores: std::collections::BTreeMap<String, u32>) -> Vec<String> {
-    let mut ranked: Vec<(u32, String)> =
-        scores.into_iter().map(|(id, score)| (score, id)).collect();
-    ranked.sort_by(|(sa, ia), (sb, ib)| sb.cmp(sa).then_with(|| ia.cmp(ib)));
-    ranked
-        .into_iter()
-        .take(MAX_NEAR_MATCH_CANDIDATES)
-        .map(|(_, id)| id)
-        .collect()
-}
-
-/// Up to three close `file::symbol` names from the in-memory edge index,
-/// bounded to distinct symbols already in memory and checking cancellation.
-pub(super) fn near_indexed_symbol_candidates(
-    index: &GenerationEdges,
-    target: &str,
-    cancel: &Cancel,
-) -> anyhow::Result<Vec<String>> {
-    let (file_hint, sym_needle) = split_candidate_needle(target);
-    if sym_needle.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    let mut checked = 0usize;
-    for reverse in [false, true] {
-        for (symbol, group) in index.symbols(reverse) {
-            cancel.check_every(checked)?;
-            checked += 1;
-            let base = score_symbol_name(symbol, &sym_needle);
-            if base == 0 {
-                continue;
-            }
-            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
-            for &id in group {
-                let file = if reverse {
-                    index.target_file(id)
-                } else {
-                    index.source_file(id)
-                };
-                if seen_files.insert(file) {
-                    let score = base + file_hint_bonus(file, file_hint.as_deref());
-                    let node_id = node_id_of(file, symbol);
-                    scores
-                        .entry(node_id)
-                        .and_modify(|s| *s = (*s).max(score))
-                        .or_insert(score);
-                }
-            }
-        }
-    }
-    Ok(top_scored_candidates(scores))
-}
-
-/// Up to three close `file::symbol` names from an in-memory edge slice,
-/// matching [`near_indexed_symbol_candidates`] for store/in-memory parity.
-pub(super) fn near_edge_symbol_candidates(edges: &[ResolvedEdge], target: &str) -> Vec<String> {
-    let (file_hint, sym_needle) = split_candidate_needle(target);
-    if sym_needle.is_empty() {
-        return Vec::new();
-    }
-    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    for edge in edges {
-        for (symbol, file) in [
-            (edge.source_symbol.as_str(), edge.source_file.as_str()),
-            (edge.target_symbol.as_str(), edge.target_file.as_str()),
-        ] {
-            let base = score_symbol_name(symbol, &sym_needle);
-            if base == 0 {
-                continue;
-            }
-            let score = base + file_hint_bonus(file, file_hint.as_deref());
-            let node_id = node_id_of(file, symbol);
-            scores
-                .entry(node_id)
-                .and_modify(|s| *s = (*s).max(score))
-                .or_insert(score);
-        }
-    }
-    top_scored_candidates(scores)
-}
-
 /// Plain-language miss reason for a symbol lookup on a built index.
 pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> String {
     if candidates.is_empty() {
@@ -640,6 +703,213 @@ pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> 
             candidates.join(", ")
         )
     }
+}
+
+/// Default numerator for the share of edge budget reserved for direct (depth-1)
+/// edges before spilling unused capacity to deeper hops (3/4 = 75%).
+pub const DEFAULT_DEPTH1_QUOTA_NUMERATOR: usize = 3;
+
+/// Default denominator for the share of edge budget reserved for direct
+/// (depth-1) edges before spilling unused capacity to deeper hops.
+pub const DEFAULT_DEPTH1_QUOTA_DENOMINATOR: usize = 4;
+
+/// Configurable depth-stratified edge quota policy.
+///
+/// Reserves `ceil(capacity * depth1_share_numerator / depth1_share_denominator)`
+/// edge slots for direct (depth-1) edges when deeper hops are also present,
+/// spilling unused depth-1 slots to deeper hops (in ascending depth order) and
+/// spilling unused deeper slots back to depth-1 so no budget is wasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthQuotaConfig {
+    pub depth1_share_numerator: usize,
+    pub depth1_share_denominator: usize,
+}
+
+impl Default for DepthQuotaConfig {
+    fn default() -> Self {
+        Self {
+            depth1_share_numerator: DEFAULT_DEPTH1_QUOTA_NUMERATOR,
+            depth1_share_denominator: DEFAULT_DEPTH1_QUOTA_DENOMINATOR,
+        }
+    }
+}
+
+impl DepthQuotaConfig {
+    /// Compute the number of slots reserved for depth-1 out of `capacity`.
+    fn depth1_quota(self, capacity: usize) -> usize {
+        if capacity == 0 {
+            return 0;
+        }
+        let den = self.depth1_share_denominator.max(1);
+        let num = self.depth1_share_numerator.min(den);
+        if num == 0 {
+            return 0;
+        }
+        // Ceiling division so small capacities (e.g. capacity == 1) still
+        // prioritize depth-1 over deeper hops.
+        capacity.saturating_mul(num).saturating_add(den - 1) / den
+    }
+}
+
+/// Compute the shortest hop distance from `seeds` to every node reached by
+/// `edges` in direction `reverse`.
+///
+/// Seeds have distance `0`; direct callers (when `reverse == true`) or direct
+/// callees (when `reverse == false`) have distance `1`, and so on.
+pub(super) fn compute_node_depths(
+    seeds: &[String],
+    edges: &[ResolvedEdge],
+    reverse: bool,
+) -> HashMap<String, usize> {
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in edges {
+        let (from, to) = if reverse {
+            (edge.target_symbol.as_str(), edge.source_symbol.as_str())
+        } else {
+            (edge.source_symbol.as_str(), edge.target_symbol.as_str())
+        };
+        adjacency.entry(from).or_default().push(to);
+    }
+
+    let mut distances: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    for seed in seeds {
+        if distances.insert(seed.clone(), 0).is_none() {
+            queue.push_back(seed.as_str());
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        let dist = distances[node];
+        if let Some(neighbors) = adjacency.get(node) {
+            for &next in neighbors {
+                if !distances.contains_key(next) {
+                    distances.insert(next.to_string(), dist + 1);
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    distances
+}
+
+/// Deterministic intra-bucket edge rank: highest confidence first, then file
+/// and symbol tie-breakers.
+fn cmp_edge_rank(a: &ResolvedEdge, b: &ResolvedEdge) -> std::cmp::Ordering {
+    b.confidence
+        .0
+        .total_cmp(&a.confidence.0)
+        .then_with(|| a.source_file.cmp(&b.source_file))
+        .then_with(|| a.target_file.cmp(&b.target_file))
+        .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+}
+
+/// Partition `edges` by shortest hop depth, rank each depth bucket
+/// deterministically, and order edges for `budget_take` using depth-stratified
+/// quotas.
+///
+/// Returns `(ordered_edges, omitted_by_depth)`:
+/// - The prefix of `ordered_edges` up to `capacity = token_budget / edge_cost`
+///   is the exact depth-stratified selection that `budget_take` will keep.
+/// - The remaining edges follow so `budget_take` preserves exact `total`,
+///   `shown`, `hidden`, and `truncated` counts.
+/// - `omitted_by_depth` records the exact count of dropped edges at every hop
+///   depth where at least one edge was omitted.
+pub(super) fn stratify_edges_by_depth(
+    edges: Vec<ResolvedEdge>,
+    node_depths: &HashMap<String, usize>,
+    reverse: bool,
+    max_depth: usize,
+    token_budget: u32,
+    edge_cost: u32,
+    config: DepthQuotaConfig,
+) -> (Vec<ResolvedEdge>, BTreeMap<usize, usize>) {
+    let fallback_depth = max_depth.max(1);
+    let mut buckets: BTreeMap<usize, Vec<ResolvedEdge>> = BTreeMap::new();
+    for edge in edges {
+        let from = if reverse {
+            edge.target_symbol.as_str()
+        } else {
+            edge.source_symbol.as_str()
+        };
+        let hop_depth = node_depths
+            .get(from)
+            .map(|d| d.saturating_add(1))
+            .unwrap_or(fallback_depth);
+        buckets.entry(hop_depth).or_default().push(edge);
+    }
+
+    for bucket in buckets.values_mut() {
+        bucket.sort_by(cmp_edge_rank);
+    }
+
+    let capacity = token_budget
+        .checked_div(edge_cost)
+        .map_or(usize::MAX, |slots| slots as usize);
+    let total_edges: usize = buckets.values().map(Vec::len).sum();
+
+    if total_edges <= capacity {
+        let mut ordered = Vec::with_capacity(total_edges);
+        for (_, mut bucket) in buckets {
+            ordered.append(&mut bucket);
+        }
+        return (ordered, BTreeMap::new());
+    }
+
+    // Allocate slots per depth bucket:
+    // 1. Reserve `depth1_quota` for depth 1 if deeper hops exist, otherwise give
+    //    depth 1 up to `capacity`.
+    // 2. Assign remaining slots to deeper hops in ascending depth order.
+    // 3. Spill any still-unused deeper slots back to depth 1.
+    let mut takes: BTreeMap<usize, usize> = BTreeMap::new();
+    let has_deeper = buckets.keys().any(|&d| d > 1);
+    let mut remaining = capacity;
+
+    if let Some(d1) = buckets.get(&1) {
+        let d1_cap = if has_deeper {
+            config.depth1_quota(capacity)
+        } else {
+            capacity
+        };
+        let d1_take = d1.len().min(d1_cap).min(remaining);
+        takes.insert(1, d1_take);
+        remaining = remaining.saturating_sub(d1_take);
+    }
+
+    for (&depth, bucket) in &buckets {
+        if depth <= 1 {
+            continue;
+        }
+        let take = bucket.len().min(remaining);
+        takes.insert(depth, take);
+        remaining = remaining.saturating_sub(take);
+    }
+
+    // Spill any unused deeper capacity back into depth 1.
+    if remaining > 0 {
+        if let Some(d1) = buckets.get(&1) {
+            let current = takes.get(&1).copied().unwrap_or(0);
+            let extra = d1.len().saturating_sub(current).min(remaining);
+            takes.insert(1, current + extra);
+        }
+    }
+
+    let mut selected = Vec::with_capacity(capacity.min(total_edges));
+    let mut dropped = Vec::with_capacity(total_edges.saturating_sub(capacity));
+    let mut omitted_by_depth: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for (depth, mut bucket) in buckets {
+        let take = takes.get(&depth).copied().unwrap_or(0).min(bucket.len());
+        let omitted = bucket.len().saturating_sub(take);
+        if omitted > 0 {
+            omitted_by_depth.insert(depth, omitted);
+        }
+        let tail = bucket.split_off(take);
+        selected.extend(bucket);
+        dropped.extend(tail);
+    }
+
+    selected.extend(dropped);
+    (selected, omitted_by_depth)
 }
 
 /// One distance band of a [`BlastWalk`], before sampling or budgeting.
@@ -751,6 +1021,176 @@ impl BlastWalk {
         radius.layers.walk_incomplete = incomplete;
         radius
     }
+
+    /// Paginate the walk's bands deterministically under `token_budget`,
+    /// resuming from `cursor` (if any) and binding `next_cursor` to
+    /// `generation_id`.
+    ///
+    /// Bands are consumed sequentially in `(depth ASC, symbol ASC)` order so
+    /// iterating until `next_cursor` is `None` yields every symbol across every
+    /// band with zero duplicates and zero gaps.
+    pub(super) fn into_radius_paginated(
+        self,
+        token_budget: u32,
+        cursor: Option<&BlastBandCursor>,
+        generation_id: Option<u32>,
+    ) -> BlastRadius {
+        let incomplete = self.incomplete_reason();
+        let effective_page_limit = cursor
+            .and_then(|c| c.page_limit)
+            .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
+        let start_depth = cursor.map(|c| c.depth).unwrap_or(1).max(1);
+        let after_symbol = cursor.and_then(|c| c.after_symbol.as_deref());
+
+        let mut candidate_layers: Vec<BlastLayer> = Vec::new();
+        let mut deferred_bands: Vec<(usize, u32)> = Vec::new();
+        let mut hit_band_limit = false;
+
+        for band in self.bands {
+            if band.depth < start_depth {
+                continue;
+            }
+            if hit_band_limit {
+                deferred_bands.push((band.depth, band.node_count));
+                continue;
+            }
+            let eligible: Vec<&String> = band
+                .members
+                .iter()
+                .filter(|(sym, _)| {
+                    if band.depth == start_depth {
+                        after_symbol.is_none_or(|after| sym.as_str() > after)
+                    } else {
+                        true
+                    }
+                })
+                .map(|(sym, _)| sym)
+                .collect();
+            if eligible.is_empty() {
+                continue;
+            }
+            let take_count = eligible.len().min(effective_page_limit);
+            let remaining_in_band = eligible.len().saturating_sub(take_count);
+            let nodes: Vec<String> = eligible.into_iter().take(take_count).cloned().collect();
+            let node_confidences: BTreeMap<String, f32> = nodes
+                .iter()
+                .filter_map(|sym| {
+                    band.node_confidences
+                        .get(sym)
+                        .copied()
+                        .map(|c| (sym.clone(), c))
+                })
+                .collect();
+            candidate_layers.push(BlastLayer {
+                depth: band.depth,
+                nodes_omitted: u32::try_from(remaining_in_band).unwrap_or(u32::MAX),
+                nodes,
+                node_count: band.node_count,
+                lowest_confidence: band.lowest_confidence,
+                node_confidences,
+                direct: Vec::new(),
+                dispatch: Vec::new(),
+            });
+            if remaining_in_band > 0 {
+                hit_band_limit = true;
+            }
+        }
+
+        let seeds: Vec<String> = self.seeds.into_iter().map(|(symbol, _)| symbol).collect();
+        let seeds_total = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
+        let share = token_budget / BLAST_SEED_BUDGET_SHARE;
+        let mut spent = 0u32;
+        let listed: Vec<String> = seeds
+            .into_iter()
+            .take(BLAST_SEED_SAMPLE)
+            .take_while(|seed| {
+                let cost = seed_tokens(seed);
+                let fits = cost <= share.saturating_sub(spent);
+                if fits {
+                    spent += cost;
+                }
+                fits
+            })
+            .collect();
+        let band_budget = token_budget.saturating_sub(spent);
+
+        let candidate_meta: Vec<(usize, u32)> = candidate_layers
+            .iter()
+            .map(|layer| {
+                let eligible = u32::try_from(layer.nodes.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(layer.nodes_omitted);
+                (layer.depth, eligible)
+            })
+            .collect();
+
+        let fitted_len = fit_bands_paginated(&mut candidate_layers, band_budget);
+        let mut overflow_bands: Vec<(usize, u32)> = candidate_meta[fitted_len..].to_vec();
+        overflow_bands.extend(deferred_bands);
+        candidate_layers.truncate(fitted_len);
+
+        let mut layers_resp = budget_take(candidate_layers, band_budget, blast_layer_tokens);
+        let emitted_len = layers_resp.items.len();
+        if emitted_len < fitted_len {
+            let mut withheld = candidate_meta[emitted_len..fitted_len].to_vec();
+            withheld.extend(overflow_bands);
+            overflow_bands = withheld;
+        }
+
+        let emitted_nodes: usize = layers_resp.items.iter().map(|l| l.nodes.len()).sum();
+        let omitted_in_emitted: u32 = layers_resp
+            .items
+            .iter()
+            .fold(0u32, |acc, l| acc.saturating_add(l.nodes_omitted));
+        let omitted_in_overflow: u32 = overflow_bands
+            .iter()
+            .fold(0u32, |acc, (_, count)| acc.saturating_add(*count));
+        let total_omitted = omitted_in_emitted.saturating_add(omitted_in_overflow);
+
+        let next_cursor = if total_omitted == 0 {
+            None
+        } else if emitted_nodes == 0 {
+            // Budget could not fit even a single symbol: fail closed without
+            // emitting a cursor that would repeat the exact same position.
+            layers_resp.truncated = true;
+            None
+        } else if let Some(last_layer) = layers_resp.items.last().filter(|l| l.nodes_omitted > 0) {
+            Some(BlastBandCursor {
+                depth: last_layer.depth,
+                after_symbol: last_layer.nodes.last().cloned(),
+                page_limit: Some(effective_page_limit),
+                generation_id,
+            })
+        } else if let Some((next_depth, _)) = overflow_bands.first() {
+            Some(BlastBandCursor {
+                depth: *next_depth,
+                after_symbol: None,
+                page_limit: Some(effective_page_limit),
+                generation_id,
+            })
+        } else {
+            None
+        };
+
+        let mut radius = BlastRadius {
+            seeds_omitted: seeds_total
+                .saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
+            seeds: listed,
+            seeds_total,
+            unmatched_targets: self.unmatched,
+            layers: layers_resp,
+            total_impacted: self.total_impacted,
+            nodes_omitted: total_omitted,
+            next_cursor,
+        };
+        if self.unresolved_seeds {
+            radius.layers.resolution = ResolutionAvailability::Unavailable {
+                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            };
+        }
+        radius.layers.walk_incomplete = incomplete;
+        radius
+    }
 }
 
 /// Seed ids a blast radius lists. The exact count travels in
@@ -783,7 +1223,9 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
     for layer in layers {
         let before = layer.nodes.len();
         while blast_layer_tokens(layer) > remaining && !layer.nodes.is_empty() {
-            layer.nodes.pop();
+            if let Some(removed) = layer.nodes.pop() {
+                layer.node_confidences.remove(&removed);
+            }
         }
         if blast_layer_tokens(layer) > remaining {
             return;
@@ -793,12 +1235,48 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
             let kept: BTreeSet<&str> = layer.nodes.iter().map(String::as_str).collect();
             layer.direct.retain(|node| kept.contains(node.as_str()));
             layer.dispatch.retain(|node| kept.contains(node.as_str()));
+            layer
+                .node_confidences
+                .retain(|node, _| kept.contains(node.as_str()));
             layer.nodes_omitted = layer
                 .nodes_omitted
                 .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
         }
         remaining -= blast_layer_tokens(layer);
     }
+}
+
+/// Paginated variant of [`fit_bands`]: returns the number of leading layers
+/// that fit with at least one node, stopping immediately after the first
+/// budget-trimmed layer so subsequent bands remain untouched for later pages.
+fn fit_bands_paginated(layers: &mut [BlastLayer], token_budget: u32) -> usize {
+    let mut remaining = token_budget;
+    for (idx, layer) in layers.iter_mut().enumerate() {
+        let before = layer.nodes.len();
+        while blast_layer_tokens(layer) > remaining && !layer.nodes.is_empty() {
+            if let Some(removed) = layer.nodes.pop() {
+                layer.node_confidences.remove(&removed);
+            }
+        }
+        if blast_layer_tokens(layer) > remaining || (before > 0 && layer.nodes.is_empty()) {
+            return idx;
+        }
+        let dropped = before - layer.nodes.len();
+        if dropped > 0 {
+            let kept: BTreeSet<&str> = layer.nodes.iter().map(String::as_str).collect();
+            layer.direct.retain(|node| kept.contains(node.as_str()));
+            layer.dispatch.retain(|node| kept.contains(node.as_str()));
+            layer
+                .node_confidences
+                .retain(|node, _| kept.contains(node.as_str()));
+            layer.nodes_omitted = layer
+                .nodes_omitted
+                .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
+            return idx + 1;
+        }
+        remaining -= blast_layer_tokens(layer);
+    }
+    layers.len()
 }
 
 /// A radius in the form it is presented: a sampled seed list, bands trimmed to
@@ -833,13 +1311,25 @@ fn pack_radius(
         .collect();
     let band_budget = token_budget.saturating_sub(spent);
     fit_bands(&mut layers, band_budget);
+    let layer_counts: Vec<u32> = layers.iter().map(|l| l.node_count).collect();
+    let packed_layers = budget_take(layers, band_budget, blast_layer_tokens);
+    let omitted_in_shown: u32 = packed_layers
+        .items
+        .iter()
+        .fold(0u32, |acc, l| acc.saturating_add(l.nodes_omitted));
+    let omitted_in_hidden: u32 = layer_counts
+        .into_iter()
+        .skip(packed_layers.items.len())
+        .fold(0u32, u32::saturating_add);
     BlastRadius {
         seeds_omitted: seeds_total.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
         seeds: listed,
         seeds_total,
         unmatched_targets,
-        layers: budget_take(layers, band_budget, blast_layer_tokens),
+        layers: packed_layers,
         total_impacted,
+        nodes_omitted: omitted_in_shown.saturating_add(omitted_in_hidden),
+        next_cursor: None,
     }
 }
 
@@ -1125,5 +1615,194 @@ mod tests {
         assert!(error.contains("src/f00.rs::run"), "{error}");
         assert!(error.contains("src/f19.rs::run"), "{error}");
         assert!(!error.contains("src/f20.rs::run"), "{error}");
+    }
+
+    #[test]
+    fn fit_bands_prunes_node_confidences_and_charges_them_to_budget() {
+        use super::{blast_layer_tokens, fit_bands};
+        use crate::model::BlastLayer;
+        use std::collections::BTreeMap;
+
+        let long_a = format!("pkg/{}/alpha", "a".repeat(80));
+        let long_b = format!("pkg/{}/beta", "b".repeat(80));
+        let long_c = format!("pkg/{}/gamma", "c".repeat(80));
+
+        let mut confs = BTreeMap::new();
+        confs.insert(long_a.clone(), 0.9);
+        confs.insert(long_b.clone(), 0.8);
+        confs.insert(long_c.clone(), 0.7);
+
+        let without_conf = BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone()],
+            node_count: 1,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.9),
+            node_confidences: BTreeMap::new(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        };
+        let mut with_one_conf = without_conf.clone();
+        with_one_conf.node_confidences.insert(long_a.clone(), 0.9);
+        assert!(
+            blast_layer_tokens(&with_one_conf) > blast_layer_tokens(&without_conf),
+            "retained node_confidences must increase blast_layer_tokens"
+        );
+
+        // A budget that fits exactly one node + its confidence entry trims the
+        // other two nodes and prunes their confidence entries.
+        let one_node_budget = blast_layer_tokens(&with_one_conf);
+        let mut layers = vec![BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
+            node_count: 3,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.7),
+            node_confidences: confs.clone(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        }];
+        fit_bands(&mut layers, one_node_budget);
+        assert_eq!(layers[0].nodes, vec![long_a.clone()]);
+        assert_eq!(layers[0].nodes_omitted, 2);
+        assert_eq!(layers[0].node_confidences.len(), 1);
+        assert_eq!(layers[0].node_confidences.get(&long_a), Some(&0.9));
+        assert!(blast_layer_tokens(&layers[0]) <= one_node_budget);
+
+        // When no trimming occurs, all confidence entries are preserved.
+        let mut untrimmed = vec![BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
+            node_count: 3,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.7),
+            node_confidences: confs.clone(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        }];
+        fit_bands(&mut untrimmed, 10_000);
+        assert_eq!(untrimmed[0].nodes.len(), 3);
+        assert_eq!(untrimmed[0].node_confidences, confs);
+    }
+
+    #[test]
+    fn stratify_edges_by_depth_prioritizes_depth1_and_spills_unused_budget() {
+        use super::{compute_node_depths, stratify_edges_by_depth, DepthQuotaConfig};
+        use crate::engine::EDGE_TOKENS;
+
+        let edge_with_files = |src_file: &str, src_sym: &str, tgt_file: &str, tgt_sym: &str| {
+            ResolvedEdge::resolved(
+                src_file.to_string(),
+                tgt_file.to_string(),
+                src_sym.to_string(),
+                tgt_sym.to_string(),
+                EdgeKind::Calls,
+                Arc::new(Resolution::ReceiverType {
+                    target_symbol: tgt_sym.to_string(),
+                    target_file: tgt_file.to_string(),
+                    receiver_type: "T".to_string(),
+                }),
+                None,
+            )
+        };
+
+        // 10 depth-1 callers in alphabetically-late `z_direct.rs`,
+        // 10 depth-2 callers in alphabetically-early `a_mid.rs`,
+        // 10 depth-3 callers in alphabetically-earliest `a_deep.rs`.
+        let mut edges = Vec::new();
+        for i in 0..10 {
+            let d1 = format!("z_direct.rs::d1_{i:02}");
+            let d2 = format!("a_mid.rs::d2_{i:02}");
+            let d3 = format!("a_deep.rs::d3_{i:02}");
+            edges.push(edge_with_files(
+                "z_direct.rs",
+                &d1,
+                "core.rs",
+                "core.rs::hub",
+            ));
+            edges.push(edge_with_files("a_mid.rs", &d2, "z_direct.rs", &d1));
+            edges.push(edge_with_files("a_deep.rs", &d3, "a_mid.rs", &d2));
+        }
+
+        let seeds = vec!["core.rs::hub".to_string()];
+        let node_depths = compute_node_depths(&seeds, &edges, true);
+
+        // Budget for 8 edges (200 tokens): default 3/4 quota reserves 6 slots
+        // for depth-1 and allocates 2 slots to depth-2 (0 to depth-3).
+        let (ordered, omitted) = stratify_edges_by_depth(
+            edges.clone(),
+            &node_depths,
+            true,
+            3,
+            8 * EDGE_TOKENS,
+            EDGE_TOKENS,
+            DepthQuotaConfig::default(),
+        );
+        let kept = &ordered[..8];
+        let kept_d1 = kept
+            .iter()
+            .filter(|e| e.source_file == "z_direct.rs")
+            .count();
+        let kept_d2 = kept.iter().filter(|e| e.source_file == "a_mid.rs").count();
+        let kept_d3 = kept.iter().filter(|e| e.source_file == "a_deep.rs").count();
+        assert_eq!(kept_d1, 6, "depth-1 should receive its 75% majority quota");
+        assert_eq!(kept_d2, 2, "depth-2 should receive the remaining 25%");
+        assert_eq!(kept_d3, 0, "depth-3 should wait behind depth-2");
+        assert_eq!(omitted.get(&1), Some(&4));
+        assert_eq!(omitted.get(&2), Some(&8));
+        assert_eq!(omitted.get(&3), Some(&10));
+
+        // Spill unused depth-1 budget into depth-2: only 2 depth-1 edges and
+        // 10 depth-2 edges under an 8-edge budget -> depth-1 gets 2, depth-2 gets 6.
+        let mut sparse_d1 = Vec::new();
+        sparse_d1.push(edge_with_files(
+            "z_direct.rs",
+            "z_direct.rs::d1_0",
+            "core.rs",
+            "core.rs::hub",
+        ));
+        sparse_d1.push(edge_with_files(
+            "z_direct.rs",
+            "z_direct.rs::d1_1",
+            "core.rs",
+            "core.rs::hub",
+        ));
+        for i in 0..10 {
+            let d2 = format!("a_mid.rs::d2_{i:02}");
+            sparse_d1.push(edge_with_files(
+                "a_mid.rs",
+                &d2,
+                "z_direct.rs",
+                "z_direct.rs::d1_0",
+            ));
+        }
+        let sparse_depths = compute_node_depths(&seeds, &sparse_d1, true);
+        let (sparse_ordered, sparse_omitted) = stratify_edges_by_depth(
+            sparse_d1,
+            &sparse_depths,
+            true,
+            3,
+            8 * EDGE_TOKENS,
+            EDGE_TOKENS,
+            DepthQuotaConfig::default(),
+        );
+        let sparse_kept = &sparse_ordered[..8];
+        assert_eq!(
+            sparse_kept
+                .iter()
+                .filter(|e| e.source_file == "z_direct.rs")
+                .count(),
+            2
+        );
+        assert_eq!(
+            sparse_kept
+                .iter()
+                .filter(|e| e.source_file == "a_mid.rs")
+                .count(),
+            6,
+            "unused depth-1 quota must spill into depth-2"
+        );
+        assert_eq!(sparse_omitted.get(&1), None);
+        assert_eq!(sparse_omitted.get(&2), Some(&4));
     }
 }

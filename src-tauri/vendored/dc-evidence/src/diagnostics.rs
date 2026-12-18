@@ -20,6 +20,58 @@ pub const FACT_BLOAT_FINDING_COUNT: &str = "devmap.diagnostics.bloat_finding_cou
 pub const FACT_INCOMPLETE: &str = "devmap.diagnostics.incomplete";
 pub const FACT_DEGRADED_REASONS: &str = "devmap.diagnostics.degraded_reasons";
 
+/// Current schema version for [`DevMapCompletenessEnvelope`].
+pub const COMPLETENESS_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+
+/// Observation fact keys emitted for the shared DevMap completeness envelope.
+pub const FACT_COMPLETENESS_SCHEMA_VERSION: &str = "devmap.completeness.schema_version";
+pub const FACT_COMPLETENESS_COMPLETE: &str = "devmap.completeness.complete";
+pub const FACT_COMPLETENESS_WALK_INCOMPLETE: &str = "devmap.completeness.walk_incomplete";
+pub const FACT_COMPLETENESS_TRUNCATED: &str = "devmap.completeness.truncated";
+pub const FACT_COMPLETENESS_STALE: &str = "devmap.completeness.stale";
+pub const FACT_COMPLETENESS_DEGRADED_REASONS: &str = "devmap.completeness.degraded_reasons";
+pub const FACT_COMPLETENESS_UNATTRIBUTED: &str = "devmap.completeness.unattributed";
+
+/// One unattributed repository path entry in a [`DevMapCompletenessEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletenessUnattributed {
+    pub path: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// Shared, versioned, fail-closed DevMap completeness envelope recorded in an
+/// [`Observation`]'s `facts` map and replayed deterministically with zero I/O.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevMapCompletenessEnvelope {
+    pub schema_version: u32,
+    pub complete: bool,
+    pub walk_incomplete: bool,
+    pub truncated: bool,
+    pub stale: bool,
+    pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unattributed: Vec<CompletenessUnattributed>,
+}
+
+impl DevMapCompletenessEnvelope {
+    /// Returns `true` whenever the envelope reports an unsupported schema
+    /// version, incomplete or truncated graph walk, stale index, degraded
+    /// reasons, or unattributed paths (fail-closed).
+    pub fn is_incomplete_or_degraded(&self) -> bool {
+        self.schema_version != COMPLETENESS_ENVELOPE_SCHEMA_VERSION
+            || !self.complete
+            || self.walk_incomplete
+            || self.truncated
+            || self.stale
+            || !self.degraded_reasons.is_empty()
+            || !self.unattributed.is_empty()
+    }
+}
+
 /// Compact, deterministic summary of a DevMap structural diagnostics envelope
 /// suitable for recording in an [`Observation`]'s `facts` map and replaying
 /// without any external I/O.
@@ -323,6 +375,154 @@ pub fn parse_structural_diagnostics_from_json(
     })
 }
 
+/// Serialize a [`DevMapCompletenessEnvelope`] into canonical
+/// [`Observation::facts`] entries for deterministic replay.
+pub fn completeness_envelope_facts(
+    envelope: &DevMapCompletenessEnvelope,
+) -> BTreeMap<String, Value> {
+    let mut facts = BTreeMap::new();
+    facts.insert(
+        FACT_COMPLETENESS_SCHEMA_VERSION.into(),
+        Value::from(envelope.schema_version),
+    );
+    facts.insert(
+        FACT_COMPLETENESS_COMPLETE.into(),
+        Value::Bool(envelope.complete),
+    );
+    facts.insert(
+        FACT_COMPLETENESS_WALK_INCOMPLETE.into(),
+        Value::Bool(envelope.walk_incomplete),
+    );
+    facts.insert(
+        FACT_COMPLETENESS_TRUNCATED.into(),
+        Value::Bool(envelope.truncated),
+    );
+    facts.insert(FACT_COMPLETENESS_STALE.into(), Value::Bool(envelope.stale));
+    facts.insert(
+        FACT_COMPLETENESS_DEGRADED_REASONS.into(),
+        json!(envelope.degraded_reasons),
+    );
+    facts.insert(
+        FACT_COMPLETENESS_UNATTRIBUTED.into(),
+        json!(envelope.unattributed),
+    );
+    facts
+}
+
+/// Extract a recorded [`DevMapCompletenessEnvelope`] from an [`Observation`],
+/// returning `None` if the observation carries no `devmap.completeness.*` facts.
+///
+/// Fails closed if any completeness key is present while required fields are
+/// missing, malformed, or carry an unsupported schema version.
+pub fn extract_completeness_envelope(
+    observation: &Observation,
+) -> Option<DevMapCompletenessEnvelope> {
+    const KEYS: [&str; 7] = [
+        FACT_COMPLETENESS_SCHEMA_VERSION,
+        FACT_COMPLETENESS_COMPLETE,
+        FACT_COMPLETENESS_WALK_INCOMPLETE,
+        FACT_COMPLETENESS_TRUNCATED,
+        FACT_COMPLETENESS_STALE,
+        FACT_COMPLETENESS_DEGRADED_REASONS,
+        FACT_COMPLETENESS_UNATTRIBUTED,
+    ];
+    if !KEYS.iter().any(|k| observation.facts.contains_key(*k)) {
+        return None;
+    }
+
+    let mut degraded_reasons = Vec::new();
+    let schema_version = observation
+        .facts
+        .get(FACT_COMPLETENESS_SCHEMA_VERSION)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+
+    let complete = observation
+        .facts
+        .get(FACT_COMPLETENESS_COMPLETE)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let walk_incomplete = observation
+        .facts
+        .get(FACT_COMPLETENESS_WALK_INCOMPLETE)
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let truncated = observation
+        .facts
+        .get(FACT_COMPLETENESS_TRUNCATED)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let stale = observation
+        .facts
+        .get(FACT_COMPLETENESS_STALE)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(raw_reasons) = observation.facts.get(FACT_COMPLETENESS_DEGRADED_REASONS) {
+        if let Some(arr) = raw_reasons.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        degraded_reasons.push(s.to_string());
+                    }
+                } else {
+                    degraded_reasons.push("malformed_degraded_reason".into());
+                }
+            }
+        } else if !raw_reasons.is_null() {
+            degraded_reasons.push("malformed_degraded_reasons".into());
+        }
+    }
+
+    let mut unattributed = Vec::new();
+    if let Some(raw_unattrib) = observation.facts.get(FACT_COMPLETENESS_UNATTRIBUTED) {
+        if let Some(arr) = raw_unattrib.as_array() {
+            for item in arr {
+                match serde_json::from_value::<CompletenessUnattributed>(item.clone()) {
+                    Ok(entry) => unattributed.push(entry),
+                    Err(_) => degraded_reasons.push("malformed_unattributed_entry".into()),
+                }
+            }
+        } else if !raw_unattrib.is_null() {
+            degraded_reasons.push("malformed_unattributed".into());
+        }
+    }
+
+    degraded_reasons.sort();
+    degraded_reasons.dedup();
+
+    Some(DevMapCompletenessEnvelope {
+        schema_version,
+        complete,
+        walk_incomplete,
+        truncated,
+        stale,
+        degraded_reasons,
+        unattributed,
+    })
+}
+
+/// Parse a raw JSON byte payload into a [`DevMapCompletenessEnvelope`] without
+/// performing any external I/O.
+pub fn parse_completeness_envelope_from_json(
+    bytes: &[u8],
+) -> Result<DevMapCompletenessEnvelope, Error> {
+    if bytes.len() > crate::MAX_BUNDLE_BYTES {
+        return Err(Error(format!(
+            "completeness envelope payload exceeds {} byte limit",
+            crate::MAX_BUNDLE_BYTES
+        )));
+    }
+    strict_json::validate(bytes).map_err(|e| Error(format!("invalid JSON: {e}")))?;
+    let env: DevMapCompletenessEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| Error(format!("invalid completeness envelope JSON: {e}")))?;
+    Ok(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +695,162 @@ mod tests {
                 .issues
                 .iter()
                 .any(|i| i.code == "structural_diagnostics_incomplete")
+        );
+    }
+
+    #[test]
+    fn replay_verifies_completeness_envelope_and_fails_closed() {
+        let contract = Contract {
+            schema_version: SCHEMA_VERSION,
+            id: "completeness_gate".into(),
+            criteria: vec![Criterion {
+                id: "devmap_complete".into(),
+                fact: FACT_COMPLETENESS_COMPLETE.into(),
+                required: true,
+                predicate: Predicate::Equals { value: json!(true) },
+                subsystem_ids: vec![],
+            }],
+            subsystem_ids: vec![],
+        };
+        let contract_bytes = serde_json::to_vec(&contract).unwrap();
+        let contract_sha = sha256(&contract_bytes);
+        let cap_sha = "b".repeat(64);
+        let expected = ExpectedRun {
+            run_id: "run-2".into(),
+            session_id: "sess-2".into(),
+            epoch: 1,
+            contract_sha256: contract_sha.clone(),
+            capability_sha256: cap_sha.clone(),
+        };
+
+        let make_bundle_with_facts = |facts: BTreeMap<String, Value>| {
+            serde_json::to_vec(&Bundle {
+                schema_version: SCHEMA_VERSION,
+                run_id: "run-2".into(),
+                session_id: "sess-2".into(),
+                epoch: 1,
+                epoch_transitions: vec![],
+                contract_sha256: contract_sha.clone(),
+                capability_sha256: cap_sha.clone(),
+                policy_sha256: None,
+                outcome: None,
+                journal_complete: true,
+                degraded: vec![],
+                actions: vec![Action {
+                    id: "cone".into(),
+                    sequence: 1,
+                    disposition: Disposition::Succeeded,
+                }],
+                observations: vec![Observation {
+                    sequence: 2,
+                    run_id: "run-2".into(),
+                    session_id: "sess-2".into(),
+                    epoch: 1,
+                    after_action_id: "cone".into(),
+                    facts,
+                    artifact_ids: vec![],
+                }],
+                artifacts: vec![],
+                interventions: vec![],
+                human_actions: vec![],
+                recoveries: vec![],
+                locator_hits: vec![],
+                subsystem_ids: vec![],
+            })
+            .unwrap()
+        };
+
+        let clean_env = DevMapCompletenessEnvelope {
+            schema_version: COMPLETENESS_ENVELOPE_SCHEMA_VERSION,
+            complete: true,
+            walk_incomplete: false,
+            truncated: false,
+            stale: false,
+            degraded_reasons: vec![],
+            unattributed: vec![],
+        };
+        let parsed =
+            parse_completeness_envelope_from_json(&serde_json::to_vec(&clean_env).unwrap())
+                .expect("parse clean envelope");
+        assert_eq!(parsed, clean_env);
+        assert!(!parsed.is_incomplete_or_degraded());
+
+        let rep_clean = verify(
+            &contract_bytes,
+            &make_bundle_with_facts(completeness_envelope_facts(&clean_env)),
+            &expected,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(rep_clean.verdict, Verdict::Passed);
+
+        let degraded_variants = vec![
+            DevMapCompletenessEnvelope {
+                complete: false,
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                walk_incomplete: true,
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                truncated: true,
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                stale: true,
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                degraded_reasons: vec!["blast_partial_coverage".into()],
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                unattributed: vec![CompletenessUnattributed {
+                    path: "pkg/a.go".into(),
+                    reason: "file_not_indexed".into(),
+                    status: None,
+                }],
+                ..clean_env.clone()
+            },
+            DevMapCompletenessEnvelope {
+                schema_version: 99,
+                ..clean_env.clone()
+            },
+        ];
+
+        for variant in degraded_variants {
+            let rep = verify(
+                &contract_bytes,
+                &make_bundle_with_facts(completeness_envelope_facts(&variant)),
+                &expected,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(rep.verdict, Verdict::Incomplete);
+            assert!(
+                rep.issues
+                    .iter()
+                    .any(|i| i.code == "devmap_completeness_incomplete")
+            );
+        }
+
+        // Partial/malformed completeness facts fail closed as Verdict::Incomplete.
+        let mut malformed_facts = BTreeMap::new();
+        malformed_facts.insert(FACT_COMPLETENESS_COMPLETE.into(), Value::Bool(true));
+        let rep_malformed = verify(
+            &contract_bytes,
+            &make_bundle_with_facts(malformed_facts),
+            &expected,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(rep_malformed.verdict, Verdict::Incomplete);
+        assert!(
+            rep_malformed
+                .issues
+                .iter()
+                .any(|i| i.code == "devmap_completeness_incomplete")
         );
     }
 }

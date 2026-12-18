@@ -1,5 +1,46 @@
 use serde::{Deserialize, Serialize};
 
+/// Classification of a finding when baseline delta mode (`--delta`) compares
+/// the current generation against a persisted `--since` base generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaStatus {
+    /// Finding did not exist in the base generation.
+    New,
+    /// Existing clone group gained at least one new member since the base generation.
+    Expanded,
+}
+
+/// Whether a production-unreachable symbol or dead cluster is still reached by
+/// test-scoped code (test files, Rust `#[cfg(test)]` blocks, or test-harness
+/// functions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestReachability {
+    /// Neither production code nor test-scoped code reaches this symbol/cluster.
+    Unreferenced,
+    /// Production code does not reach this symbol/cluster, but test-scoped code
+    /// still reaches it.
+    TestedOnly,
+}
+
+impl TestReachability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreferenced => "unreferenced",
+            Self::TestedOnly => "tested_only",
+        }
+    }
+
+    pub fn from_str_opt(value: &str) -> Option<Self> {
+        match value {
+            "unreferenced" => Some(Self::Unreferenced),
+            "tested_only" => Some(Self::TestedOnly),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadSymbolReport {
     pub symbol_name: String,
@@ -15,6 +56,21 @@ pub struct DeadSymbolReport {
     /// name, which is the work the row was supposed to save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<DeadEvidence>,
+    /// Present only in baseline delta mode (`--delta`), classifying newly
+    /// introduced dead symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_status: Option<DeltaStatus>,
+    /// Test-graph classification for non-exempt production dead symbols:
+    /// `Unreferenced` when neither production nor tests reach it, or
+    /// `TestedOnly` when only test-scoped code reaches it. `None` for exempt
+    /// rows or legacy rows written before dual-graph reachability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_reachability: Option<TestReachability>,
+    /// Exact count of distinct test-scoped entry callers reaching this symbol
+    /// in the test graph (`Some(0)` for `Unreferenced`, `Some(n)` with `n >= 1`
+    /// for `TestedOnly`, `None` for exempt or legacy rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_caller_count: Option<u32>,
 }
 
 impl DeadEvidence {
@@ -433,6 +489,9 @@ mod disclosure_tests {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 })
                 .collect(),
             communities: Vec::new(),

@@ -895,6 +895,7 @@ pub(super) fn module_binding_symbol(
         declaration_hash: None,
         return_type: None,
         php_namespace: None,
+        is_test_scoped: false,
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "dc-parse-repair"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Bounded same-width tree-sitter parse repair shared by devmap-extract and dc-verify"
+
+[dependencies]
+tree-sitter = { version = "0.26" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

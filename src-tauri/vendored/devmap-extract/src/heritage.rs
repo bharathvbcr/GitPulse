@@ -799,11 +799,17 @@ pub(crate) fn push_heritage_references(
         }
     } else {
         let declarer = if lang == "rust" && node.kind() == "impl_item" {
-            node.child_by_field_name("type").map(|n| text(n, source))
+            node.child_by_field_name("type").and_then(|n| {
+                let raw = text(n, source);
+                supertype_name(raw).or_else(|| {
+                    (crate::treesitter::rust_type_name(n, source, 0).as_deref() == Some("[T]"))
+                        .then(|| "[T]".to_string())
+                })
+            })
         } else {
-            declared_type_name(node, source)
+            declared_type_name(node, source).and_then(supertype_name)
         };
-        let Some(declarer) = declarer.and_then(supertype_name) else {
+        let Some(declarer) = declarer else {
             // No declaring type means an edge with one endpoint, which is not an
             // edge. Dropping is the honest outcome; inventing a source symbol would
             // attribute the supertype to the file and claim the file extends it.

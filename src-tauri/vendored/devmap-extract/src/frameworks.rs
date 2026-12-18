@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::model::*;
@@ -1463,9 +1464,688 @@ fn go_routes(source: &str) -> Result<Vec<ExtractedRoute>, String> {
     Ok(routes)
 }
 
+fn hyper_signal_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\buse\s+hyper\b|\bhyper::|\bMethod::(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b"#,
+        )
+        .map_err(|error| format!("invalid hyper signal matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn hyper_const_path_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*"(/[^"]*)"\s*;"#,
+        )
+        .map_err(|error| format!("invalid hyper const path matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn rust_fn_header_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?m)\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b"#)
+            .map_err(|error| format!("invalid Rust fn header matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn hyper_method_check_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\bif\s+[^{;]*?\.method\(\)\s*(==|!=)\s*&?(?:(?:hyper|http)::)?Method::(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b"#,
+        )
+        .map_err(|error| format!("invalid hyper method check matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn hyper_uri_path_match_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\bmatch\s+[^{;]*?\.uri\(\)\s*\.path\(\)\s*\{"#)
+            .map_err(|error| format!("invalid hyper uri path match matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn hyper_tuple_match_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\bmatch\s*\(\s*[^,]+?\.method\(\)\s*,\s*[^)]+?\.uri\(\)\s*\.path\(\)\s*\)\s*\{"#,
+        )
+        .map_err(|error| format!("invalid hyper tuple match matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn hyper_tuple_arm_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\(\s*&?(?:(?:hyper|http)::)?Method::(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*,\s*(?:"(/[^"]*)"|([A-Z_][A-Z0-9_]*))\s*\)"#,
+        )
+        .map_err(|error| format!("invalid hyper tuple arm matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn rust_return_re() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\breturn\b"#).map_err(|error| format!("invalid return matcher: {error}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+/// Returns true when `offset` falls inside any sorted, merged excluded byte span.
+fn is_excluded(excluded: &[(usize, usize)], offset: usize) -> bool {
+    let idx = excluded.partition_point(|&(start, _)| start <= offset);
+    idx > 0 && offset < excluded[idx - 1].1
+}
+
+/// Returns the byte offset of the first non-whitespace character in `source[start..end]`,
+/// falling back to `start` if the slice is empty or all whitespace.
+fn first_non_ws_byte(source: &str, start: usize, end: usize) -> usize {
+    let slice = source.get(start..end).unwrap_or_default();
+    for (rel, ch) in slice.char_indices() {
+        if !ch.is_whitespace() {
+            return start + rel;
+        }
+    }
+    start
+}
+
+/// Find the byte offset of the matching `}` for a `{` at `open_brace`, skipping
+/// excluded spans, line/block comments, and quoted string literals.
+fn find_matching_brace(
+    source: &str,
+    open_brace: usize,
+    excluded: &[(usize, usize)],
+) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_brace;
+    while i < bytes.len() {
+        if is_excluded(excluded, i) {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut nest = 1usize;
+                while i + 1 < bytes.len() && nest > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        nest += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        nest -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Find the opening `{` of a statement or function body starting from `from`,
+/// returning `None` if a top-level `;` terminates the header first.
+fn find_body_open_brace(source: &str, from: usize, excluded: &[(usize, usize)]) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = from;
+    while i < bytes.len() {
+        if is_excluded(excluded, i) {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 => return None,
+            b'{' if paren_depth == 0 && bracket_depth == 0 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract top-level `match` arm pattern slices `(start, end)` from inside a
+/// `match { ... }` body (excluding the outer braces).
+fn top_level_match_arm_patterns(
+    source: &str,
+    body_start: usize,
+    body_end: usize,
+    excluded: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut patterns = Vec::new();
+    let mut i = body_start;
+    let mut arm_start = body_start;
+    let mut in_pattern = true;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < body_end {
+        if is_excluded(excluded, i) {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'/' if i + 1 < body_end && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < body_end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < body_end && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < body_end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(body_end);
+            }
+            b'"' => {
+                i += 1;
+                while i < body_end {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'=' if in_pattern
+                && brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && i + 1 < body_end
+                && bytes[i + 1] == b'>' =>
+            {
+                patterns.push((arm_start, i));
+                in_pattern = false;
+                i += 2;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                if !in_pattern && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    // Block-bodied match arm ends at `}` (trailing `,` is optional).
+                    while i < body_end && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                        i += 1;
+                    }
+                    arm_start = i;
+                    in_pattern = true;
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if !in_pattern && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                i += 1;
+                arm_start = i;
+                in_pattern = true;
+            }
+            _ => i += 1,
+        }
+    }
+    patterns
+}
+
+/// Extract deterministic `hyper` HTTP routes from Rust request handlers.
+///
+/// Gated on `hyper` or `Method::` appearing in non-excluded code so unrelated
+/// `match x.path()` expressions do not produce false routes.
+fn hyper_routes(source: &str, excluded: &[(usize, usize)]) -> Result<Vec<ExtractedRoute>, String> {
+    let has_signal = hyper_signal_re()?
+        .find_iter(source)
+        .any(|m| !is_excluded(excluded, m.start()));
+    if !has_signal {
+        return Ok(Vec::new());
+    }
+
+    let mut const_paths: HashMap<&str, &str> = HashMap::new();
+    for cap in hyper_const_path_re()?.captures_iter(source) {
+        let (Some(full), Some(name), Some(path)) = (cap.get(0), cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        if !is_excluded(excluded, full.start()) {
+            const_paths.insert(name.as_str(), path.as_str());
+        }
+    }
+
+    let mut fn_spans: Vec<(&str, usize, usize)> = Vec::new();
+    for cap in rust_fn_header_re()?.captures_iter(source) {
+        let (Some(full), Some(name)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        if is_excluded(excluded, full.start()) {
+            continue;
+        }
+        if let Some(open) = find_body_open_brace(source, full.end(), excluded) {
+            if let Some(close) = find_matching_brace(source, open, excluded) {
+                fn_spans.push((name.as_str(), open, close));
+            }
+        }
+    }
+
+    let enclosing_fn = |offset: usize| -> (usize, String) {
+        fn_spans
+            .iter()
+            .filter(|&&(_, start, end)| start < offset && offset < end)
+            .max_by_key(|&&(_, start, _)| start)
+            .map_or((0, String::new()), |&(name, start, _)| {
+                (start, name.to_string())
+            })
+    };
+
+    let mut routes = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut explicit_methods_by_fn: HashSet<(usize, String)> = HashSet::new();
+    let mut pending_post_fallbacks: Vec<(usize, String, usize, usize)> = Vec::new();
+
+    let mut push_route = |fn_key: usize,
+                          method: &str,
+                          path: &str,
+                          handler: &str,
+                          start_byte: usize,
+                          end_byte: usize| {
+        let key = (method.to_string(), path.to_string(), handler.to_string());
+        if seen.insert(key) {
+            explicit_methods_by_fn.insert((fn_key, method.to_string()));
+            routes.push(ExtractedRoute {
+                framework: "hyper".to_string(),
+                http_method: method.to_string(),
+                path_pattern: path.to_string(),
+                handler_name: handler.to_string(),
+                span: Span {
+                    start_byte,
+                    end_byte,
+                },
+                middleware: None,
+                handler_inline: false,
+            });
+        }
+    };
+
+    // Pattern 1: `if request.method() == Method::GET { ... match request.uri().path() { ... } }`
+    // and `if request.method() != Method::POST { ... return ...; }`.
+    for cap in hyper_method_check_re()?.captures_iter(source) {
+        let (Some(full), Some(op), Some(verb)) = (cap.get(0), cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        if is_excluded(excluded, full.start()) {
+            continue;
+        }
+        let Some(if_open) = find_body_open_brace(source, full.end(), excluded) else {
+            continue;
+        };
+        let Some(if_close) = find_matching_brace(source, if_open, excluded) else {
+            continue;
+        };
+        let (fn_key, handler) = enclosing_fn(full.start());
+        let verb = verb.as_str();
+
+        if op.as_str() == "==" {
+            let if_body = &source[if_open + 1..if_close];
+            for m in hyper_uri_path_match_re()?.find_iter(if_body) {
+                let match_start = if_open + 1 + m.start();
+                let match_open = if_open + 1 + m.end() - 1;
+                if is_excluded(excluded, match_start) {
+                    continue;
+                }
+                let Some(match_close) = find_matching_brace(source, match_open, excluded) else {
+                    continue;
+                };
+                for (pat_start, pat_end) in
+                    top_level_match_arm_patterns(source, match_open + 1, match_close, excluded)
+                {
+                    let pat_slice = &source[pat_start..pat_end];
+                    let mut seg_offset = 0usize;
+                    for alt in pat_slice.split('|') {
+                        let trimmed = alt.trim();
+                        let leading = alt.len() - alt.trim_start().len();
+                        let abs_start = pat_start + seg_offset + leading;
+                        let abs_end = abs_start + trimmed.len();
+                        seg_offset += alt.len() + 1;
+
+                        let resolved = if let Some(lit) =
+                            trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                        {
+                            lit.starts_with('/').then_some(lit)
+                        } else {
+                            const_paths.get(trimmed).copied()
+                        };
+                        if let Some(path) = resolved {
+                            push_route(fn_key, verb, path, &handler, abs_start, abs_end);
+                        }
+                    }
+                }
+            }
+        } else if op.as_str() == "!=" && verb == "POST" {
+            let if_body = &source[if_open + 1..if_close];
+            let returns_early = rust_return_re()?
+                .find_iter(if_body)
+                .any(|m| !is_excluded(excluded, if_open + 1 + m.start()));
+            if returns_early {
+                pending_post_fallbacks.push((fn_key, handler, full.start(), full.end()));
+            }
+        }
+    }
+
+    // Pattern 2: `match (request.method(), request.uri().path()) { (&Method::GET, "/...") => ... }`.
+    for m in hyper_tuple_match_re()?.find_iter(source) {
+        if is_excluded(excluded, m.start()) {
+            continue;
+        }
+        let match_open = m.end() - 1;
+        let Some(match_close) = find_matching_brace(source, match_open, excluded) else {
+            continue;
+        };
+        let (fn_key, handler) = enclosing_fn(m.start());
+        for (pat_start, pat_end) in
+            top_level_match_arm_patterns(source, match_open + 1, match_close, excluded)
+        {
+            let pat_slice = &source[pat_start..pat_end];
+            for cap in hyper_tuple_arm_re()?.captures_iter(pat_slice) {
+                let (Some(arm_full), Some(verb)) = (cap.get(0), cap.get(1)) else {
+                    continue;
+                };
+                let resolved = cap.get(2).map(|lit| lit.as_str()).or_else(|| {
+                    cap.get(3)
+                        .and_then(|id| const_paths.get(id.as_str()).copied())
+                });
+                if let Some(path) = resolved {
+                    let abs_start = pat_start + arm_full.start();
+                    let abs_end = pat_start + arm_full.end();
+                    push_route(fn_key, verb.as_str(), path, &handler, abs_start, abs_end);
+                }
+            }
+        }
+    }
+
+    // Pattern 3: fallback for a `Method::POST` handler that accepts any path without
+    // an explicit path literal or constant match arm.
+    drop(push_route);
+    for (fn_key, handler, start_byte, end_byte) in pending_post_fallbacks {
+        if explicit_methods_by_fn.insert((fn_key, "POST".to_string())) {
+            let key = ("POST".to_string(), "/".to_string(), handler.clone());
+            if seen.insert(key) {
+                routes.push(ExtractedRoute {
+                    framework: "hyper".to_string(),
+                    http_method: "POST".to_string(),
+                    path_pattern: "/".to_string(),
+                    handler_name: handler,
+                    span: Span {
+                        start_byte,
+                        end_byte,
+                    },
+                    middleware: None,
+                    handler_inline: false,
+                });
+            }
+        }
+    }
+
+    Ok(routes)
+}
+
+#[cfg(feature = "parse")]
+fn rust_attribute_marks_test(attr_text: &str) -> bool {
+    let compact: String = attr_text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let inner = compact
+        .strip_prefix("#![")
+        .or_else(|| compact.strip_prefix("#["))
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&compact);
+
+    // `#[test]`, `#[tokio::test]`, `#[tokio::test(...)]`, `#[core::prelude::v1::test]`
+    let head = inner.split('(').next().unwrap_or(inner);
+    if head == "test" || head.ends_with("::test") {
+        return true;
+    }
+
+    // `#[cfg(test)]` or `#[cfg(all(test, ...))]` (never `#[cfg(not(test))]`)
+    if let Some(cfg_arg) = inner.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        if cfg_arg == "test" {
+            return true;
+        }
+        if let Some(all_args) = cfg_arg
+            .strip_prefix("all(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return all_args.split(',').any(|part| part == "test");
+        }
+    }
+    false
+}
+
+/// Collect sorted, merged byte spans for comments, string literals, raw string
+/// literals, and Rust `#[cfg(test)]` / `#[test]` items so route extraction
+/// ignores non-code regions and inline test fixtures.
+#[cfg(feature = "parse")]
+fn collect_excluded_spans(
+    framework_name: &str,
+    root: tree_sitter::Node,
+    source: &str,
+) -> Vec<(usize, usize)> {
+    let is_rust = matches!(framework_name, "rust" | "axum" | "hyper");
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+
+        if kind == "comment" || kind.ends_with("_comment") {
+            spans.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+
+        if matches!(
+            kind,
+            "string_literal"
+                | "raw_string_literal"
+                | "interpreted_string_literal"
+                | "string"
+                | "template_string"
+        ) {
+            spans.push((node.start_byte(), node.end_byte()));
+            continue;
+        }
+
+        if is_rust && kind == "inner_attribute_item" {
+            if let Some(text) = source.get(node.start_byte()..node.end_byte()) {
+                if rust_attribute_marks_test(text) {
+                    if let Some(parent) = node.parent() {
+                        spans.push((parent.start_byte(), parent.end_byte()));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if is_rust && kind == "attribute_item" {
+            if let Some(text) = source.get(node.start_byte()..node.end_byte()) {
+                if rust_attribute_marks_test(text) {
+                    let mut next = node.next_sibling();
+                    while let Some(sib) = next {
+                        if matches!(
+                            sib.kind(),
+                            "attribute_item" | "line_comment" | "block_comment"
+                        ) {
+                            next = sib.next_sibling();
+                        } else {
+                            spans.push((sib.start_byte(), sib.end_byte()));
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Tree-aware route extraction that excludes comments, string literals, raw
+/// string literals, and Rust `#[cfg(test)]` / `#[test]` items before returning
+/// matched routes.
+#[cfg(feature = "parse")]
+pub fn extract_framework_routes_in_tree(
+    framework_name: &str,
+    source: &str,
+    root: tree_sitter::Node,
+) -> Result<Vec<ExtractedRoute>, String> {
+    let excluded = collect_excluded_spans(framework_name, root, source);
+    extract_framework_routes_with_exclusions(framework_name, source, &excluded)
+}
+
 pub fn extract_framework_routes(
     framework_name: &str,
     source: &str,
+) -> Result<Vec<ExtractedRoute>, String> {
+    extract_framework_routes_with_exclusions(framework_name, source, &[])
+}
+
+fn extract_framework_routes_with_exclusions(
+    framework_name: &str,
+    source: &str,
+    excluded: &[(usize, usize)],
 ) -> Result<Vec<ExtractedRoute>, String> {
     let mut routes = Vec::new();
 
@@ -1579,6 +2259,10 @@ pub fn extract_framework_routes(
         }
     }
 
+    if framework_name == "rust" || framework_name == "hyper" {
+        routes.extend(hyper_routes(source, excluded)?);
+    }
+
     if framework_name == "go" {
         routes.extend(go_routes(source)?);
     }
@@ -1656,6 +2340,13 @@ pub fn extract_framework_routes(
                 handler_inline: false,
             });
         }
+    }
+
+    if !excluded.is_empty() {
+        routes.retain(|route| {
+            let token_start = first_non_ws_byte(source, route.span.start_byte, route.span.end_byte);
+            !is_excluded(excluded, token_start)
+        });
     }
 
     Ok(routes)
@@ -3172,5 +3863,286 @@ func f() {
 }
 "#;
         assert_eq!(shape("go", source), ["GET /real -> handler []"]);
+    }
+}
+
+#[cfg(test)]
+mod hyper_and_filtering_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_hyper_const_paths_and_post_fallback() {
+        let source = r#"
+use hyper::{Method, Request, Response, StatusCode};
+
+pub const MAP_PREVIEW_PATH: &str = "/map_preview.html";
+pub const CODE_GRAPH_PATH: &str = "/code_graph.html";
+
+async fn handle_request(request: Request<()>) -> Result<Response<()>, ()> {
+    if request.method() == Method::GET {
+        let page = match request.uri().path() {
+            MAP_PREVIEW_PATH => Some(MAP_PREVIEW_PATH),
+            CODE_GRAPH_PATH => Some(CODE_GRAPH_PATH),
+            _ => None,
+        };
+        if let Some(_page) = page {
+            return Ok(Response::new(()));
+        }
+    }
+
+    if request.method() != Method::POST {
+        return Ok(Response::new(()));
+    }
+
+    Ok(Response::new(()))
+}
+"#;
+        let routes = extract_framework_routes("rust", source).expect("hyper matcher runs");
+        let summary: Vec<(&str, &str, &str, &str, bool)> = routes
+            .iter()
+            .map(|r| {
+                (
+                    r.framework.as_str(),
+                    r.http_method.as_str(),
+                    r.path_pattern.as_str(),
+                    r.handler_name.as_str(),
+                    r.middleware.is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("hyper", "GET", "/map_preview.html", "handle_request", true),
+                ("hyper", "GET", "/code_graph.html", "handle_request", true),
+                ("hyper", "POST", "/", "handle_request", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_hyper_tuple_match_routes() {
+        let source = r#"
+use hyper::{Method, Request, Response};
+
+const HEALTH_PATH: &str = "/healthz";
+
+async fn router(req: Request<()>) -> Response<()> {
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, HEALTH_PATH) => Response::new(()),
+        (&Method::POST, "/events") => Response::new(()),
+        _ => Response::new(()),
+    }
+}
+"#;
+        let routes = extract_framework_routes("rust", source).expect("hyper matcher runs");
+        let summary: Vec<(&str, &str, &str, &str)> = routes
+            .iter()
+            .map(|r| {
+                (
+                    r.framework.as_str(),
+                    r.http_method.as_str(),
+                    r.path_pattern.as_str(),
+                    r.handler_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("hyper", "GET", "/healthz", "router"),
+                ("hyper", "POST", "/events", "router"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unrelated_path_match_without_hyper_emits_no_routes() {
+        let source = r#"
+const CONFIG: &str = "/etc/app.conf";
+
+fn classify(p: &std::path::Path) -> bool {
+    match p.to_str().unwrap_or("") {
+        CONFIG => true,
+        "/tmp/x" => true,
+        _ => false,
+    }
+}
+"#;
+        let routes = extract_framework_routes("rust", source).expect("rust matcher runs");
+        assert!(routes.is_empty(), "unexpected routes: {routes:?}");
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn test_paths_emit_no_routes_via_extract_file() {
+        let go_test = r#"package golabel
+
+import "testing"
+
+func TestRoutes(t *testing.T) {
+	write("a.go", `package p
+import "net/http"
+func f(mux *http.ServeMux) {
+	mux.HandleFunc("/x", h)
+	http.HandleFunc("/z", h)
+}`)
+}
+"#;
+        let extraction = crate::extract_file("tools/accuracy/cmd/golabel/label_test.go", go_test);
+        assert!(
+            extraction.routes.is_empty(),
+            "test file should emit 0 routes, got: {:?}",
+            extraction.routes
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn cfg_test_raw_strings_and_comments_emit_no_routes() {
+        let rust_source = r##"
+// Router::new().route("/commented", get(handler))
+/* .route("/block_commented", post(handler)) */
+
+fn real_code() {
+    let fixture = r#".route("/raw_fixture", get(handler))"#;
+    let regular = ".route(\"/string_fixture\", post(handler))";
+    let _ = (fixture, regular);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_routes() {
+        let _r = Router::new().route("/inside_cfg_test", get(handler));
+    }
+}
+
+#[test]
+fn standalone_test() {
+    let _r = Router::new().route("/inside_test_fn", post(handler));
+}
+"##;
+        let extraction = crate::extract_file("src/routes.rs", rust_source);
+        assert!(
+            extraction.routes.is_empty(),
+            "comments, string literals, and test items should emit 0 routes, got: {:?}",
+            extraction.routes
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn repo_files_extract_expected_routes_without_test_false_positives() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+
+        // 1. frameworks.rs itself must emit 0 routes (no fake GET /x from test fixtures).
+        let frameworks_src =
+            std::fs::read_to_string(repo_root.join("rust/devmap-extract/src/frameworks.rs"))
+                .expect("read frameworks.rs");
+        let frameworks_ext =
+            crate::extract_file("rust/devmap-extract/src/frameworks.rs", &frameworks_src);
+        assert!(
+            frameworks_ext.routes.is_empty(),
+            "frameworks.rs should emit 0 routes, got: {:?}",
+            frameworks_ext.routes
+        );
+
+        // 2. tools/accuracy/cmd/golabel/label_test.go must emit 0 routes.
+        let label_test_path = repo_root.join("tools/accuracy/cmd/golabel/label_test.go");
+        if let Ok(label_test_src) = std::fs::read_to_string(&label_test_path) {
+            let label_ext =
+                crate::extract_file("tools/accuracy/cmd/golabel/label_test.go", &label_test_src);
+            assert!(
+                label_ext.routes.is_empty(),
+                "label_test.go should emit 0 routes, got: {:?}",
+                label_ext.routes
+            );
+        }
+
+        // 3. rust/devmap-serve/src/mcp_http.rs must emit its 3 live hyper endpoints.
+        let mcp_http_src =
+            std::fs::read_to_string(repo_root.join("rust/devmap-serve/src/mcp_http.rs"))
+                .expect("read mcp_http.rs");
+        let mcp_ext = crate::extract_file("rust/devmap-serve/src/mcp_http.rs", &mcp_http_src);
+        let mcp_routes: Vec<(&str, &str, &str, &str, bool)> = mcp_ext
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    r.framework.as_str(),
+                    r.http_method.as_str(),
+                    r.path_pattern.as_str(),
+                    r.handler_name.as_str(),
+                    r.middleware.is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mcp_routes,
+            vec![
+                ("hyper", "GET", "/map_preview.html", "handle_request", true),
+                ("hyper", "GET", "/code_graph.html", "handle_request", true),
+                ("hyper", "POST", "/", "handle_request", true),
+            ]
+        );
+
+        // 4. backend/go_orchestrator/devcouncil/prgateapp/server.go must keep its 2 Go routes.
+        let server_go_path =
+            repo_root.join("backend/go_orchestrator/devcouncil/prgateapp/server.go");
+        if let Ok(server_go_src) = std::fs::read_to_string(&server_go_path) {
+            let server_ext = crate::extract_file(
+                "backend/go_orchestrator/devcouncil/prgateapp/server.go",
+                &server_go_src,
+            );
+            let paths: Vec<(&str, &str)> = server_ext
+                .routes
+                .iter()
+                .map(|r| (r.path_pattern.as_str(), r.handler_name.as_str()))
+                .collect();
+            assert_eq!(
+                paths,
+                vec![
+                    ("/healthz", "handleHealthz"),
+                    ("/webhooks/github", "handleGitHubWebhook"),
+                ]
+            );
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn production_go_routes_remain_extracted_with_tree_filtering() {
+        let go_source = r#"package prgateapp
+
+import "net/http"
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// mux.HandleFunc("/commented", s.handleCommented)
+	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/webhooks/github", s.handleGitHubWebhook)
+	return mux
+}
+"#;
+        let extraction = crate::extract_file(
+            "backend/go_orchestrator/devcouncil/prgateapp/server.go",
+            go_source,
+        );
+        let paths: Vec<(&str, &str)> = extraction
+            .routes
+            .iter()
+            .map(|r| (r.path_pattern.as_str(), r.handler_name.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("/healthz", "handleHealthz"),
+                ("/webhooks/github", "handleGitHubWebhook"),
+            ]
+        );
     }
 }

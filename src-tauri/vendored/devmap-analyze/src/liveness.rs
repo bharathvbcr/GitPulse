@@ -723,7 +723,7 @@ impl ExtractionCoverage {
             // its ceilings never exceed `HIGHEST_DEGRADED_CONFIDENCE`.
             if self.cap_for(language, 1.0) <= HIGHEST_DEGRADED_CONFIDENCE {
                 capped.push(language);
-            } else if present.contains(language) && confident_tier_eligible(language) {
+            } else if present.contains(language) && confident_tier_eligible_any(language) {
                 eligible.push(language);
             }
         }
@@ -1335,31 +1335,156 @@ pub const COVERAGE_LOSS_REASON: &str =
 /// constants read from other files, calls through a Protocol), causes the
 /// L-Python and interface-dispatch cards own. Each comes back when the record
 /// says so.
-pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &["go", "rust", "tsx", "typescript"];
+/// Risk tier of an unexported, unspared dead-code candidate.
+///
+/// Eligibility for the confident (`0.90`) tier is granted per
+/// `(language, ConfidentScope)` rather than per language alone: a language may
+/// prove low-risk file-private functions before solving class-member dispatch,
+/// protocol witnesses, or cross-file module constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfidentScope {
+    /// A file-local private function or helper (no dynamic/polymorphic
+    /// dispatch and no cross-file constant/type resolution required).
+    FilePrivateFunction,
+    /// A private member (method or field/property) on an enclosing type.
+    PrivateMember,
+    /// Any remaining unexported candidate (classes, structs, enums, module-level
+    /// variables/constants, etc.), and also the wildcard scope that covers all
+    /// unexported candidates for fully-proven languages.
+    AllUnexported,
+}
 
-/// Whether `language` may publish dead rows in the confident tier.
-pub fn confident_tier_eligible(language: &str) -> bool {
-    CONFIDENT_TIER_ELIGIBLE.contains(&language)
+impl ConfidentScope {
+    /// Every defined scope, in ascending risk order.
+    pub const ALL: &'static [ConfidentScope] = &[
+        ConfidentScope::FilePrivateFunction,
+        ConfidentScope::PrivateMember,
+        ConfidentScope::AllUnexported,
+    ];
+
+    /// Canonical snake_case identifier used in `record.json` and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConfidentScope::FilePrivateFunction => "file_private_function",
+            ConfidentScope::PrivateMember => "private_member",
+            ConfidentScope::AllUnexported => "all_unexported",
+        }
+    }
+
+    /// Parse a canonical scope name from `record.json`.
+    pub fn from_str_name(name: &str) -> Option<ConfidentScope> {
+        match name {
+            "file_private_function" => Some(ConfidentScope::FilePrivateFunction),
+            "private_member" => Some(ConfidentScope::PrivateMember),
+            "all_unexported" => Some(ConfidentScope::AllUnexported),
+            _ => None,
+        }
+    }
+
+    /// Whether an eligibility grant for `self` covers a candidate classified
+    /// into `candidate`. `AllUnexported` covers every scope; narrower scopes
+    /// cover only themselves.
+    pub const fn covers(self, candidate: ConfidentScope) -> bool {
+        matches!(self, ConfidentScope::AllUnexported) || self as u8 == candidate as u8
+    }
+}
+
+impl std::fmt::Display for ConfidentScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Partition an unexported, unspared candidate into its confident-tier risk scope.
+///
+/// * `FilePrivateFunction`: file-local helper functions (`SymbolKind::Function`),
+///   plus `private` methods (`SymbolKind::Method`) in languages where `private`
+///   visibility is lexically file-scoped and non-virtual (`java`, `swift`).
+/// * `PrivateMember`: methods and fields/properties on an enclosing type
+///   (`SymbolKind::Method`, `SymbolKind::Field`).
+/// * `AllUnexported`: remaining unexported candidates (module-level variables/
+///   constants, classes, structs, enums, interfaces, traits, modules, etc.).
+pub fn classify_confident_scope(language: &str, kind: SymbolKind) -> ConfidentScope {
+    match kind {
+        SymbolKind::Function => ConfidentScope::FilePrivateFunction,
+        SymbolKind::Method if matches!(language, "java" | "swift") => {
+            ConfidentScope::FilePrivateFunction
+        }
+        SymbolKind::Method | SymbolKind::Field => ConfidentScope::PrivateMember,
+        _ => ConfidentScope::AllUnexported,
+    }
+}
+
+/// Per-language confident-tier eligibility matrix: maps each language ID to the
+/// [`ConfidentScope`] tiers proven against its labelled fixture and the corpus
+/// record (`testdata/accuracy/record.json`).
+///
+/// [`ConfidentScope::AllUnexported`] grants eligibility for every unexported
+/// unspared candidate in that language. A narrower entry (such as
+/// [`ConfidentScope::FilePrivateFunction`]) unlocks `0.90` reporting only for
+/// candidates in that scope while keeping other scopes capped at `0.40` with a
+/// scope-specific [`CONFIDENT_TIER_UNPROVEN`] reason.
+pub const CONFIDENT_TIER_ELIGIBLE: &[(&str, &[ConfidentScope])] = &[
+    ("go", &[ConfidentScope::AllUnexported]),
+    ("java", &[ConfidentScope::FilePrivateFunction]),
+    ("javascript", &[ConfidentScope::FilePrivateFunction]),
+    ("python", &[ConfidentScope::FilePrivateFunction]),
+    ("rust", &[ConfidentScope::AllUnexported]),
+    ("swift", &[ConfidentScope::FilePrivateFunction]),
+    ("tsx", &[ConfidentScope::AllUnexported]),
+    ("typescript", &[ConfidentScope::AllUnexported]),
+];
+
+/// Proven confident-tier scopes for `language`, or an empty slice if unproven.
+pub fn confident_tier_scopes(language: &str) -> &'static [ConfidentScope] {
+    CONFIDENT_TIER_ELIGIBLE
+        .iter()
+        .find(|(lang, _)| *lang == language)
+        .map(|(_, scopes)| *scopes)
+        .unwrap_or(&[])
+}
+
+/// Whether `language` has at least one proven confident-tier scope.
+pub fn confident_tier_eligible_any(language: &str) -> bool {
+    !confident_tier_scopes(language).is_empty()
+}
+
+/// Whether `(language, scope)` may publish dead rows in the confident tier.
+pub fn confident_tier_eligible(language: &str, scope: ConfidentScope) -> bool {
+    confident_tier_scopes(language)
+        .iter()
+        .any(|granted| granted.covers(scope))
 }
 
 /// The machine token every row capped by [`CONFIDENT_TIER_ELIGIBLE`] starts with.
 pub const CONFIDENT_TIER_UNPROVEN: &str = "confident_tier_unproven";
 
-/// Where a confident row of an unlisted language lands: the unconfirmed tier,
-/// beside `only_ambiguous_callers`, so it stays visible and is never acted on.
+/// Where a confident row of an unlisted language or scope lands: the unconfirmed
+/// tier, beside `only_ambiguous_callers`, so it stays visible and is never acted on.
 pub const UNPROVEN_TIER_CONFIDENCE: f32 = 0.4;
 
-/// Reason carried by a confident row whose language has not earned the tier.
+/// Reason carried by a confident row whose `(language, scope)` has not earned
+/// the tier.
 ///
 /// Same shape as [`CALL_BLIND_REASON`] and the coverage cap: the evidence for
 /// death is the same "no inbound edge" it always was, and the reason says why
-/// that evidence is not yet trusted for this language.
-pub fn confident_tier_unproven_reason(language: &str) -> String {
-    format!(
-        "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, but the {language} \
-         confident tier has not been proven against its labelled fixture and the corpus \
-         record — capped below the act-on tier until CONFIDENT_TIER_ELIGIBLE lists {language}"
-    )
+/// that evidence is not yet trusted for this language or symbol scope.
+pub fn confident_tier_unproven_reason(language: &str, scope: ConfidentScope) -> String {
+    if confident_tier_eligible_any(language) {
+        format!(
+            "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, and {language} has \
+             proven confident-tier scopes, but scope `{scope}` has not been proven against its \
+             labelled fixture and the corpus record — capped below the act-on tier until \
+             CONFIDENT_TIER_ELIGIBLE lists ({language}, {scope})"
+        )
+    } else {
+        format!(
+            "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, but the {language} \
+             confident tier has not been proven against its labelled fixture and the corpus \
+             record — capped below the act-on tier until CONFIDENT_TIER_ELIGIBLE lists \
+             ({language}, {scope})"
+        )
+    }
 }
 
 /// Whether a dead row's evidence earned the confident tier: it was published
@@ -1767,6 +1892,12 @@ pub const EXPORTED_NOT_EXAMINED_REASON: &str =
 /// carried no more specific reason.
 pub const FILE_EXEMPT_REASON: &str =
     "exempt with its file — the file is outside the dead-code population";
+
+/// Why an uncalled symbol carrying the AST test-scope marker (e.g. inside a
+/// Rust `#[cfg(test)]` module/item or nested inside a test-harness function)
+/// is exempted from production dead-code reporting.
+pub const TEST_SCOPE_EXEMPT_REASON: &str =
+    "Test-scoped symbol (#[cfg(test)] or test harness) — excluded from production dead code candidates";
 
 /// The stable token for a stored exemption reason, for counting.
 ///
@@ -3227,7 +3358,293 @@ fn ambiguous_ledger_rows(
     })
 }
 
-fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
+/// Corpus-wide index of test-scoped files and symbols, shared by liveness and
+/// dead-cluster passes so both separate production reachability from test
+/// reachability identically.
+pub(crate) struct TestScopeIndex {
+    pub(crate) test_files: HashSet<String>,
+    pub(crate) test_symbols: HashSet<String>,
+    pub(crate) test_harness_entries: HashSet<String>,
+}
+
+impl TestScopeIndex {
+    pub(crate) fn from_extractions(extractions: &[Extraction]) -> Self {
+        let mut test_files = HashSet::new();
+        let mut test_symbols = HashSet::new();
+        let mut test_harness_entries = HashSet::new();
+
+        for ext in extractions {
+            let is_test_file = ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+            if is_test_file {
+                test_files.insert(ext.file_path.clone());
+                for sym in &ext.symbols {
+                    test_symbols.insert(sym.qualified_name.clone());
+                }
+            }
+            for w in &ext.wiring {
+                if w.kind == WiringKind::RuntimeEntryPoint
+                    && devmap_extract::wiring::is_test_harness_reason(&w.details)
+                {
+                    test_symbols.insert(w.target_symbol.clone());
+                    test_harness_entries.insert(w.target_symbol.clone());
+                }
+            }
+            for sym in &ext.symbols {
+                if sym.is_test_scoped {
+                    test_symbols.insert(sym.qualified_name.clone());
+                }
+            }
+        }
+
+        Self {
+            test_files,
+            test_symbols,
+            test_harness_entries,
+        }
+    }
+
+    pub(crate) fn is_test_source(&self, source_file: &str, source_symbol: &str) -> bool {
+        self.test_files.contains(source_file) || self.test_symbols.contains(source_symbol)
+    }
+}
+
+/// Pass-2 test reachability graph over test-scoped edges and production-dead
+/// nodes, bounded by `DEAD_CLUSTER_MAX_NODES`.
+pub(crate) struct TestReachabilityGraph {
+    id_of: HashMap<String, u32>,
+    rev_adj: Vec<Vec<u32>>,
+    is_test_node: Vec<bool>,
+    is_test_entry: Vec<bool>,
+    reached: Vec<bool>,
+}
+
+impl TestReachabilityGraph {
+    pub(crate) fn build(
+        resolution: &ResolutionResult,
+        test_scope: &TestScopeIndex,
+        dead_prod_qualified: &HashSet<&str>,
+        dead_prod_by_file_name: &HashMap<(&str, &str), Vec<&str>>,
+    ) -> Self {
+        let max_nodes = crate::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+        let mut id_of: HashMap<String, u32> = HashMap::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut is_test_node: Vec<bool> = Vec::new();
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+
+        let intern = |name: &str,
+                      is_test: bool,
+                      id_of: &mut HashMap<String, u32>,
+                      names: &mut Vec<String>,
+                      is_test_node: &mut Vec<bool>|
+         -> Option<u32> {
+            if let Some(&existing) = id_of.get(name) {
+                if is_test {
+                    is_test_node[existing as usize] = true;
+                }
+                return Some(existing);
+            }
+            if names.len() >= max_nodes {
+                return None;
+            }
+            let id = names.len() as u32;
+            names.push(name.to_string());
+            is_test_node.push(is_test);
+            id_of.insert(name.to_string(), id);
+            Some(id)
+        };
+
+        for edge in &resolution.edges {
+            if matches!(
+                edge.edge_kind,
+                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
+            ) {
+                continue;
+            }
+            if is_ambiguous_edge(edge)
+                || matches!(
+                    edge.resolution.as_deref(),
+                    Some(Resolution::Unresolved { .. })
+                )
+            {
+                continue;
+            }
+
+            let src_is_test = test_scope.is_test_source(&edge.source_file, &edge.source_symbol);
+            let src_is_dead =
+                !src_is_test && dead_prod_qualified.contains(edge.source_symbol.as_str());
+            if !src_is_test && !src_is_dead {
+                continue;
+            }
+
+            let tgt_is_test = test_scope.is_test_source(&edge.target_file, &edge.target_symbol);
+            let mut targets: Vec<(&str, bool)> = Vec::new();
+            if tgt_is_test {
+                targets.push((edge.target_symbol.as_str(), true));
+            } else {
+                if dead_prod_qualified.contains(edge.target_symbol.as_str()) {
+                    targets.push((edge.target_symbol.as_str(), false));
+                }
+                if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
+                    if let Some(qnames) =
+                        dead_prod_by_file_name.get(&(edge.target_file.as_str(), short_name))
+                    {
+                        for &qname in qnames {
+                            if qname != edge.target_symbol.as_str() {
+                                targets.push((qname, false));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if targets.is_empty() {
+                continue;
+            }
+
+            let Some(src_id) = intern(
+                edge.source_symbol.as_str(),
+                src_is_test,
+                &mut id_of,
+                &mut names,
+                &mut is_test_node,
+            ) else {
+                break;
+            };
+            for (tgt_name, t_is_test) in targets {
+                let Some(tgt_id) = intern(
+                    tgt_name,
+                    t_is_test,
+                    &mut id_of,
+                    &mut names,
+                    &mut is_test_node,
+                ) else {
+                    break;
+                };
+                if src_id != tgt_id {
+                    edges.push((src_id, tgt_id));
+                }
+            }
+        }
+
+        let n = names.len();
+        let mut fwd_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut rev_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut has_test_predecessor = vec![false; n];
+        for &(src, tgt) in &edges {
+            fwd_adj[src as usize].push(tgt);
+            rev_adj[tgt as usize].push(src);
+            if is_test_node[src as usize] {
+                has_test_predecessor[tgt as usize] = true;
+            }
+        }
+        for adj in &mut fwd_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        for adj in &mut rev_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+
+        let mut is_test_entry = vec![false; n];
+        for (i, name) in names.iter().enumerate() {
+            if is_test_node[i]
+                && (test_scope.test_harness_entries.contains(name) || !has_test_predecessor[i])
+            {
+                is_test_entry[i] = true;
+            }
+        }
+
+        // Forward BFS from all test-scoped nodes.
+        let mut reached = vec![false; n];
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for (i, &is_test) in is_test_node.iter().enumerate() {
+            if is_test {
+                reached[i] = true;
+                queue.push_back(i as u32);
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(u) = queue.pop_front() {
+            if steps >= max_nodes {
+                break;
+            }
+            steps += 1;
+            for &v in &fwd_adj[u as usize] {
+                if !reached[v as usize] {
+                    reached[v as usize] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        Self {
+            id_of,
+            rev_adj,
+            is_test_node,
+            is_test_entry,
+            reached,
+        }
+    }
+
+    pub(crate) fn classify_targets(&self, target_names: &[&str]) -> (TestReachability, u32) {
+        let mut seeds: Vec<u32> = Vec::new();
+        for &name in target_names {
+            if let Some(&id) = self.id_of.get(name) {
+                if self.reached[id as usize] {
+                    seeds.push(id);
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return (TestReachability::Unreferenced, 0);
+        }
+
+        let max_steps = crate::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for id in seeds {
+            if visited.insert(id) {
+                queue.push_back(id);
+            }
+        }
+
+        let mut entry_count: u32 = 0;
+        let mut direct_test_callers: HashSet<u32> = HashSet::new();
+        let mut steps = 0usize;
+        while let Some(u) = queue.pop_front() {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            if self.is_test_entry[u as usize] {
+                entry_count = entry_count.saturating_add(1);
+            }
+            for &pred in &self.rev_adj[u as usize] {
+                if !self.is_test_node[u as usize] && self.is_test_node[pred as usize] {
+                    direct_test_callers.insert(pred);
+                }
+                if visited.insert(pred) {
+                    queue.push_back(pred);
+                }
+            }
+        }
+
+        let count = if entry_count > 0 {
+            entry_count
+        } else {
+            u32::try_from(direct_test_callers.len())
+                .unwrap_or(u32::MAX)
+                .max(1)
+        };
+        (TestReachability::TestedOnly, count)
+    }
+}
+
+fn called_and_ambiguous_symbols(
+    resolution: &ResolutionResult,
+    test_scope: &TestScopeIndex,
+) -> CallIndex {
     // File-scoped called symbols: (target_file, symbol_name_or_qualified_name)
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
@@ -3241,6 +3658,11 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
             edge.edge_kind,
             EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
         ) {
+            continue;
+        }
+        // Pass 1 (production reachability): edges originating from test-scoped
+        // files or symbols do not establish production liveness.
+        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
             continue;
         }
         // An ambiguous or explicitly unresolved edge is evidence that a
@@ -3266,7 +3688,10 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         }
     }
 
-    for (_, candidates) in ambiguous_ledger_rows(resolution) {
+    for (row, candidates) in ambiguous_ledger_rows(resolution) {
+        if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
+            continue;
+        }
         for (file, symbol) in candidates {
             record_ambiguous(&mut ambiguous_symbols, file, symbol);
         }
@@ -3274,6 +3699,9 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
 
     for u in &resolution.unresolved {
         if u.kind != UnresolvedKind::Call {
+            continue;
+        }
+        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -3524,6 +3952,16 @@ fn symbol_exemption_index(
             })
             .map(|sym| sym.qualified_name.as_str())
             .collect();
+        let ts_structural_type_owners: HashSet<&str> =
+            if matches!(ext.language.as_str(), "typescript" | "tsx" | "svelte") {
+                ext.symbols
+                    .iter()
+                    .filter(|sym| sym.kind == SymbolKind::Interface)
+                    .map(|sym| sym.qualified_name.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
 
         for sym in &ext.symbols {
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
@@ -3546,6 +3984,10 @@ fn symbol_exemption_index(
             let reason: Option<String> = wired
                 .get(sym.qualified_name.as_str())
                 .map(|details| (*details).to_string())
+                .or_else(|| {
+                    sym.is_test_scoped
+                        .then(|| TEST_SCOPE_EXEMPT_REASON.to_string())
+                })
                 .or_else(|| python_contracts.get(&sym.qualified_name).cloned())
                 // An explicit declaration in a manifest, ahead of every
                 // inference below it: `pip` writes the launcher that calls this
@@ -3590,7 +4032,7 @@ fn symbol_exemption_index(
                     (sym.kind == SymbolKind::Field
                         && matches!(
                             ext.language.as_str(),
-                            "rust" | "go" | "typescript" | "tsx" | "python"
+                            "rust" | "go" | "typescript" | "tsx" | "svelte" | "python"
                         ))
                     .then(|| {
                         if sym
@@ -3599,6 +4041,16 @@ fn symbol_exemption_index(
                             .is_some_and(|parent| exported_type_owners.contains(parent))
                         {
                             Some("Field of an exported type — public interface".to_string())
+                        } else if matches!(ext.language.as_str(), "typescript" | "tsx" | "svelte")
+                            && sym
+                                .parent_symbol
+                                .as_deref()
+                                .is_some_and(|parent| ts_structural_type_owners.contains(parent))
+                        {
+                            Some(
+                                "TypeScript interface or object type alias property — structural type contract"
+                                    .to_string(),
+                            )
                         } else if ext.language == "rust"
                             && sym.signature.as_deref()
                                 == Some(devmap_extract::model::RUST_DERIVED_FIELD)
@@ -3791,7 +4243,8 @@ pub fn exempt_symbol_names(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> std::collections::BTreeSet<String> {
-    let (called, ambiguous) = called_and_ambiguous_symbols(resolution);
+    let test_scope = TestScopeIndex::from_extractions(extractions);
+    let (called, ambiguous) = called_and_ambiguous_symbols(resolution, &test_scope);
     symbol_exemption_index(extractions, resolution, &called, &ambiguous)
         .into_keys()
         .map(|(_, qualified_name)| qualified_name)
@@ -4020,10 +4473,16 @@ pub(crate) fn peeled_dead_symbol_names(
         .peeled_dead_names
 }
 
-fn implicit_override_called_symbols(resolution: &ResolutionResult) -> HashSet<(String, String)> {
+fn implicit_override_called_symbols(
+    resolution: &ResolutionResult,
+    test_scope: &TestScopeIndex,
+) -> HashSet<(String, String)> {
     let mut called = HashSet::new();
     for u in &resolution.unresolved {
         if u.kind != UnresolvedKind::Call {
+            continue;
+        }
+        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -4067,7 +4526,8 @@ pub fn analyze_liveness_with_coverage(
     // per-file component to recompute.
     let unresolved_names = unresolved_namesake_names(resolution);
 
-    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution);
+    let test_scope = TestScopeIndex::from_extractions(extractions);
+    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution, &test_scope);
     // The exemptions, computed ahead of the cascade rather than inside it, so
     // `dead_clusters` can read the same set. See `symbol_exemption_index`: the
     // cluster pass seeded its live set from `is_exported` and wiring alone and
@@ -4086,6 +4546,9 @@ pub fn analyze_liveness_with_coverage(
 
     let dispatch_only = dispatch_only_symbols(resolution);
     let mut reports = Vec::new();
+    // Non-exempt dead symbol reports awaiting Pass-2 test reachability
+    // classification: `(report_idx, file_path, qualified_name, short_name)`.
+    let mut non_exempt_targets: Vec<(usize, &str, &str, &str)> = Vec::new();
     // Unconfirmed rows awaiting their site evidence, by report index. Filled
     // in one pass over the edges and the ledger after the loop, so the cost is
     // proportional to the rows that need it rather than to the corpus.
@@ -4094,7 +4557,8 @@ pub fn analyze_liveness_with_coverage(
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
 
-    // Non-exempt dead symbols (outside call-blind files) and their published
+    // Confirmed/unreferenced non-exempt dead symbols (outside call-blind files
+    // and excluding caller-uncertain 0.4-tier reports) and their published
     // confidence, used both to seed Kahn-style dead-chain peeling and to hand
     // the peeled set to `dead_clusters`.
     let mut dead_confidence: BTreeMap<String, f32> = BTreeMap::new();
@@ -4209,7 +4673,9 @@ pub fn analyze_liveness_with_coverage(
                 .flatten();
 
             let report_idx = reports.len();
+            let mut caller_uncertain = false;
             if is_ambiguously_called && !is_exported && unspared {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4228,8 +4694,12 @@ pub fn analyze_liveness_with_coverage(
                         .to_string(),
                     ),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4238,8 +4708,12 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if let Some(reason) = dispatch_reason {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4248,20 +4722,29 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(reason),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if !is_exported && unspared {
                 let confidence = cap(0.9);
-                if confidence > HIGHEST_DEGRADED_CONFIDENCE && !confident_tier_eligible(language) {
+                let scope = classify_confident_scope(language, sym.kind);
+                if confidence > HIGHEST_DEGRADED_CONFIDENCE
+                    && !confident_tier_eligible(language, scope)
+                {
                     reports.push(DeadSymbolReport {
                         symbol_name: identity,
                         file_path: ext.file_path.clone(),
                         confidence: UNPROVEN_TIER_CONFIDENCE,
                         is_exempt: false,
                         exemption_reason: Some(with_file_note(
-                            confident_tier_unproven_reason(language),
+                            confident_tier_unproven_reason(language, scope),
                             &own_file_note,
                         )),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     });
                 } else {
                     reports.push(DeadSymbolReport {
@@ -4280,6 +4763,9 @@ pub fn analyze_liveness_with_coverage(
                             ))
                         },
                         evidence: None,
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     });
                 }
             } else if let Some(proof) = module_private {
@@ -4291,6 +4777,9 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(exported_unreferenced_reason(proof)),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else {
                 reports.push(DeadSymbolReport {
@@ -4319,12 +4808,21 @@ pub fn analyze_liveness_with_coverage(
                             })
                     },
                     evidence: None,
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             }
 
-            if !guards.file_is_call_blind {
-                if let Some(report) = reports.get(report_idx) {
-                    if !report.is_exempt {
+            if let Some(report) = reports.get(report_idx) {
+                if !report.is_exempt {
+                    non_exempt_targets.push((
+                        report_idx,
+                        ext.file_path.as_str(),
+                        sym.qualified_name.as_str(),
+                        sym.name.as_str(),
+                    ));
+                    if !guards.file_is_call_blind && !caller_uncertain {
                         dead_confidence.insert(sym.qualified_name.clone(), report.confidence);
                         if let Some(variants) =
                             cfg_variants_by_canonical.get(sym.qualified_name.as_str())
@@ -4347,7 +4845,7 @@ pub fn analyze_liveness_with_coverage(
         && !peel_candidates.is_empty()
         && peel_candidates.len() <= crate::dead_clusters::DEAD_CLUSTER_MAX_NODES
     {
-        let implicit_override = implicit_override_called_symbols(resolution);
+        let implicit_override = implicit_override_called_symbols(resolution, &test_scope);
         let mut by_qualified: HashMap<&str, usize> = HashMap::with_capacity(peel_candidates.len());
         let mut by_file_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (idx, cand) in peel_candidates.iter().enumerate() {
@@ -4364,6 +4862,9 @@ pub fn analyze_liveness_with_coverage(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
+                continue;
+            }
+            if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
                 continue;
             }
             if is_ambiguous_edge(edge)
@@ -4453,7 +4954,9 @@ pub fn analyze_liveness_with_coverage(
                     .flatten();
 
                 let report_idx = reports.len();
+                let mut caller_uncertain = false;
                 let report = if cand.is_ambiguously_called && !cand.sym.is_exported {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -4474,9 +4977,13 @@ pub fn analyze_liveness_with_coverage(
                             .to_string(),
                         ),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
                 {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -4485,8 +4992,12 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if let Some(reason) = dispatch_reason {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -4495,6 +5006,9 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if let Some(proof) = cand.module_private {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -4505,6 +5019,9 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(exported_unreferenced_reason(proof)),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else {
                     let confidence = cap(TRANSITIVE_DEAD_CONFIDENCE).min(upstream_cap);
@@ -4521,20 +5038,31 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 };
 
                 let published_conf = report.confidence;
                 reports.push(report);
+                non_exempt_targets.push((
+                    report_idx,
+                    cand.ext.file_path.as_str(),
+                    cand.sym.qualified_name.as_str(),
+                    cand.sym.name.as_str(),
+                ));
 
-                dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
-                worklist.push_back(cand.sym.qualified_name.clone());
-                if let Some(variants) =
-                    cfg_variants_by_canonical.get(cand.sym.qualified_name.as_str())
-                {
-                    for variant in variants {
-                        dead_confidence.insert((*variant).to_string(), published_conf);
-                        worklist.push_back((*variant).to_string());
+                if !caller_uncertain {
+                    dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
+                    worklist.push_back(cand.sym.qualified_name.clone());
+                    if let Some(variants) =
+                        cfg_variants_by_canonical.get(cand.sym.qualified_name.as_str())
+                    {
+                        for variant in variants {
+                            dead_confidence.insert((*variant).to_string(), published_conf);
+                            worklist.push_back((*variant).to_string());
+                        }
                     }
                 }
             }
@@ -4542,6 +5070,42 @@ pub fn analyze_liveness_with_coverage(
     }
 
     attach_site_evidence(extractions, resolution, &mut reports, &pending);
+
+    // Pass 2 (test reachability): classify every production-unreachable
+    // non-exempt symbol as `unreferenced` or `tested_only` with its exact
+    // count of distinct test entry callers.
+    if !non_exempt_targets.is_empty() {
+        let mut dead_prod_qualified: HashSet<&str> =
+            HashSet::with_capacity(non_exempt_targets.len());
+        let mut dead_prod_by_file_name: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for &(_, file_path, qname, short_name) in &non_exempt_targets {
+            dead_prod_qualified.insert(qname);
+            dead_prod_by_file_name
+                .entry((file_path, short_name))
+                .or_default()
+                .push(qname);
+            if let Some(variants) = cfg_variants_by_canonical.get(qname) {
+                for &variant in variants {
+                    dead_prod_qualified.insert(variant);
+                }
+            }
+        }
+        let test_graph = TestReachabilityGraph::build(
+            resolution,
+            &test_scope,
+            &dead_prod_qualified,
+            &dead_prod_by_file_name,
+        );
+        for &(report_idx, _, qname, _) in &non_exempt_targets {
+            let mut targets = vec![qname];
+            if let Some(variants) = cfg_variants_by_canonical.get(qname) {
+                targets.extend(variants.iter().copied());
+            }
+            let (reachability, count) = test_graph.classify_targets(&targets);
+            reports[report_idx].test_reachability = Some(reachability);
+            reports[report_idx].test_caller_count = Some(count);
+        }
+    }
 
     let peeled_dead_names: BTreeSet<String> = dead_confidence.into_keys().collect();
 
@@ -4608,6 +5172,7 @@ mod tests {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         }
     }
 
@@ -5183,5 +5748,154 @@ mod tests {
             "csbad/Util.cs",
             "public class Util { public static int helper() => 1; }\n",
         ));
+    }
+
+    #[test]
+    fn classify_confident_scope_partitions_symbol_kinds_by_language() {
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Method),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Variable),
+            ConfidentScope::AllUnexported
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Class),
+            ConfidentScope::AllUnexported
+        );
+        assert_eq!(
+            classify_confident_scope("javascript", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("javascript", SymbolKind::Method),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("java", SymbolKind::Method),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("java", SymbolKind::Field),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Method),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Field),
+            ConfidentScope::PrivateMember
+        );
+    }
+
+    #[test]
+    fn confident_tier_matrix_gates_full_partial_and_ineligible_languages() {
+        for full in ["go", "rust", "tsx", "typescript"] {
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    confident_tier_eligible(full, scope),
+                    "{full} must be eligible for {scope}"
+                );
+            }
+        }
+        for partial in ["python", "javascript", "java", "swift"] {
+            assert!(confident_tier_eligible(
+                partial,
+                ConfidentScope::FilePrivateFunction
+            ));
+            assert!(!confident_tier_eligible(
+                partial,
+                ConfidentScope::PrivateMember
+            ));
+            assert!(!confident_tier_eligible(
+                partial,
+                ConfidentScope::AllUnexported
+            ));
+            let scope_reason =
+                confident_tier_unproven_reason(partial, ConfidentScope::PrivateMember);
+            assert!(scope_reason.starts_with(CONFIDENT_TIER_UNPROVEN));
+            assert!(
+                scope_reason.contains("scope `private_member`"),
+                "partial language must emit scope-specific reason: {scope_reason}"
+            );
+        }
+        // Call-blind languages (no Capability::Calls) must never be eligible for any scope.
+        for call_blind in ["vbnet", "cfml", "cobol"] {
+            assert!(!confident_tier_eligible_any(call_blind));
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    !confident_tier_eligible(call_blind, scope),
+                    "call-blind {call_blind} must be ineligible for {scope}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_language_publishes_file_private_function_at_0_9_and_caps_other_scopes_at_0_4() {
+        let src = "\
+def helper():
+    return 1
+
+class Worker:
+    def compute(self):
+        return 2
+
+UNUSED_CONST = 42
+";
+        let ext = devmap_extract::extract_file("pkg/mod.py", src);
+        let extractions = vec![ext];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).expect("resolve");
+        let reports = analyze_liveness(&extractions, &resolution);
+
+        let helper = reports
+            .iter()
+            .find(|r| r.symbol_name == "helper")
+            .expect("helper reported");
+        assert!(
+            helper.confidence > HIGHEST_DEGRADED_CONFIDENCE,
+            "python file-private function must publish at 0.90: {helper:?}"
+        );
+        assert_eq!(helper.exemption_reason, None);
+
+        let method = reports
+            .iter()
+            .find(|r| r.symbol_name == "Worker.compute")
+            .expect("method reported");
+        assert_eq!(method.confidence, UNPROVEN_TIER_CONFIDENCE);
+        assert!(
+            method
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN)
+                    && r.contains("scope `private_member`")),
+            "python method must be capped with scope-specific reason: {method:?}"
+        );
+
+        let constant = reports
+            .iter()
+            .find(|r| r.symbol_name == "UNUSED_CONST")
+            .expect("constant reported");
+        assert_eq!(constant.confidence, UNPROVEN_TIER_CONFIDENCE);
+        assert!(
+            constant
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN)
+                    && r.contains("scope `all_unexported`")),
+            "python module constant must be capped with scope-specific reason: {constant:?}"
+        );
     }
 }

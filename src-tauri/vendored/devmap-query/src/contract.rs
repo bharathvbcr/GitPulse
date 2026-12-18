@@ -19,7 +19,11 @@ pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
 /// boolean to the 4-field [`SourceFreshness`] object (`fresh`, `generation_id`,
 /// `reason`, `verified_age_ms`). Legacy boolean readers can read
 /// `source_freshness_verified` during the deprecation window.
-pub const HOST_CONTRACT_VERSION: u32 = 2;
+///
+/// Bumped from `2` to `3` when `access_result` and `writers_result` retyped
+/// `walk_incomplete` from a boolean to a nullable string (`["string", "null"]`)
+/// and removed `items` and `walk_incomplete_reason` (see `protocols/devmap/stdio.v3.json`).
+pub const HOST_CONTRACT_VERSION: u32 = 3;
 
 /// Canonical required fields on a budgeted query envelope (`devmap-serve`).
 pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
@@ -65,6 +69,10 @@ pub const CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS: &[&str] = &[
     "dead_clusters_truncated",
     "dead_clusters_incomplete",
     "excluded",
+    "unreachable_files",
+    "unwired_candidates",
+    "unwired_excluded",
+    "unwired_incomplete",
 ];
 
 /// Canonical preview delta fields returned by `devmap preview` and proxied by
@@ -87,19 +95,19 @@ pub const CANONICAL_PREVIEW_DELTA_FIELDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryAttribution {
     pub root: String,
-    pub store: String,
+    pub store: Option<String>,
     pub resolved_from: String,
 }
 
 impl RepositoryAttribution {
     pub fn new(
         root: impl Into<String>,
-        store: impl Into<String>,
+        store: Option<String>,
         resolved_from: impl Into<String>,
     ) -> Self {
         Self {
             root: root.into(),
-            store: store.into(),
+            store,
             resolved_from: resolved_from.into(),
         }
     }
@@ -189,10 +197,10 @@ pub fn source_freshness_schema() -> Value {
 pub fn repository_output_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Which repository this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs.",
+        "description": "Which repository or workspace root this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs. `store` is null when a workspace tool answers from an unindexed workspace root holding `.devmap/workspace.json` without a root SQLite database.",
         "properties": {
             "root": {"type": "string"},
-            "store": {"type": "string"},
+            "store": {"type": ["string", "null"]},
             "resolved_from": {"type": "string"}
         },
         "required": ["root", "store", "resolved_from"]
@@ -339,11 +347,29 @@ pub fn dead_symbol_item_schema() -> Value {
     })
 }
 
+/// JSON Schema for the [`crate::model::DeltaBasis`] provenance object.
+pub fn delta_basis_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Baseline comparison provenance for `--since` / `--delta` queries. When `delta_incomplete` is non-null, fail closed and never treat an empty list as clean.",
+        "properties": {
+            "since": {"type": "string"},
+            "mode": {"type": "string", "enum": ["touched", "delta"]},
+            "base_sha": {"type": ["string", "null"]},
+            "base_generation_id": {"type": ["integer", "null"]},
+            "head_generation_id": {"type": ["integer", "null"]},
+            "delta_incomplete": {"type": ["string", "null"]}
+        },
+        "required": ["since", "mode"]
+    })
+}
+
 /// Attach canonical dead-symbol diagnostic properties (`dead_clusters`,
-/// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`) to an
-/// envelope schema.
+/// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`,
+/// `delta_basis`) to an envelope schema.
 pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("delta_basis".into(), delta_basis_schema());
         properties.insert(
             "dead_clusters".into(),
             json!({
@@ -389,7 +415,23 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
             json!({
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Production code files with no inbound production wiring. Empty means the unwired scan ran and found none; absent means it was not recorded or was dropped on a dirty stacked worktree (see `unwired_incomplete`)."
+                "description": "Production code files with no inbound production wiring (filtered by `min_confidence`). Empty means the unwired scan ran and found none; absent means it was not recorded or was dropped on a dirty stacked worktree (see `unwired_incomplete`)."
+            }),
+        );
+        properties.insert(
+            "unwired_candidates_detailed".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "reason": {"type": "string", "enum": ["direct_zero_inbound", "peeled_dead_chain", "isolated_import_cycle"]}
+                    },
+                    "required": ["path", "confidence", "reason"]
+                },
+                "description": "Per-file unwired candidates with calibrated confidence and provenance reason (`direct_zero_inbound`, `peeled_dead_chain`, or `isolated_import_cycle`), filtered identically to `unwired_candidates`."
             }),
         );
         properties.insert(
@@ -512,7 +554,7 @@ pub fn preview_delta_properties() -> Map<String, Value> {
         "ambiguous_callers": {"type": "integer",
             "description": "Call edges below the confidence floor, and so absent from `broken_callers`."},
         "broken_callers": {"type": "object",
-            "description": "A budgeted envelope of calls this edit would break."}
+            "description": "A budgeted envelope of calls this edit would break. Inspect `walk_incomplete`, `honesty`, and `unresolved_namesakes` before treating zero callers as safe."}
     }) else {
         unreachable!("json! object literal is always an object")
     };

@@ -261,6 +261,15 @@ export function sources(env = process.env, from = REPO) {
         "dc-regress",
         "dc-regress-store",
         "dc-store",
+        // Runtime lexical ranked search. `devmap-query` took it as a hard
+        // dependency upstream (e63f3b09, calibrated hybrid `ask` fusion reads
+        // `lexical.bin` through it), so a re-vendor without it fails to resolve.
+        "dc-grep",
+        // Parse-error repair for the tree-sitter frontend. `devmap-extract` names
+        // it as an optional dependency behind `parse`, which Waylode leaves off,
+        // but cargo still reads every path dependency's manifest to resolve, so a
+        // re-vendor without it fails to resolve.
+        "dc-parse-repair",
         "devmap-analyze",
         "devmap-extract",
         "devmap-query",

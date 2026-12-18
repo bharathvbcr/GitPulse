@@ -719,6 +719,7 @@ mod tests {
                 name: "@acme/web".to_string(),
                 dir: "packages/web".to_string(),
                 entries: vec!["src/index.ts".to_string()],
+                ..WorkspacePackage::default()
             }],
             ts_projects: vec![TsProject {
                 dir: "packages/web".to_string(),
@@ -788,6 +789,7 @@ mod tests {
                 name: "repo-root".to_string(),
                 dir: String::new(),
                 entries: vec![],
+                ..WorkspacePackage::default()
             }],
             rust_crates: vec![RustCrateManifest {
                 dir: "rust/app".to_string(),

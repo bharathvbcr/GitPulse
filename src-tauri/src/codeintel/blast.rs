@@ -215,9 +215,11 @@ fn to_payload(report: BlastReport, indexed_head: &str) -> CodeintelBlastPayload 
         .into_iter()
         .map(|u| {
             let (nearest_symbol, lines_away) = match &u.reason {
+                // `non_symbol_kind` reaches the reader through `describe()` below.
                 UnattributedReason::OutsideEverySymbol {
                     nearest_symbol,
                     lines_away,
+                    ..
                 } => (nearest_symbol.clone(), *lines_away),
                 _ => (None, None),
             };
@@ -483,6 +485,7 @@ mod tests {
                 reason: UnattributedReason::OutsideEverySymbol {
                     nearest_symbol: Some("src/lib.rs::init".into()),
                     lines_away: Some(1),
+                    non_symbol_kind: None,
                 },
             }],
             Vec::new(),
