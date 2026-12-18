@@ -759,3 +759,201 @@ fn access_modes_filter_accounts_unrecorded_separately_and_preserves_back_compat(
             .is_some_and(|w| w.contains("unrecorded")));
     }
 }
+
+#[test]
+fn trace_between_refuses_whitespace_only_endpoints() {
+    let resolution = devmap_resolve::ResolutionResult {
+        edges: vec![path_edge("a.py::alpha", "a.py::beta", 1.0)],
+        receiver_types: BTreeMap::new(),
+        reexport_chains: BTreeMap::new(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    for (from, to) in [
+        ("   ", "a.py::beta"),
+        ("a.py::alpha", " \t\n "),
+        ("  ", "  "),
+    ] {
+        let resp = engine
+            .trace_between(Request {
+                query: (from.to_string(), to.to_string()),
+                token_budget: 2_000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        match resp.resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("scoped trace endpoints must not be empty"),
+                    "unexpected reason for ({from:?}, {to:?}): {reason}"
+                );
+            }
+            other => panic!(
+                "expected Unavailable for whitespace endpoints ({from:?}, {to:?}), got {other:?}"
+            ),
+        }
+    }
+}
+
+fn qualified_call_edge(source: &str, target: &str, confidence: f32) -> ResolvedEdge {
+    let source_file = source.split_once("::").map_or(source, |(f, _)| f);
+    let target_file = target.split_once("::").map_or(target, |(f, _)| f);
+    ResolvedEdge {
+        source_file: source_file.to_string(),
+        target_file: target_file.to_string(),
+        source_symbol: source.to_string(),
+        target_symbol: target.to_string(),
+        edge_kind: EdgeKind::Calls,
+        confidence: Confidence(confidence),
+        resolution: None,
+        details: None,
+        evidence: None,
+        access_mode: None,
+    }
+}
+
+/// Depth-2 edges sitting in alphabetically earlier files must not crowd out
+/// direct depth-1 callers under `DEFAULT_TOKEN_BUDGET = 2_000` (80-edge cap).
+#[test]
+fn impact_keeps_all_depth_1_callers_before_depth_2_edges_under_default_budget() {
+    let seed = "mid/hub.rs::hub";
+    let mut edges = Vec::new();
+    for i in 0..20 {
+        edges.push(qualified_call_edge(
+            &format!("zzz/direct_{i:02}.rs::d1_{i:02}"),
+            seed,
+            0.9,
+        ));
+    }
+    let first_direct = "zzz/direct_00.rs::d1_00";
+    for i in 0..80 {
+        edges.push(qualified_call_edge(
+            &format!("aaa/trans_{i:02}.rs::d2_{i:02}"),
+            first_direct,
+            0.95,
+        ));
+    }
+
+    let resolution = devmap_resolve::ResolutionResult {
+        edges,
+        receiver_types: BTreeMap::new(),
+        reexport_chains: BTreeMap::new(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let req = Request {
+        query: seed.to_string(),
+        token_budget: crate::params::DEFAULT_TOKEN_BUDGET,
+        min_confidence: 0.0,
+        max_depth: 3,
+    };
+    let resp = engine.impact(req.clone()).unwrap();
+
+    assert!(
+        resp.truncated,
+        "100 edges must truncate under 2,000-token budget"
+    );
+    assert_eq!(resp.total, 100);
+    assert_eq!(resp.shown, 80);
+    assert_eq!(resp.hidden, 20);
+
+    // Every direct depth-1 caller must appear before any depth-2 edge, even
+    // though depth-2 edges have higher confidence and alphabetically earlier paths.
+    for (idx, edge) in resp.items[..20].iter().enumerate() {
+        assert_eq!(
+            edge.target_symbol, seed,
+            "position {idx} must be a direct depth-1 caller, got {} -> {}",
+            edge.source_symbol, edge.target_symbol
+        );
+    }
+    for (idx, edge) in resp.items[20..].iter().enumerate() {
+        assert_eq!(
+            edge.target_symbol,
+            first_direct,
+            "position {} must be a depth-2 edge, got {} -> {}",
+            idx + 20,
+            edge.source_symbol,
+            edge.target_symbol
+        );
+    }
+
+    // Repeated runs over the same generation produce identical ordering.
+    let resp_again = engine.impact(req).unwrap();
+    fn edge_keys(r: &Response<ResolvedEdge>) -> Vec<(&str, &str)> {
+        r.items
+            .iter()
+            .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+            .collect()
+    }
+    assert_eq!(edge_keys(&resp), edge_keys(&resp_again));
+}
+
+/// Within each hop depth, edges must remain ordered by
+/// `(confidence DESC, source_file ASC, target_file ASC, source_symbol ASC)`.
+#[test]
+fn impact_orders_edges_within_same_hop_depth_by_confidence_and_paths() {
+    let seed = "mid/hub.rs::hub";
+    let edges = vec![
+        // Depth-1 callers with varying confidence, source_file, and source_symbol.
+        qualified_call_edge("z.rs::sym_a", seed, 0.95),
+        qualified_call_edge("b.rs::sym_b", seed, 0.80),
+        qualified_call_edge("b.rs::sym_a", seed, 0.80),
+        qualified_call_edge("a.rs::sym_z", seed, 0.80),
+        // Depth-2 callers with higher confidence and alphabetically earlier files
+        // than the depth-1 callers — they must still come AFTER all depth-1 edges.
+        qualified_call_edge("0_b.rs::d2_low", "z.rs::sym_a", 0.70),
+        qualified_call_edge("0_c.rs::d2_high", "z.rs::sym_a", 1.00),
+        qualified_call_edge("0_a.rs::d2_mid", "a.rs::sym_z", 0.90),
+        qualified_call_edge("0_a.rs::d2_mid_2", "b.rs::sym_a", 0.90),
+    ];
+
+    let resolution = devmap_resolve::ResolutionResult {
+        edges,
+        receiver_types: BTreeMap::new(),
+        reexport_chains: BTreeMap::new(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let resp = engine
+        .impact(Request {
+            query: seed.to_string(),
+            token_budget: 4_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+        })
+        .unwrap();
+
+    let actual: Vec<(&str, &str)> = resp
+        .items
+        .iter()
+        .map(|e| (e.source_symbol.as_str(), e.target_symbol.as_str()))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            // Depth 1: confidence DESC, source_file ASC, target_file ASC, source_symbol ASC
+            ("z.rs::sym_a", "mid/hub.rs::hub"),
+            ("a.rs::sym_z", "mid/hub.rs::hub"),
+            ("b.rs::sym_a", "mid/hub.rs::hub"),
+            ("b.rs::sym_b", "mid/hub.rs::hub"),
+            // Depth 2: confidence DESC, source_file ASC, target_file ASC, source_symbol ASC
+            ("0_c.rs::d2_high", "z.rs::sym_a"),
+            ("0_a.rs::d2_mid", "a.rs::sym_z"),
+            ("0_a.rs::d2_mid_2", "b.rs::sym_a"),
+            ("0_b.rs::d2_low", "z.rs::sym_a"),
+        ]
+    );
+}

@@ -12,6 +12,7 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod structural;
 
 /// A protocol method's own declaration, and the conformers' declarations of it:
 /// `(file, symbol)` pairs.
@@ -311,6 +312,18 @@ impl Fingerprint for devmap_extract::model::KotlinCallTypeArg {
     }
 }
 
+impl Fingerprint for devmap_extract::model::CppTemplateFnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::CppCallTypeArg {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
 impl Fingerprint for PythonImportBind {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
@@ -352,6 +365,8 @@ impl Fingerprint for rust_site_scope::RustImplRecord {
         deps::fingerprint_debug(self, h);
     }
 }
+
+type RustLocalSummary = (Option<String>, Option<String>, Option<String>);
 
 pub struct Resolver {
     symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
@@ -685,6 +700,25 @@ pub struct Resolver {
     /// `file` → how each of its module-scope JS/TS const objects is built, in
     /// source order. Read only through [`Self::object_member_target`].
     js_objects: TrackedMap<String, jsobjects::FileObjects>,
+    /// Structural object shapes inferred for JS/TS/TSX/Svelte factory functions
+    /// and structural `type` aliases via bounded fixed-point propagation.
+    structural_types: TrackedMap<structural::StructuralKey, structural::StructuralShape>,
+    /// Structural `type` alias name → defining file paths (sorted, deduplicated),
+    /// for cross-file lookup when a file refers to a structural type alias.
+    structural_aliases_by_name: TrackedMap<String, Vec<String>>,
+    /// `(file, scope, name)` → unwrapped nominal payload type `T` for a Svelte
+    /// store binding (`Readable<T>`/`Writable<T>`/`writable<T>`/`readable<T>`/
+    /// `derived`), or `None` when poisoned by conflicting payload types.
+    svelte_store_bindings: TrackedMap<(String, Option<String>, String), Option<String>>,
+    /// `(file, type_name)` → unwrapped nominal payload type `T` for an interface
+    /// or type alias extending/aliasing `Readable<T>`/`Writable<T>`.
+    svelte_store_types: TrackedMap<(String, String), Option<String>>,
+    /// `type_name` → unwrapped nominal payload type `T` when every JS/TS file
+    /// defining `type_name` as a Svelte store type agrees on `T`.
+    svelte_store_types_by_name: TrackedMap<String, Option<String>>,
+    /// `(file, factory_name)` → unwrapped nominal payload type `T` for a custom
+    /// Svelte store factory function returning `subscribe`.
+    svelte_store_factories: TrackedMap<(String, String), Option<String>>,
     /// `(file, qualified name)` → the return type a callable's declaration
     /// writes, as the extractor recorded it. What types a factory-built value;
     /// read only through [`Self::factory_return_type`].
@@ -741,6 +775,15 @@ pub struct Resolver {
     /// `::`), which is what keeps a local variable sharing a crate's name out
     /// of reach — a binding cannot contain `::`.
     external_module_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Per-file external crate roots seeded from the owning Cargo manifest's
+    /// declared external dependencies (excluding reserved stdlib roots `std`,
+    /// `core`, and `alloc`, workspace members, own library names, and
+    /// `unresolved_inherited` entries).
+    rust_cargo_external_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Every Rust method name declared in `type_methods` across the corpus,
+    /// used to guard chained external-crate classification against masking
+    /// repo-local extension traits or impl methods.
+    rust_declared_method_names: TrackedSet<String>,
     /// The repo-relative half of the above. A path rooted here is an index gap,
     /// never `External`.
     local_module_roots: TrackedMap<String, BTreeSet<String>>,
@@ -863,6 +906,14 @@ pub struct Resolver {
     /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
     kotlin_binding_type_args:
         TrackedMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
+    /// `(file, symbol qualified name)` -> C++ template function type-parameter
+    /// list (`Extraction::cpp_template_fn_facts`).
+    cpp_template_fn_facts: TrackedMap<(String, String), devmap_extract::model::CppTemplateFnFact>,
+    /// `(file, scope, local_or_field_name)` -> explicit C++ template type
+    /// arguments recorded on the call initializing that binding (`None` when
+    /// conflicting type argument lists bind the same name in one scope).
+    cpp_binding_type_args:
+        TrackedMap<(String, String, String), Option<devmap_extract::model::CppCallTypeArg>>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
@@ -1006,6 +1057,18 @@ pub struct Resolver {
     /// corpus rather than picked, so it cannot become a cap on what a real
     /// repository is allowed to contain.
     max_indexed_path_depth: TrackedValue<usize>,
+    /// Distinct Rust slice/array impl keys (e.g. `[u8]`, `[T]`, `&[u8]`,
+    /// `[u8; 4]`) recorded in `type_methods` or `supertypes`, so extension
+    /// guards on canonical `[T]` / `Vec` receivers find concrete slice impls.
+    rust_slice_impl_types: TrackedValue<BTreeSet<String>>,
+    /// Per-(file, scope, name) byte-ordered, run-length-compressed timeline of
+    /// Rust `LocalBinding` facts `(start_byte, (declared_type, initializer,
+    /// element_of))` used to evaluate the base identifier of a Rust `element_of`
+    /// chain (e.g. `ext` in `for call in &ext.calls`) at the site's byte offset.
+    /// Keeping byte positions avoids poisoning an earlier typed binding when a
+    /// later loop or block in the same function rebinds the same name (such as
+    /// `for (ext, per) in extractions.iter().zip(...)` in `Resolver::resolve_pass`).
+    rust_local_bindings: TrackedMap<(String, String, String), Vec<(usize, RustLocalSummary)>>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -1192,12 +1255,18 @@ impl Resolver {
             star_export_files: TrackedSet::new(TableId::StarExportFiles),
             module_value_members: TrackedMap::new(TableId::ModuleValueMembers),
             js_objects: TrackedMap::new(TableId::JsObjects),
+            svelte_store_bindings: TrackedMap::new(TableId::SvelteStoreBindings),
+            svelte_store_types: TrackedMap::new(TableId::SvelteStoreTypes),
+            svelte_store_types_by_name: TrackedMap::new(TableId::SvelteStoreTypesByName),
+            svelte_store_factories: TrackedMap::new(TableId::SvelteStoreFactories),
             return_types: TrackedMap::new(TableId::ReturnTypes),
             module_value_factories: TrackedMap::new(TableId::ModuleValueFactories),
             declared_types: TrackedMap::new(TableId::DeclaredTypes),
             external_imports: TrackedMap::new(TableId::ExternalImports),
             unindexed_local_imports: TrackedMap::new(TableId::UnindexedLocalImports),
             external_module_roots: TrackedMap::new(TableId::ExternalModuleRoots),
+            rust_cargo_external_roots: TrackedMap::new(TableId::RustCargoExternalRoots),
+            rust_declared_method_names: TrackedSet::new(TableId::RustDeclaredMethodNames),
             local_module_roots: TrackedMap::new(TableId::LocalModuleRoots),
             qualified_names: TrackedMap::new(TableId::QualifiedNames),
             shared_identities: TrackedSet::new(TableId::SharedIdentities),
@@ -1223,6 +1292,8 @@ impl Resolver {
             swift_type_aliases: TrackedMap::new(TableId::SwiftTypeAliases),
             kotlin_fn_facts: TrackedMap::new(TableId::KotlinFnFacts),
             kotlin_binding_type_args: TrackedMap::new(TableId::KotlinBindingTypeArgs),
+            cpp_template_fn_facts: TrackedMap::new(TableId::CppTemplateFnFacts),
+            cpp_binding_type_args: TrackedMap::new(TableId::CppBindingTypeArgs),
             swift_unassigned_type_mentions: TrackedMap::new(TableId::SwiftUnassignedTypeMentions),
             swift_type_header_mentions: TrackedSet::new(TableId::SwiftTypeHeaderMentions),
             jvm_package_symbols: TrackedMap::new(TableId::JvmPackageSymbols),
@@ -1264,7 +1335,11 @@ impl Resolver {
             rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
+            rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
+            rust_local_bindings: TrackedMap::new(TableId::RustLocalBindings),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
+            structural_types: TrackedMap::new(TableId::StructuralTypes),
+            structural_aliases_by_name: TrackedMap::new(TableId::StructuralAliasesByName),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
             php_index: php_namespace::PhpNamespaceIndex::default(),
@@ -1364,12 +1439,18 @@ impl Resolver {
         self.star_export_files.write_fingerprints(&mut out);
         self.module_value_members.write_fingerprints(&mut out);
         self.js_objects.write_fingerprints(&mut out);
+        self.svelte_store_bindings.write_fingerprints(&mut out);
+        self.svelte_store_types.write_fingerprints(&mut out);
+        self.svelte_store_types_by_name.write_fingerprints(&mut out);
+        self.svelte_store_factories.write_fingerprints(&mut out);
         self.return_types.write_fingerprints(&mut out);
         self.module_value_factories.write_fingerprints(&mut out);
         self.declared_types.write_fingerprints(&mut out);
         self.external_imports.write_fingerprints(&mut out);
         self.unindexed_local_imports.write_fingerprints(&mut out);
         self.external_module_roots.write_fingerprints(&mut out);
+        self.rust_cargo_external_roots.write_fingerprints(&mut out);
+        self.rust_declared_method_names.write_fingerprints(&mut out);
         self.local_module_roots.write_fingerprints(&mut out);
         self.qualified_names.write_fingerprints(&mut out);
         self.shared_identities.write_fingerprints(&mut out);
@@ -1392,6 +1473,8 @@ impl Resolver {
         self.swift_type_aliases.write_fingerprints(&mut out);
         self.kotlin_fn_facts.write_fingerprints(&mut out);
         self.kotlin_binding_type_args.write_fingerprints(&mut out);
+        self.cpp_template_fn_facts.write_fingerprints(&mut out);
+        self.cpp_binding_type_args.write_fingerprints(&mut out);
         self.swift_unassigned_type_mentions
             .write_fingerprints(&mut out);
         self.swift_type_header_mentions.write_fingerprints(&mut out);
@@ -1418,7 +1501,11 @@ impl Resolver {
         self.rust_blanket_methods.write_fingerprints(&mut out);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
+        self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
+        self.rust_local_bindings.write_fingerprints(&mut out);
         self.unique_basename.write_fingerprints(&mut out);
+        self.structural_types.write_fingerprints(&mut out);
+        self.structural_aliases_by_name.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
         self.php_index.write_fingerprints(&mut out);
@@ -1603,6 +1690,7 @@ mod references;
 mod seams;
 
 mod import_path;
+use import_path::{ImportMatchKind, ResolvedImportTarget};
 
 mod java_routes;
 mod jvm_imports;

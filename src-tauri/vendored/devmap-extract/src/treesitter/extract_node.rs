@@ -67,6 +67,7 @@ pub(super) fn extract_node(
                             declaration_hash: None,
                             return_type: None,
                             php_namespace: None,
+                            is_test_scoped: false,
                         });
                     }
                 }
@@ -142,6 +143,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -160,6 +162,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -362,6 +365,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -374,6 +378,89 @@ pub(super) fn extract_node(
             // own calls were attributed to the enclosing scope and its callers
             // had nothing to reach.
             "public_field_definition" | "field_definition" | "pair" => {
+                if kind != "pair" && !js_field_is_static(node, source) {
+                    if let Some(name_node) = node
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "property_identifier")
+                    {
+                        let field_name = get_node_text(name_node, source);
+                        if is_user_ident(&field_name) {
+                            let binding = format!("this.{field_name}");
+                            if let Some(type_ann) = node.child_by_field_name("type") {
+                                if let Some(builtin) =
+                                    ts_type_annotation_builtin_name(type_ann, source)
+                                {
+                                    let mut reference = extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_BUILTIN_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                }
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    let mut reference = extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        elem_type,
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_ELEMENT_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                }
+                            } else if let Some(val) = node.child_by_field_name("value") {
+                                if let Some(builtin) = js_literal_initializer_type(val) {
+                                    let mut reference = extracted_reference(
+                                        val,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_LITERAL_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                } else if let Some(elem_type) =
+                                    ts_new_collection_element(val, source)
+                                {
+                                    let mut reference = extracted_reference(
+                                        val,
+                                        source,
+                                        file_symbol_name,
+                                        elem_type,
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_ELEMENT_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                }
+                            }
+                        }
+                    }
+                }
                 let value = node.child_by_field_name("value").map(js_unwrap_value);
                 let function = value.filter(|value| {
                     matches!(
@@ -421,6 +508,7 @@ pub(super) fn extract_node(
                                 declaration_hash: None,
                                 return_type: None,
                                 php_namespace: None,
+                                is_test_scoped: false,
                             });
                         }
                     }
@@ -428,6 +516,113 @@ pub(super) fn extract_node(
             }
             "variable_declarator" => {
                 let value = node.child_by_field_name("value");
+                if !js_node_in_anonymous_callable(node, source) {
+                    if let Some(target) = node
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                    {
+                        let var_name = get_node_text(target, source);
+                        if is_user_ident(&var_name) {
+                            if let Some(type_ann) = node.child_by_field_name("type") {
+                                if let Some(builtin) =
+                                    ts_type_annotation_builtin_name(type_ann, source)
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_BUILTIN_SLOT
+                                        )),
+                                    ));
+                                }
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        elem_type,
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                    ));
+                                }
+                            } else if let Some(val) = value {
+                                if let Some(rune_type_arg) = ts_svelte_rune_type_arg(val, source) {
+                                    if let Some(builtin) =
+                                        ts_type_annotation_builtin_name(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_BUILTIN_SLOT
+                                            )),
+                                        ));
+                                    }
+                                    if let Some(elem_type) =
+                                        ts_type_annotation_collection_element(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
+                                } else {
+                                    let unwrapped_val =
+                                        ts_unwrap_transparent_svelte_rune_value(val, source);
+                                    if let Some(builtin) =
+                                        js_literal_initializer_type(unwrapped_val)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_LITERAL_SLOT
+                                            )),
+                                        ));
+                                    } else if let Some(elem_type) =
+                                        ts_new_collection_element(unwrapped_val, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // `const f = () => …` and `const f = useCallback(() => …)` both
                 // bind `f` to a function; see `JS_FUNCTION_WRAPPERS`.
                 let binds_function = value.is_some_and(|value| {
@@ -489,7 +684,79 @@ pub(super) fn extract_node(
                             declaration_hash: None,
                             return_type: None,
                             php_namespace: None,
+                            is_test_scoped: false,
                         });
+                    }
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if !js_node_in_anonymous_callable(node, source) {
+                    if let Some(param_name) = ts_parameter_binding_name(node, source) {
+                        if let Some(type_ann) = node.child_by_field_name("type") {
+                            if let Some(builtin) = ts_type_annotation_builtin_name(type_ann, source)
+                            {
+                                references.push(extracted_reference(
+                                    type_ann,
+                                    source,
+                                    file_symbol_name,
+                                    builtin.to_string(),
+                                    ReferenceKind::Type,
+                                    Some(format!("{param_name}{}", crate::model::JS_BUILTIN_SLOT)),
+                                ));
+                            }
+                            if let Some(elem_type) =
+                                ts_type_annotation_collection_element(type_ann, source)
+                            {
+                                references.push(extracted_reference(
+                                    type_ann,
+                                    source,
+                                    file_symbol_name,
+                                    elem_type,
+                                    ReferenceKind::Type,
+                                    Some(format!("{param_name}{}", crate::model::JS_ELEMENT_SLOT)),
+                                ));
+                            }
+                        } else if let Some(val) = node.child_by_field_name("value") {
+                            if let Some(builtin) = js_literal_initializer_type(val) {
+                                references.push(extracted_reference(
+                                    val,
+                                    source,
+                                    file_symbol_name,
+                                    builtin.to_string(),
+                                    ReferenceKind::Type,
+                                    Some(format!("{param_name}{}", crate::model::JS_LITERAL_SLOT)),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "assignment_pattern" => {
+                if bounded_parent(node).is_some_and(|p| p.kind() == "formal_parameters")
+                    && !js_node_in_anonymous_callable(node, source)
+                {
+                    if let Some(left) = node
+                        .child_by_field_name("left")
+                        .filter(|n| n.kind() == "identifier")
+                    {
+                        let param_name = get_node_text(left, source);
+                        if is_user_ident(&param_name) {
+                            if let Some(right) = node.child_by_field_name("right") {
+                                if let Some(builtin) = js_literal_initializer_type(right) {
+                                    references.push(extracted_reference(
+                                        right,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{param_name}{}",
+                                            crate::model::JS_LITERAL_SLOT
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -509,6 +776,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -528,6 +796,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -555,7 +824,51 @@ pub(super) fn extract_node(
                                     declaration_hash: None,
                                     return_type: None,
                                     php_namespace: None,
+                                    is_test_scoped: false,
                                 });
+                            }
+                        }
+                    }
+                }
+            }
+            "property_signature" => {
+                if let Some(body) = bounded_parent(node) {
+                    let owner_node = match body.kind() {
+                        "interface_body" => {
+                            bounded_parent(body).filter(|p| p.kind() == "interface_declaration")
+                        }
+                        "object_type" => {
+                            bounded_parent(body).filter(|p| p.kind() == "type_alias_declaration")
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner_node) = owner_node {
+                        if let (Some(owner_name), Some(name_node), Some(type_ann)) = (
+                            get_child_text(owner_node, "name", source),
+                            node.child_by_field_name("name")
+                                .filter(|n| n.kind() == "property_identifier"),
+                            node.child_by_field_name("type"),
+                        ) {
+                            let field_name = get_node_text(name_node, source);
+                            if !owner_name.is_empty() && is_user_ident(&field_name) {
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    references.push(ExtractedReference {
+                                        name: elem_type,
+                                        kind: ReferenceKind::Type,
+                                        span: node_span(type_ann),
+                                        enclosing_symbol: Some(format!(
+                                            "{file_symbol_name}::{owner_name}"
+                                        )),
+                                        assigned_to: Some(format!(
+                                            "{field_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                        receiver_expr: None,
+                                        access_mode: None,
+                                    });
+                                }
                             }
                         }
                     }
@@ -577,6 +890,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -596,6 +910,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -705,6 +1020,56 @@ pub(super) fn extract_node(
             // publishes is an export, so a `require` of the file binds it exactly
             // as an `import` of an `export` does.
             "assignment_expression" => {
+                if node
+                    .child_by_field_name("operator")
+                    .map(|op| get_node_text(op, source).trim().to_string())
+                    .as_deref()
+                    .unwrap_or("=")
+                    == "="
+                {
+                    if let (Some(left), Some(right)) = (
+                        node.child_by_field_name("left"),
+                        node.child_by_field_name("right"),
+                    ) {
+                        if let Some(builtin) = js_literal_initializer_type(right) {
+                            let binding = match left.kind() {
+                                "identifier" => {
+                                    if js_node_in_anonymous_callable(node, source) {
+                                        None
+                                    } else {
+                                        let name = get_node_text(left, source);
+                                        is_user_ident(&name).then_some(name)
+                                    }
+                                }
+                                "member_expression" => {
+                                    let obj = left.child_by_field_name("object");
+                                    let prop = left.child_by_field_name("property");
+                                    match (obj, prop) {
+                                        (Some(o), Some(p))
+                                            if o.kind() == "this"
+                                                && p.kind() == "property_identifier" =>
+                                        {
+                                            let field = get_node_text(p, source);
+                                            is_user_ident(&field).then(|| format!("this.{field}"))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(binding) = binding {
+                                references.push(extracted_reference(
+                                    right,
+                                    source,
+                                    file_symbol_name,
+                                    builtin.to_string(),
+                                    ReferenceKind::Type,
+                                    Some(format!("{binding}{}", crate::model::JS_LITERAL_SLOT)),
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let Some((exported, value)) = js_cjs_export_assignment(node, source)
                     // Published only when the file proves what a `require` sees: see
                     // `CjsFacts`. Anything else is withheld, and the resolver says so
@@ -728,6 +1093,7 @@ pub(super) fn extract_node(
                                 declaration_hash: None,
                                 return_type: None,
                                 php_namespace: None,
+                                is_test_scoped: false,
                             });
                             Some(name)
                         }
@@ -874,13 +1240,18 @@ pub(super) fn extract_node(
                         // alone; here the whole minified function body was still
                         // being recorded as a callee name.
                         if let Some((callee_name, receiver_expr)) = split_call_target(f, source) {
+                            let assigned_to = if is_transparent_svelte_rune_call(node, source) {
+                                None
+                            } else {
+                                assignment_binding(node, source)
+                            };
                             references.push(extracted_reference(
                                 f,
                                 source,
                                 file_symbol_name,
                                 callee_name.clone(),
                                 ReferenceKind::Call,
-                                assignment_binding(node, source),
+                                assigned_to,
                             ));
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
@@ -920,14 +1291,28 @@ pub(super) fn extract_node(
                 // through the splitter.
                 if let Some(f) = node.child_by_field_name("constructor") {
                     if let Some((callee_name, receiver_expr)) = split_call_target(f, source) {
-                        references.push(extracted_reference(
+                        let assigned_to = assignment_binding(node, source);
+                        let mut reference = extracted_reference(
                             f,
                             source,
                             file_symbol_name,
                             callee_name.clone(),
                             ReferenceKind::Constructor,
-                            assignment_binding(node, source),
-                        ));
+                            assigned_to,
+                        );
+                        if reference.receiver_expr.is_none() {
+                            reference.receiver_expr = receiver_expr.clone();
+                        }
+                        if reference.enclosing_symbol.is_none()
+                            && reference
+                                .assigned_to
+                                .as_deref()
+                                .is_some_and(|a| a.starts_with("this."))
+                        {
+                            reference.enclosing_symbol = enclosing_type_name(node, source)
+                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                        }
+                        references.push(reference);
                         calls.push(ExtractedCall {
                             caller_symbol: enclosing_callable_qualified(
                                 node,
@@ -962,6 +1347,11 @@ pub(super) fn extract_node(
                     // to this function so two functions using the same
                     // parameter name cannot collide (the SC9 lesson).
                     for (param, type_name, qualifier) in param_type_bindings(node, source, lang) {
+                        if qualifier.is_none()
+                            && rust_is_enclosing_type_parameter(node, source, &type_name)
+                        {
+                            continue;
+                        }
                         let scope = node.child_by_field_name("body").and_then(|body| {
                             enclosing_callable_qualified(body, source, file_symbol_name)
                         });
@@ -1051,6 +1441,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1173,6 +1564,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1196,6 +1588,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1225,6 +1618,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1503,6 +1897,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1537,6 +1932,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                     if let Some(interface) = interface {
                         let mut cursor = interface.walk();
@@ -1569,6 +1965,7 @@ pub(super) fn extract_node(
                                 declaration_hash: None,
                                 return_type: None,
                                 php_namespace: None,
+                                is_test_scoped: false,
                             });
                         }
                     }
@@ -1614,6 +2011,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1743,6 +2141,7 @@ pub(super) fn extract_node(
                         declaration_hash: None,
                         return_type: None,
                         php_namespace: None,
+                        is_test_scoped: false,
                     });
                 }
             }
@@ -1845,6 +2244,7 @@ pub(super) fn extract_node(
                     declaration_hash: None,
                     return_type: None,
                     php_namespace: None,
+                    is_test_scoped: false,
                 });
                 if c_family {
                     for extra in c_family_extra_declarations(node, source) {
@@ -1869,6 +2269,7 @@ pub(super) fn extract_node(
                             declaration_hash: None,
                             return_type: None,
                             php_namespace: None,
+                            is_test_scoped: false,
                         });
                     }
                 }

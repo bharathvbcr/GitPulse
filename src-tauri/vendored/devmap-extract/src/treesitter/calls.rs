@@ -129,7 +129,9 @@ pub(super) fn member_access_fields(kind: &str) -> Option<(&'static str, &'static
         "attribute" => Some(("object", "attribute")),
         "member_expression" => Some(("object", "property")),
         "selector_expression" => Some(("operand", "field")),
+        "field_access" => Some(("object", "field")),
         "field_expression" => Some(("value", "field")),
+        "member_access_expression" => Some(("expression", "name")),
         _ => None,
     }
 }
@@ -151,6 +153,19 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
     }
     let fallback = || bound_receiver_text(&get_node_text(node, source));
     let kind = node.kind();
+    if kind == "try_expression" && get_node_text(node, source).trim_end().ends_with('?') {
+        return match node.named_child(0) {
+            Some(inner) => {
+                let inner_id = receiver_identity(inner, source, depth + 1);
+                if inner_id.is_empty() {
+                    fallback()
+                } else {
+                    bound_receiver_text(&format!("{inner_id}?"))
+                }
+            }
+            None => fallback(),
+        };
+    }
     if matches!(
         kind,
         "await_expression" | "parenthesized_expression" | "non_null_expression"
@@ -321,13 +336,25 @@ pub(super) fn split_call_target_inner(
             }
             None => (get_node_text(function_node, source), None),
         },
-        // C++ template call: `tmplFn<int>(5)`, `std::make_unique<S>()`. The
-        // type arguments are not part of the callee's identity, exactly as
-        // SC26 established for Rust's turbofish.
-        "template_function" => match function_node.child_by_field_name("name") {
-            Some(name) => split_call_target_inner(name, source, depth + 1),
-            None => (get_node_text(function_node, source), None),
-        },
+        // C++ template call or type: `tmplFn<int>(5)`, `std::make_unique<S>()`,
+        // `obj.build<S>()`, `Box<S>{1}`. The type arguments are captured
+        // separately in `cpp_call_type_args` and are not part of the callee's
+        // identity, exactly as SC26 established for Rust's turbofish.
+        "template_function" | "template_method" | "template_type" => {
+            match function_node.child_by_field_name("name") {
+                Some(name) => split_call_target_inner(name, source, depth + 1),
+                None => (get_node_text(function_node, source), None),
+            }
+        }
+        // Elaborated C/C++ type specifier (`struct Service s(1)`, `(struct Service){1}`).
+        "struct_specifier" | "class_specifier"
+            if function_node.child_by_field_name("body").is_none() =>
+        {
+            match function_node.child_by_field_name("name") {
+                Some(name) => split_call_target_inner(name, source, depth + 1),
+                None => (get_node_text(function_node, source), None),
+            }
+        }
         // C call through a dereferenced function pointer: `(*fp)(3)`. The
         // surrounding `parenthesized_expression` is already unwrapped above,
         // which leaves the `pointer_expression` between the call and the name.
@@ -343,7 +370,15 @@ pub(super) fn split_call_target_inner(
         // silently dropped for the entire C family. Rust has no `argument`
         // field here, so the fallback cannot change a Rust split.
         "field_expression" => {
-            let field = get_child_text(function_node, "field", source);
+            let field = function_node.child_by_field_name("field").map(|f| {
+                if f.kind() == "template_method" {
+                    f.child_by_field_name("name")
+                        .map(|n| get_node_text(n, source))
+                        .unwrap_or_else(|| get_node_text(f, source))
+                } else {
+                    get_node_text(f, source)
+                }
+            });
             let value = receiver_from_field(function_node, "value", source, depth)
                 .or_else(|| receiver_from_field(function_node, "argument", source, depth));
             match (field, value) {
@@ -869,6 +904,7 @@ pub(super) fn rust_expand_local_macros(
                             declaration_hash: None,
                             return_type: None,
                             php_namespace: None,
+                            is_test_scoped: false,
                         });
                     }
                     let mut found = Vec::new();
@@ -1394,5 +1430,41 @@ pub(super) fn rust_type_name_is_reachable(node: Node) -> bool {
             | "abstract_type"
             | "type_identifier"
             | "scoped_type_identifier"
+            | "primitive_type"
+            | "slice_type"
+            | "array_type"
     )
+}
+
+#[cfg(test)]
+mod try_receiver_tests {
+    use crate::extract_file;
+
+    #[test]
+    fn rust_try_expression_receivers_are_normalized_with_question_mark_suffix() {
+        let ext = extract_file(
+            "src/sample.rs",
+            r#"
+fn drive() -> Result<(), ()> {
+    open_for_read(cli)?.require_plain()?.query();
+    Store::open(&path)?.ping();
+    w.upgrade()?.pong();
+    Ok(())
+}
+"#,
+        );
+        let recv_of = |callee: &str| -> Option<String> {
+            ext.calls
+                .iter()
+                .find(|c| c.callee_name == callee)
+                .and_then(|c| c.receiver_expr.clone())
+        };
+        assert_eq!(recv_of("require_plain").as_deref(), Some("open_for_read?"));
+        assert_eq!(
+            recv_of("query").as_deref(),
+            Some("open_for_read?.require_plain?")
+        );
+        assert_eq!(recv_of("ping").as_deref(), Some("Store.open?"));
+        assert_eq!(recv_of("pong").as_deref(), Some("w.upgrade?"));
+    }
 }

@@ -50,10 +50,21 @@ pub(super) fn explore_definition_tokens(definition: &ExploreDefinition) -> u32 {
         .saturating_add(EXPLORE_DEFINITION_OVERHEAD_TOKENS)
 }
 
-/// Token cost of one blast-radius band: its listed node ids plus a small header.
+/// Token cost of one blast-radius band: its listed node ids, retained
+/// per-node confidence entries, plus a small header.
 pub(super) fn blast_layer_tokens(layer: &BlastLayer) -> u32 {
-    let bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
-    u32::try_from(bytes / BYTES_PER_TOKEN as usize)
+    let node_bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
+    let confidence_bytes: usize = if layer.node_confidences.is_empty() {
+        0
+    } else {
+        // `"node_confidences":{}` plus `"<id>":0.00,` per retained entry.
+        20 + layer
+            .node_confidences
+            .keys()
+            .map(|node| node.len() + 10)
+            .sum::<usize>()
+    };
+    u32::try_from((node_bytes + confidence_bytes) / BYTES_PER_TOKEN as usize)
         .unwrap_or(u32::MAX)
         .saturating_add(10)
 }
@@ -137,6 +148,7 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         dead_clusters_incomplete: None,
         unreachable_files: None,
         unwired_candidates: None,
+        unwired_candidates_detailed: None,
         unwired_excluded: None,
         unwired_incomplete: None,
         excluded: None,
@@ -145,6 +157,7 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -175,6 +188,7 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         dead_clusters_incomplete: None,
         unreachable_files: None,
         unwired_candidates: None,
+        unwired_candidates_detailed: None,
         unwired_excluded: None,
         unwired_incomplete: None,
         excluded: None,
@@ -183,6 +197,7 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -361,6 +376,7 @@ where
         dead_clusters_incomplete: None,
         unreachable_files: None,
         unwired_candidates: None,
+        unwired_candidates_detailed: None,
         unwired_excluded: None,
         unwired_incomplete: None,
         excluded: None,
@@ -369,7 +385,27 @@ where
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
+}
+
+/// Like [`budget_take`], when `items` is already a bounded prefix of a larger
+/// pre-sorted population whose exact size is `total`.
+pub fn budget_take_with_total<T, F>(
+    items: Vec<T>,
+    total: u32,
+    token_budget: u32,
+    cost_of: F,
+) -> Response<T>
+where
+    F: Fn(&T) -> u32,
+{
+    let mut resp = budget_take(items, token_budget, cost_of);
+    let effective_total = total.max(resp.total);
+    resp.total = effective_total;
+    resp.hidden = effective_total.saturating_sub(resp.shown);
+    resp.truncated = resp.truncated || effective_total > resp.shown;
+    resp
 }
 
 pub(super) fn atomic_budget_take<T, F>(items: Vec<T>, token_budget: u32, cost_of: F) -> Response<T>
@@ -402,6 +438,7 @@ where
             dead_clusters_incomplete: None,
             unreachable_files: None,
             unwired_candidates: None,
+            unwired_candidates_detailed: None,
             unwired_excluded: None,
             unwired_incomplete: None,
             excluded: None,
@@ -410,6 +447,7 @@ where
             scope: None,
             recovery: None,
             access_accounting: None,
+            delta_basis: None,
         };
     }
     Response {
@@ -433,6 +471,7 @@ where
         dead_clusters_incomplete: None,
         unreachable_files: None,
         unwired_candidates: None,
+        unwired_candidates_detailed: None,
         unwired_excluded: None,
         unwired_incomplete: None,
         excluded: None,
@@ -441,6 +480,7 @@ where
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 

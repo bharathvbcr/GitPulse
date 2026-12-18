@@ -9,7 +9,9 @@ use devmap_store::architecture::{
     subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
     StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
-use devmap_store::{DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord};
+use devmap_store::{
+    DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord, GenerationEdges,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::BYTES_PER_TOKEN;
@@ -113,24 +115,18 @@ impl ArchitectureReport {
     }
 }
 
-/// Merge base generation architecture tables with per-worktree `delta.sqlite`
-/// overrides.
-///
-/// When `overrides` has no dirty paths (e.g. an older `delta.sqlite` without
-/// architecture rows or a clean worktree), returns `base` unchanged.
-pub fn merge_architecture_with_delta(
+struct MergedArchitectureStructure {
+    generation_id: u32,
+    layers: Vec<StoredLayer>,
+    subsystems: Vec<StoredSubsystem>,
+    merged_files: BTreeMap<String, StoredFileSubsystem>,
+    base_edges: Vec<StoredSubsystemEdge>,
+}
+
+fn merge_architecture_structure(
     base: StoredArchitecture,
     overrides: &DeltaArchitectureOverrides,
-    delta_symbols: &[DeltaSymbolRecord],
-    delta_edges: &[DeltaEdgeRecord],
-) -> StoredArchitecture {
-    if overrides.dirty_paths.is_empty()
-        && overrides.file_subsystems.is_empty()
-        && overrides.subsystem_edges.is_empty()
-    {
-        return base;
-    }
-
+) -> MergedArchitectureStructure {
     let dirty_set: BTreeSet<&str> = overrides.dirty_paths.iter().map(String::as_str).collect();
     let tombstone_set: BTreeSet<&str> = overrides
         .tombstoned_paths
@@ -262,8 +258,6 @@ pub fn merge_architecture_with_delta(
         });
     }
 
-    let active_subs: BTreeSet<&str> = files_by_sub.keys().map(String::as_str).collect();
-
     let mut layers: Vec<StoredLayer> = layer_acc
         .into_iter()
         .map(
@@ -281,9 +275,127 @@ pub fn merge_architecture_with_delta(
             .then_with(|| a.layer_name.cmp(&b.layer_name))
     });
 
+    MergedArchitectureStructure {
+        generation_id: base.generation_id,
+        layers,
+        subsystems,
+        merged_files,
+        base_edges: base.edges,
+    }
+}
+
+/// Merge base generation architecture with per-worktree `delta.sqlite` file
+/// overrides and exact cross-subsystem edges derived from the stacked
+/// language-aware [`GenerationEdges`] index.
+///
+/// Mirrors `derive_generation_architecture` on full builds: every edge must
+/// connect two active indexed files in distinct subsystems, giving exact
+/// per-file edge accounting without sample-cap drift or external-import leaks.
+pub fn merge_architecture_with_resolved_edges(
+    base: StoredArchitecture,
+    overrides: &DeltaArchitectureOverrides,
+    resolved_edges: &GenerationEdges,
+) -> StoredArchitecture {
+    if overrides.dirty_paths.is_empty()
+        && overrides.file_subsystems.is_empty()
+        && overrides.subsystem_edges.is_empty()
+    {
+        return base;
+    }
+
+    let structure = merge_architecture_structure(base, overrides);
+    let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
+    for id in 0..resolved_edges.len() as u32 {
+        let src_file = resolved_edges.source_file(id);
+        let dst_file = resolved_edges.target_file(id);
+        let Some(src_sub) = structure
+            .merged_files
+            .get(src_file)
+            .map(|f| f.subsystem_id.as_str())
+        else {
+            continue;
+        };
+        let Some(dst_sub) = structure
+            .merged_files
+            .get(dst_file)
+            .map(|f| f.subsystem_id.as_str())
+        else {
+            continue;
+        };
+        if src_sub == dst_sub {
+            continue;
+        }
+        let entry = edge_acc
+            .entry((src_sub.to_string(), dst_sub.to_string()))
+            .or_insert_with(|| (0, BTreeSet::new()));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.1.len() < MAX_SAMPLE_SUBSYSTEM_EDGES {
+            entry.1.insert(format!("{src_file} -> {dst_file}"));
+        }
+    }
+
+    let mut edges: Vec<StoredSubsystemEdge> = edge_acc
+        .into_iter()
+        .map(
+            |((source_subsystem, target_subsystem), (edge_count, samples))| StoredSubsystemEdge {
+                source_subsystem,
+                target_subsystem,
+                edge_count,
+                sample_edges: samples.into_iter().collect(),
+            },
+        )
+        .collect();
+    edges.sort_by(|a, b| {
+        b.edge_count
+            .cmp(&a.edge_count)
+            .then_with(|| a.source_subsystem.cmp(&b.source_subsystem))
+            .then_with(|| a.target_subsystem.cmp(&b.target_subsystem))
+    });
+
+    StoredArchitecture {
+        generation_id: structure.generation_id,
+        layers: structure.layers,
+        subsystems: structure.subsystems,
+        files: structure.merged_files.into_values().collect(),
+        edges,
+    }
+}
+
+/// Merge base generation architecture tables with per-worktree `delta.sqlite`
+/// overrides.
+///
+/// When `overrides` has no dirty paths (e.g. an older `delta.sqlite` without
+/// architecture rows or a clean worktree), returns `base` unchanged.
+pub fn merge_architecture_with_delta(
+    base: StoredArchitecture,
+    overrides: &DeltaArchitectureOverrides,
+    delta_symbols: &[DeltaSymbolRecord],
+    delta_edges: &[DeltaEdgeRecord],
+) -> StoredArchitecture {
+    if overrides.dirty_paths.is_empty()
+        && overrides.file_subsystems.is_empty()
+        && overrides.subsystem_edges.is_empty()
+    {
+        return base;
+    }
+
+    let dirty_set: BTreeSet<&str> = overrides.dirty_paths.iter().map(String::as_str).collect();
+    let tombstone_set: BTreeSet<&str> = overrides
+        .tombstoned_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let structure = merge_architecture_structure(base, overrides);
+    let active_subs: BTreeSet<&str> = structure
+        .subsystems
+        .iter()
+        .map(|s| s.subsystem_id.as_str())
+        .collect();
+
     // Merge cross-subsystem edges.
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
-    for edge in base.edges {
+    for edge in structure.base_edges {
         if !active_subs.contains(edge.source_subsystem.as_str())
             || !active_subs.contains(edge.target_subsystem.as_str())
         {
@@ -311,12 +423,18 @@ pub fn merge_architecture_with_delta(
         }
     }
 
-    // Apply persisted `delta_subsystem_edges` rows.
+    // Apply persisted `delta_subsystem_edges` rows, validating both endpoints
+    // against `active_subs` so external packages never leak into the graph.
     for d_edge in &overrides.subsystem_edges {
         if tombstone_set.contains(d_edge.path.as_str()) {
             continue;
         }
         if d_edge.source_subsystem == d_edge.target_subsystem {
+            continue;
+        }
+        if !active_subs.contains(d_edge.source_subsystem.as_str())
+            || !active_subs.contains(d_edge.target_subsystem.as_str())
+        {
             continue;
         }
         let entry = edge_acc
@@ -334,7 +452,7 @@ pub fn merge_architecture_with_delta(
     }
 
     // Also resolve any delta call edges whose target matches a delta symbol in
-    // another subsystem.
+    // another active subsystem.
     let mut delta_sym_to_file: BTreeMap<&str, &str> = BTreeMap::new();
     for sym in delta_symbols {
         if !tombstone_set.contains(sym.path.as_str()) {
@@ -356,7 +474,11 @@ pub fn merge_architecture_with_delta(
         };
         let src_sub = subsystem_id_for_path(&d_edge.path);
         let dst_sub = subsystem_id_for_path(target_file);
-        if src_sub != dst_sub && seen_delta_calls.insert((d_edge.path.as_str(), target_file)) {
+        if src_sub != dst_sub
+            && active_subs.contains(src_sub.as_str())
+            && active_subs.contains(dst_sub.as_str())
+            && seen_delta_calls.insert((d_edge.path.as_str(), target_file))
+        {
             let entry = edge_acc
                 .entry((src_sub, dst_sub))
                 .or_insert_with(|| (0, BTreeSet::new()));
@@ -388,10 +510,10 @@ pub fn merge_architecture_with_delta(
     });
 
     StoredArchitecture {
-        generation_id: base.generation_id,
-        layers,
-        subsystems,
-        files: merged_files.into_values().collect(),
+        generation_id: structure.generation_id,
+        layers: structure.layers,
+        subsystems: structure.subsystems,
+        files: structure.merged_files.into_values().collect(),
         edges,
     }
 }

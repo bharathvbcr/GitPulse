@@ -22,6 +22,7 @@ dc-proc = { path = "../dc-proc" }
 dc-glob = { path = "../dc-glob" }
 dc-redact = { path = "../dc-redact" }
 dc-evidence = { path = "../dc-evidence" }
+dc-parse-repair = { path = "../dc-parse-repair", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0" }
 rayon = { version = "1.10" }
@@ -90,6 +91,7 @@ default = ["parse"]
 #
 # On by default, so every existing consumer builds exactly as before.
 parse = [
+    "dep:dc-parse-repair",
     "dep:tree-sitter",
     "dep:tree-sitter-language",
     "dep:tree-sitter-python",

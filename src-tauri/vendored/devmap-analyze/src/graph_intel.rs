@@ -229,6 +229,11 @@ fn name_of(node_id: &str) -> &str {
     }
 }
 
+/// Derive `(path, name)` for a [`GodNode`] directly from its canonical `id`.
+pub fn god_node_path_and_name(node_id: &str) -> (&str, &str) {
+    (file_of(node_id), name_of(node_id))
+}
+
 /// Module barrel roots (`__init__.py`, `lib.rs`, `mod.rs`, `index.ts`).
 /// Re-exported here for unit tests; delegates to [`crate::arch::is_module_barrel`].
 #[cfg(test)]
@@ -284,11 +289,337 @@ pub fn graph_intel_with_options(
         .with_hotspots(edges, churn, known_files, symbol_sizes, caps.hotspots)
 }
 
+/// Static per-file coupling and symbol-size aggregates persisted at build time
+/// so `hotspots` can be scored against live [`FileChurn`] at query time without
+/// scanning generation edges or `payload_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileCouplingRecord {
+    pub path: String,
+    pub fan_in: u32,
+    pub call_fan_in: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_body_nodes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_symbol_bytes: Option<usize>,
+}
+
+/// Complete static graph-intelligence precomputation for one generation.
+///
+/// Captures all ranked `god_nodes` (uncapped), all `circular_imports`
+/// (uncapped), and static per-file coupling + size aggregates for every
+/// non-test indexed file. Live git churn is intentionally excluded because
+/// repository history advances independently of index builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrecomputedGraphIntel {
+    pub god_nodes: Vec<GodNode>,
+    pub circular_imports: Vec<ImportCycle>,
+    pub file_coupling: Vec<FileCouplingRecord>,
+}
+
+/// Compute all static graph-intelligence tables for a generation in one pass.
+pub fn compute_precomputed_intel(
+    edges: &[ResolvedEdge],
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> PrecomputedGraphIntel {
+    let god_nodes = compute_god_nodes(edges, symbol_sizes);
+    let circular_imports = compute_import_cycles(edges);
+    let file_coupling = compute_file_coupling(edges, known_files, symbol_sizes);
+    PrecomputedGraphIntel {
+        god_nodes,
+        circular_imports,
+        file_coupling,
+    }
+}
+
+/// Score hotspots from precomputed per-file coupling records and live git churn.
+///
+/// Returns `(hotspots, hotspots_total)` matching [`GraphIntel::with_hotspots`]
+/// byte-for-byte. When `use_size_weights` is `false` (as in `diagnostics`),
+/// `size_weight` is fixed at `1.0` and symbol-size fields are omitted.
+pub fn score_hotspots_from_coupling<'a, F>(
+    churn: &FileChurn,
+    mut lookup_coupling: F,
+    use_size_weights: bool,
+    cap: usize,
+) -> (Vec<Hotspot>, usize)
+where
+    F: FnMut(&str) -> Option<&'a FileCouplingRecord>,
+{
+    if !churn.computed {
+        return (Vec::new(), 0);
+    }
+    let mut scored: Vec<Hotspot> = churn
+        .commits_by_path
+        .iter()
+        .filter(|(path, _)| !devmap_extract::languages::is_test_path(path))
+        .filter_map(|(path, commits)| {
+            let rec = lookup_coupling(path.as_str())?;
+            let inbound = rec.fan_in;
+            let inbound_calls = rec.call_fan_in;
+            let (size_weight, symbol_count, total_body_nodes, total_symbol_bytes) =
+                if use_size_weights {
+                    let weight = match rec.total_body_nodes {
+                        Some(nodes) if nodes > 0 => 1.0 + (nodes as f64 / 500.0).ln_1p(),
+                        _ => 1.0,
+                    };
+                    (
+                        weight,
+                        rec.symbol_count,
+                        rec.total_body_nodes,
+                        rec.total_symbol_bytes,
+                    )
+                } else {
+                    (1.0, None, None, None)
+                };
+            let raw = f64::from(*commits) * (1.0 + f64::from(inbound).ln_1p()) * size_weight;
+            Some(Hotspot {
+                path: path.clone(),
+                churn: *commits,
+                fan_in: inbound,
+                call_fan_in: inbound_calls,
+                symbol_count,
+                total_body_nodes,
+                total_symbol_bytes,
+                // Two decimals, as the Python original rounded, so two
+                // renderings of one generation are the same bytes.
+                score: (raw * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let total = scored.len();
+    scored.truncate(cap);
+    (scored, total)
+}
+
 #[derive(Default)]
 struct FileSizeStats {
     symbol_count: usize,
     total_body_nodes: u64,
     total_symbol_bytes: usize,
+}
+
+fn compute_god_nodes(edges: &[ResolvedEdge], symbol_sizes: &[SymbolSizeRecord]) -> Vec<GodNode> {
+    // Deduplicate `(source_symbol, target_symbol)` pairs so repeated calls
+    // or paired import+call edges between the same two symbols count once.
+    let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for edge in edges {
+        if !is_metric_edge(edge) {
+            continue;
+        }
+        let (source, target) = (edge.source_symbol.as_str(), edge.target_symbol.as_str());
+        if source == target {
+            continue;
+        }
+        pairs.insert((source, target));
+    }
+
+    // BTreeMap, not HashMap: the ranking is emitted into an artifact whose
+    // bytes must be identical for two renderings of one generation (R4),
+    // and a degree tie broken by hash order is exactly how that fails.
+    let mut degree: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut fan_out: BTreeMap<&str, u32> = BTreeMap::new();
+    for (source, target) in pairs {
+        *degree.entry(source).or_insert(0) += 1;
+        *degree.entry(target).or_insert(0) += 1;
+        *fan_out.entry(source).or_insert(0) += 1;
+        *fan_in.entry(target).or_insert(0) += 1;
+    }
+
+    let mut size_by_id: BTreeMap<&str, (Option<u32>, usize)> = BTreeMap::new();
+    for rec in symbol_sizes {
+        let byte_span = rec.byte_span();
+        size_by_id
+            .entry(rec.qualified_name.as_str())
+            .and_modify(|(nodes, bytes)| {
+                *nodes = match (*nodes, rec.body_nodes) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                *bytes = (*bytes).max(byte_span);
+            })
+            .or_insert((rec.body_nodes, byte_span));
+    }
+
+    // Test files are excluded, not merely down-weighted. A shared fixture
+    // or mock accumulates enormous fan-in and would crowd out every real
+    // hub, which is the failure the Python original names in its docstring.
+    let mut ranked: Vec<(&str, u32)> = degree
+        .into_iter()
+        .filter(|(id, _)| !devmap_extract::languages::is_test_path(file_of(id)))
+        .collect();
+    // By degree descending, then by id ascending. The second key is not
+    // cosmetic: without it a tie is resolved by whatever order the map
+    // yielded, and the artifact's bytes change under a reader with nothing
+    // about the repository having changed.
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+
+    ranked
+        .into_iter()
+        .map(|(id, deg)| {
+            let (body_nodes, byte_span) = match size_by_id.get(id) {
+                Some((nodes, bytes)) => (*nodes, Some(*bytes)),
+                None => (None, None),
+            };
+            GodNode {
+                id: id.to_string(),
+                path: file_of(id).to_string(),
+                name: name_of(id).to_string(),
+                degree: deg,
+                fan_in: fan_in.get(id).copied().unwrap_or(0),
+                fan_out: fan_out.get(id).copied().unwrap_or(0),
+                body_nodes,
+                byte_span,
+            }
+        })
+        .collect()
+}
+
+fn compute_import_cycles(edges: &[ResolvedEdge]) -> Vec<ImportCycle> {
+    // File-level import edges at or above `METRIC_FLOOR_MILLIS`. A
+    // symbol-level edge cannot make a file cycle, and a self-import is not
+    // one either.
+    let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for edge in edges {
+        if edge.edge_kind != EdgeKind::Imports || !meets_metric_floor(edge) {
+            continue;
+        }
+        let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
+        if source == target
+            || is_excluded_cycle_path(source)
+            || is_excluded_cycle_path(target)
+            || devmap_extract::languages::is_test_path(source)
+            || devmap_extract::languages::is_test_path(target)
+        {
+            continue;
+        }
+        let source_index = match index_of.get(source) {
+            Some(existing) => *existing,
+            None => {
+                let next = names.len() as u32;
+                names.push(source);
+                index_of.insert(source, next);
+                next
+            }
+        };
+        let target_index = match index_of.get(target) {
+            Some(existing) => *existing,
+            None => {
+                let next = names.len() as u32;
+                names.push(target);
+                index_of.insert(target, next);
+                next
+            }
+        };
+        pairs.insert((source_index, target_index));
+    }
+    let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for (source, target) in pairs {
+        adjacency[source as usize].push(target);
+    }
+
+    let mut components: Vec<Vec<String>> = strongly_connected_components(&adjacency)
+        .into_iter()
+        // A component of one is a file, not a cycle.
+        .filter(|component| component.len() >= 2)
+        .map(|component| {
+            let mut members: Vec<String> = component
+                .into_iter()
+                .map(|index| names[index as usize].to_string())
+                .collect();
+            members.sort();
+            members
+        })
+        .collect();
+    // Smallest first: a two-file cycle is the one somebody can actually
+    // break, and a fifty-file component is a fact about the architecture.
+    // Tie-broken by contents so the order is not the traversal's.
+    components.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+
+    components
+        .into_iter()
+        .map(|nodes| ImportCycle {
+            length: nodes.len(),
+            nodes,
+        })
+        .collect()
+}
+
+fn compute_file_coupling(
+    edges: &[ResolvedEdge],
+    known_files: &BTreeSet<&str>,
+    symbol_sizes: &[SymbolSizeRecord],
+) -> Vec<FileCouplingRecord> {
+    // File-level coupling fan-in across metric-grade `Imports` and `Calls`,
+    // deduplicated by `(source_file, target_file)`: a file that imports or
+    // calls five symbols in another is one coupled file, not five.
+    let mut coupling_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut call_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for edge in edges {
+        if !is_metric_edge(edge) {
+            continue;
+        }
+        let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
+        if source == target
+            || devmap_extract::languages::is_test_path(source)
+            || devmap_extract::languages::is_test_path(target)
+        {
+            continue;
+        }
+        coupling_pairs.insert((source, target));
+        if edge.edge_kind == EdgeKind::Calls {
+            call_pairs.insert((source, target));
+        }
+    }
+    let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
+    for (_, target) in coupling_pairs {
+        *fan_in.entry(target).or_insert(0) += 1;
+    }
+    let mut call_fan_in: BTreeMap<&str, u32> = BTreeMap::new();
+    for (_, target) in call_pairs {
+        *call_fan_in.entry(target).or_insert(0) += 1;
+    }
+
+    let mut file_sizes: BTreeMap<&str, FileSizeStats> = BTreeMap::new();
+    for rec in symbol_sizes {
+        let stats = file_sizes.entry(rec.file_path.as_str()).or_default();
+        stats.symbol_count += 1;
+        if let Some(nodes) = rec.body_nodes {
+            stats.total_body_nodes = stats.total_body_nodes.saturating_add(u64::from(nodes));
+        }
+        stats.total_symbol_bytes = stats.total_symbol_bytes.saturating_add(rec.byte_span());
+    }
+
+    known_files
+        .iter()
+        .copied()
+        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .map(|path| {
+            let size_stats = file_sizes.get(path);
+            FileCouplingRecord {
+                path: path.to_string(),
+                fan_in: fan_in.get(path).copied().unwrap_or(0),
+                call_fan_in: call_fan_in.get(path).copied().unwrap_or(0),
+                symbol_count: size_stats.map(|s| s.symbol_count),
+                total_body_nodes: size_stats.map(|s| s.total_body_nodes),
+                total_symbol_bytes: size_stats.map(|s| s.total_symbol_bytes),
+            }
+        })
+        .collect()
 }
 
 impl GraphIntel {
@@ -298,160 +629,18 @@ impl GraphIntel {
         symbol_sizes: &[SymbolSizeRecord],
         cap: usize,
     ) -> Self {
-        // Deduplicate `(source_symbol, target_symbol)` pairs so repeated calls
-        // or paired import+call edges between the same two symbols count once.
-        let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for edge in edges {
-            if !is_metric_edge(edge) {
-                continue;
-            }
-            let (source, target) = (edge.source_symbol.as_str(), edge.target_symbol.as_str());
-            if source == target {
-                continue;
-            }
-            pairs.insert((source, target));
-        }
-
-        // BTreeMap, not HashMap: the ranking is emitted into an artifact whose
-        // bytes must be identical for two renderings of one generation (R4),
-        // and a degree tie broken by hash order is exactly how that fails.
-        let mut degree: BTreeMap<&str, u32> = BTreeMap::new();
-        let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
-        let mut fan_out: BTreeMap<&str, u32> = BTreeMap::new();
-        for (source, target) in pairs {
-            *degree.entry(source).or_insert(0) += 1;
-            *degree.entry(target).or_insert(0) += 1;
-            *fan_out.entry(source).or_insert(0) += 1;
-            *fan_in.entry(target).or_insert(0) += 1;
-        }
-
-        let mut size_by_id: BTreeMap<&str, (Option<u32>, usize)> = BTreeMap::new();
-        for rec in symbol_sizes {
-            let byte_span = rec.byte_span();
-            size_by_id
-                .entry(rec.qualified_name.as_str())
-                .and_modify(|(nodes, bytes)| {
-                    *nodes = match (*nodes, rec.body_nodes) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    *bytes = (*bytes).max(byte_span);
-                })
-                .or_insert((rec.body_nodes, byte_span));
-        }
-
-        // Test files are excluded, not merely down-weighted. A shared fixture
-        // or mock accumulates enormous fan-in and would crowd out every real
-        // hub, which is the failure the Python original names in its docstring.
-        let mut ranked: Vec<(&str, u32)> = degree
-            .into_iter()
-            .filter(|(id, _)| !devmap_extract::languages::is_test_path(file_of(id)))
-            .collect();
-        // By degree descending, then by id ascending. The second key is not
-        // cosmetic: without it a tie is resolved by whatever order the map
-        // yielded, and the artifact's bytes change under a reader with nothing
-        // about the repository having changed.
-        ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
-
+        let mut ranked = compute_god_nodes(edges, symbol_sizes);
         self.god_nodes_total = ranked.len();
-        self.god_nodes = ranked
-            .into_iter()
-            .take(cap)
-            .map(|(id, deg)| {
-                let (body_nodes, byte_span) = match size_by_id.get(id) {
-                    Some((nodes, bytes)) => (*nodes, Some(*bytes)),
-                    None => (None, None),
-                };
-                GodNode {
-                    id: id.to_string(),
-                    path: file_of(id).to_string(),
-                    name: name_of(id).to_string(),
-                    degree: deg,
-                    fan_in: fan_in.get(id).copied().unwrap_or(0),
-                    fan_out: fan_out.get(id).copied().unwrap_or(0),
-                    body_nodes,
-                    byte_span,
-                }
-            })
-            .collect();
+        ranked.truncate(cap);
+        self.god_nodes = ranked;
         self
     }
 
     fn with_import_cycles(mut self, edges: &[ResolvedEdge], cap: usize) -> Self {
-        // File-level import edges at or above `METRIC_FLOOR_MILLIS`. A
-        // symbol-level edge cannot make a file cycle, and a self-import is not
-        // one either.
-        let mut index_of: BTreeMap<&str, u32> = BTreeMap::new();
-        let mut names: Vec<&str> = Vec::new();
-        let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for edge in edges {
-            if edge.edge_kind != EdgeKind::Imports || !meets_metric_floor(edge) {
-                continue;
-            }
-            let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target
-                || is_excluded_cycle_path(source)
-                || is_excluded_cycle_path(target)
-                || devmap_extract::languages::is_test_path(source)
-                || devmap_extract::languages::is_test_path(target)
-            {
-                continue;
-            }
-            let source_index = match index_of.get(source) {
-                Some(existing) => *existing,
-                None => {
-                    let next = names.len() as u32;
-                    names.push(source);
-                    index_of.insert(source, next);
-                    next
-                }
-            };
-            let target_index = match index_of.get(target) {
-                Some(existing) => *existing,
-                None => {
-                    let next = names.len() as u32;
-                    names.push(target);
-                    index_of.insert(target, next);
-                    next
-                }
-            };
-            pairs.insert((source_index, target_index));
-        }
-        let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
-        for (source, target) in pairs {
-            adjacency[source as usize].push(target);
-        }
-
-        let mut components: Vec<Vec<String>> = strongly_connected_components(&adjacency)
-            .into_iter()
-            // A component of one is a file, not a cycle.
-            .filter(|component| component.len() >= 2)
-            .map(|component| {
-                let mut members: Vec<String> = component
-                    .into_iter()
-                    .map(|index| names[index as usize].to_string())
-                    .collect();
-                members.sort();
-                members
-            })
-            .collect();
-        // Smallest first: a two-file cycle is the one somebody can actually
-        // break, and a fifty-file component is a fact about the architecture.
-        // Tie-broken by contents so the order is not the traversal's.
-        components
-            .sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
-
-        self.circular_imports_total = components.len();
-        self.circular_imports = components
-            .into_iter()
-            .take(cap)
-            .map(|nodes| ImportCycle {
-                length: nodes.len(),
-                nodes,
-            })
-            .collect();
+        let mut cycles = compute_import_cycles(edges);
+        self.circular_imports_total = cycles.len();
+        cycles.truncate(cap);
+        self.circular_imports = cycles;
         self
     }
 
@@ -492,96 +681,18 @@ impl GraphIntel {
             return self;
         }
 
-        // File-level coupling fan-in across metric-grade `Imports` and `Calls`,
-        // deduplicated by `(source_file, target_file)`: a file that imports or
-        // calls five symbols in another is one coupled file, not five.
-        let mut coupling_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        let mut call_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for edge in edges {
-            if !is_metric_edge(edge) {
-                continue;
-            }
-            let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target
-                || devmap_extract::languages::is_test_path(source)
-                || devmap_extract::languages::is_test_path(target)
-            {
-                continue;
-            }
-            coupling_pairs.insert((source, target));
-            if edge.edge_kind == EdgeKind::Calls {
-                call_pairs.insert((source, target));
-            }
-        }
-        let mut fan_in: BTreeMap<&str, u32> = BTreeMap::new();
-        for (_, target) in coupling_pairs {
-            *fan_in.entry(target).or_insert(0) += 1;
-        }
-        let mut call_fan_in: BTreeMap<&str, u32> = BTreeMap::new();
-        for (_, target) in call_pairs {
-            *call_fan_in.entry(target).or_insert(0) += 1;
-        }
-
-        let mut file_sizes: BTreeMap<&str, FileSizeStats> = BTreeMap::new();
-        for rec in symbol_sizes {
-            let stats = file_sizes.entry(rec.file_path.as_str()).or_default();
-            stats.symbol_count += 1;
-            if let Some(nodes) = rec.body_nodes {
-                stats.total_body_nodes = stats.total_body_nodes.saturating_add(u64::from(nodes));
-            }
-            stats.total_symbol_bytes = stats.total_symbol_bytes.saturating_add(rec.byte_span());
-        }
-
-        let mut scored: Vec<Hotspot> = churn
-            .commits_by_path
+        let coupling = compute_file_coupling(edges, known_files, symbol_sizes);
+        let coupling_by_path: BTreeMap<&str, &FileCouplingRecord> = coupling
             .iter()
-            // Only files this generation indexed. Churn names every path git
-            // touched, including ones deleted since and ones no extractor can
-            // read; a hotspot the rest of the artifact has never heard of is
-            // not actionable. Test files are excluded for the same reason as
-            // `with_god_nodes`: refactor risk is a production metric.
-            .filter(|(path, _)| {
-                known_files.contains(path.as_str())
-                    && !devmap_extract::languages::is_test_path(path)
-            })
-            .map(|(path, commits)| {
-                let inbound = fan_in.get(path.as_str()).copied().unwrap_or(0);
-                let inbound_calls = call_fan_in.get(path.as_str()).copied().unwrap_or(0);
-                let size_stats = file_sizes.get(path.as_str());
-                let size_weight = match size_stats {
-                    Some(stats) if stats.total_body_nodes > 0 => {
-                        1.0 + (stats.total_body_nodes as f64 / 500.0).ln_1p()
-                    }
-                    _ => 1.0,
-                };
-                let raw = f64::from(*commits) * (1.0 + f64::from(inbound).ln_1p()) * size_weight;
-                Hotspot {
-                    path: path.clone(),
-                    churn: *commits,
-                    fan_in: inbound,
-                    call_fan_in: inbound_calls,
-                    symbol_count: size_stats.map(|s| s.symbol_count),
-                    total_body_nodes: size_stats.map(|s| s.total_body_nodes),
-                    total_symbol_bytes: size_stats.map(|s| s.total_symbol_bytes),
-                    // Two decimals, as the Python original rounded, so two
-                    // renderings of one generation are the same bytes.
-                    score: (raw * 100.0).round() / 100.0,
-                }
-            })
+            .map(|rec| (rec.path.as_str(), rec))
             .collect();
-        // By score descending, then by path ascending. The second key is not
-        // cosmetic: the list is cut at `cap`, and a tie broken by traversal
-        // order changes the artifact's bytes with nothing about the repository
-        // having changed.
-        scored.sort_by(|left, right| {
-            right
-                .score
-                .partial_cmp(&left.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        self.hotspots_total = scored.len();
-        scored.truncate(cap);
+        let (scored, total) = score_hotspots_from_coupling(
+            churn,
+            |path| coupling_by_path.get(path).copied(),
+            !symbol_sizes.is_empty(),
+            cap,
+        );
+        self.hotspots_total = total;
         self.hotspots = scored;
         self
     }

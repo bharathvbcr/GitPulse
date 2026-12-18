@@ -141,6 +141,159 @@ pub fn value_type(returns: &str, unwrapped: bool) -> Option<&str> {
     None
 }
 
+/// Strip leading `&`, `*`, `mut `, `const `, and `'lifetime ` prefixes.
+fn strip_ref_prefixes(mut ty: &str) -> &str {
+    loop {
+        ty = ty.trim();
+        let next = ty
+            .strip_prefix('&')
+            .or_else(|| ty.strip_prefix('*'))
+            .or_else(|| {
+                ty.strip_prefix("mut")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+            })
+            .or_else(|| {
+                ty.strip_prefix("const")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+            })
+            .or_else(|| {
+                ty.strip_prefix('\'').and_then(|rest| {
+                    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+                    (end > 0 && rest[end..].starts_with(char::is_whitespace))
+                        .then(|| rest[end..].trim_start())
+                })
+            });
+        match next {
+            Some(rest) => ty = rest.trim_start(),
+            None => return ty,
+        }
+    }
+}
+
+/// Peel a single outer `Result<T, ...>` or `Option<T>` wrapper (seeing through
+/// leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers like
+/// `Box`/`Arc`/`Rc`) to its first type argument `T`.
+///
+/// Peels at most one `Result`/`Option` layer so `Result<Option<T>, E>` yields
+/// `Option<T>` and requires a second explicit unwrap or `?` to reach `T`.
+/// Returns `None` for any type whose outer wrapper is not `Result` or `Option`
+/// (including `Vec<T>` and plain nominal types).
+pub fn peel_result_or_option(returns: &str) -> Option<&str> {
+    let mut ty = strip_ref_prefixes(returns);
+    for _ in 0..8 {
+        let (outer, args) = generic_parts(ty)?;
+        let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
+        if first.is_empty() {
+            return None;
+        }
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            ty = strip_ref_prefixes(first);
+        } else if outer == "Result" || outer == "Option" {
+            return Some(first);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Peel a single outer Rust collection wrapper (`Vec<T>`, `VecDeque<T>`,
+/// `HashSet<T>`, `BTreeSet<T>`, slice `[T]`, or array `[T; N]`), seeing
+/// through leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers
+/// (`Arc`, `Rc`, `Box`), to its element type `T`.
+///
+/// Never unwraps non-collection generics such as `Option<T>`, `Result<T, E>`,
+/// `HashMap<K, V>`, or `BTreeMap<K, V>`.
+pub fn peel_collection_element(ty: &str) -> Option<&str> {
+    let mut current = strip_ref_prefixes(ty);
+    for _ in 0..8 {
+        if let Some(inner) = current.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let elem = split_top(inner, ';')
+                .into_iter()
+                .next()
+                .unwrap_or("")
+                .trim();
+            return (!elem.is_empty()).then_some(elem);
+        }
+        let (outer, args) = generic_parts(current)?;
+        let type_args: Vec<&str> = split_top(args, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|arg| !arg.is_empty() && !arg.starts_with('\''))
+            .collect();
+        let [only] = type_args.as_slice() else {
+            return None;
+        };
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            current = strip_ref_prefixes(only);
+            continue;
+        }
+        if matches!(outer, "Vec" | "VecDeque" | "HashSet" | "BTreeSet") {
+            return Some(*only);
+        }
+        return None;
+    }
+    None
+}
+
+/// The bare outer type identifier of a written Rust type `ty`, after stripping
+/// leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers.
+///
+/// Preserves container wrappers (`Result<T, E>` -> `"Result"`, `Option<T>` ->
+/// `"Option"`, `Vec<T>` -> `"Vec"`) and non-generic types (`String` ->
+/// `"String"`, `std::io::Result<T>` -> `"Result"`), while seeing through
+/// `Box<T>` / `Arc<T>` / `Rc<T>` so `Box<Store>` yields `"Store"` and
+/// `Box<String>` yields `"String"`.
+pub fn outer_type_name(ty: &str) -> Option<&str> {
+    let mut ty = strip_ref_prefixes(ty);
+    for _ in 0..8 {
+        if let Some((outer, args)) = generic_parts(ty) {
+            if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+                let first = split_top(args, ',').into_iter().next().unwrap_or("").trim();
+                if first.is_empty() {
+                    return None;
+                }
+                ty = strip_ref_prefixes(first);
+                continue;
+            }
+            return is_ident(outer).then_some(outer);
+        }
+        let bare = ty.rsplit("::").next()?.trim();
+        return is_ident(bare).then_some(bare);
+    }
+    None
+}
+
+/// Replace standalone `Self` identifier tokens in a written Rust type with
+/// `owner` (e.g. `Result<Self, Error>` -> `Result<Store, Error>`). Does not
+/// touch identifiers that merely contain `Self` (such as `SelfBuilder`).
+pub fn substitute_self(ty: &str, owner: &str) -> String {
+    if !ty.contains("Self") || owner.is_empty() || owner == "Self" {
+        return ty.to_string();
+    }
+    let bytes = ty.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(ty.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if ty[i..].starts_with("Self") {
+            let before_ok = i == 0 || !is_id(bytes[i - 1]);
+            let after_ok = i + 4 == bytes.len() || !is_id(bytes[i + 4]);
+            if before_ok && after_ok {
+                out.push_str(owner);
+                i += 4;
+                continue;
+            }
+        }
+        let Some(ch) = ty[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// The type a closure passed as argument `arg` receives as its parameter
 /// `param`, when the header declares that argument as a closure type.
 ///
@@ -594,5 +747,60 @@ mod tests {
         let header = parse_header("fn note(tally: impl Fn(&A, &B))").unwrap();
         assert_eq!(closure_parameter(&header, 0, 1), Some("&B"));
         assert_eq!(closure_parameter(&header, 0, 2), None);
+    }
+
+    #[test]
+    fn peel_result_or_option_peels_one_layer_through_deref_wrappers() {
+        assert_eq!(peel_result_or_option("Result<Store, Error>"), Some("Store"));
+        assert_eq!(
+            peel_result_or_option("anyhow::Result<Store>"),
+            Some("Store")
+        );
+        assert_eq!(
+            peel_result_or_option("std::io::Result<Vec<u8>>"),
+            Some("Vec<u8>")
+        );
+        assert_eq!(
+            peel_result_or_option("Option<&'a mut Store>"),
+            Some("&'a mut Store")
+        );
+        assert_eq!(
+            peel_result_or_option("Result<Option<Store>, Err>"),
+            Some("Option<Store>")
+        );
+        assert_eq!(
+            peel_result_or_option("Box<Result<Arc<Store>, Err>>"),
+            Some("Arc<Store>")
+        );
+        assert_eq!(peel_result_or_option("Vec<Store>"), None);
+        assert_eq!(peel_result_or_option("Store"), None);
+    }
+
+    #[test]
+    fn outer_type_name_preserves_containers_and_sees_through_deref() {
+        assert_eq!(outer_type_name("Result<Store, Error>"), Some("Result"));
+        assert_eq!(outer_type_name("anyhow::Result<Store>"), Some("Result"));
+        assert_eq!(outer_type_name("Option<Store>"), Some("Option"));
+        assert_eq!(outer_type_name("Vec<Item>"), Some("Vec"));
+        assert_eq!(outer_type_name("&'a String"), Some("String"));
+        assert_eq!(outer_type_name("Box<Store>"), Some("Store"));
+        assert_eq!(outer_type_name("Arc<Vec<Item>>"), Some("Vec"));
+        assert_eq!(outer_type_name("Box<Result<Store, E>>"), Some("Result"));
+    }
+
+    #[test]
+    fn substitute_self_replaces_standalone_self_tokens_only() {
+        assert_eq!(
+            substitute_self("Result<Self, Error>", "Store"),
+            "Result<Store, Error>"
+        );
+        assert_eq!(
+            substitute_self("Option<&mut Self>", "Store"),
+            "Option<&mut Store>"
+        );
+        assert_eq!(
+            substitute_self("Result<SelfBuilder, Self>", "Store"),
+            "Result<SelfBuilder, Store>"
+        );
     }
 }

@@ -334,6 +334,27 @@ fn subsystems(map: &Value) -> impl Iterator<Item = &Value> {
         .iter()
 }
 
+fn auxiliary_areas(map: &Value) -> impl Iterator<Item = &Value> {
+    map.get("auxiliary_areas")
+        .and_then(Value::as_array)
+        .map(|items| items.as_slice())
+        .unwrap_or(&[])
+        .iter()
+}
+
+/// Whether this map carries evidence that non-production `auxiliary_areas` were
+/// partitioned and computed separately from production `subsystems`.
+pub fn auxiliary_areas_established(map: &Value) -> bool {
+    if map
+        .pointer("/meta/devmap_rust/auxiliary_areas_computed")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    auxiliary_areas(map).next().is_some()
+}
+
 /// Step 5, told against what this map actually holds.
 fn role_buckets_step(map: &Value) -> String {
     if role_files_established(map) {
@@ -499,6 +520,49 @@ fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
     lines
 }
 
+/// Separate category-grouped listing of non-production `auxiliary_areas`
+/// (benchmarks, hidden configs, probes, vendored trees, fuzzers, tests).
+fn auxiliary_surfaces(map: &Value) -> Vec<String> {
+    let mut by_category: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for aux in auxiliary_areas(map) {
+        let Some(raw_area) = aux.get("area").and_then(Value::as_str) else {
+            continue;
+        };
+        let area = inline_text(raw_area);
+        if area.is_empty() {
+            continue;
+        }
+        let category = aux
+            .get("category")
+            .and_then(Value::as_str)
+            .map(inline_text)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "other".to_string());
+        let summary = inline_text_capped(
+            aux.get("summary").and_then(Value::as_str).unwrap_or(""),
+            MAX_SUMMARY_INLINE_CHARS,
+        );
+        by_category
+            .entry(category)
+            .or_default()
+            .push((area, summary));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for (category, entries) in by_category {
+        lines.push(format!("### Category: {category}"));
+        for (index, (area, summary)) in entries.into_iter().enumerate() {
+            if summary.is_empty() {
+                lines.push(format!("{}. `{area}/`", index + 1));
+            } else {
+                lines.push(format!("{}. `{area}/` — {summary}", index + 1));
+            }
+        }
+    }
+    lines
+}
+
 /// What Waylode Insights answers that the code graph cannot: who else is in
 /// this repository right now.
 ///
@@ -625,9 +689,9 @@ fn agent_guide_body(_map: &Value, map_rel: &str, _graph_rel: &str, _store_rel: &
     let mut lines: Vec<String> = vec![
         "# Agent Workspace Guide".to_string(),
         String::new(),
-        "This repository has a DevMap code graph. `devmap` answers a code-structure question \
-in one command that otherwise takes a grep and a read of every match. Use it before searching \
-or reading files:"
+        "This repository has a DevMap code graph covering every indexed language. \
+For any code-navigation, caller, or definition question, run `devmap` via Bash first \
+(one command, no ToolSearch) before Grep, Glob, or Read:"
             .to_string(),
         String::new(),
     ];
@@ -752,6 +816,12 @@ break before it is written."
         "Important surfaces:".to_string(),
     ];
     lines.extend(important_surfaces(map, map_rel));
+    let aux_lines = auxiliary_surfaces(map);
+    if !aux_lines.is_empty() {
+        lines.push(String::new());
+        lines.push("Auxiliary areas (non-production supporting directories):".to_string());
+        lines.extend(aux_lines);
+    }
     lines.push(String::new());
     lines.push(crate::hygiene::AGENT_RULES.to_owned());
     lines.push(String::new());
@@ -1164,6 +1234,28 @@ fn prepare_destination(
     }
 }
 
+/// [`prepare_destination`] for the background refresh of guides that already
+/// exist: a destination it cannot read is [`GuideDisposition::Refused`] on a
+/// write pass too, so one unreadable guide (not UTF-8, a symlink, over the
+/// read limit, owned by someone else) is reported rather than blocking the map
+/// refresh it rides along with. An explicit guide write still fails on it.
+fn prepare_existing_destination(
+    path: PathBuf,
+    pass: GuidePass,
+    create: &str,
+    decide: impl FnOnce(&str) -> Decision,
+) -> Prepared {
+    match inspect_destination(path.clone(), pass, create, decide) {
+        Ok(prepared) => prepared,
+        Err(error) => Prepared {
+            path,
+            disposition: GuideDisposition::Refused(error.to_string()),
+            block: false,
+            step: Step::Leave,
+        },
+    }
+}
+
 fn inspect_destination(
     path: PathBuf,
     pass: GuidePass,
@@ -1339,6 +1431,10 @@ pub fn has_existing_guides(repo_root: &Path, map_rel: &str) -> bool {
 /// Refresh only guide / reference files that already exist on disk and carry a
 /// DevMap marker. Never creates new `AGENTS.md`, `CLAUDE.md`, Cursor rule, or
 /// `agent_reference.md` files.
+///
+/// A file it cannot read is reported as [`GuideDisposition::Refused`] and
+/// left alone, on a write pass too, so one bad guide does not stop the others
+/// or the map refresh that calls this.
 pub fn refresh_existing_agent_guides(
     repo_root: &Path,
     map: &Value,
@@ -1367,24 +1463,27 @@ pub fn refresh_existing_agent_guides(
             });
             continue;
         }
-        prepared.push(prepare_destination(path, pass, &whole, |existing| {
-            decide_guide(existing, &whole, &body, HandWrittenGuides::Preserve)
-        })?);
+        prepared.push(prepare_existing_destination(
+            path,
+            pass,
+            &whole,
+            |existing| decide_guide(existing, &whole, &body, HandWrittenGuides::Preserve),
+        ));
     }
 
     let cursor_path = repo_root.join(CURSOR_RULE_REL);
     if std::fs::symlink_metadata(&cursor_path).is_ok() {
-        prepared.push(prepare_destination(
+        prepared.push(prepare_existing_destination(
             cursor_path,
             pass,
             &rule_text,
             |existing| Decision::compare(existing, rule_text.clone(), false),
-        )?);
+        ));
     }
 
     let reference_path = repo_root.join(agent_reference_rel(map_rel));
     if std::fs::symlink_metadata(&reference_path).is_ok() {
-        prepared.push(prepare_destination(
+        prepared.push(prepare_existing_destination(
             reference_path,
             pass,
             &reference_text,
@@ -1398,7 +1497,7 @@ pub fn refresh_existing_agent_guides(
                     Decision::leave(GuideDisposition::NotOurs, false)
                 }
             },
-        )?);
+        ));
     }
 
     prepared.into_iter().map(|plan| plan.apply(pass)).collect()
@@ -2054,6 +2153,12 @@ mod tests {
             "s.sqlite",
         );
         assert!(text.len() < 2_000, "{} bytes: {text}", text.len());
+        assert!(
+            text.contains("covering every indexed language")
+                && text.contains("run `devmap` via Bash first")
+                && text.contains("before Grep, Glob, or Read"),
+            "the guide must direct Bash-first devmap invocation before grep/read across all languages: {text}"
+        );
     }
 
     #[test]
@@ -2830,8 +2935,8 @@ mod tests {
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(
             manifest.tools.len(),
-            32,
-            "manifest must declare all 32 tools"
+            38,
+            "manifest must declare all 38 tools"
         );
 
         let core_count = manifest
@@ -2966,5 +3071,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_reference_surfaces_auxiliary_areas_separately_by_category() {
+        let map = json!({
+            "subsystems": [
+                {"area": "backend/contracts", "layer": "contracts", "summary": "wire contracts"}
+            ],
+            "auxiliary_areas": [
+                {"area": "benchmarks/agenttokens", "category": "benchmark", "summary": "token benchmark"},
+                {"area": ".github/actions/setup", "category": "hidden_config", "summary": "CI setup"}
+            ],
+            "meta": {"devmap_rust": {"auxiliary_areas_computed": true}}
+        });
+        assert!(auxiliary_areas_established(&map));
+        let text = agent_reference_text(&map, "m.json", "g.json", "s.sqlite");
+        let important_idx = text
+            .find("Important surfaces:")
+            .expect("Important surfaces");
+        let aux_idx = text
+            .find("Auxiliary areas (non-production supporting directories):")
+            .expect("Auxiliary areas section");
+        assert!(aux_idx > important_idx);
+        let important_section = &text[important_idx..aux_idx];
+        let aux_section = &text[aux_idx..];
+        assert!(important_section.contains("`backend/contracts/`"));
+        assert!(!important_section.contains("benchmarks/agenttokens"));
+        assert!(aux_section.contains("### Category: benchmark"));
+        assert!(aux_section.contains("`benchmarks/agenttokens/`"));
+        assert!(aux_section.contains("### Category: hidden_config"));
+        assert!(aux_section.contains("`.github/actions/setup/`"));
     }
 }

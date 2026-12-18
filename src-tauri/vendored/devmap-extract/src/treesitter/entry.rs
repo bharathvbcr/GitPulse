@@ -290,39 +290,7 @@ pub(super) enum ParseAttempt {
 /// `parse` on it would *resume* that state instead of starting on the new
 /// text. The probes reuse one parser per thread, so a cancel resets it here
 /// rather than relying on every caller to.
-pub(crate) fn parse_until(
-    parser: &mut Parser,
-    source: &str,
-    deadline: std::time::Instant,
-) -> (Option<tree_sitter::Tree>, bool) {
-    let mut cancelled = false;
-    let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
-            if std::time::Instant::now() >= deadline {
-                cancelled = true;
-                return std::ops::ControlFlow::Break(());
-            }
-            std::ops::ControlFlow::Continue(())
-        };
-        let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
-        let bytes = source.as_bytes();
-        parser.parse_with_options(
-            &mut |offset: usize, _| {
-                if offset < bytes.len() {
-                    &bytes[offset..]
-                } else {
-                    &[][..]
-                }
-            },
-            None,
-            Some(options),
-        )
-    };
-    if cancelled {
-        parser.reset();
-    }
-    (tree, cancelled)
-}
+pub(crate) use dc_parse_repair::parse_until;
 
 /// Parse an in-memory fragment — a macro body, a macro's expansion — against
 /// the deadline of the file whose walk asked for it.
@@ -938,6 +906,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     declaration_hash: None,
                     return_type: None,
                     php_namespace: None,
+                    is_test_scoped: false,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -1339,11 +1308,17 @@ pub(super) fn extract_treesitter_before_deadline(
                 // failure cannot retroactively turn a successful grammar
                 // parse into a failed parse outcome, but it must remain
                 // visible to downstream diagnostics.
-                let (routes, mut diagnostics) =
-                    match extract_framework_routes(effective_lang, source) {
+                //
+                // Test files (e.g. `*_test.go`, `tests/**`) are skipped here so
+                // inline route fixtures never enter `payload_routes`.
+                let (routes, mut diagnostics) = if crate::languages::is_test_path(path) {
+                    (Vec::new(), Vec::new())
+                } else {
+                    match extract_framework_routes_in_tree(effective_lang, source, root) {
                         Ok(routes) => (routes, Vec::new()),
                         Err(reason) => (Vec::new(), vec![reason]),
-                    };
+                    }
+                };
                 diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
                 diagnostics.extend(cpp_using_extraction.diagnostics);
@@ -1396,6 +1371,14 @@ pub(super) fn extract_treesitter_before_deadline(
                             calls.iter().chain(&rust_implicit_calls).cloned().collect(),
                         )
                     };
+                if matches!(effective_lang, "typescript" | "tsx" | "javascript") {
+                    collect_svelte_props_type_refs(
+                        root,
+                        source,
+                        &file_symbol_name,
+                        &mut references,
+                    );
+                }
                 let local_bindings = collect_site_bindings(
                     root,
                     source,
@@ -1464,6 +1447,15 @@ pub(super) fn extract_treesitter_before_deadline(
                 } else {
                     Vec::new()
                 };
+                let (cpp_template_fn_facts, cpp_call_type_args) =
+                    if matches!(effective_lang, "cpp" | "cuda") {
+                        (
+                            collect_cpp_template_fn_facts(&symbols, root, source),
+                            collect_cpp_call_type_args(root, source),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1497,6 +1489,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     } else {
                         Vec::new()
                     },
+                    cpp_template_fn_facts,
+                    cpp_call_type_args,
                     swift_type_aliases: if lang == "swift" {
                         crate::swiftscope::declared_aliases(root, source)
                     } else {
@@ -1532,6 +1526,16 @@ pub(super) fn extract_treesitter_before_deadline(
                     literals: Vec::new(),
                     js_objects: if matches!(lang, "javascript" | "typescript" | "tsx") {
                         crate::jsobjects::collect(root, source)
+                    } else {
+                        Vec::new()
+                    },
+                    structural_shapes: if matches!(lang, "javascript" | "typescript" | "tsx") {
+                        crate::structural::collect(root, source)
+                    } else {
+                        Vec::new()
+                    },
+                    svelte_store_payloads: if matches!(lang, "javascript" | "typescript" | "tsx") {
+                        crate::sveltestores::collect(root, source, path)
                     } else {
                         Vec::new()
                     },
@@ -1682,6 +1686,26 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("splitting cfg copies"),
                     );
                 }
+                let (rust_cfg_test_spans, rust_file_is_cfg_test) = if effective_lang == "rust" {
+                    match super::rust_use::collect_rust_cfg_test_spans(root, source) {
+                        Some(result) => result,
+                        None => {
+                            return refused_extraction(
+                                path,
+                                lang,
+                                source,
+                                over_budget("tagging Rust #[cfg(test)] scopes"),
+                            );
+                        }
+                    }
+                } else {
+                    (Vec::new(), false)
+                };
+                super::rust_use::stamp_test_scopes(
+                    &mut extraction,
+                    &rust_cfg_test_spans,
+                    rust_file_is_cfg_test,
+                );
                 if !tu_private_static_spans.is_empty() {
                     let mut statics: Vec<String> = tu_private_static_spans
                         .into_iter()
@@ -1728,7 +1752,7 @@ pub(super) fn extract_treesitter_before_deadline(
         }
     }
 
-    unavailable_extraction(path, lang, source)
+    unavailable_extraction(path, lang, source, deadline)
 }
 
 /// Grammar false-errors on a lone `&` in JSX text (valid TSX; still open

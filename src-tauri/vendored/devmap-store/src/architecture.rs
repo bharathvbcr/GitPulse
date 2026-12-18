@@ -6,7 +6,6 @@
 //! without reading `generations.analysis_json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use devmap_analyze::model::AnalysisSummary;
 use devmap_extract::model::{Extraction, WiringKind};
@@ -108,135 +107,12 @@ pub fn subsystem_depth(subsystem_id: &str) -> u32 {
 /// Lower rank sits closer to external entry points (UI/CLI/API); higher rank
 /// sits closer to storage, infrastructure, or tests.
 pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i32) {
-    let lower_area = format!("/{}/", subsystem_id.replace('\\', "/").to_ascii_lowercase());
-    let has_seg = |needle: &str| lower_area.contains(needle);
-
-    if has_seg("/test/")
-        || has_seg("/tests/")
-        || has_seg("/__tests__/")
-        || has_seg("/spec/")
-        || has_seg("/specs/")
-        || has_seg("/testdata/")
-        || has_seg("/fixtures/")
-        || has_seg("/benchmarks/")
-        || (!file_paths.is_empty() && file_paths.iter().all(|p| is_test_path(p)))
-    {
-        return ("tests", 6);
-    }
-    if has_seg("/ui/")
-        || has_seg("/web/")
-        || has_seg("/frontend/")
-        || has_seg("/components/")
-        || has_seg("/pages/")
-        || has_seg("/views/")
-        || has_seg("/app/")
-    {
-        return ("ui", 0);
-    }
-    if has_seg("/cli/")
-        || has_seg("/cmd/")
-        || has_seg("/commands/")
-        || has_seg("/bin/")
-        || lower_area.contains("-cli/")
-    {
-        return ("cli", 1);
-    }
-    if has_seg("/api/")
-        || has_seg("/routes/")
-        || has_seg("/handlers/")
-        || has_seg("/controllers/")
-        || has_seg("/endpoints/")
-        || has_seg("/rpc/")
-        || has_seg("/http/")
-        || has_seg("/serve/")
-        || has_seg("/server/")
-        || lower_area.contains("-serve/")
-    {
-        return ("api", 2);
-    }
-    if has_seg("/service/")
-        || has_seg("/services/")
-        || has_seg("/query/")
-        || has_seg("/engine/")
-        || has_seg("/workflow/")
-        || has_seg("/workflows/")
-        || lower_area.contains("-query/")
-    {
-        return ("service", 3);
-    }
-    if has_seg("/store/")
-        || has_seg("/storage/")
-        || has_seg("/db/")
-        || has_seg("/database/")
-        || has_seg("/repo/")
-        || has_seg("/repositories/")
-        || has_seg("/models/")
-        || has_seg("/schema/")
-        || has_seg("/migrations/")
-        || lower_area.contains("-store/")
-    {
-        return ("data", 4);
-    }
-    if has_seg("/infra/")
-        || has_seg("/scripts/")
-        || has_seg("/tools/")
-        || has_seg("/config/")
-        || has_seg("/deploy/")
-        || has_seg("/ci/")
-        || has_seg("/docs/")
-        || has_seg("/vendor/")
-    {
-        return ("infra", 5);
-    }
-    if has_seg("/core/")
-        || has_seg("/domain/")
-        || has_seg("/lib/")
-        || has_seg("/src/")
-        || has_seg("/pkg/")
-        || has_seg("/internal/")
-        || has_seg("/extract/")
-        || has_seg("/resolve/")
-        || has_seg("/analyze/")
-        || lower_area.contains("-extract/")
-        || lower_area.contains("-resolve/")
-        || lower_area.contains("-analyze/")
-    {
-        return ("core", 3);
-    }
-    ("other", 7)
+    devmap_analyze::infer_layer(subsystem_id, file_paths)
 }
 
 /// Deterministic layer rank for a known layer name.
 pub fn layer_rank(layer_name: &str) -> i32 {
-    match layer_name {
-        "ui" => 0,
-        "cli" => 1,
-        "api" => 2,
-        "service" | "core" => 3,
-        "data" => 4,
-        "infra" => 5,
-        "tests" => 6,
-        _ => 7,
-    }
-}
-
-fn is_test_path(path: &str) -> bool {
-    let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.contains("/test/")
-        || lower.contains("/tests/")
-        || lower.contains("__tests__")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.go")
-        || lower.ends_with("_test.py")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.js")
-        || Path::new(&lower)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("test_"))
+    devmap_analyze::layer_rank(layer_name)
 }
 
 /// Whether wiring evidence marks this extraction as an entry point.
@@ -607,5 +483,282 @@ mod tests {
         assert!(legacy_overrides.subsystem_edges.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delta_insert_file_architecture_ignores_external_slash_imports() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-delta-arch-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let delta = DeltaStore::open(dir.join("delta.sqlite")).expect("open delta");
+        let ext = extract_file(
+            "api/handler.go",
+            "package api\nimport \"encoding/json\"\nimport \"net/http\"\nfunc Handle() {}\n",
+        );
+        let edges = vec![
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "encoding/json".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "github.com/pkg/errors".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "@types/node".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+        ];
+        delta
+            .upsert_extracted_file("api/handler.go", "hash1", &ext, &edges, 1000)
+            .expect("upsert");
+
+        let overrides = delta.load_architecture_overrides().expect("load overrides");
+        assert!(
+            overrides.subsystem_edges.is_empty(),
+            "external slash imports must not create delta_subsystem_edges: {:?}",
+            overrides.subsystem_edges
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn differential_write_persists_precomputed_architecture_stamped_with_committed_gen_id() {
+        let store = Store::open_in_memory().expect("open store");
+        let cold_store = Store::open_in_memory().expect("open cold store");
+
+        let api_v1 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nimport { check } from '../auth/session';\nexport function handle() {\n  return check() + query();\n}\n",
+        );
+        let store_db = extract_file("store/db.ts", "export function query() {\n  return 1;\n}\n");
+        let auth_session = extract_file(
+            "auth/session.ts",
+            "export function check() {\n  return 2;\n}\n",
+        );
+        let initial = vec![api_v1, store_db.clone(), auth_session.clone()];
+        let mut r1 = Resolver::new();
+        r1.index_extractions(&initial);
+        let res1 = r1.resolve_all(&initial).expect("resolve initial");
+        let ana1 = analyze(&initial, &res1);
+        let gen1 = store
+            .save_generation(&initial, &res1, &ana1)
+            .expect("cold save");
+        assert_eq!(gen1, 1);
+
+        // 1. Differential single-file edit passing only the partial `&fresh` slice
+        //    plus a precomputed whole-tree architecture stamped with placeholder ID 999.
+        let api_v2 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nimport { check } from '../auth/session';\nexport function handle() {\n  return check() + query() + 1;\n}\n",
+        );
+        let merged_edit = vec![api_v2.clone(), store_db.clone(), auth_session.clone()];
+        let mut r2 = Resolver::new();
+        r2.index_extractions(&merged_edit);
+        let res2 = r2.resolve_all(&merged_edit).expect("resolve edit");
+        let ana2 = analyze(&merged_edit, &res2);
+        let precomputed_edit =
+            super::derive_generation_architecture(999, &merged_edit, &res2, &ana2);
+
+        let gen2 = store
+            .save_generation_with_opts(
+                std::slice::from_ref(&api_v2),
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    architecture: Some(precomputed_edit),
+                    ..Default::default()
+                },
+            )
+            .expect("differential edit with precomputed architecture");
+        assert_eq!(gen2, 2);
+
+        cold_store
+            .save_generation(&merged_edit, &res2, &ana2)
+            .expect("cold edit");
+        let actual_edit = store
+            .latest_architecture()
+            .expect("read edit arch")
+            .expect("some edit arch");
+        let expected_edit = cold_store
+            .latest_architecture()
+            .expect("read cold edit arch")
+            .expect("some cold edit arch");
+        assert_eq!(
+            actual_edit.generation_id, gen2,
+            "committed gen_id must replace caller placeholder generation_id"
+        );
+        assert_eq!(actual_edit.layers, expected_edit.layers);
+        assert_eq!(actual_edit.subsystems, expected_edit.subsystems);
+        assert_eq!(actual_edit.files, expected_edit.files);
+        assert_eq!(actual_edit.edges, expected_edit.edges);
+
+        // 2. Differential delete-only write passing an empty `extractions` slice
+        //    plus the precomputed whole-tree architecture of the remaining files.
+        let remaining = vec![api_v2, store_db];
+        let mut r3 = Resolver::new();
+        r3.index_extractions(&remaining);
+        let res3 = r3.resolve_all(&remaining).expect("resolve delete");
+        let ana3 = analyze(&remaining, &res3);
+        let precomputed_delete = super::derive_generation_architecture(0, &remaining, &res3, &ana3);
+
+        let gen3 = store
+            .save_generation_with_opts(
+                &[],
+                &res3,
+                &ana3,
+                crate::GenerationWriteOpts {
+                    deleted_paths: vec!["auth/session.ts".into()],
+                    architecture: Some(precomputed_delete),
+                    ..Default::default()
+                },
+            )
+            .expect("differential delete-only with precomputed architecture");
+        assert_eq!(gen3, 3);
+
+        let cold_delete = Store::open_in_memory().expect("open cold delete store");
+        cold_delete
+            .save_generation(&remaining, &res3, &ana3)
+            .expect("cold delete");
+        let actual_delete = store
+            .latest_architecture()
+            .expect("read delete arch")
+            .expect("some delete arch");
+        let expected_delete = cold_delete
+            .latest_architecture()
+            .expect("read cold delete arch")
+            .expect("some cold delete arch");
+        assert_eq!(actual_delete.generation_id, gen3);
+        assert_eq!(actual_delete.layers, expected_delete.layers);
+        assert_eq!(actual_delete.subsystems, expected_delete.subsystems);
+        assert_eq!(actual_delete.files, expected_delete.files);
+        assert_eq!(actual_delete.edges, expected_delete.edges);
+        assert_eq!(actual_delete.subsystems.len(), 2);
+        assert_eq!(actual_delete.edges.len(), 1);
+    }
+
+    #[test]
+    fn differential_write_without_architecture_is_refused_when_carrying_files() {
+        let store = Store::open_in_memory().expect("open store");
+        let api_v1 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nexport function handle() {\n  return query();\n}\n",
+        );
+        let store_db = extract_file("store/db.ts", "export function query() {\n  return 1;\n}\n");
+        let initial = vec![api_v1, store_db.clone()];
+        let mut r1 = Resolver::new();
+        r1.index_extractions(&initial);
+        let res1 = r1.resolve_all(&initial).expect("resolve initial");
+        let ana1 = analyze(&initial, &res1);
+        let gen1 = store
+            .save_generation(&initial, &res1, &ana1)
+            .expect("cold save");
+        let arch_before = store
+            .latest_architecture()
+            .expect("read before")
+            .expect("some before");
+
+        // 1. Differential edit with non-empty `carry` (`store/db.ts`) and `architecture: None`
+        //    must be refused instead of persisting truncated architecture tables.
+        let api_v2 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nexport function handle() {\n  return query() + 1;\n}\n",
+        );
+        let merged = vec![api_v2.clone(), store_db];
+        let mut r2 = Resolver::new();
+        r2.index_extractions(&merged);
+        let res2 = r2.resolve_all(&merged).expect("resolve edit");
+        let ana2 = analyze(&merged, &res2);
+        let edit_err = store
+            .save_generation_with_opts(
+                std::slice::from_ref(&api_v2),
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("differential edit without architecture must be refused")
+            .to_string();
+        assert!(
+            edit_err.contains("GenerationWriteOpts::architecture")
+                && edit_err.contains("architecture"),
+            "refusal should name the missing architecture snapshot: {edit_err}"
+        );
+        assert_eq!(store.latest_generation_id().unwrap(), Some(gen1));
+        assert_eq!(
+            store.latest_architecture().unwrap().unwrap().subsystems,
+            arch_before.subsystems
+        );
+
+        // 2. Differential delete-only with non-empty `carry` (`store/db.ts`) and `architecture: None`
+        //    must also be refused.
+        let delete_err = store
+            .save_generation_with_opts(
+                &[],
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    deleted_paths: vec!["api/handler.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("differential delete-only without architecture must be refused")
+            .to_string();
+        assert!(
+            delete_err.contains("GenerationWriteOpts::architecture"),
+            "refusal should name the missing architecture snapshot: {delete_err}"
+        );
+        assert_eq!(store.latest_generation_id().unwrap(), Some(gen1));
+
+        // 3. Differential write where `carry` is empty (every prior file is affected or deleted)
+        //    succeeds with `architecture: None` by deriving from `extractions`.
+        let only_api = vec![api_v2];
+        let mut r3 = Resolver::new();
+        r3.index_extractions(&only_api);
+        let res3 = r3.resolve_all(&only_api).expect("resolve only_api");
+        let ana3 = analyze(&only_api, &res3);
+        let gen2 = store
+            .save_generation_with_opts(
+                &only_api,
+                &res3,
+                &ana3,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    deleted_paths: vec!["store/db.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect("differential write with empty carry may derive architecture from extractions");
+        assert_eq!(gen2, 2);
+        let arch_after = store
+            .latest_architecture()
+            .expect("read after")
+            .expect("some after");
+        assert_eq!(arch_after.generation_id, gen2);
+        assert_eq!(arch_after.files.len(), 1);
+        assert_eq!(arch_after.files[0].file_path, "api/handler.ts");
     }
 }

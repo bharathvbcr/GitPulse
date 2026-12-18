@@ -88,6 +88,20 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && lang == "java" && java_type_segment_is_qualifier(node) {
         ref_kind = ReferenceKind::TypeQualifier;
     }
+    // Intermediate module segments of a Rust `scoped_identifier` or
+    // `scoped_type_identifier` (`handlers` and `alpha` of
+    // `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+    // `std::sync::mpsc::Receiver`) qualify the path and name no value
+    // declaration of their own. Reclassify them as `TypeQualifier` (with
+    // `assigned_to: None`) while preserving bare path heads (`Zzrecv::zzpp()`)
+    // and `UpperCamelCase` intermediate type segments (`Kind` in
+    // `crate::model::Kind::Variant`).
+    if ref_kind == ReferenceKind::Name
+        && lang == "rust"
+        && rust_scoped_path_segment_is_qualifier(node, source)
+    {
+        ref_kind = ReferenceKind::TypeQualifier;
+    }
     // Python annotations and `isinstance`/`issubclass` type arguments are
     // ordinary `identifier` nodes. Promote them to Type so resolve can see the
     // class the same way it sees a Rust/Go type annotation.
@@ -104,16 +118,50 @@ fn maybe_push_name_reference_inner(
     {
         return;
     }
-    let defining = match table {
+    if lang == "python"
+        && bounded_parent(node).is_some_and(|parent| {
+            matches!(parent.kind(), "global_statement" | "nonlocal_statement")
+        })
+    {
+        return;
+    }
+    let mut defining = match table {
         Some(t) => is_defining_name_with_table(node, t),
-        None => is_defining_name(node),
+        None => is_defining_name_fallback(node, Some(lang)),
     };
-    let arg_or_use = match table {
-        Some(t) => {
-            is_argument_label_with_table(node, t) || name_field_holds_a_use_with_table(node, t)
+    if defining
+        && lang == "python"
+        && ref_kind == ReferenceKind::Name
+        && python_is_assignment_target(node)
+    {
+        let scope = enclosing_scope_node(node);
+        if is_callable_node(scope) {
+            let target_name = get_node_text(node, source);
+            if python_scope_declares_outer(scope, source, &target_name) {
+                defining = false;
+            }
         }
-        None => is_argument_label(node) || name_field_holds_a_use(node),
+    }
+    let arg_label = match table {
+        Some(t) => is_argument_label_with_table(node, t),
+        None => is_argument_label(node),
     };
+    let name_field_use = match table {
+        Some(t) => name_field_holds_a_use_with_table(node, t),
+        None => name_field_holds_a_use(node),
+    };
+    // C# `member_access_expression` (`this.count`, `other.Tag`) puts its member
+    // on the `name` field, so `name_field_holds_a_use` keeps `is_defining_name`
+    // from treating it as a local declaration. Allow reference emission through
+    // only when `member_access_receiver` produces a non-empty receiver; never
+    // emit a bare `Name` reference for a receiver-less member access.
+    let csharp_member_access_with_receiver = name_field_use
+        && lang == "csharp"
+        && bounded_parent(node).is_some_and(|parent| {
+            parent.kind() == "member_access_expression" && field_contains(parent, "name", node)
+        })
+        && member_access_receiver(node, source).is_some();
+    let arg_or_use = arg_label || (name_field_use && !csharp_member_access_with_receiver);
     if arg_or_use
         || defining
         || is_inside_import_or_export(node)
@@ -164,6 +212,19 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    // In Rust, bare uses of an in-scope generic type parameter (`T` in
+    // `fn parse<T>(x: T) -> T`, `impl<T> Foo<T>`, etc.) refer to no indexed
+    // symbol. Qualified paths (`mod_a::T`) and associated types (`T::Item`)
+    // appear as the `name` field of a `scoped_type_identifier` and are kept.
+    if lang == "rust" && ref_kind == ReferenceKind::Type {
+        let is_scoped_type_name = bounded_parent(node).is_some_and(|parent| {
+            parent.kind() == "scoped_type_identifier" && field_contains(parent, "name", node)
+        });
+        if !is_scoped_type_name && rust_is_enclosing_type_parameter(node, source, &name) {
+            return;
+        }
+    }
+    let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
     // member `useNav().goBack`, not a local whose value is unknown: recorded
@@ -172,7 +233,7 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Name
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && member_access_receiver(node, source).is_none()
+        && receiver_expr.is_none()
     {
         if let Some((member, receiver)) = js_destructured_call_member(node, source) {
             references.push(ExtractedReference {
@@ -192,7 +253,9 @@ fn maybe_push_name_reference_inner(
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name
+        && name_is_shadowed_by_local(node, source, &name, receiver_expr.as_deref())
+    {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -203,41 +266,104 @@ fn maybe_push_name_reference_inner(
     {
         return;
     }
-    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
         span: node_span(node),
         enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
-        assigned_to: rust_let_bound_from_field_use(node, source)
-            .or_else(|| rust_let_bound_from_type_annotation(node, source))
-            .or_else(|| {
-                (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
-                    .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
-                    .flatten()
-            })
-            .or_else(|| {
-                (ref_kind == ReferenceKind::Type)
-                    .then(|| {
-                        swift_parameter_bound_from_type(node, source)
-                            .or_else(|| ts_parameter_bound_from_type(node, source))
-                            .or_else(|| ts_var_bound_from_type(node, source))
-                            .or_else(|| go_var_bound_from_type(node, source))
-                            .or_else(|| python_parameter_bound_from_type(node, source))
-                    })
-                    .flatten()
-            }),
+        assigned_to: if ref_kind == ReferenceKind::TypeQualifier {
+            None
+        } else {
+            rust_let_bound_from_field_use(node, source)
+                .or_else(|| rust_let_bound_from_type_annotation(node, source))
+                .or_else(|| {
+                    (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                        .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (ref_kind == ReferenceKind::Type)
+                        .then(|| {
+                            swift_parameter_bound_from_type(node, source)
+                                .or_else(|| ts_parameter_bound_from_type(node, source))
+                                .or_else(|| ts_var_bound_from_type(node, source))
+                                .or_else(|| ts_field_bound_from_type(node, source))
+                                .or_else(|| go_var_bound_from_type(node, source))
+                                .or_else(|| python_parameter_bound_from_type(node, source))
+                        })
+                        .flatten()
+                })
+        },
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr,
-        access_mode: classify_access_mode(node, ref_kind),
+        access_mode: classify_access_mode(node, ref_kind, source),
     });
+}
+
+/// Whether `node` sits on the `left` field of a Python `assignment` or
+/// `augmented_assignment` (optionally wrapped in binding/destructuring nodes).
+fn python_is_assignment_target(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        if matches!(parent.kind(), "assignment" | "augmented_assignment")
+            && field_contains(parent, "left", node)
+        {
+            return true;
+        }
+        if is_binding_wrapper(parent.kind()) {
+            current = parent;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Classify whether an assignment node (`assignment`, `assignment_expression`,
+/// or `assignment_statement`) is a plain write (`=`) or a compound read-write
+/// (`+=`, `-=`, `*=`, etc.).
+fn assignment_access_mode(parent: Node, source: &str) -> AccessMode {
+    if let Some(op) = parent.child_by_field_name("operator") {
+        return if get_node_text(op, source).trim() == "=" {
+            AccessMode::Write
+        } else {
+            AccessMode::ReadWrite
+        };
+    }
+    let lhs_id = parent
+        .child_by_field_name("left")
+        .or_else(|| parent.child_by_field_name("target"))
+        .map(|n| n.id());
+    let rhs_id = parent
+        .child_by_field_name("right")
+        .or_else(|| parent.child_by_field_name("result"))
+        .map(|n| n.id());
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        if Some(child.id()) == lhs_id || Some(child.id()) == rhs_id {
+            continue;
+        }
+        let text = get_node_text(child, source);
+        let trimmed = text.trim();
+        if trimmed == "=" {
+            return AccessMode::Write;
+        }
+        if trimmed.ends_with('=') && !matches!(trimmed, "==" | "!=" | "<=" | ">=" | ":=") {
+            return AccessMode::ReadWrite;
+        }
+    }
+    AccessMode::Write
 }
 
 /// Classify whether a value-position `ReferenceKind::Name` occurrence is a
 /// read, a write, or a read-write access. Non-value references (types,
 /// heritage, qualifiers) return `None` (unrecorded).
-pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<AccessMode> {
+pub(super) fn classify_access_mode(
+    node: Node,
+    kind: ReferenceKind,
+    source: &str,
+) -> Option<AccessMode> {
     if kind != ReferenceKind::Name {
         return None;
     }
@@ -246,7 +372,13 @@ pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<Ac
         let Some(parent) = bounded_parent(expr) else {
             break;
         };
-        if parent.kind() == "parenthesized_expression" {
+        if matches!(
+            parent.kind(),
+            "parenthesized_expression"
+                | "directly_assignable_expression"
+                | "expression_list"
+                | "pattern_list"
+        ) {
             expr = parent;
             continue;
         }
@@ -266,15 +398,10 @@ pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<Ac
         if matches!(
             parent.kind(),
             "assignment" | "assignment_expression" | "assignment_statement"
-        ) && field_contains(parent, "left", expr)
+        ) && (field_contains(parent, "left", expr)
+            || (parent.kind() == "assignment" && field_contains(parent, "target", expr)))
         {
-            return Some(AccessMode::Write);
-        }
-        // Go `a.x, b.y = 1, 2` wraps the LHS targets in an `expression_list`
-        // under `assignment_statement`'s `left` field.
-        if parent.kind() == "expression_list" {
-            expr = parent;
-            continue;
+            return Some(assignment_access_mode(parent, source));
         }
         break;
     }
@@ -313,8 +440,8 @@ fn lift_member_access_expr(node: Node) -> Node {
     let member_field = match parent.kind() {
         "attribute" => Some("attribute"),
         "member_expression" => Some("property"),
-        "selector_expression" | "field_expression" => Some("field"),
-        "scoped_identifier" => Some("name"),
+        "selector_expression" | "field_expression" | "field_access" => Some("field"),
+        "scoped_identifier" | "member_access_expression" => Some("name"),
         _ => None,
     };
     if let Some(field) = member_field {
@@ -544,6 +671,17 @@ pub(super) fn field_contains(parent: Node, field: &str, needle: Node) -> bool {
     parent
         .child_by_field_name(field)
         .is_some_and(|haystack| node_contains(haystack, needle))
+}
+
+/// Like [`field_contains`], but checks every child matching `field`.
+/// Only call on small declaration nodes (e.g. Go `var_spec` / `const_spec`
+/// with `var a, b int`) — never on large container nodes like `module`/`block`.
+fn field_contains_any(parent: Node, field: &str, needle: Node) -> bool {
+    let mut cursor = parent.walk();
+    let found = parent
+        .children_by_field_name(field, &mut cursor)
+        .any(|haystack| node_contains(haystack, needle));
+    found
 }
 
 /// Whether `needle` is `haystack` or one of its descendants.
@@ -869,7 +1007,7 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     if let Some(table) = kind_table_for_node(node) {
         return is_defining_name_with_table(node, table);
     }
-    is_defining_name_fallback(node)
+    is_defining_name_fallback(node, None)
 }
 
 pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool {
@@ -922,6 +1060,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
         if is_bodyless_type_specifier_name(node) {
             return false;
         }
+    }
+    if (direct_parent_flags & flag::PROTO_DECL_NAME) != 0 {
+        return true;
     }
     if table.has_enum_entry && (direct_parent_flags & flag::ENUM_ENTRY) != 0 {
         return true;
@@ -976,6 +1117,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
         {
             return true;
         }
+        if (next_flags & flag::MULTI_NAME_SPEC) != 0 && field_contains_any(parent, "name", node) {
+            return true;
+        }
         if (next_flags & flag::ASSIGNMENT_LEFT) != 0 && field_contains(parent, "left", node) {
             return true;
         }
@@ -990,6 +1134,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             }
         }
         if (next_flags & flag::BINDING_WRAPPER) != 0 {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             next_parent = bounded_parent(current);
             next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
@@ -999,7 +1146,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     }
 }
 
-fn is_defining_name_fallback(node: Node) -> bool {
+pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -1069,11 +1216,13 @@ fn is_defining_name_fallback(node: Node) -> bool {
         return true;
     }
     // Kotlin names a local (`val clock = …`, `for (item in …)`) in the first
-    // identifier of a `variable_declaration`, and a function parameter in the
-    // first identifier of a `parameter`; neither carries a `name` field, so the
-    // field test below cannot see them and a local was never a local.
+    // identifier of a `variable_declaration`, a Kotlin function parameter in
+    // the first identifier of a `parameter`, and a Python typed parameter
+    // (`count: int`) in the first named child of a `typed_parameter`; none
+    // carries a `name` field, so the field test below cannot see them.
     if bounded_parent(node).is_some_and(|parent| {
-        matches!(parent.kind(), "variable_declaration" | "parameter")
+        (matches!(parent.kind(), "variable_declaration" | "parameter")
+            || (parent.kind() == "typed_parameter" && lang.is_none_or(|l| l == "python")))
             && parent
                 .named_child(0)
                 .is_some_and(|first| first.id() == node.id())
@@ -1166,14 +1315,14 @@ fn is_defining_name_fallback(node: Node) -> bool {
         {
             return true;
         }
-        if matches!(
+        if matches!(parent.kind(), "var_spec" | "const_spec")
+            && field_contains_any(parent, "name", node)
+        {
+            return true;
+        }
+        let is_assignment_left = matches!(
             parent.kind(),
-            "assignment"
-                | "assignment_expression"
-                | "assignment_statement"
-                | "augmented_assignment"
-                | "augmented_assignment_expression"
-                | "short_var_declaration"
+            "short_var_declaration"
                 | "range_clause"
                 | "for_statement"
                 | "for_in_statement"
@@ -1182,8 +1331,16 @@ fn is_defining_name_fallback(node: Node) -> bool {
                 | "for_of_clause"
                 | "var_spec"
                 | "const_spec"
-        ) && field_contains(parent, "left", node)
-        {
+        ) || (lang.is_some_and(assignment_declares_local)
+            && matches!(
+                parent.kind(),
+                "assignment"
+                    | "assignment_expression"
+                    | "assignment_statement"
+                    | "augmented_assignment"
+                    | "augmented_assignment_expression"
+            ));
+        if is_assignment_left && field_contains(parent, "left", node) {
             return true;
         }
         // A Rust closure parameter is a binding site. `closure_parameters`
@@ -1206,6 +1363,9 @@ fn is_defining_name_fallback(node: Node) -> bool {
             }
         }
         if is_binding_wrapper(parent.kind()) {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             continue;
         }
@@ -1284,4 +1444,48 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
         }
     }
     false
+}
+
+/// Whether a Rust `identifier` is an intermediate module-path segment inside a
+/// `scoped_identifier` or `scoped_type_identifier` (e.g. `handlers` and `alpha`
+/// in `crate::handlers::alpha::cmd()`, or `sync` and `mpsc` in
+/// `std::sync::mpsc::Receiver`).
+///
+/// Bare path heads (such as `Zzrecv` in `Zzrecv::zzpp()`) sit in the `path`
+/// field rather than `name`, so they return `false` and stay `Name`.
+/// `UpperCamelCase` intermediate type segments (such as `Kind` in
+/// `crate::model::Kind::Variant`) also return `false` so type/enum liveness
+/// references remain resolvable.
+fn rust_scoped_path_segment_is_qualifier(node: Node, source: &str) -> bool {
+    let Some(parent) = bounded_parent(node) else {
+        return false;
+    };
+    if !matches!(
+        parent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) {
+        return false;
+    }
+    if !parent
+        .child_by_field_name("name")
+        .is_some_and(|name| name.id() == node.id())
+    {
+        return false;
+    }
+    let Some(grandparent) = bounded_parent(parent) else {
+        return false;
+    };
+    if !matches!(
+        grandparent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) || !grandparent
+        .child_by_field_name("path")
+        .is_some_and(|path| path.id() == parent.id())
+    {
+        return false;
+    }
+    !get_node_text(node, source)
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase)
 }

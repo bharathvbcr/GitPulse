@@ -213,3 +213,250 @@ fn a_python_package_the_importer_also_declares_is_its_own() {
     );
     let _ = std::fs::remove_dir_all(&host);
 }
+
+#[test]
+fn polyglot_manifests_provide_normalized_cross_repo_bindings() {
+    let host = provider_scratch("polyglot");
+
+    // 1. JS/TS package.json workspaces + pnpm-workspace.yaml sub-packages
+    put(
+        &host,
+        "js-mono/package.json",
+        r#"{"name": "js-mono-root", "private": true, "workspaces": ["packages/*"]}"#,
+    );
+    put(
+        &host,
+        "js-mono/packages/ui/package.json",
+        r#"{"name": "@acme/ui", "version": "1.0.0"}"#,
+    );
+    put(
+        &host,
+        "pnpm-mono/pnpm-workspace.yaml",
+        "packages:\n  - 'libs/*'\n",
+    );
+    put(
+        &host,
+        "pnpm-mono/libs/auth/package.json",
+        r#"{"name": "@acme/auth", "version": "1.0.0"}"#,
+    );
+
+    // 2. Maven pom.xml (root + submodule)
+    put(
+        &host,
+        "maven-repo/pom.xml",
+        r#"<project>
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>com.acme.billing</groupId>
+            <artifactId>billing-parent</artifactId>
+            <modules><module>core</module></modules>
+        </project>"#,
+    );
+    put(
+        &host,
+        "maven-repo/core/pom.xml",
+        r#"<project>
+            <parent>
+                <groupId>com.acme.billing</groupId>
+                <artifactId>billing-parent</artifactId>
+            </parent>
+            <artifactId>billing-core</artifactId>
+        </project>"#,
+    );
+
+    // 3. Gradle build.gradle / build.gradle.kts / settings.gradle
+    put(
+        &host,
+        "gradle-repo/settings.gradle",
+        "rootProject.name = 'ledger-suite'\ninclude(':engine')\n",
+    );
+    put(
+        &host,
+        "gradle-repo/build.gradle.kts",
+        "group = \"com.acme.ledger\"\nversion = \"1.0.0\"\n",
+    );
+    put(
+        &host,
+        "gradle-repo/engine/build.gradle",
+        "group 'com.acme.ledger.engine'\n",
+    );
+
+    // 4. C# .csproj
+    put(
+        &host,
+        "csharp-repo/Billing/Billing.csproj",
+        r#"<Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+                <TargetFramework>net8.0</TargetFramework>
+                <RootNamespace>Acme.Payments</RootNamespace>
+            </PropertyGroup>
+        </Project>"#,
+    );
+
+    // 5. Swift Package.swift
+    put(
+        &host,
+        "swift-repo/Package.swift",
+        r#"// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "CoreKit",
+    targets: [
+        .target(name: "CoreKit", path: "Sources/CoreKit")
+    ]
+)
+"#,
+    );
+
+    // 6. C/C++ CMakeLists.txt and include/ root
+    put(
+        &host,
+        "cpp-repo/CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.20)\nproject(fastmath VERSION 1.0 LANGUAGES CXX)\n",
+    );
+    put(
+        &host,
+        "cpp-repo/include/fastvec/vec.h",
+        "int vec_dot(int a, int b);\n",
+    );
+
+    // 7. PHP composer.json
+    put(
+        &host,
+        "php-repo/composer.json",
+        r#"{"name": "acme/invoicing", "autoload": {"psr-4": {"Acme\\Invoicing\\": "src/"}}}"#,
+    );
+
+    let js_mono = host.join("js-mono");
+    let pnpm_mono = host.join("pnpm-mono");
+    let maven_repo = host.join("maven-repo");
+    let gradle_repo = host.join("gradle-repo");
+    let csharp_repo = host.join("csharp-repo");
+    let swift_repo = host.join("swift-repo");
+    let cpp_repo = host.join("cpp-repo");
+    let php_repo = host.join("php-repo");
+    let consumer = host.join("consumer");
+    std::fs::create_dir_all(&consumer).unwrap();
+
+    let providers = ImportProviders::collect([
+        ("js-mono", js_mono.as_path()),
+        ("pnpm-mono", pnpm_mono.as_path()),
+        ("maven-repo", maven_repo.as_path()),
+        ("gradle-repo", gradle_repo.as_path()),
+        ("csharp-repo", csharp_repo.as_path()),
+        ("swift-repo", swift_repo.as_path()),
+        ("cpp-repo", cpp_repo.as_path()),
+        ("php-repo", php_repo.as_path()),
+        ("consumer", consumer.as_path()),
+    ]);
+    assert!(
+        providers.gaps.is_empty(),
+        "unexpected gaps: {:?}",
+        providers.gaps
+    );
+
+    // JS/TS workspace sub-package reaches its subtree only
+    let ui = providers.providers_of("consumer", "app.ts", "@acme/ui/button");
+    assert_eq!(ui.len(), 1, "{ui:?}");
+    assert_eq!(ui[0].repo, "js-mono");
+    assert!(ui[0].reach.reaches("packages/ui/src/button.ts"));
+    assert!(!ui[0].reach.reaches("packages/other/src/button.ts"));
+
+    // pnpm-workspace.yaml sub-package
+    let auth = providers.providers_of("consumer", "app.ts", "@acme/auth");
+    assert_eq!(auth.len(), 1, "{auth:?}");
+    assert_eq!(auth[0].repo, "pnpm-mono");
+    assert!(auth[0].reach.reaches("libs/auth/index.ts"));
+
+    // Maven Java import
+    let mvn = providers.providers_of("consumer", "Main.java", "com.acme.billing.Invoice");
+    assert!(
+        mvn.iter().any(|p| p.repo == "maven-repo"),
+        "expected maven-repo provider: {mvn:?}"
+    );
+
+    // Gradle Kotlin import
+    let grd = providers.providers_of("consumer", "Main.kt", "com.acme.ledger.engine.Calc");
+    assert!(
+        grd.iter()
+            .any(|p| p.repo == "gradle-repo" && p.reach.reaches("engine/src/main/kotlin/Calc.kt")),
+        "expected gradle-repo engine provider: {grd:?}"
+    );
+
+    // C# using
+    let cs = providers.providers_of("consumer", "Program.cs", "Acme.Payments.Processor");
+    assert_eq!(cs.len(), 1, "{cs:?}");
+    assert_eq!(cs[0].repo, "csharp-repo");
+    assert!(cs[0].reach.reaches("Billing/Processor.cs"));
+
+    // Swift import
+    let sw = providers.providers_of("consumer", "App.swift", "CoreKit");
+    assert_eq!(sw.len(), 1, "{sw:?}");
+    assert_eq!(sw[0].repo, "swift-repo");
+    assert!(sw[0].reach.reaches("Sources/CoreKit/Client.swift"));
+
+    // C/C++ #include (both CMake project and include/ root)
+    let cm = providers.providers_of("consumer", "main.cpp", "fastmath/ops.h");
+    assert_eq!(cm.len(), 1, "{cm:?}");
+    assert_eq!(cm[0].repo, "cpp-repo");
+    let inc = providers.providers_of("consumer", "main.cpp", "fastvec/vec.h");
+    assert_eq!(inc.len(), 1, "{inc:?}");
+    assert_eq!(inc[0].repo, "cpp-repo");
+
+    // PHP namespace use with backslash boundary
+    assert!(specifier_matches(
+        r"Acme\Invoicing\InvoiceService",
+        r"Acme\Invoicing"
+    ));
+    assert!(!specifier_matches(
+        r"Acme\InvoicingExtra\Foo",
+        r"Acme\Invoicing"
+    ));
+    let php = providers.providers_of("consumer", "index.php", r"Acme\Invoicing\InvoiceService");
+    assert_eq!(php.len(), 1, "{php:?}");
+    assert_eq!(php[0].repo, "php-repo");
+    assert!(php[0].reach.reaches("src/InvoiceService.php"));
+
+    let _ = std::fs::remove_dir_all(&host);
+}
+
+#[test]
+fn malformed_polyglot_manifests_record_manifest_gaps() {
+    let broken = provider_scratch("polyglot-broken");
+    put(&broken, "pnpm-workspace.yaml", "not_packages: [1, 2]\n");
+    put(&broken, "pom.xml", "<not-a-project></not-a-project>");
+    put(&broken, "CMakeLists.txt", "project(unclosed_name\n");
+    put(&broken, "composer.json", "{ invalid json");
+    put(&broken, "App.csproj", "<Project><Unclosed>");
+
+    let provided = provided_modules(&broken);
+    assert!(
+        provided
+            .gaps
+            .iter()
+            .any(|g| g.contains("pnpm-workspace.yaml")),
+        "expected pnpm-workspace.yaml gap: {:?}",
+        provided.gaps
+    );
+    assert!(
+        provided.gaps.iter().any(|g| g.contains("pom.xml")),
+        "expected pom.xml gap: {:?}",
+        provided.gaps
+    );
+    assert!(
+        provided.gaps.iter().any(|g| g.contains("CMakeLists.txt")),
+        "expected CMakeLists.txt gap: {:?}",
+        provided.gaps
+    );
+    assert!(
+        provided.gaps.iter().any(|g| g.contains("composer.json")),
+        "expected composer.json gap: {:?}",
+        provided.gaps
+    );
+    assert!(
+        provided.gaps.iter().any(|g| g.contains("App.csproj")),
+        "expected App.csproj gap: {:?}",
+        provided.gaps
+    );
+
+    let _ = std::fs::remove_dir_all(&broken);
+}

@@ -47,6 +47,7 @@ pub mod lean;
 /// walks a parse tree is behind `parse`.
 pub mod markup;
 pub mod model;
+pub mod route_sites;
 
 /// Which characters are escaped wherever outside text is shown to an agent or
 /// a terminal. Ungated, and shared by the resolver and the query layer.
@@ -92,6 +93,10 @@ mod literals;
 // Walks a parse tree; its one caller is `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
 mod jsobjects;
+// Structural object-shape facts for JS/TS/TSX/Svelte (factory return shapes,
+// local initializers, structural type aliases, and JSX context providers).
+#[cfg(feature = "parse")]
+mod structural;
 // The JVM-family declaration facts (Kotlin, Java, Scala, C#). Walks a parse
 // tree; its one caller is `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
@@ -108,6 +113,10 @@ mod kotlinsemi;
 // template's text parse, and Svelte 5 `{@attach}` attributes.
 #[cfg(feature = "parse")]
 mod sveltetext;
+// Svelte store payload type extraction (`Readable<T>`, `Writable<T>`,
+// `writable<T>`, `readable<T>`, `derived`, and custom store factories).
+#[cfg(feature = "parse")]
+mod sveltestores;
 // Same-length grammar-quirk repairs for TypeScript/TSX, Rust, and Shell.
 #[cfg(feature = "parse")]
 mod parse_repair;
@@ -156,8 +165,8 @@ pub use gomod::{
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
-    is_indexable_source, is_test_path, PathPolicy, PathVerdict, DEFAULT_INDEX_EXCLUDE_PREFIXES,
-    INDEX_EXCLUDES_ENV,
+    is_indexable_source, is_test_path, AreaClass, PathPolicy, PathVerdict,
+    DEFAULT_INDEX_EXCLUDE_PREFIXES, INDEX_EXCLUDES_ENV,
 };
 pub use model::*;
 pub use packages::{PackageBoundary, PackageDependency, PackageManifestSet};
@@ -626,18 +635,120 @@ const WALK_RULES: WalkRules = WalkRules {
     require_git: true,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VcsMarkerKind {
+    GitFile,
+    GitDirOrOther,
+    Jj,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedVcsBoundary {
+    boundary: PathBuf,
+    kind: VcsMarkerKind,
+}
+
+fn recover_read_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn recover_write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Clone)]
 struct GitfileExcludeFilter {
-    cache:
-        std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, Option<ignore::gitignore::Gitignore>>>>,
+    boundary_cache: std::sync::Arc<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, Option<ResolvedVcsBoundary>>>,
+    >,
+    cache: std::sync::Arc<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>>,
+    >,
     problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    #[cfg(test)]
+    probe_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl GitfileExcludeFilter {
     fn new(problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>) -> Self {
         Self {
-            cache: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            boundary_cache: std::sync::Arc::new(std::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            cache: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             problems,
+            #[cfg(test)]
+            probe_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn probe_dir_vcs_marker(&self, dir: &Path, require_git: bool) -> Option<VcsMarkerKind> {
+        #[cfg(test)]
+        self.probe_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        probe_dir_vcs_marker_uncached(dir, require_git)
+    }
+
+    /// Resolve the nearest VCS boundary for `start_dir`, stopping as soon as an
+    /// already-cached ancestor is reached. Returns `Some(boundary)` only when
+    /// the nearest boundary is a `.git` pointer file (the only kind `admits`
+    /// needs to supplement with `info/exclude`).
+    fn nearest_gitfile_boundary(&self, start_dir: &Path, require_git: bool) -> Option<PathBuf> {
+        // Hot path: shared read lock, zero allocations when the nearest
+        // boundary is absent, a `.git/` directory, or `.jj`.
+        {
+            let cache = recover_read_lock(&self.boundary_cache);
+            if let Some(cached) = cache.get(start_dir) {
+                return match cached {
+                    Some(resolved) if resolved.kind == VcsMarkerKind::GitFile => {
+                        Some(resolved.boundary.clone())
+                    }
+                    _ => None,
+                };
+            }
+        }
+
+        // Cache miss: find the deepest cached ancestor under a brief read lock,
+        // then probe only the uncached directories below it.
+        let mut uncached: Vec<&Path> = Vec::new();
+        let mut inherited: Option<ResolvedVcsBoundary> = None;
+        {
+            let cache = recover_read_lock(&self.boundary_cache);
+            for dir in start_dir.ancestors() {
+                if let Some(cached) = cache.get(dir) {
+                    inherited = cached.clone();
+                    break;
+                }
+                uncached.push(dir);
+            }
+        }
+
+        let mut probed_count = 0usize;
+        let mut resolved = inherited;
+        for dir in &uncached {
+            probed_count += 1;
+            if let Some(kind) = self.probe_dir_vcs_marker(dir, require_git) {
+                resolved = Some(ResolvedVcsBoundary {
+                    boundary: (*dir).to_path_buf(),
+                    kind,
+                });
+                break;
+            }
+        }
+
+        {
+            let mut cache = recover_write_lock(&self.boundary_cache);
+            for dir in &uncached[..probed_count] {
+                cache
+                    .entry((*dir).to_path_buf())
+                    .or_insert_with(|| resolved.clone());
+            }
+        }
+
+        match resolved {
+            Some(found) if found.kind == VcsMarkerKind::GitFile => Some(found.boundary),
+            _ => None,
         }
     }
 
@@ -650,30 +761,31 @@ impl GitfileExcludeFilter {
         let Some(parent) = path.parent() else {
             return true;
         };
-        let Some(boundary) = nearest_vcs_boundary(parent, WALK_RULES.require_git) else {
-            return true;
-        };
         // Only `.git` pointer files need supplementing: `ignore` handles
         // `.git/` directories natively and `.jj` has no `info/exclude`.
-        let git_marker = boundary.join(".git");
-        if !fs::symlink_metadata(&git_marker).is_ok_and(|meta| meta.is_file()) {
+        let Some(boundary) = self.nearest_gitfile_boundary(parent, WALK_RULES.require_git) else {
             return true;
-        }
+        };
         let matcher = {
-            let mut cache = recover_lock(&self.cache);
-            if let Some(cached) = cache.get(boundary) {
-                cached.clone()
-            } else {
-                let compiled = self.compile_gitfile_exclude(boundary);
-                cache.insert(boundary.to_path_buf(), compiled.clone());
-                compiled
+            let cache = recover_read_lock(&self.cache);
+            cache.get(&boundary).cloned()
+        };
+        let matcher = match matcher {
+            Some(cached) => cached,
+            None => {
+                let compiled = self.compile_gitfile_exclude(&boundary);
+                let mut cache = recover_write_lock(&self.cache);
+                cache
+                    .entry(boundary.clone())
+                    .or_insert_with(|| compiled)
+                    .clone()
             }
         };
         let Some(matcher) = matcher else {
             return true;
         };
         match matcher.matched(path, is_dir) {
-            ignore::Match::Ignore(_) => has_higher_precedence_whitelist(path, is_dir, boundary),
+            ignore::Match::Ignore(_) => has_higher_precedence_whitelist(path, is_dir, &boundary),
             ignore::Match::None | ignore::Match::Whitelist(_) => true,
         }
     }
@@ -705,18 +817,21 @@ impl GitfileExcludeFilter {
     }
 }
 
-fn dir_has_vcs_boundary(dir: &Path, require_git: bool) -> bool {
-    if require_git {
-        fs::symlink_metadata(dir.join(".git")).is_ok() || dir.join(".jj").exists()
-    } else {
-        fs::symlink_metadata(dir.join(".git")).is_ok()
+fn probe_dir_vcs_marker_uncached(dir: &Path, require_git: bool) -> Option<VcsMarkerKind> {
+    if let Ok(meta) = fs::symlink_metadata(dir.join(".git")) {
+        if meta.is_file() {
+            return Some(VcsMarkerKind::GitFile);
+        }
+        return Some(VcsMarkerKind::GitDirOrOther);
     }
+    if require_git && dir.join(".jj").exists() {
+        return Some(VcsMarkerKind::Jj);
+    }
+    None
 }
 
-fn nearest_vcs_boundary(start_dir: &Path, require_git: bool) -> Option<&Path> {
-    start_dir
-        .ancestors()
-        .find(|dir| dir_has_vcs_boundary(dir, require_git))
+fn dir_has_vcs_boundary(dir: &Path, require_git: bool) -> bool {
+    probe_dir_vcs_marker_uncached(dir, require_git).is_some()
 }
 
 fn has_higher_precedence_whitelist(path: &Path, is_dir: bool, boundary: &Path) -> bool {
@@ -2678,14 +2793,46 @@ pub fn scan_tree_hashes_bounded(
     scan_tree_hashes_inner(root, Some(cancel), Some(max_source_bytes))
 }
 
-fn scan_tree_hashes_inner(
+/// Result of a single-pass traversal that collects both source file hashes and
+/// project manifests under the same ignore and `CACHEDIR.TAG` rules.
+pub struct ScannedTreeHashesAndManifests {
+    pub hashes: ScannedTreeHashes,
+    pub manifests: ProjectManifests,
+}
+
+/// Single-pass combined counterpart of [`scan_tree_hashes`] and
+/// [`collect_project_manifests`].
+pub fn scan_tree_hashes_and_manifests(
     root: &Path,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    scan_tree_hashes_and_manifests_inner(root, None, None)
+}
+
+/// Cancellable single-pass source hash and project manifest traversal.
+pub fn scan_tree_hashes_and_manifests_cancellable(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    scan_tree_hashes_and_manifests_inner(root, Some(cancel), None)
+}
+
+/// Cancellable and byte-bounded single-pass source hash and project manifest
+/// traversal.
+pub fn scan_tree_hashes_and_manifests_bounded(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_source_bytes: u64,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    scan_tree_hashes_and_manifests_inner(root, Some(cancel), Some(max_source_bytes))
+}
+
+fn hash_candidates_parallel(
+    candidates: Vec<(String, PathBuf)>,
+    mut report: DiscoveryReport,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashes> {
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
-    let (candidates, mut report) = walk_candidates(root, cancel)?;
-
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let over_budget = || {
         max_source_bytes
@@ -2742,6 +2889,331 @@ fn scan_tree_hashes_inner(
         .skipped_paths
         .sort_by(|left, right| left.0.cmp(&right.0));
     Ok(ScannedTreeHashes { hashes, report })
+}
+
+fn scan_tree_hashes_inner(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_source_bytes: Option<u64>,
+) -> anyhow::Result<ScannedTreeHashes> {
+    let (candidates, report) = walk_candidates(root, cancel)?;
+    hash_candidates_parallel(candidates, report, cancel, max_source_bytes)
+}
+
+fn scan_tree_hashes_and_manifests_inner(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_source_bytes: Option<u64>,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    let (candidates, report, manifests) = walk_candidates_and_manifests(root, cancel)?;
+    let hashes = hash_candidates_parallel(candidates, report, cancel, max_source_bytes)?;
+    Ok(ScannedTreeHashesAndManifests { hashes, manifests })
+}
+
+type WalkedCandidatesAndManifests = (Vec<(String, PathBuf)>, DiscoveryReport, ProjectManifests);
+
+fn walk_candidates_and_manifests(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<WalkedCandidatesAndManifests> {
+    if let Ok(metadata) = fs::metadata(root) {
+        if !metadata.is_dir() {
+            anyhow::bail!(
+                "{}: not a directory; a build root must be a directory",
+                root.display()
+            );
+        }
+    }
+
+    let policy = std::sync::Arc::new(PathPolicy::for_root(root));
+    let policy_filter = std::sync::Arc::clone(&policy);
+    let pruned: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiscoverySkipReason>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let unreadable = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+    let marker_errors =
+        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, String>::new()));
+    let walk_root = root.to_path_buf();
+    let pruned_writer = std::sync::Arc::clone(&pruned);
+    let unreadable_writer = std::sync::Arc::clone(&unreadable);
+    let marker_error_writer = std::sync::Arc::clone(&marker_errors);
+
+    let walker = walk_builder_with_filter(root, None, move |entry| {
+        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        if entry.path() == walk_root {
+            return true;
+        }
+        let policy_reason = entry
+            .path()
+            .strip_prefix(&walk_root)
+            .ok()
+            .and_then(Path::to_str)
+            .and_then(|rel_str| repo_relative_key(rel_str).ok())
+            .and_then(|rel_key| {
+                policy_filter
+                    .evaluate_dir(&rel_key)
+                    .map(|reason| (rel_key, reason))
+            });
+
+        if let Some((rel_key, reason)) = policy_reason {
+            // VCS and DevMap state directories (.git, .jj, .devmap, etc.) hold
+            // neither source files nor project manifests, so prune immediately.
+            if matches!(reason, DiscoverySkipReason::NonSource) {
+                recover_lock(&pruned_writer).insert(rel_key, reason);
+                return false;
+            }
+            // Policy-excluded directories (e.g. testdata/, vendor/grammars) are
+            // recorded once at the shallowest excluded ancestor for the
+            // discovery report, while still descending for manifests unless
+            // tagged with CACHEDIR.TAG.
+            let parent_already_excluded = Path::new(&rel_key)
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|parent| !parent.is_empty())
+                .is_some_and(|parent| policy_filter.evaluate_dir(parent).is_some());
+            if !parent_already_excluded {
+                recover_lock(&pruned_writer).insert(rel_key, reason);
+            }
+            return match is_cache_directory(entry.path()) {
+                Ok(tagged) => !tagged,
+                Err(error) => {
+                    if fs::read_dir(entry.path()).is_err() {
+                        return true;
+                    }
+                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                        recover_lock(&marker_error_writer).insert(
+                            relative.to_string_lossy().replace('\\', "/"),
+                            format!("CACHEDIR.TAG could not be examined: {error}"),
+                        );
+                    }
+                    false
+                }
+            };
+        }
+
+        match is_cache_directory(entry.path()) {
+            Ok(false) => true,
+            Ok(true) => {
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    recover_lock(&pruned_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        DiscoverySkipReason::NonSource,
+                    );
+                }
+                false
+            }
+            Err(error) => {
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    let rel = relative.to_string_lossy().replace('\\', "/");
+                    recover_lock(&unreadable_writer).insert(rel.clone(), error.to_string());
+                    if fs::read_dir(entry.path()).is_ok() {
+                        recover_lock(&marker_error_writer)
+                            .insert(rel, format!("CACHEDIR.TAG could not be examined: {error}"));
+                    }
+                }
+                false
+            }
+        }
+    })
+    .build_parallel();
+
+    struct SharedWalkState {
+        candidates: Vec<(String, PathBuf)>,
+        skipped_paths: Vec<(String, DiscoverySkipReason)>,
+        fatal: Option<ignore::Error>,
+    }
+
+    let shared = std::sync::Mutex::new(SharedWalkState {
+        candidates: Vec::new(),
+        skipped_paths: Vec::new(),
+        fatal: None,
+    });
+    let found = std::sync::Mutex::new(crate::gomod::Found::default());
+
+    walker.run(|| {
+        let policy = std::sync::Arc::clone(&policy);
+        let shared = &shared;
+        let found = &found;
+        Box::new(move |result| {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return ignore::WalkState::Quit;
+            }
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let named = walk_error_path(&error)
+                        .and_then(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
+                        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                        .filter(|relative| !relative.is_empty());
+                    match named {
+                        Some(relative) => {
+                            if !policy.is_excluded(&relative) {
+                                recover_lock(shared).skipped_paths.push((
+                                    relative,
+                                    DiscoverySkipReason::Unreadable {
+                                        reason: error.to_string(),
+                                    },
+                                ));
+                            }
+                            return ignore::WalkState::Continue;
+                        }
+                        None => {
+                            recover_lock(shared).fatal.get_or_insert(error);
+                            return ignore::WalkState::Quit;
+                        }
+                    }
+                }
+            };
+
+            // Collect project manifests on the same pass.
+            crate::gomod::visit_manifest_entry(root, &entry, found);
+
+            // Real directories are never source candidates; skip `candidate_kind`.
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                return ignore::WalkState::Continue;
+            }
+
+            let p = entry.path();
+            let Ok(rel) = p.strip_prefix(root) else {
+                return ignore::WalkState::Continue;
+            };
+            // Entries inside a policy-excluded directory were already accounted
+            // for at the directory level in `pruned` (matching `walk_candidates`).
+            if let Some(parent_str) = rel
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|parent| !parent.is_empty())
+            {
+                if let Ok(parent_key) = repo_relative_key(parent_str) {
+                    if policy.evaluate_dir(&parent_key).is_some() {
+                        return ignore::WalkState::Continue;
+                    }
+                }
+            }
+
+            let candidate = match candidate_kind(root, p) {
+                CandidateKind::File { bytes } => Ok(bytes),
+                CandidateKind::Refused(reason) => Err(reason),
+                CandidateKind::Undecidable(reason) => {
+                    Err(DiscoverySkipReason::Unreadable { reason })
+                }
+                CandidateKind::Directory
+                | CandidateKind::LinkedDirectory
+                | CandidateKind::Other
+                | CandidateKind::Absent => return ignore::WalkState::Continue,
+            };
+
+            let Some(rel_str) = rel.to_str() else {
+                recover_lock(shared).skipped_paths.push((
+                    rel.to_string_lossy().into_owned(),
+                    DiscoverySkipReason::NonUtf8Path,
+                ));
+                return ignore::WalkState::Continue;
+            };
+            let rel_str = match repo_relative_key(rel_str) {
+                Ok(key) => key,
+                Err(reason) => {
+                    let reason = match policy.evaluate(rel_str) {
+                        PathVerdict::Indexable => reason,
+                        PathVerdict::NotSource => DiscoverySkipReason::NonSource,
+                        PathVerdict::ExcludedByPolicy { rule } => {
+                            DiscoverySkipReason::ExcludedByPolicy { rule }
+                        }
+                    };
+                    recover_lock(shared)
+                        .skipped_paths
+                        .push((rel_str.to_string(), reason));
+                    return ignore::WalkState::Continue;
+                }
+            };
+            if let Err(reason @ DiscoverySkipReason::EscapesRoot { .. }) = &candidate {
+                if !policy.is_excluded(&rel_str)
+                    && fs::metadata(p).is_ok_and(|target| target.is_dir())
+                {
+                    recover_lock(shared)
+                        .skipped_paths
+                        .push((rel_str, reason.clone()));
+                    return ignore::WalkState::Continue;
+                }
+            }
+            match policy.evaluate(&rel_str) {
+                PathVerdict::Indexable => {}
+                PathVerdict::NotSource => {
+                    recover_lock(shared)
+                        .skipped_paths
+                        .push((rel_str, DiscoverySkipReason::NonSource));
+                    return ignore::WalkState::Continue;
+                }
+                PathVerdict::ExcludedByPolicy { rule } => {
+                    recover_lock(shared)
+                        .skipped_paths
+                        .push((rel_str, DiscoverySkipReason::ExcludedByPolicy { rule }));
+                    return ignore::WalkState::Continue;
+                }
+            }
+            let bytes = match candidate {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    recover_lock(shared).skipped_paths.push((rel_str, reason));
+                    return ignore::WalkState::Continue;
+                }
+            };
+            if bytes > MAX_SOURCE_BYTES {
+                recover_lock(shared).skipped_paths.push((
+                    rel_str,
+                    DiscoverySkipReason::Oversized {
+                        bytes,
+                        limit: MAX_SOURCE_BYTES,
+                    },
+                ));
+                return ignore::WalkState::Continue;
+            }
+            recover_lock(shared)
+                .candidates
+                .push((rel_str, p.to_path_buf()));
+            ignore::WalkState::Continue
+        })
+    });
+
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(BuildCancelled.into());
+    }
+
+    let SharedWalkState {
+        candidates,
+        mut skipped_paths,
+        fatal,
+    } = shared
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(error) = fatal {
+        return Err(error.into());
+    }
+
+    for (directory, reason) in recover_lock(&pruned).iter() {
+        skipped_paths.push((directory.clone(), reason.clone()));
+    }
+    for (directory, reason) in recover_lock(&unreadable).iter() {
+        skipped_paths.push((
+            directory.clone(),
+            DiscoverySkipReason::Unreadable {
+                reason: format!("CACHEDIR.TAG could not be examined: {reason}"),
+            },
+        ));
+    }
+
+    let found = found
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let marker_errors = std::mem::take(&mut *recover_lock(&marker_errors));
+    let manifests = crate::gomod::finalize_project_manifests(root, found, marker_errors)?;
+
+    let report = DiscoveryReport {
+        yielded_paths: Vec::new(),
+        skipped_paths,
+    };
+    Ok((candidates, report, manifests))
 }
 
 fn scan_tree_inner(
@@ -4022,6 +4494,144 @@ mod ignore_walk_stability_tests {
             .collect();
         assert_eq!(streamed.hashes, full_hashes);
         assert_eq!(streamed.report.yielded_paths, full.report.yielded_paths);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gitfile_exclude_filter_probes_each_unique_directory_at_most_once() {
+        let root = scratch_repo("vcs-boundary-cache");
+        // Root has a `.git/` directory from `scratch_repo`.
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("a/b/c/file_{i}.py")), "x = 1\n").unwrap();
+        }
+
+        // Nested submodule/worktree with a `.git` pointer file and `info/exclude`.
+        let gitdir = root.join(".git/modules/sub");
+        std::fs::create_dir_all(gitdir.join("info")).unwrap();
+        std::fs::write(
+            gitdir.join("info/exclude"),
+            "ignored_by_exclude.py\nkept_by_whitelist.py\n",
+        )
+        .unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(sub.join("nested")).unwrap();
+        std::fs::write(sub.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        std::fs::write(sub.join(".gitignore"), "!kept_by_whitelist.py\n").unwrap();
+        std::fs::write(sub.join("nested/ignored_by_exclude.py"), "x = 1\n").unwrap();
+        std::fs::write(sub.join("nested/kept_by_whitelist.py"), "x = 2\n").unwrap();
+        for i in 0..10 {
+            std::fs::write(sub.join(format!("nested/normal_{i}.py")), "x = 3\n").unwrap();
+        }
+
+        // Nested `.jj` directory.
+        let jj_sub = root.join("jj_sub");
+        std::fs::create_dir_all(jj_sub.join(".jj")).unwrap();
+        std::fs::create_dir_all(jj_sub.join("deep")).unwrap();
+        for i in 0..5 {
+            std::fs::write(jj_sub.join(format!("deep/f_{i}.py")), "x = 4\n").unwrap();
+        }
+
+        let filter = super::GitfileExcludeFilter::new(None);
+        let probe_counter = std::sync::Arc::clone(&filter.probe_count);
+        let mut builder = super::base_walk_builder(&root);
+        builder.filter_entry(move |entry| filter.admits(entry));
+
+        let mut seen_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut unique_dirs: std::collections::BTreeSet<PathBuf> =
+            std::collections::BTreeSet::new();
+        for entry in builder.build().flatten() {
+            if let Some(parent) = entry.path().parent() {
+                if entry.depth() > 0 {
+                    unique_dirs.insert(parent.to_path_buf());
+                }
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                if let Ok(rel) = entry.path().strip_prefix(&root) {
+                    seen_files.insert(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+
+        // Verify ignore precedence: `info/exclude` drops `ignored_by_exclude.py`,
+        // while `.gitignore` whitelist keeps `kept_by_whitelist.py`.
+        assert!(
+            !seen_files.contains("sub/nested/ignored_by_exclude.py"),
+            "info/exclude behind .git pointer file must exclude ignored_by_exclude.py"
+        );
+        assert!(
+            seen_files.contains("sub/nested/kept_by_whitelist.py"),
+            ".gitignore whitelist must override info/exclude"
+        );
+        assert!(seen_files.contains("a/b/c/file_0.py"));
+        assert!(seen_files.contains("jj_sub/deep/f_0.py"));
+
+        // Verify at-most-once probing per unique directory in the walked tree.
+        let probes = probe_counter.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            probes <= unique_dirs.len(),
+            "expected at most {} probes (unique parent dirs), got {} (dirs: {:?})",
+            unique_dirs.len(),
+            probes,
+            unique_dirs
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_tree_hashes_and_manifests_matches_separate_passes() {
+        let root = scratch_repo("combined-single-pass");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.go"), "package main\nfunc main() {}\n").unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name": "app"}"#).unwrap();
+
+        // Tagged cache directory must be pruned identically by both passes.
+        std::fs::create_dir_all(root.join("cached")).unwrap();
+        std::fs::write(
+            root.join("cached/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("cached/ignored.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join("cached/go.mod"), "module should.not/be/read\n").unwrap();
+
+        // Policy-excluded directory (`testdata/`) holding a broken manifest:
+        // source files under `testdata/` are excluded at the dir level, while
+        // the manifest refusal is still captured just like `collect_project_manifests`.
+        std::fs::create_dir_all(root.join("testdata/broken")).unwrap();
+        std::fs::write(root.join("testdata/broken/sample.py"), "def f(): pass\n").unwrap();
+        std::fs::write(root.join("testdata/broken/go.mod"), "// no module line\n").unwrap();
+
+        let separate_hashes = super::scan_tree_hashes(&root).expect("scan_tree_hashes");
+        let separate_manifests =
+            super::collect_project_manifests(&root).expect("collect_project_manifests");
+        let combined =
+            super::scan_tree_hashes_and_manifests(&root).expect("scan_tree_hashes_and_manifests");
+
+        assert_eq!(combined.hashes.hashes, separate_hashes.hashes);
+        assert_eq!(
+            combined.hashes.report.yielded_paths,
+            separate_hashes.report.yielded_paths
+        );
+        assert_eq!(
+            combined.hashes.report.skipped_paths,
+            separate_hashes.report.skipped_paths
+        );
+        assert_eq!(combined.manifests.go_modules, separate_manifests.go_modules);
+        assert_eq!(combined.manifests.refusals, separate_manifests.refusals);
+        assert_eq!(combined.manifests.examined, separate_manifests.examined);
+        assert!(
+            combined
+                .manifests
+                .refusals
+                .iter()
+                .any(|(path, _)| path == "testdata/broken/go.mod"),
+            "broken manifest under testdata/ must be detected in refusals: {:?}",
+            combined.manifests.refusals
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

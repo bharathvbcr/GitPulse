@@ -195,8 +195,11 @@ fn path_fixture() -> Resolver {
 #[cfg(feature = "parse")]
 fn each_language_resolves_import_paths_by_its_own_rules() {
     let resolver = path_fixture();
-    let resolve =
-        |file: &str, lang: &str, spec: &str| resolver.resolve_import_path(file, lang, spec);
+    let resolve = |file: &str, lang: &str, spec: &str| {
+        resolver
+            .resolve_import_path(file, lang, spec)
+            .map(ResolvedImportTarget::into_path)
+    };
 
     // TypeScript: a relative specifier is tried against each extension and
     // then against an index file.
@@ -312,7 +315,11 @@ fn python_relative_imports_resolve_in_the_importing_package_only() {
         .collect();
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
-    let resolve = |file: &str, spec: &str| resolver.resolve_import_path(file, "python", spec);
+    let resolve = |file: &str, spec: &str| {
+        resolver
+            .resolve_import_path(file, "python", spec)
+            .map(ResolvedImportTarget::into_path)
+    };
 
     assert_eq!(
         resolve("main.py", ".util").as_deref(),

@@ -23,51 +23,64 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use arch::{
-    analyze_architecture, diff_architecture, infer_subsystem, is_architectural_edge_kind,
-    is_excluded_cycle_path, is_module_barrel, normalize_go_package_target, ArchAnalysis, ArchDiff,
-    BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
-    SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
-    SUBSYSTEM_CYCLE_EDGE_CAP,
+    analyze_architecture, analyze_architecture_with_context, diff_architecture,
+    diff_architecture_with_context, infer_layer, infer_subsystem, is_architectural_edge_kind,
+    is_excluded_cycle_path, is_module_barrel, layer_rank, normalize_go_package_target,
+    resolve_subsystem_with_context, ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig,
+    BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef,
+    SubsystemEdge, SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION,
+    DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
 };
 pub use bloat::{
-    analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
-    OversizedSymbol, SymbolSizeRecord, DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS,
-    DEFAULT_MIN_FILE_BODY_NODES, DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS,
-    DEFAULT_MIN_SYMBOL_BYTES,
+    analyze_bloat, analyze_bloat_with_context, symbol_sizes_from_extractions, BloatOptions,
+    BloatSummary, BloatThresholds, GodFile, OversizedSymbol, SymbolSizeRecord,
+    DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS, DEFAULT_MIN_FILE_BODY_NODES,
+    DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS, DEFAULT_MIN_SYMBOL_BYTES,
 };
 pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
-    clone_signatures_under, group_clones, group_clones_with_options, path_is_under, CloneCandidate,
-    CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember,
-    CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY,
+    clone_group_confidence, clone_signatures_under, group_clones, group_clones_with_options,
+    path_is_under, CloneCandidate, CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions,
+    CloneKind, CloneMember, CloneSignatureFilter, CloneSummary, StreamingCloneAggregator,
+    DEFAULT_NEAR_MIN_SIMILARITY, MAX_LSH_BUCKET, MAX_LSH_COMPARISONS_PER_SHARD,
 };
 pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{
-    dead_clusters, DeadClusterReport, DeadClusterScan, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
-    DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+    dead_clusters, merge_partitioned_dead_clusters, summarize_repo_scc, DeadClusterReport,
+    DeadClusterScan, FileDeclDep, QuotientNode, RepoFileDeclSummary, RepoSccSummary, SinkSccNode,
+    DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE, DEAD_CLUSTER_MEMBER_CAP,
+    DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    graph_intel, graph_intel_with_options, graph_intel_with_sizes, FileChurn, GodNode, GraphIntel,
-    GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
+    compute_precomputed_intel, god_node_path_and_name, graph_intel, graph_intel_with_options,
+    graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn, FileCouplingRecord, GodNode,
+    GraphIntel, GraphIntelCaps, Hotspot, ImportCycle, PrecomputedGraphIntel, GOD_NODE_CAP,
+    HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
-    analyze_liveness, analyze_liveness_with_coverage, confident_tier_eligible,
+    analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
+    confident_tier_eligible, confident_tier_eligible_any, confident_tier_scopes,
     confident_tier_unproven_reason, earned_confident_tier, exempt_symbol_names, exemption_token,
     extraction_coverage, extraction_gaps, language_can_reference, partial_parse_severity,
-    DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry, LivenessOutcome,
-    CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
+    ConfidentScope, DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry,
+    LivenessOutcome, CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
     COVERAGE_LOSS_CONFIDENCE_CAP, COVERAGE_LOSS_REASON, EXPORTED_NOT_EXAMINED_REASON,
     EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
     GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,
     HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED, OBJECT_LITERAL_MEMBER,
-    ONLY_DEAD_CALLERS_REASON, TRANSITIVE_DEAD_CONFIDENCE, UNPROVEN_TIER_CONFIDENCE,
-    UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
+    ONLY_DEAD_CALLERS_REASON, TEST_SCOPE_EXEMPT_REASON, TRANSITIVE_DEAD_CONFIDENCE,
+    UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
 };
 pub use model::*;
 pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
-pub use unwired::{unwired_candidates, UnwiredExcluded, UnwiredScan};
+pub use unwired::{
+    calibrate_unwired_confidence, extract_unwired_repo_summary, extract_wiring_file_edges,
+    unwired_candidates, unwired_candidates_from_summaries, UnwiredCandidate, UnwiredExcluded,
+    UnwiredFileSummary, UnwiredReason, UnwiredScan, UNWIRED_DIRECT_CONFIDENCE,
+    UNWIRED_ISOLATED_CYCLE_CONFIDENCE, UNWIRED_LEGACY_CONFIDENCE, UNWIRED_PEELED_CHAIN_CONFIDENCE,
+};
 
 use devmap_extract::model::*;
 use devmap_resolve::model::*;

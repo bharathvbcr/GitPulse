@@ -98,6 +98,9 @@ impl Resolver {
             let mut by_line: BTreeMap<u32, Vec<(usize, &str)>> = BTreeMap::new();
 
             for lit in &ext.literals {
+                if lit.in_cfg_test {
+                    continue;
+                }
                 let value = lit.value.as_str();
                 if let Some(node_id) = contract_by_unique_id.get(value) {
                     matched_contracts.insert(node_id.clone());
@@ -391,6 +394,86 @@ func check() string { return "health carries no schema_version; protocols/exampl
                 .iter()
                 .any(|e| e.edge_kind == EdgeKind::DependsOn),
             "ambiguous contract ID must not bind"
+        );
+    }
+
+    #[test]
+    fn cfg_test_literals_do_not_emit_contract_depends_on_edges() {
+        let manifests = ProjectManifests {
+            contracts: vec![
+                ContractArtifact {
+                    path: "protocols/test-paths/v1.json".to_string(),
+                    ids: vec!["test-paths/v1".to_string()],
+                },
+                ContractArtifact {
+                    path: "protocols/devmap/tools.v1.json".to_string(),
+                    ids: vec!["devmap-tools/v1".to_string()],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let extractions = vec![
+            // Production module whose only reference to test-paths/v1.json sits inside #[cfg(test)].
+            extract_file(
+                "rust/dc-verify/src/rigor.rs",
+                r#"pub fn check() -> bool { true }
+
+#[cfg(test)]
+mod tests {
+    const FIXTURE: &str = include_str!("../../../protocols/test-paths/v1.json");
+    const ID: &str = "test-paths/v1";
+
+    #[test]
+    fn conformance() {
+        let joined = format!("{}/{}/{}", "protocols", "test-paths", "v1.json");
+        let _ = (FIXTURE, ID, joined);
+    }
+}
+"#,
+            ),
+            // Production module referencing a production contract outside #[cfg(test)] and a test fixture inside #[cfg(test)].
+            extract_file(
+                "rust/devmap-query/src/guides.rs",
+                r#"pub const TOOLS_CONTRACT: &str = "devmap-tools/v1";
+
+#[cfg(test)]
+mod tests {
+    const FIXTURE: &str = include_str!("../../../protocols/test-paths/v1.json");
+    #[test]
+    fn check() { let _ = FIXTURE; }
+}
+"#,
+            ),
+        ];
+
+        // `devmap literals` must still surface the #[cfg(test)] literal.
+        assert!(
+            extractions[0]
+                .literals
+                .iter()
+                .any(|lit| lit.value == "../../../protocols/test-paths/v1.json" && lit.in_cfg_test),
+            "cfg(test) literal must remain indexed with in_cfg_test = true"
+        );
+
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&extractions);
+        let result = resolver.resolve_all(&extractions).unwrap();
+
+        let depends_on: Vec<(&str, &str)> = result
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::DependsOn)
+            .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+            .collect();
+
+        assert_eq!(
+            depends_on,
+            vec![(
+                "rust/devmap-query/src/guides.rs",
+                "contract:protocols/devmap/tools.v1.json",
+            )]
         );
     }
 }

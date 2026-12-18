@@ -1893,6 +1893,15 @@ impl Store {
         self.status_inner(db_path, None)
     }
 
+    /// Snapshot-only status that reads SQLite state and analyzer currency
+    /// without walking the working tree (`--no-freshness-walk`).
+    ///
+    /// Leaves `source_freshness` as `None` with an explicit opt-out reason so
+    /// callers never mistake an unverified snapshot for a verified clean tree.
+    pub fn status_without_freshness_walk(&self, db_path: &str) -> Result<StoreStatus> {
+        self.status_body(db_path, None, false)
+    }
+
     /// [`Self::status`] whose tree walk stops when `cancel` is set.
     ///
     /// A cancelled walk is an error (`devmap_extract::BuildCancelled`, found by
@@ -1922,7 +1931,7 @@ impl Store {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<StoreStatus> {
         let Some(cancel) = cancel else {
-            return self.status_body(db_path, None);
+            return self.status_body(db_path, None, true);
         };
         let relay = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
             cancel.load(std::sync::atomic::Ordering::SeqCst),
@@ -1961,7 +1970,7 @@ impl Store {
                 handle,
             };
             let _waits = crate::db::WalkCancelScope::enter(relay);
-            self.status_body(db_path, Some(cancel))
+            self.status_body(db_path, Some(cancel), true)
         })
     }
 
@@ -1969,6 +1978,7 @@ impl Store {
         &self,
         db_path: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        verify_source: bool,
     ) -> Result<StoreStatus> {
         let mut status = self.status_snapshot(db_path)?;
         if let Some(generation) = status.latest_generation {
@@ -2002,28 +2012,41 @@ impl Store {
                             (None, Some(format!("analyzer freshness unverified: {error}")))
                         }
                     };
-                let (source_freshness, source_reason, source_delta) =
-                    self.source_snapshot_mismatch(generation, cancel, None)?;
-                status.source_freshness = source_freshness;
-                status.source_delta = source_delta;
-                status.analyzer_freshness = analyzer_freshness;
-                status.degraded_reason =
-                    devmap_analyze::combine_reasons(source_reason, analyzer_reason);
-                // Both checks describe the same generation or neither may certify it.
-                let (after_generation, after_pending) = self.generation_and_pending()?;
-                if after_generation != Some(generation) || after_pending != 0 {
+                if verify_source {
+                    let (source_freshness, source_reason, source_delta) =
+                        self.source_snapshot_mismatch(generation, cancel, None)?;
+                    status.source_freshness = source_freshness;
+                    status.source_delta = source_delta;
+                    status.analyzer_freshness = analyzer_freshness;
+                    status.degraded_reason =
+                        devmap_analyze::combine_reasons(source_reason, analyzer_reason);
+                    // Both checks describe the same generation or neither may certify it.
+                    let (after_generation, after_pending) = self.generation_and_pending()?;
+                    if after_generation != Some(generation) || after_pending != 0 {
+                        status.source_freshness = None;
+                        status.source_delta = None;
+                        status.analyzer_freshness = None;
+                        status.degraded_reason = Some(
+                            "index changed during freshness verification; retry status".to_string(),
+                        );
+                    }
+                    self.remember_source_freshness(
+                        generation,
+                        status.source_freshness,
+                        status.degraded_reason.clone(),
+                    );
+                } else {
                     status.source_freshness = None;
                     status.source_delta = None;
-                    status.analyzer_freshness = None;
-                    status.degraded_reason = Some(
-                        "index changed during freshness verification; retry status".to_string(),
+                    status.analyzer_freshness = analyzer_freshness;
+                    status.degraded_reason = devmap_analyze::combine_reasons(
+                        Some(
+                            "source freshness unverified: skipped by --no-freshness-walk"
+                                .to_string(),
+                        ),
+                        analyzer_reason,
                     );
                 }
-                self.remember_source_freshness(
-                    generation,
-                    status.source_freshness,
-                    status.degraded_reason.clone(),
-                );
             }
         }
         Ok(status)
@@ -2537,16 +2560,18 @@ generation {latest}; run `devmap status` to re-verify",
             return Err(error);
         }
         let scan = match (cancel, max_source_bytes) {
-            (Some(flag), Some(limit)) => {
-                devmap_extract::scan_tree_hashes_bounded(Path::new(&root), flag, limit)
-            }
+            (Some(flag), Some(limit)) => devmap_extract::scan_tree_hashes_and_manifests_bounded(
+                Path::new(&root),
+                flag,
+                limit,
+            ),
             (Some(flag), None) => {
-                devmap_extract::scan_tree_hashes_cancellable(Path::new(&root), flag)
+                devmap_extract::scan_tree_hashes_and_manifests_cancellable(Path::new(&root), flag)
             }
-            (None, _) => devmap_extract::scan_tree_hashes(Path::new(&root)),
+            (None, _) => devmap_extract::scan_tree_hashes_and_manifests(Path::new(&root)),
         };
-        let scanned = match scan {
-            Ok(scanned) => scanned,
+        let (scanned, manifests) = match scan {
+            Ok(combined) => (combined.hashes, combined.manifests),
             // A walk the caller stopped is not a walk that found a problem:
             // it carries no verdict at all, so it is an error and not an
             // "unverified" status that would be remembered for the generation.
@@ -2592,36 +2617,11 @@ generation {latest}; run `devmap status` to re-verify",
                 }),
             ));
         }
-        // The manifests too: the stored inventory holds the ones the resolver
-        // could not read, so a comparison against discovery alone would call
-        // every such generation stale, and miss a manifest that broke or was
-        // repaired while no source moved.
-        if let Some(error) = stopped() {
-            return Err(error);
-        }
-        let manifests = match cancel {
-            Some(flag) => {
-                devmap_extract::collect_project_manifests_cancellable(Path::new(&root), flag)
-            }
-            None => devmap_extract::collect_project_manifests(Path::new(&root)),
-        };
-        let manifests = match manifests {
-            Ok(manifests) => manifests,
-            Err(error) if error.is::<devmap_extract::BuildCancelled>() => {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    devmap_extract::BuildCancelled,
-                )));
-            }
-            Err(error) => {
-                return Ok((
-                    None,
-                    Some(format!(
-                        "source freshness unverified: project manifests could not be read ({error})"
-                    )),
-                    None,
-                ));
-            }
-        };
+        // The manifests too (collected during the same traversal above): the
+        // stored inventory holds the ones the resolver could not read, so a
+        // comparison against discovery alone would call every such generation
+        // stale, and miss a manifest that broke or was repaired while no source
+        // moved.
         let current = crate::DiscoveryInventory::of(&scanned.report, &manifests);
         if current.refusals != stored.refusals {
             return Ok((

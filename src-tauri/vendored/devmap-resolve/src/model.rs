@@ -101,7 +101,7 @@ impl LangFamily {
             // `Widget.svelte::renderWidget` resolved to
             // `Vault.sol::Vault.helperOnlyInSolidity` at 0.9, and the same
             // file's call to a real `helpers.ts` export produced no edge at all.
-            "svelte" | "vue" | "astro" | "liquid" => LangFamily::JsTs,
+            "svelte" | "vue" | "astro" | "liquid" | "html" => LangFamily::JsTs,
             "erlang" => LangFamily::Erlang,
             "nix" => LangFamily::Nix,
             "pascal" => LangFamily::Pascal,
@@ -146,6 +146,38 @@ impl LangFamily {
     /// recorded in `generation_unresolved`, so nothing goes missing silently.
     pub fn admits(self, other: Self) -> bool {
         self == other && self != LangFamily::Generic
+    }
+
+    /// Deterministic lowercase scope identifier used as `scope_id` for
+    /// `scope_kind = 'lang'` rows in `generation_scoped_attribution_buckets`.
+    pub fn scope_id(self) -> &'static str {
+        match self {
+            LangFamily::Python => "python",
+            LangFamily::JsTs => "js_ts",
+            LangFamily::Go => "go",
+            LangFamily::Rust => "rust",
+            LangFamily::CStyle => "c_style",
+            LangFamily::Java => "java",
+            LangFamily::CSharp => "csharp",
+            LangFamily::Swift => "swift",
+            LangFamily::Kotlin => "kotlin",
+            LangFamily::Ruby => "ruby",
+            LangFamily::Php => "php",
+            LangFamily::Scala => "scala",
+            LangFamily::Lua => "lua",
+            LangFamily::R => "r",
+            LangFamily::Dart => "dart",
+            LangFamily::Erlang => "erlang",
+            LangFamily::Nix => "nix",
+            LangFamily::Pascal => "pascal",
+            LangFamily::Shell => "shell",
+            LangFamily::Solidity => "solidity",
+            LangFamily::Sql => "sql",
+            LangFamily::Hcl => "hcl",
+            LangFamily::Protobuf => "protobuf",
+            LangFamily::Powershell => "powershell",
+            LangFamily::Generic => "generic",
+        }
     }
 }
 

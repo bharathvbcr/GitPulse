@@ -32,8 +32,13 @@
 
 use tree_sitter::Node;
 
-use super::scope::{clamp_receiver, enclosing_emitted_symbol};
-use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use super::scope::{
+    clamp_receiver, enclosing_emitted_symbol, finish_value_chain, MAX_CHAIN_SEGMENTS,
+};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
+    ReferenceKind,
+};
 use crate::treesitter::{get_node_text, node_span, split_call_target};
 
 /// Calls made by PHP code.
@@ -48,7 +53,7 @@ pub(crate) fn extract_php_calls(
     calls: &mut Vec<ExtractedCall>,
     references: &mut Vec<ExtractedReference>,
 ) {
-    let (callee_name, receiver_expr, target, reference_kind) = match node.kind() {
+    let (callee_name, receiver_expr, receiver_chain, target, reference_kind) = match node.kind() {
         "function_call_expression" => {
             let Some(function) = node.child_by_field_name("function") else {
                 return;
@@ -59,7 +64,7 @@ pub(crate) fn extract_php_calls(
             let Some((callee, _)) = split_call_target(name_node, source) else {
                 return;
             };
-            (callee, namespace, name_node, ReferenceKind::Call)
+            (callee, namespace, None, name_node, ReferenceKind::Call)
         }
         "member_call_expression" | "nullsafe_member_call_expression" => {
             let Some(name_node) = node.child_by_field_name("name") else {
@@ -72,10 +77,17 @@ pub(crate) fn extract_php_calls(
             let Some((callee, _)) = split_call_target(name_node, source) else {
                 return;
             };
-            let receiver = node
-                .child_by_field_name("object")
-                .and_then(|object| clamp_receiver(&get_node_text(object, source)));
-            (callee, receiver, name_node, ReferenceKind::Call)
+            let (receiver, receiver_chain) = match node.child_by_field_name("object") {
+                Some(object) => php_receiver(object, source),
+                None => (None, None),
+            };
+            (
+                callee,
+                receiver,
+                receiver_chain,
+                name_node,
+                ReferenceKind::Call,
+            )
         }
         "scoped_call_expression" => {
             let Some(name_node) = node.child_by_field_name("name") else {
@@ -90,7 +102,7 @@ pub(crate) fn extract_php_calls(
             let receiver = node
                 .child_by_field_name("scope")
                 .and_then(|scope| php_scope_expr(scope, source));
-            (callee, receiver, name_node, ReferenceKind::Call)
+            (callee, receiver, None, name_node, ReferenceKind::Call)
         }
         // `new Widget(3)` constructs `Widget`. This node labels no child, so
         // the class is the first named child; `new $cls()` and `new class {…}`
@@ -107,7 +119,13 @@ pub(crate) fn extract_php_calls(
             let Some((callee, _)) = split_call_target(name_node, source) else {
                 return;
             };
-            (callee, namespace, name_node, ReferenceKind::Constructor)
+            (
+                callee,
+                namespace,
+                None,
+                name_node,
+                ReferenceKind::Constructor,
+            )
         }
         _ => return,
     };
@@ -127,9 +145,132 @@ pub(crate) fn extract_php_calls(
         caller_symbol,
         callee_name,
         receiver_expr,
-        receiver_chain: None,
+        receiver_chain,
         span: node_span(node),
     });
+}
+
+/// The receiver of a PHP member call, paired with structured chain metadata
+/// when the object is a chained property access, method call, or constructor.
+fn php_receiver(object: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
+    let chain = collect_php_receiver_chain(object, source).and_then(finish_value_chain);
+    (clamp_receiver(&get_node_text(object, source)), chain)
+}
+
+/// Collects typed steps of a PHP receiver chain (`member_access_expression`,
+/// `member_call_expression`, `nullsafe_*`, `scoped_call_expression`,
+/// `object_creation_expression`, `function_call_expression`, `variable_name`)
+/// in leaf-to-root order, bounded to [`MAX_CHAIN_SEGMENTS`].
+fn collect_php_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
+    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
+    let mut reversed = Vec::new();
+    for _ in 0..MAX_WALK_ITERATIONS {
+        if reversed.len() >= MAX_CHAIN_SEGMENTS {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_expression" => {
+                if node.named_child_count() != 1 {
+                    return None;
+                }
+                node = node.named_child(0)?;
+            }
+            "member_access_expression" | "nullsafe_member_access_expression" => {
+                let name_node = node.child_by_field_name("name")?;
+                if name_node.kind() != "name" {
+                    return None;
+                }
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Field,
+                    name,
+                });
+                node = node.child_by_field_name("object")?;
+            }
+            "member_call_expression" | "nullsafe_member_call_expression" => {
+                let name_node = node.child_by_field_name("name")?;
+                if name_node.kind() != "name" {
+                    return None;
+                }
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::MethodCall,
+                    name,
+                });
+                node = node.child_by_field_name("object")?;
+            }
+            "scoped_call_expression" => {
+                let name_node = node.child_by_field_name("name")?;
+                if name_node.kind() != "name" {
+                    return None;
+                }
+                let name = get_node_text(name_node, source);
+                let scope = node
+                    .child_by_field_name("scope")
+                    .and_then(|s| php_scope_expr(s, source))?;
+                if name.is_empty() || scope.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::MethodCall,
+                    name,
+                });
+                if reversed.len() >= MAX_CHAIN_SEGMENTS {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name: scope,
+                });
+                return Some(reversed);
+            }
+            "object_creation_expression" => {
+                let constructed = node.named_child(0)?;
+                let (name_node, _) = php_callee_name_node(constructed, source)?;
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Constructor,
+                    name,
+                });
+                return Some(reversed);
+            }
+            "function_call_expression" => {
+                let function = node.child_by_field_name("function")?;
+                let (name_node, _) = php_callee_name_node(function, source)?;
+                let name = get_node_text(name_node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::MethodCall,
+                    name,
+                });
+                return Some(reversed);
+            }
+            "variable_name" => {
+                let name = get_node_text(node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
+                return Some(reversed);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The identifier a call target names, plus the namespace qualifying it.

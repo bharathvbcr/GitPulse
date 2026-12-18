@@ -12,12 +12,14 @@
 //! deliberately excludes a coverage-capped row: that row did not earn the tier,
 //! but it *reached the branch* and was demoted by an incomplete scan.
 
-use crate::liveness::{CONFIDENT_TIER_UNPROVEN, COVERAGE_LOSS_REASON, HIGHEST_DEGRADED_CONFIDENCE};
+use crate::liveness::{
+    ConfidentScope, CONFIDENT_TIER_UNPROVEN, COVERAGE_LOSS_REASON, HIGHEST_DEGRADED_CONFIDENCE,
+};
 
 /// Whether a non-exempt dead row reached the confident branch of the liveness
 /// pass: it published above [`HIGHEST_DEGRADED_CONFIDENCE`], it carries
-/// [`CONFIDENT_TIER_UNPROVEN`] (its language has not earned the tier), or it
-/// carries [`COVERAGE_LOSS_REASON`] (an incomplete scan capped it).
+/// [`CONFIDENT_TIER_UNPROVEN`] (its language or symbol scope has not earned the
+/// tier), or it carries [`COVERAGE_LOSS_REASON`] (an incomplete scan capped it).
 ///
 /// `confidence` is the published value; `exemption_reason` is the row's reason
 /// text, `None` when it has none. A non-finite confidence never exceeds the
@@ -28,6 +30,21 @@ pub fn in_confident_branch(confidence: f64, exemption_reason: Option<&str>) -> b
         || exemption_reason.is_some_and(|reason| {
             reason.starts_with(CONFIDENT_TIER_UNPROVEN) || reason.starts_with(COVERAGE_LOSS_REASON)
         })
+}
+
+/// Whether a non-exempt dead row classified in `row_scope` belongs to the
+/// confident branch when scoring or gating `target_scope`.
+///
+/// `ConfidentScope::AllUnexported` covers every `row_scope`; narrower scopes
+/// (`FilePrivateFunction`, `PrivateMember`) match only rows classified into
+/// that exact scope.
+pub fn in_confident_branch_for_scope(
+    confidence: f64,
+    exemption_reason: Option<&str>,
+    row_scope: ConfidentScope,
+    target_scope: ConfidentScope,
+) -> bool {
+    target_scope.covers(row_scope) && in_confident_branch(confidence, exemption_reason)
 }
 
 #[cfg(test)]
@@ -65,9 +82,29 @@ mod tests {
     }
 
     #[test]
-    fn an_unproven_language_row_is_in_the_branch() {
-        let reason = confident_tier_unproven_reason("python");
-        assert!(in_confident_branch(0.4, Some(&reason)));
+    fn an_unproven_language_or_scope_row_is_in_the_branch() {
+        let lang_reason = confident_tier_unproven_reason("c", ConfidentScope::FilePrivateFunction);
+        assert!(in_confident_branch(0.4, Some(&lang_reason)));
+        let scope_reason = confident_tier_unproven_reason("python", ConfidentScope::PrivateMember);
+        assert!(in_confident_branch(0.4, Some(&scope_reason)));
+        assert!(in_confident_branch_for_scope(
+            0.4,
+            Some(&scope_reason),
+            ConfidentScope::PrivateMember,
+            ConfidentScope::PrivateMember,
+        ));
+        assert!(in_confident_branch_for_scope(
+            0.4,
+            Some(&scope_reason),
+            ConfidentScope::PrivateMember,
+            ConfidentScope::AllUnexported,
+        ));
+        assert!(!in_confident_branch_for_scope(
+            0.4,
+            Some(&scope_reason),
+            ConfidentScope::PrivateMember,
+            ConfidentScope::FilePrivateFunction,
+        ));
     }
 
     #[test]

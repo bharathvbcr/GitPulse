@@ -263,6 +263,7 @@ pub fn scan_makefile(file_path: &str, source: &str) -> FallbackScan {
                 declaration_hash: None,
                 return_type: None,
                 php_namespace: None,
+                is_test_scoped: false,
             });
         }
 
@@ -741,6 +742,7 @@ fn scan_flow_jobs(
                     declaration_hash: None,
                     return_type: None,
                     php_namespace: None,
+                    is_test_scoped: false,
                 });
             }
         }
@@ -806,6 +808,7 @@ pub fn scan_github_workflow(file_path: &str, source: &str) -> FallbackScan {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         });
     };
 

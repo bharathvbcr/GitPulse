@@ -28,6 +28,8 @@ pub struct AstFilter {
     pub kind: Option<String>,
     /// Exact language id, case-insensitive.
     pub language: Option<String>,
+    /// Repository-relative path prefixes (repeatable). Empty matches all.
+    pub paths: Vec<String>,
     /// Rows returned. The total is reported whatever this is.
     pub limit: usize,
 }
@@ -36,7 +38,14 @@ fn language_of(path: &str) -> &'static str {
     devmap_extract::languages::detect_language(std::path::Path::new(path))
 }
 
-fn matches(symbol: &StoredSymbol, filter: &AstFilter, query: &str) -> bool {
+fn matches(symbol: &StoredSymbol, filter: &AstFilter, paths: &[String], query: &str) -> bool {
+    if !paths.is_empty()
+        && !paths
+            .iter()
+            .any(|prefix| crate::scope::under_prefix(&symbol.path, prefix))
+    {
+        return false;
+    }
     if let Some(kind) = &filter.kind {
         if !symbol.kind.eq_ignore_ascii_case(kind) {
             return false;
@@ -63,12 +72,26 @@ fn matches(symbol: &StoredSymbol, filter: &AstFilter, query: &str) -> bool {
 pub fn ast_query(store: &Store, filter: &AstFilter) -> anyhow::Result<Value> {
     let limit = filter.limit.max(1);
     let query = filter.query.to_lowercase();
+    let norm_paths: Vec<String> = match crate::scope::SymbolScope::new(&filter.paths, &[])? {
+        Some(scope) => {
+            let repo_root = store.latest_repo_root()?;
+            let mut deduped = Vec::with_capacity(scope.paths().len());
+            for prefix in scope.paths() {
+                let rel = crate::scope::relative_to_root(prefix, repo_root.as_deref())?;
+                if !deduped.contains(&rel) {
+                    deduped.push(rel);
+                }
+            }
+            deduped
+        }
+        None => Vec::new(),
+    };
     let symbols = store.all_symbols()?;
     let corpus = symbols.len();
 
     let mut hits: Vec<&StoredSymbol> = symbols
         .iter()
-        .filter(|symbol| matches(symbol, filter, &query))
+        .filter(|symbol| matches(symbol, filter, &norm_paths, &query))
         .collect();
     hits.sort_by(|left, right| {
         left.path
@@ -143,6 +166,17 @@ pub fn ast_query(store: &Store, filter: &AstFilter) -> anyhow::Result<Value> {
                 unmatched_filters.push(json!({
                     "filter": "language", "value": language,
                     "detail": "no file in this generation is that language",
+                }));
+            }
+        }
+        for prefix in &norm_paths {
+            if !symbols
+                .iter()
+                .any(|s| crate::scope::under_prefix(&s.path, prefix))
+            {
+                unmatched_filters.push(json!({
+                    "filter": "path", "value": prefix,
+                    "detail": "no symbol in this generation is under that path prefix",
                 }));
             }
         }

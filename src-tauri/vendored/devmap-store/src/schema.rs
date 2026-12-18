@@ -350,6 +350,12 @@ pub const BUILD_HISTORY_RETENTION: usize = 500;
 /// and matches the Python incumbent's `retain_generations = 2`.
 pub const GENERATION_RETENTION: usize = 2;
 
+/// Maximum number of extra baseline-branch generations pinned alongside the
+/// rolling [`GENERATION_RETENTION`] window so `--since <base> --delta` can
+/// compare HEAD against recent base-branch commits without unbounded SQLite
+/// growth.
+pub const MAX_PINNED_BASELINE_GENERATIONS: usize = 4;
+
 /// v7: record the absolute root a generation was built from.
 ///
 /// Node paths are stored repo-relative. Without the root, a query process
@@ -2089,7 +2095,139 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: store extracted HTTP client call sites per payload (`payload_route_sites`)
+/// so `routes`, `shape-check`, and `api-impact` avoid per-call full-tree disk scans,
+/// and add `idx_payload_nodes_name` on `payload_nodes(name)` so `doc-drift` can
+/// query only referenced symbol names without loading the entire symbol table.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_route_sites (
+    payload_id       INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file      INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    line             INTEGER NOT NULL,
+    url              TEXT NOT NULL,
+    verb             TEXT NOT NULL,
+    response_var     TEXT NOT NULL,
+    keys_json        TEXT NOT NULL,
+    unreadable_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_nodes_name
+    ON payload_nodes(name);
+"#;
+
+/// v40: nullable per-payload byte count recorded when HTTP client call sites
+/// were scanned from source text; `NULL` means the payload has no indexed
+/// client site data (e.g. migrated from v39) and readers fall back to disk.
+pub const MIGRATION_V39_TO_V40_BYTES_COLUMN: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN route_sites_bytes INTEGER;
+"#;
+
+/// v41: persist precomputed per-generation symbol-name, file-metadata, and
+/// bounded unattributed-site summary snapshots so `explore`, `neighbors`, and
+/// `impact` avoid live `payload_nodes`, `unresolved_rows`, and `file_payloads`
+/// scans. Additive table only, so `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V40_TO_V41: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_summary_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+"#;
+
+/// v42: two nullable columns on `generation_dead_symbols` carrying the Pass-2
+/// dual-graph test reachability classification (`unreferenced` / `tested_only`)
+/// and exact count of distinct test entry callers. Additive nullable columns
+/// that v30 readers never select, so `MIN_READER_SCHEMA_VERSION` stays 30.
+/// (Its branch stamped 40; the merge takes 42.)
+pub const MIGRATION_V41_TO_V42: &str = r#"
+ALTER TABLE generation_dead_symbols ADD COLUMN test_reachability TEXT;
+ALTER TABLE generation_dead_symbols ADD COLUMN test_caller_count INTEGER;
+"#;
+
+/// v43: precomputed visibility- and package-scoped unattributed call-site
+/// buckets per generation (`generation_scoped_attribution_buckets`). Additive
+/// table only, and v30 readers never select it, so `MIN_READER_SCHEMA_VERSION`
+/// stays 30.
+pub const MIGRATION_V42_TO_V43: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_scoped_attribution_buckets (
+    generation_id  INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (generation_id, scope_kind, scope_id, callee_name)
+) WITHOUT ROWID;
+"#;
+
+/// v44: precomputed per-generation graph-intelligence summary tables
+/// (`generation_intel_meta`, `generation_god_nodes`,
+/// `generation_import_cycles`, `generation_file_coupling`) so `diagnostics`
+/// and `intel` read pre-aggregated rows in O(k) without scanning
+/// `file_payloads` or `generation_edge_snapshots`. Additive tables only, so
+/// `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V43_TO_V44: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_intel_meta (
+    generation_id       INTEGER PRIMARY KEY,
+    god_nodes_total     INTEGER NOT NULL,
+    import_cycles_total INTEGER NOT NULL,
+    file_coupling_total INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_god_nodes (
+    generation_id INTEGER NOT NULL,
+    file_id       INTEGER NOT NULL,
+    id            TEXT NOT NULL,
+    degree        INTEGER NOT NULL,
+    fan_in        INTEGER NOT NULL,
+    fan_out       INTEGER NOT NULL,
+    body_nodes    INTEGER,
+    byte_span     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+    ON generation_god_nodes(generation_id, degree DESC);
+
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+    ON generation_god_nodes(generation_id, file_id);
+
+CREATE TABLE IF NOT EXISTS generation_import_cycles (
+    generation_id INTEGER NOT NULL,
+    ordinal       INTEGER NOT NULL CHECK (ordinal >= 0),
+    length        INTEGER NOT NULL,
+    nodes_json    TEXT NOT NULL,
+    PRIMARY KEY (generation_id, ordinal)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_file_coupling (
+    generation_id      INTEGER NOT NULL,
+    path               TEXT NOT NULL,
+    fan_in             INTEGER NOT NULL,
+    call_fan_in        INTEGER NOT NULL,
+    symbol_count       INTEGER,
+    total_body_nodes   INTEGER,
+    total_symbol_bytes INTEGER,
+    PRIMARY KEY (generation_id, path)
+) WITHOUT ROWID;
+"#;
+
+/// v45: add `ask_body_fts`, a bounded pre-tokenized FTS5 virtual table over
+/// symbol body text (`span_start..span_end`, capped at `MAX_ASK_FTS_BODY_TOKENS`
+/// and stored with `detail=column` to bound DB growth).
+///
+/// Rowids reuse the `(payload_id << NODE_ORD_BITS) | ord_in_file` encoding of
+/// `nodes_fts` and `ask_fts`, leaving `ask_fts` untouched so v30..v44 readers
+/// continue opening migrated stores read-only (`MIN_READER_SCHEMA_VERSION = 30`).
+pub const MIGRATION_V44_TO_V45: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
+    body,
+    tokenize='unicode61',
+    detail=column
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 45;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2280,12 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
+    (41, 30),
+    (42, 30),
+    (43, 30),
+    (44, 30),
+    (45, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2384,20 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds `payload_route_sites`, `idx_payload_nodes_name`, and
+    // `file_payloads.route_sites_bytes`.
+    MIGRATION_V39_TO_V40,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    // v41 adds `generation_summary_snapshots` for precomputed symbol, file, and ledger summaries.
+    MIGRATION_V40_TO_V41,
+    // v42 adds nullable test-reachability columns on `generation_dead_symbols`.
+    MIGRATION_V41_TO_V42,
+    // v43 adds `generation_scoped_attribution_buckets` for precomputed scoped attribution checks.
+    MIGRATION_V42_TO_V43,
+    // v44 adds precomputed graph-intelligence summary tables.
+    MIGRATION_V43_TO_V44,
+    // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
+    MIGRATION_V44_TO_V45,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
