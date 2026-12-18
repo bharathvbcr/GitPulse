@@ -52,6 +52,9 @@
 //! descriptor per directory and ReadDirectoryChangesW reports a whole tree), so
 //! the backend never delivers nested paths and this gate forwards everything.
 
+use super::common_dir_hub::{
+    classify_common_dir_event, read_head_branch_ref, CommonDirEventKind, RefInterest,
+};
 use super::debouncer::Registration;
 use super::skip::PollSkip;
 use super::{event_has_signal, is_worktree_root, IgnoreRules};
@@ -73,6 +76,14 @@ pub(crate) struct EventFilter {
     root: PathBuf,
     root_canonical: Option<PathBuf>,
     internal_roots: Vec<PathBuf>,
+    /// Shared `<common_dir>` when known (for linked worktrees, the main
+    /// repository's `.git` directory; for the main worktree, its own `.git`).
+    common_dir: Option<PathBuf>,
+    common_canonical: Option<PathBuf>,
+    /// Which loose branches under `<common_dir>/refs/heads/*` wake this
+    /// worktree. Shared with [`super::common_dir_hub::CommonDirHub`] so
+    /// updating it on a `HEAD` change updates both layers atomically.
+    ref_interest: Arc<RwLock<RefInterest>>,
     /// The rule set the debounce loop classifies with, published by it after
     /// every load: one load serves both.
     rules: RwLock<Arc<IgnoreRules>>,
@@ -99,9 +110,30 @@ pub(crate) struct EventFilter {
 }
 
 impl EventFilter {
+    #[cfg(test)]
     pub(crate) fn new(
         root: Option<&Path>,
         internal_roots: Vec<PathBuf>,
+        root_mode: RecursiveMode,
+    ) -> Arc<Self> {
+        Self::new_with_common(
+            root,
+            internal_roots,
+            None,
+            RefInterest {
+                tracked_branch: None,
+                base_ref: None,
+                repo_wide: true,
+            },
+            root_mode,
+        )
+    }
+
+    pub(crate) fn new_with_common(
+        root: Option<&Path>,
+        internal_roots: Vec<PathBuf>,
+        common_dir: Option<&Path>,
+        interest: RefInterest,
         root_mode: RecursiveMode,
     ) -> Arc<Self> {
         let recursive = root.is_some() && root_mode == RecursiveMode::Recursive;
@@ -111,6 +143,9 @@ impl EventFilter {
             root: root.map(Path::to_path_buf).unwrap_or_default(),
             root_canonical: root.and_then(|root| root.canonicalize().ok()),
             internal_roots,
+            common_dir: common_dir.map(Path::to_path_buf),
+            common_canonical: common_dir.and_then(|dir| dir.canonicalize().ok()),
+            ref_interest: Arc::new(RwLock::new(interest)),
             excluded: RwLock::new(Arc::new(Vec::new())),
             registration: Mutex::new(Weak::new()),
             // Until the loop publishes its first load, only the built-in
@@ -123,6 +158,59 @@ impl EventFilter {
             #[cfg(all(test, target_os = "macos"))]
             callbacks: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn ref_interest(&self) -> Arc<RwLock<RefInterest>> {
+        Arc::clone(&self.ref_interest)
+    }
+
+    /// Re-reads `<git_dir>/HEAD` off the native callback thread and updates
+    /// the tracked branch ref shared with [`super::common_dir_hub::CommonDirHub`].
+    pub(crate) fn refresh_tracked_branch(&self, git_dir: &Path) {
+        let branch = read_head_branch_ref(git_dir);
+        let mut guard = self
+            .ref_interest
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.tracked_branch = branch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tracked_branch(&self, branch: Option<String>) {
+        self.ref_interest
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tracked_branch = branch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_repo_wide(&self, repo_wide: bool) {
+        self.ref_interest
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .repo_wide = repo_wide;
+    }
+
+    /// Zero-I/O check: returns `true` when `event` names ONLY loose branch
+    /// files under `<common_dir>/refs/heads/*` that do not match this
+    /// worktree's tracked branch, base ref, or repo-wide scope.
+    ///
+    /// Fail-open: returns `false` for `packed-refs`, `reftable/`, `config`,
+    /// `need_rescan()`, pathless events, or any unrecognized path.
+    pub(crate) fn is_ignorable_common_dir_event(&self, event: &Event) -> bool {
+        let Some(common_dir) = self.common_dir.as_deref() else {
+            return false;
+        };
+        let CommonDirEventKind::LooseBranches(branches) =
+            classify_common_dir_event(event, common_dir, self.common_canonical.as_deref())
+        else {
+            return false;
+        };
+        let interest = self
+            .ref_interest
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        !branches.iter().any(|b| interest.matches_branch(b))
     }
 
     pub(crate) fn skip(&self) -> &PollSkip {
@@ -287,6 +375,9 @@ impl EventFilter {
             .any(|path| is_worktree_root(path, &self.root, root_canonical))
         {
             return true;
+        }
+        if self.is_ignorable_common_dir_event(event) {
+            return false;
         }
         if self.names_only_listed_ignored_files(event, &rules) {
             return false;
@@ -504,5 +595,52 @@ mod tests {
         assert!(!filter.admit(&write(root.join("gen/.gitignore"))));
         assert!(!filter.admit(&write(root.join("node_modules/pkg/.gitignore"))));
         assert!(filter.admit(&write(root.join("src/.gitignore"))));
+    }
+
+    #[test]
+    fn common_dir_loose_branch_filtering_preserves_fail_open_and_poll_skip() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let common = root.join(".git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let filter = EventFilter::new_with_common(
+            Some(&root),
+            vec![common.clone()],
+            Some(&common),
+            RefInterest {
+                tracked_branch: Some("refs/heads/branch-a".into()),
+                base_ref: Some("refs/heads/main".into()),
+                repo_wide: false,
+            },
+            RecursiveMode::Recursive,
+        );
+
+        // Unrelated sibling branch is dropped, but PollSkip epoch still advances.
+        let before = filter.skip().epoch_now();
+        assert!(!filter.admit(&write(common.join("refs/heads/branch-b"))));
+        assert_eq!(filter.skip().epoch_now(), before + 1);
+
+        // Tracked branch and base ref are admitted.
+        assert!(filter.admit(&write(common.join("refs/heads/branch-a"))));
+        assert!(filter.admit(&write(common.join("refs/heads/main"))));
+
+        // Fail-open shared files, rescan, error, and pathless events are admitted.
+        assert!(filter.admit(&write(common.join("packed-refs"))));
+        assert!(filter.admit(&write(common.join("reftable/tables.list"))));
+        assert!(filter.admit(&write(common.join("config"))));
+        let rescan = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(filter.admit(&Ok(rescan)));
+        assert!(filter.admit(&Err(notify::Error::generic("lost"))));
+        assert!(filter.admit(&Ok(Event::new(EventKind::Other))));
+
+        // Switching tracked branch updates filtering immediately.
+        filter.set_tracked_branch(Some("refs/heads/branch-b".into()));
+        assert!(filter.admit(&write(common.join("refs/heads/branch-b"))));
+        assert!(!filter.admit(&write(common.join("refs/heads/branch-a"))));
+
+        // Repo-wide scope admits all branches.
+        filter.set_repo_wide(true);
+        assert!(filter.admit(&write(common.join("refs/heads/branch-a"))));
+        assert!(filter.admit(&write(common.join("refs/heads/branch-c"))));
     }
 }
