@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
+import { askConfirm } from "../stores/modalStore";
+import { IpcError } from "../ipc/invoke";
 import {
   cancelInstall,
   cloneSource,
@@ -28,6 +30,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
+vi.mock("../stores/modalStore", () => ({
+  askConfirm: vi.fn(async () => true),
+}));
+
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (_event: string, handler: (e: { payload: { line: string } }) => void) => {
     handler({ payload: { line: "compiling…" } });
@@ -37,7 +43,22 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
+  vi.mocked(askConfirm).mockReset().mockResolvedValue(true);
   closeSetupWizard();
+});
+
+const mockPlan = (id = "plan-token-1") => ({
+  plan_id: id,
+  expires_at: "2026-12-18T00:00:00Z",
+  summary: "Install external tool",
+  targets: [
+    {
+      path: "/Users/test/.cargo/bin/devmap",
+      action: "install_binary",
+      command: "cargo install",
+    },
+  ],
+  requires_mutation: true,
 });
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -205,6 +226,9 @@ describe("onboardingStore", () => {
 
   it("runs install and records outcome", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_external_tool_install_plan") {
+        return mockPlan("plan-1");
+      }
       if (cmd === "cmd_external_tool_install") {
         return {
           tool: "devmap",
@@ -382,6 +406,9 @@ describe("bestInstallRung & stack install", () => {
 
   it("runInstall forwards analysis preset to cmd_external_tool_install", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_external_tool_install_plan") {
+        return mockPlan("plan-analysis");
+      }
       if (cmd === "cmd_external_tool_install") {
         return {
           tool: "devmap",
@@ -412,6 +439,7 @@ describe("bestInstallRung & stack install", () => {
       tool: "devmap",
       rung: "toolchain_remote",
       preset: "analysis",
+      planId: "plan-analysis",
     });
   });
 
@@ -453,6 +481,9 @@ describe("bestInstallRung & stack install", () => {
           ],
         };
       }
+      if (cmd === "cmd_external_tool_install_plan") {
+        return mockPlan(`plan-${args?.tool}`);
+      }
       if (cmd === "cmd_external_tool_install") {
         installedTools.push(args?.tool ?? "");
         return {
@@ -478,8 +509,8 @@ describe("bestInstallRung & stack install", () => {
     await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toEqual([
-      ["cmd_external_tool_install", { tool: "devmap", rung: "toolchain_remote", preset: "analysis" }],
-      ["cmd_external_tool_install", { tool: "manvi", rung: "toolchain_remote" }],
+      ["cmd_external_tool_install", { tool: "devmap", rung: "toolchain_remote", preset: "analysis", planId: "plan-devmap" }],
+      ["cmd_external_tool_install", { tool: "manvi", rung: "toolchain_remote", planId: "plan-manvi" }],
     ]);
     expect(get(onboardingStore.stackInstall).failed).toBeNull();
   });
@@ -511,6 +542,9 @@ describe("bestInstallRung & stack install", () => {
           rungs: [{ rung: "toolchain_remote", available: true, block: null, command: "install", cost: "1m" }],
         };
       }
+      if (cmd === "cmd_external_tool_install_plan") {
+        return mockPlan("plan-fail");
+      }
       if (cmd === "cmd_external_tool_install") {
         return {
           tool: "devmap",
@@ -535,5 +569,68 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+
+  it("runInstall cancels cleanly without calling cmd_external_tool_install when askConfirm is declined", async () => {
+    vi.mocked(askConfirm).mockResolvedValueOnce(false);
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_external_tool_install_plan") return mockPlan("plan-declined");
+      return {};
+    });
+
+    const outcome = await runInstall("devmap", "toolchain_remote");
+    expect(outcome?.ok).toBe(false);
+    expect(outcome?.cancelled).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tool_install_plan", {
+      tool: "devmap",
+      rung: "toolchain_remote",
+    });
+    expect(invoke).not.toHaveBeenCalledWith("cmd_external_tool_install", expect.anything());
+  });
+
+  it("runInstall recovers from an expired plan token by refreshing preview and re-confirming", async () => {
+    let planSeq = 0;
+    let installSeq = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_external_tool_install_plan") {
+        planSeq += 1;
+        return mockPlan(`plan-retry-${planSeq}`);
+      }
+      if (cmd === "cmd_external_tool_install") {
+        installSeq += 1;
+        if (installSeq === 1) {
+          throw new IpcError("mutation_plan_invalid", "The preview plan expired.", { reason: "expired" });
+        }
+        return {
+          tool: "devmap",
+          ok: true,
+          binary: "/bin/devmap",
+          lookup: "path_search",
+          version: "1.0.0",
+          source_used: null,
+          command: "cargo install",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        };
+      }
+      if (cmd === "cmd_tool_verify") return { tool: "devmap", ok: true, binary: "/bin/devmap", detail: "ok" };
+      if (cmd === "cmd_external_tools_status") {
+        return { devmap: { tool: "devmap", installed: true }, manvi: { tool: "manvi", installed: false } };
+      }
+      return {};
+    });
+
+    const outcome = await runInstall("devmap", "toolchain_remote");
+    expect(outcome?.ok).toBe(true);
+    expect(askConfirm).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tool_install", {
+      tool: "devmap",
+      rung: "toolchain_remote",
+      planId: "plan-retry-2",
+    });
   });
 });

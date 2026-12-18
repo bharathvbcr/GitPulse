@@ -21,7 +21,8 @@
   import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
-  import { getDevcouncilSuite } from "../codeintel/client";
+  import { confirmAndInitializeDevcouncil, getDevcouncilSuite } from "../codeintel/client";
+  import { autoInit } from "../codeintel/autoInit";
   import {
     healthSummary,
     missingSummary,
@@ -41,6 +42,32 @@
   let report = $state<SuiteReport | null>(null);
   let loadError = $state<string | null>(null);
   let loading = $state(false);
+  let settingUpExclude = $state(false);
+  let excludeError = $state<string | null>(null);
+
+  const initSnapshots = autoInit.snapshots;
+  const excludePending = $derived.by(() => {
+    if (!repoPath) return null;
+    const snap = $initSnapshots[repoPath]?.report;
+    return snap?.exclude.status === "pending_approval" ? snap.exclude : null;
+  });
+
+  async function setupExclude() {
+    if (!repoPath || settingUpExclude) return;
+    settingUpExclude = true;
+    excludeError = null;
+    try {
+      const updated = await confirmAndInitializeDevcouncil(repoPath, [repoPath]);
+      if (updated) {
+        autoInit.recordReport(repoPath, updated);
+      }
+    } catch (error) {
+      const copy = describeFailure({ verb: "update", object: "the local Git exclude file" }, error);
+      excludeError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+    } finally {
+      settingUpExclude = false;
+    }
+  }
 
   const health = $derived(report ? healthSummary(report) : null);
 
@@ -102,6 +129,29 @@
       </button>
     </div>
   </div>
+
+  {#if excludePending}
+    <div class="gp-notice" data-tone="unknown" role="status" data-testid="devmap-exclude-pending">
+      <div class="flex items-center justify-between gap-2 w-full">
+        <span class="text-micro leading-snug">
+          DevMap state (<span class="font-mono">{excludePending.pattern}</span>) is not yet excluded in
+          <span class="font-mono break-all">{excludePending.file}</span>.
+        </span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={settingUpExclude}
+          onclick={() => void setupExclude()}
+        >
+          {settingUpExclude ? "Updating…" : "Exclude state dir"}
+        </button>
+      </div>
+    </div>
+  {/if}
+  {#if excludeError}
+    <div class="gp-notice" data-tone="danger" role="alert">{excludeError}</div>
+  {/if}
 
   {#if loadError}
     <div class="gp-notice" data-tone="unknown" role="status">{loadError}</div>

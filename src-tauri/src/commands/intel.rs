@@ -278,18 +278,32 @@ pub async fn cmd_workspace_list(
     off_thread(move || crate::workspace_registry::list(&registry_root)).await
 }
 
+/// Dry-run preview of DevCouncil per-repository exclude setup. Writes nothing
+/// and returns a short-lived [`crate::mutation_plan::MutationPlan`] token.
+#[tauri::command(async)]
+pub async fn cmd_devcouncil_init_plan(
+    repo_path: String,
+) -> Result<crate::mutation_plan::MutationPlan, IpcError> {
+    off_thread(move || crate::devmap::preview_initialize_plan(&repo_path)).await
+}
+
 /// Initialize one opened repository for DevCouncil: ignore hygiene for the
 /// DevMap state directory, then the workspace registry.
 ///
-/// Writes only inside `.git/info/exclude` and the resolved state directory, so
-/// nothing it does can appear in a diff or a commit. Agent guides, editor rules
-/// and MCP files are not touched here — those are `cmd_devmap_integrate`.
+/// Runs strictly read-only when `plan_id` is omitted. Only executes
+/// `ensure_state_dir_excluded` and workspace registry updates when a valid,
+/// unexpired `plan_id` from [`cmd_devcouncil_init_plan`] matching `repo_path`
+/// is atomically consumed.
 #[tauri::command(async)]
 pub async fn cmd_devcouncil_init(
     repo_path: String,
     open_repos: Vec<String>,
+    plan_id: Option<String>,
 ) -> Result<crate::devmap::InitReport, IpcError> {
-    off_thread(move || crate::devmap::initialize_repository(&repo_path, &open_repos)).await
+    off_thread(move || {
+        crate::devmap::initialize_repository_with_plan(&repo_path, &open_repos, plan_id.as_deref())
+    })
+    .await
 }
 
 /// What of DevCouncil is installed, plus the installation warnings `devmap

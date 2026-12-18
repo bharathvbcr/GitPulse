@@ -73,6 +73,7 @@ pub mod mcp;
 // Tauri in the graph (spec 004 T-25).
 #[cfg(feature = "gui")]
 pub mod mods;
+pub mod mutation_plan;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
@@ -1008,6 +1009,7 @@ pub fn run() {
             cmd_devmap_map_preview,
             cmd_workspace_list,
             cmd_workspace_sync,
+            cmd_devcouncil_init_plan,
             cmd_devcouncil_init,
             cmd_devcouncil_suite_status,
             cmd_devmap_integration_preview,
@@ -1033,6 +1035,7 @@ pub fn run() {
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
             cmd_external_tools_status,
+            cmd_external_tool_install_plan,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,
             cmd_external_tool_uninstall,

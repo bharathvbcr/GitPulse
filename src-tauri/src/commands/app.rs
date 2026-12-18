@@ -69,19 +69,38 @@ pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsSta
     off_thread(|| Ok(crate::tool_install::status_all())).await
 }
 
+/// Dry-run preview of installing `devmap` (optionally with its analysis suite)
+/// or `manvi`. Writes nothing and returns a short-lived [`crate::mutation_plan::MutationPlan`].
+#[tauri::command(async)]
+pub async fn cmd_external_tool_install_plan(
+    tool: crate::tool_install::ExternalTool,
+    rung: Option<crate::tool_install::InstallRung>,
+    preset: Option<crate::tool_install::DevcouncilInstallPreset>,
+) -> Result<crate::mutation_plan::MutationPlan, IpcError> {
+    off_thread(move || {
+        crate::tool_install::preview_install_plan(tool, rung, preset.unwrap_or_default())
+    })
+    .await
+}
+
 /// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.
+///
+/// Requires a valid, unexpired, single-use `plan_id` from
+/// [`cmd_external_tool_install_plan`] matching `(tool, rung, preset)`.
 #[tauri::command(async)]
 pub async fn cmd_external_tool_install(
     tool: crate::tool_install::ExternalTool,
     rung: Option<crate::tool_install::InstallRung>,
     preset: Option<crate::tool_install::DevcouncilInstallPreset>,
+    plan_id: Option<String>,
 ) -> Result<crate::tool_install::InstallOutcome, IpcError> {
     off_thread(move || {
-        Ok(crate::tool_install::install_with_options(
+        crate::tool_install::install_with_plan(
             tool,
             rung,
             preset.unwrap_or_default(),
-        ))
+            plan_id.as_deref(),
+        )
     })
     .await
 }

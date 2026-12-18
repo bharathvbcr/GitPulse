@@ -242,15 +242,25 @@ describe("source checkout trust", () => {
     reason: "REPOSITORY_TRUST_REQUIRED: /source", reason_kind: "repository_trust_required", rung: "local_checkout",
   };
   const preview = { path: "/source", git_dir: "/source/.git", common_dir: "/source/.git", identity: "native-identity", scope: "none", worktrees: 1 };
+  const retryPlan = { plan_id: "retry-plan-1", expires_at: "2026-12-18T00:00:00Z", summary: "Install manvi", targets: [], requires_mutation: true };
   it("approves the exact native source identity before one bounded retry", async () => {
     vi.mocked(askConfirm).mockResolvedValue(true);
-    vi.mocked(invoke).mockResolvedValueOnce(denied).mockResolvedValueOnce(preview)
-      .mockResolvedValueOnce(undefined).mockResolvedValueOnce({ ...denied, ok: true, reason: null });
-    expect((await installExternalTool("manvi", "local_checkout")).ok).toBe(true);
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(denied)
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(retryPlan)
+      .mockResolvedValueOnce({ ...denied, ok: true, reason: null });
+    expect((await installExternalTool("manvi", "local_checkout", null, "initial-plan")).ok).toBe(true);
     expect(invoke).toHaveBeenNthCalledWith(3, "cmd_grant_repository_trust", {
       repoPath: "/source", expectedIdentity: "native-identity",
     });
-    expect(invoke).toHaveBeenNthCalledWith(4, "cmd_external_tool_install", { tool: "manvi", rung: "local_checkout" });
+    expect(invoke).toHaveBeenNthCalledWith(4, "cmd_external_tool_install_plan", {
+      tool: "manvi", rung: "local_checkout",
+    });
+    expect(invoke).toHaveBeenNthCalledWith(5, "cmd_external_tool_install", {
+      tool: "manvi", rung: "local_checkout", planId: "retry-plan-1",
+    });
     expect(askConfirm).toHaveBeenCalledTimes(1);
   });
   it("cancels without granting or retrying when source trust is declined", async () => {

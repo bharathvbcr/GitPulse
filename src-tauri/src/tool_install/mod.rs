@@ -1181,6 +1181,294 @@ pub fn install_with_rung(tool: ExternalTool, preferred: Option<InstallRung>) -> 
     install_with_options(tool, preferred, DevcouncilInstallPreset::Devmap)
 }
 
+fn bin_filename(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn home_dir_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn cargo_bin_dir() -> PathBuf {
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cargo_home).join("bin");
+    }
+    home_dir_path()
+        .map(|home| home.join(".cargo").join("bin"))
+        .unwrap_or_else(|| PathBuf::from("~/.cargo/bin"))
+}
+
+fn go_bin_dir() -> PathBuf {
+    if let Some(gobin) = std::env::var_os("GOBIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(gobin);
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH").filter(|v| !v.is_empty()) {
+        if let Some(first) = std::env::split_paths(&gopath).next() {
+            return first.join("bin");
+        }
+    }
+    home_dir_path()
+        .map(|home| home.join("go").join("bin"))
+        .unwrap_or_else(|| PathBuf::from("~/go/bin"))
+}
+
+fn tools_config_target(tool: ExternalTool) -> crate::mutation_plan::MutationTarget {
+    let path = tool_config::config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "tools.json".into());
+    crate::mutation_plan::MutationTarget {
+        path,
+        action: crate::mutation_plan::MutationActionKind::WriteConfig,
+        command: None,
+        detail: Some(format!("Record installed {} binary path", tool.as_str())),
+    }
+}
+
+/// Build a dry-run [`crate::mutation_plan::MutationPlan`] describing every
+/// binary path, command, and `tools.json` update that installing `tool` with
+/// `(preferred, preset)` would perform. Writes nothing to disk.
+pub fn preview_install_plan(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+) -> Result<crate::mutation_plan::MutationPlan, CommandError> {
+    preview_install_plan_in(
+        crate::mutation_plan::global_store(),
+        tool,
+        preferred,
+        preset,
+    )
+}
+
+/// Testable counterpart of [`preview_install_plan`] accepting an explicit store.
+pub(crate) fn preview_install_plan_in(
+    store: &crate::mutation_plan::MutationPlanStore,
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+) -> Result<crate::mutation_plan::MutationPlan, CommandError> {
+    use crate::mutation_plan::{MutationActionDescriptor, MutationActionKind, MutationTarget};
+
+    let assessment = assess_ladder(tool);
+    let is_analysis = tool == ExternalTool::Devmap && preset == DevcouncilInstallPreset::Analysis;
+    let effective_rung = if is_analysis {
+        preferred
+            .filter(|r| !matches!(r, InstallRung::AlreadyOnPath))
+            .or_else(|| first_installable_rung(&assessment))
+    } else if assessment.selected == Some(InstallRung::AlreadyOnPath) && preferred.is_none() {
+        Some(InstallRung::AlreadyOnPath)
+    } else {
+        preferred.or_else(|| first_installable_rung(&assessment))
+    };
+
+    let mut targets = Vec::new();
+    let requires_mutation: bool;
+    let summary: String;
+
+    match effective_rung {
+        Some(InstallRung::AlreadyOnPath) => {
+            requires_mutation = false;
+            summary = format!("{} is already installed on PATH", tool.as_str());
+        }
+        Some(rung) => {
+            requires_mutation = true;
+            let app_bin =
+                release::app_bin_dir_path().unwrap_or_else(|_| PathBuf::from("<app-bin-dir>"));
+            let cargo_bin = cargo_bin_dir();
+            let go_bin = go_bin_dir();
+
+            if is_analysis {
+                summary = format!(
+                    "Install DevCouncil Analysis suite (devmap, dcstore, dcverify, dcgrep) via {}",
+                    match rung {
+                        InstallRung::PrebuiltRelease => "prebuilt release + Cargo",
+                        InstallRung::ToolchainRemote => "Cargo (remote Git)",
+                        InstallRung::LocalCheckout => "local checkout",
+                        InstallRung::AlreadyOnPath => "PATH",
+                    }
+                );
+                let checkout_root = resolve_source_root(ExternalTool::Devmap).ok();
+                let checkout_targets = checkout_root
+                    .as_deref()
+                    .and_then(|root| analysis_checkout_targets(root).ok());
+                let build_rung = if rung == InstallRung::PrebuiltRelease {
+                    assessment
+                        .rungs
+                        .iter()
+                        .find(|r| {
+                            r.available
+                                && matches!(
+                                    r.rung,
+                                    InstallRung::ToolchainRemote | InstallRung::LocalCheckout
+                                )
+                        })
+                        .map(|r| r.rung)
+                        .unwrap_or(InstallRung::ToolchainRemote)
+                } else {
+                    rung
+                };
+
+                if rung == InstallRung::PrebuiltRelease {
+                    targets.push(MutationTarget {
+                        path: app_bin.join(bin_filename("devmap")).display().to_string(),
+                        action: MutationActionKind::InstallBinary,
+                        command: Some("Download and verify prebuilt devmap release".into()),
+                        detail: Some(
+                            "Install prebuilt devmap binary into app bin directory".into(),
+                        ),
+                    });
+                }
+
+                for spec in &DEVCOUNCIL_ANALYSIS_CRATES {
+                    if rung == InstallRung::PrebuiltRelease && spec.id == "devmap" {
+                        continue;
+                    }
+                    let cmd = if build_rung == InstallRung::LocalCheckout {
+                        let crate_path = checkout_targets
+                            .as_ref()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|(s, _)| s.id == spec.id)
+                                    .map(|(_, p)| p.display().to_string())
+                            })
+                            .unwrap_or_else(|| format!("<DevCouncil>/{}", spec.subdir));
+                        match spec.bin {
+                            Some(bin) => format!(
+                                "cargo install --path {crate_path} --bin {bin} --locked --force"
+                            ),
+                            None => format!("cargo install --path {crate_path} --locked --force"),
+                        }
+                    } else {
+                        format!("cargo {}", analysis_remote_args(spec).join(" "))
+                    };
+                    targets.push(MutationTarget {
+                        path: cargo_bin.join(bin_filename(spec.id)).display().to_string(),
+                        action: MutationActionKind::InstallBinary,
+                        command: Some(cmd),
+                        detail: Some(format!(
+                            "Install {} binary into Cargo bin directory",
+                            spec.id
+                        )),
+                    });
+                }
+            } else {
+                let (dest_path, command, detail) = match rung {
+                    InstallRung::PrebuiltRelease => (
+                        app_bin.join(bin_filename(tool.as_str())),
+                        format!("Download and verify prebuilt {} release", tool.as_str()),
+                        format!(
+                            "Install prebuilt {} binary into app bin directory",
+                            tool.as_str()
+                        ),
+                    ),
+                    InstallRung::ToolchainRemote => {
+                        let dir = match tool {
+                            ExternalTool::Devmap => cargo_bin,
+                            ExternalTool::Manvi => go_bin,
+                        };
+                        (
+                            dir.join(bin_filename(tool.as_str())),
+                            remote_install_command(tool),
+                            format!("Install {} via toolchain", tool.as_str()),
+                        )
+                    }
+                    InstallRung::LocalCheckout => {
+                        let dir = match tool {
+                            ExternalTool::Devmap => cargo_bin,
+                            ExternalTool::Manvi => go_bin,
+                        };
+                        let target = resolve_source_root(tool)
+                            .ok()
+                            .and_then(|root| install_target(tool, &root).ok());
+                        (
+                            dir.join(bin_filename(tool.as_str())),
+                            documented_command(tool, target.as_deref()),
+                            format!("Build and install {} from local checkout", tool.as_str()),
+                        )
+                    }
+                    InstallRung::AlreadyOnPath => unreachable!(),
+                };
+                summary = format!("Install {} into {}", tool.as_str(), dest_path.display());
+                targets.push(MutationTarget {
+                    path: dest_path.display().to_string(),
+                    action: MutationActionKind::InstallBinary,
+                    command: Some(command),
+                    detail: Some(detail),
+                });
+            }
+
+            targets.push(tools_config_target(tool));
+        }
+        None => {
+            let blocks: Vec<_> = assessment
+                .rungs
+                .iter()
+                .filter_map(|r| r.block.clone())
+                .collect();
+            return Err(CommandError::plain(format!(
+                "no install rung available for {}: {}",
+                tool.as_str(),
+                blocks.join("; ")
+            )));
+        }
+    }
+
+    let descriptor = MutationActionDescriptor::ExternalToolInstall {
+        tool,
+        rung: preferred,
+        preset,
+    };
+    Ok(store.issue(descriptor, summary, targets, requires_mutation))
+}
+
+/// Token-gated entry point used by `cmd_external_tool_install`.
+///
+/// Requires a valid, unexpired, single-use `plan_id` from
+/// [`preview_install_plan`] whose bound `(tool, preferred, preset)` matches
+/// this call exactly. Rejects missing, expired, mismatched, or replayed tokens
+/// with a structured [`crate::ipc_error::IpcErrorKind::MutationPlanInvalid`]
+/// error before touching disk or spawning any installer process.
+pub fn install_with_plan(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+    plan_id: Option<&str>,
+) -> Result<InstallOutcome, CommandError> {
+    install_with_plan_in(
+        crate::mutation_plan::global_store(),
+        tool,
+        preferred,
+        preset,
+        plan_id,
+    )
+}
+
+/// Testable counterpart of [`install_with_plan`] accepting an explicit store.
+pub(crate) fn install_with_plan_in(
+    store: &crate::mutation_plan::MutationPlanStore,
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+    plan_id: Option<&str>,
+) -> Result<InstallOutcome, CommandError> {
+    let expected = crate::mutation_plan::MutationActionDescriptor::ExternalToolInstall {
+        tool,
+        rung: preferred,
+        preset,
+    };
+    store
+        .consume(plan_id, &expected)
+        .map_err(|err| err.into_command_error())?;
+    Ok(install_with_options(tool, preferred, preset))
+}
+
 pub fn install_with_options(
     tool: ExternalTool,
     preferred: Option<InstallRung>,
@@ -3449,5 +3737,152 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[test]
+    fn install_with_plan_fails_closed_without_valid_matching_token() {
+        let store = crate::mutation_plan::MutationPlanStore::new();
+
+        // Missing token is rejected with MutationPlanInvalid before touching disk.
+        let missing = install_with_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Devmap,
+            None,
+        )
+        .expect_err("missing plan_id must fail closed");
+        assert_eq!(
+            missing.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+
+        // Preview produces targets including cargo bin dir and tools.json without mutating disk.
+        let plan = preview_install_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Devmap,
+        )
+        .expect("preview install plan");
+        assert!(plan.requires_mutation);
+        assert!(
+            plan.targets
+                .iter()
+                .any(|t| t.path.ends_with("devmap") || t.path.ends_with("devmap.exe")),
+            "expected devmap binary target, got {:?}",
+            plan.targets
+        );
+        assert!(
+            plan.targets.iter().any(|t| t.path.ends_with("tools.json")),
+            "expected tools.json target, got {:?}",
+            plan.targets
+        );
+
+        // Mismatched tool is rejected.
+        let wrong_tool = install_with_plan_in(
+            &store,
+            ExternalTool::Manvi,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Devmap,
+            Some(&plan.plan_id),
+        )
+        .expect_err("mismatched tool must fail closed");
+        assert_eq!(
+            wrong_tool.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+
+        // Mismatched rung is rejected.
+        let wrong_rung = install_with_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::LocalCheckout),
+            DevcouncilInstallPreset::Devmap,
+            Some(&plan.plan_id),
+        )
+        .expect_err("mismatched rung must fail closed");
+        assert_eq!(
+            wrong_rung.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+
+        // Mismatched preset is rejected.
+        let wrong_preset = install_with_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Analysis,
+            Some(&plan.plan_id),
+        )
+        .expect_err("mismatched preset must fail closed");
+        assert_eq!(
+            wrong_preset.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+
+        // Expired token is rejected.
+        let expiring = crate::mutation_plan::MutationPlanStore::with_config(
+            std::time::Duration::from_millis(15),
+            8,
+        );
+        let expired_plan = preview_install_plan_in(
+            &expiring,
+            ExternalTool::Manvi,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Devmap,
+        )
+        .expect("preview manvi plan");
+        assert!(
+            expired_plan
+                .targets
+                .iter()
+                .any(|t| t.path.ends_with("manvi") || t.path.ends_with("manvi.exe")),
+            "expected manvi binary target, got {:?}",
+            expired_plan.targets
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let expired = install_with_plan_in(
+            &expiring,
+            ExternalTool::Manvi,
+            Some(InstallRung::ToolchainRemote),
+            DevcouncilInstallPreset::Devmap,
+            Some(&expired_plan.plan_id),
+        )
+        .expect_err("expired plan must fail closed");
+        assert_eq!(
+            expired.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+
+        // Single-use consumption: AlreadyOnPath does not spawn an external installer,
+        // so we can safely exercise consume-once + replay-rejection end-to-end.
+        let single = preview_install_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::AlreadyOnPath),
+            DevcouncilInstallPreset::Devmap,
+        )
+        .expect("preview already_on_path");
+        let _first = install_with_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::AlreadyOnPath),
+            DevcouncilInstallPreset::Devmap,
+            Some(&single.plan_id),
+        )
+        .expect("first consume succeeds");
+        let replay = install_with_plan_in(
+            &store,
+            ExternalTool::Devmap,
+            Some(InstallRung::AlreadyOnPath),
+            DevcouncilInstallPreset::Devmap,
+            Some(&single.plan_id),
+        )
+        .expect_err("replayed plan_id must fail closed");
+        assert_eq!(
+            replay.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
     }
 }

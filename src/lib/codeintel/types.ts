@@ -933,6 +933,7 @@ export type ExcludeOutcome =
   | { status: "already_ignored"; source: string }
   | { status: "added"; file: string; pattern: string }
   | { status: "not_needed"; reason: string }
+  | { status: "pending_approval"; file: string; pattern: string }
   | { status: "refused"; reason: string };
 
 /** What `cmd_devcouncil_init` did, or declined to do, for one repository. */

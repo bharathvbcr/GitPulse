@@ -10,6 +10,11 @@ import { requestRepositoryTrust } from "../repos/repositoryTrust";
 import { autoInit } from "../codeintel/autoInit";
 import { boundText } from "../codeintel/walkIncomplete";
 import type { RepoMapFailure } from "../codeintel/types";
+import {
+  confirmAndRunMutationPlan,
+  type MutationPlan,
+} from "./mutationPlan";
+import type { askConfirm } from "../stores/modalStore";
 
 /**
  * A failure message has to fit the Map status strip.
@@ -169,15 +174,29 @@ export function bestInstallRung(ladder: LadderAssessment | null): InstallRung | 
   return available?.rung ?? null;
 }
 
+export function previewExternalToolInstallPlan(
+  tool: ExternalTool,
+  rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
+): Promise<MutationPlan> {
+  return invoke<MutationPlan>("cmd_external_tool_install_plan", {
+    tool,
+    rung: rung ?? null,
+    ...(preset ? { preset } : {}),
+  });
+}
+
 export async function installExternalTool(
   tool: ExternalTool,
   rung?: InstallRung | null,
   preset?: DevcouncilInAppPreset | null,
+  planId?: string | null,
 ): Promise<InstallOutcome> {
   const payload = {
     tool,
     rung: rung ?? null,
     ...(preset ? { preset } : {}),
+    ...(planId ? { planId } : {}),
   };
   const outcome = await invoke<InstallOutcome>("cmd_external_tool_install", payload);
   if (!outcome.ok && outcome.rung === "local_checkout" && outcome.source_used &&
@@ -185,15 +204,74 @@ export async function installExternalTool(
     if (!(await requestRepositoryTrust(outcome.source_used, "Trust and Install"))) {
       return { ...outcome, cancelled: true, reason: "Repository trust was declined" };
     }
-    // Retry this explicit install once. Changed source identity is rechecked
-    // natively and cannot silently trigger another grant or an endless retry.
+    // The previous plan_id was atomically consumed by the rejected attempt, so
+    // request a fresh single-use token bound to local_checkout for this retry.
+    const retryPlan = await previewExternalToolInstallPlan(tool, "local_checkout", preset);
     return invoke<InstallOutcome>("cmd_external_tool_install", {
       tool,
       rung: "local_checkout",
       ...(preset ? { preset } : {}),
+      planId: retryPlan.plan_id,
     });
   }
   return outcome;
+}
+
+function cancelledInstallOutcome(tool: ExternalTool, rung?: InstallRung | null): InstallOutcome {
+  return {
+    tool,
+    ok: false,
+    binary: null,
+    lookup: null,
+    version: null,
+    source_used: null,
+    command: "",
+    exit_code: null,
+    stdout: "",
+    stderr: "",
+    timed_out: false,
+    cancelled: true,
+    reason: "Install canceled.",
+    rung: rung ?? null,
+  };
+}
+
+/**
+ * Preview an external tool installation, show every target binary path,
+ * command, and `tools.json` update in `askConfirm`, and submit the single-use
+ * `plan_id` only after approval.
+ */
+export async function confirmAndInstallExternalTool(
+  tool: ExternalTool,
+  rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
+  deps?: {
+    askConfirm?: typeof askConfirm;
+    preview?: typeof previewExternalToolInstallPlan;
+    install?: typeof installExternalTool;
+    maxRefreshRetries?: number;
+  },
+): Promise<InstallOutcome> {
+  const preview = deps?.preview ?? previewExternalToolInstallPlan;
+  const install = deps?.install ?? installExternalTool;
+  const title =
+    tool === "devmap" && preset === "analysis"
+      ? "Install DevCouncil Analysis suite?"
+      : `Install ${tool}?`;
+
+  const outcome = await confirmAndRunMutationPlan({
+    title,
+    confirmLabel: "Install",
+    fetchPlan: () => preview(tool, rung, preset),
+    execute: (planId) => install(tool, rung, preset, planId),
+    askConfirm: deps?.askConfirm,
+    maxRefreshRetries: deps?.maxRefreshRetries,
+  });
+
+  if (outcome.status === "cancelled") {
+    return cancelledInstallOutcome(tool, rung);
+  }
+  return outcome.result;
 }
 
 export function cancelExternalToolInstall(): Promise<void> {

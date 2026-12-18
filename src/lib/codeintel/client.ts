@@ -1,5 +1,10 @@
 import { invoke } from "../ipc/invoke";
 import {
+  confirmAndRunMutationPlan,
+  type MutationPlan,
+} from "../tools/mutationPlan";
+import type { askConfirm } from "../stores/modalStore";
+import {
   parseCodeintelResponse,
   parseCodeintelStatus,
   parseCodeintelFileSymbols,
@@ -226,21 +231,62 @@ export async function previewDevmapEdits(
 /* ── Per-repository initialization ─────────────────────────────────────── */
 
 /**
- * Prepare one opened repository: keep its DevMap state directory out of
- * `git status`, then make its workspace registry match the open tabs.
+ * Dry-run preview of DevCouncil per-repository exclude setup. Writes nothing
+ * and returns a short-lived single-use `MutationPlan` token.
+ */
+export async function previewDevcouncilInitPlan(repoPath: string): Promise<MutationPlan> {
+  return invoke<MutationPlan>("cmd_devcouncil_init_plan", { repoPath });
+}
+
+/**
+ * Probe or initialize one opened repository for DevCouncil.
  *
- * Writes only inside `.git/info/exclude` and the resolved state directory —
- * never tracked content. Agent guides, editor rules and MCP files are a
- * separate, previewed action (`previewDevmapIntegration` / `applyDevmap…`).
+ * Runs strictly read-only when `planId` is omitted (used by automatic
+ * background probing on repository open). Supplying a verified `planId` from
+ * `previewDevcouncilInitPlan` authorizes appending `/.devmap/` to
+ * `$GIT_COMMON_DIR/info/exclude` and syncing the workspace registry.
  */
 export async function initializeDevcouncil(
   repoPath: string,
   openRepos: string[],
+  planId?: string | null,
 ): Promise<InitReport> {
   return parseInitReport(
-    await invoke("cmd_devcouncil_init", { repoPath, openRepos }),
+    await invoke("cmd_devcouncil_init", {
+      repoPath,
+      openRepos,
+      ...(planId ? { planId } : {}),
+    }),
     "cmd_devcouncil_init",
   );
+}
+
+/**
+ * Preview `$GIT_COMMON_DIR/info/exclude` setup, confirm the exact target path
+ * in `askConfirm`, and execute `cmd_devcouncil_init` with the single-use token.
+ * Returns null if the user cancels confirmation.
+ */
+export async function confirmAndInitializeDevcouncil(
+  repoPath: string,
+  openRepos: string[],
+  deps?: {
+    askConfirm?: typeof askConfirm;
+    preview?: typeof previewDevcouncilInitPlan;
+    initialize?: typeof initializeDevcouncil;
+    maxRefreshRetries?: number;
+  },
+): Promise<InitReport | null> {
+  const preview = deps?.preview ?? previewDevcouncilInitPlan;
+  const initialize = deps?.initialize ?? initializeDevcouncil;
+  const outcome = await confirmAndRunMutationPlan({
+    title: "Hide DevMap state from git status?",
+    confirmLabel: "Update exclude",
+    fetchPlan: () => preview(repoPath),
+    execute: (planId) => initialize(repoPath, openRepos, planId),
+    askConfirm: deps?.askConfirm,
+    maxRefreshRetries: deps?.maxRefreshRetries,
+  });
+  return outcome.status === "completed" ? outcome.result : null;
 }
 
 /* ── DevCouncil components and agent-host integration ──────────────────── */

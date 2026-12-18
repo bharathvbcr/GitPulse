@@ -102,6 +102,8 @@ export interface AutoInitController {
    * because devmap was missing, and re-run the current scope.
    */
   onToolsChanged(): void;
+  /** Record a fresh report after an explicit user-confirmed exclude setup. */
+  recordReport(repoPath: string, report: InitReport): void;
   get(repoPath: string): AutoInitSnapshot;
   reset(): void;
 }
@@ -208,7 +210,12 @@ export function createAutoInit(opts?: {
           `${activeKey}: Code map state couldn't be hidden from git status — ${report.exclude.reason}`,
         );
       }
-      if (announce && report.workspace_registry === null && report.workspace_reason) {
+      if (
+        announce &&
+        report.exclude.status !== "pending_approval" &&
+        report.workspace_registry === null &&
+        report.workspace_reason
+      ) {
         warn(
           "devcouncil-init",
           `${activeKey}: cross-repository search has no registry — ${report.workspace_reason}`,
@@ -302,6 +309,15 @@ export function createAutoInit(opts?: {
       pending = { activeKey: lastScope.activeKey, retained: [...lastScope.retained] };
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(flush, debounceMs);
+    },
+    recordReport(repoPath, report) {
+      patch(repoPath, { report, error: null, running: false });
+      if (lastScope && lastScope.activeKey === repoPath) {
+        applied.set(repoPath, {
+          sig: signature(lastScope.activeKey, lastScope.retained),
+          blocked: blockedOnMissingTool(report),
+        });
+      }
     },
     get(repoPath) {
       let current = EMPTY;

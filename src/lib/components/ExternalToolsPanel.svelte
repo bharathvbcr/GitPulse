@@ -11,9 +11,9 @@
   import { formatError } from "../ui/formatError";
   import {
     cancelExternalToolInstall,
+    confirmAndInstallExternalTool,
     getExternalToolsStatus,
     installButtonLabel,
-    installExternalTool,
     setExternalToolDisabled,
     toolStatusSummary,
     type ExternalTool,
@@ -63,10 +63,12 @@
     installing = tool;
     lastOutcome = null;
     try {
-      const outcome = await installExternalTool(tool);
+      const outcome = await confirmAndInstallExternalTool(tool);
       lastOutcome = outcome;
-      await refresh();
-      if (outcome.ok) onInstalled?.(tool);
+      if (!outcome.cancelled) {
+        await refresh();
+        if (outcome.ok) onInstalled?.(tool);
+      }
     } catch (error) {
       lastOutcome = {
         tool,

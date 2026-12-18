@@ -103,8 +103,10 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
     });
   }
 
-  it("uninstall goes through confirmAndUninstall and apply through askConfirm", () => {
+  it("uninstall goes through confirmAndUninstall, install through confirmAndInstallExternalTool, and apply through askConfirm", () => {
     expect(read("ExternalToolsPanel.svelte")).toContain("confirmAndUninstall(tool)");
+    expect(read("ExternalToolsPanel.svelte")).toContain("confirmAndInstallExternalTool(tool)");
+    expect(read("DevcouncilSuitePanel.svelte")).toContain("confirmAndInitializeDevcouncil(");
     expect(read("AgentIntegrationPanel.svelte")).toContain("await askConfirm(");
   });
 

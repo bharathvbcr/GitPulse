@@ -7,11 +7,11 @@ import {
   bestInstallRung,
   cancelExternalToolInstall,
   cloneToolSource,
+  confirmAndInstallExternalTool,
   getExternalToolsStatus,
   getToolConfig,
   getToolLadder,
   getToolPreflight,
-  installExternalTool,
   refreshToolCapability,
   saveToolConfig,
   verifyTool,
@@ -259,8 +259,11 @@ export async function runInstall(
   progressLine.set(null);
   await ensureProgressListener().catch(() => {});
   try {
-    const outcome = await installExternalTool(tool, rung, preset);
+    const outcome = await confirmAndInstallExternalTool(tool, rung, preset);
     lastOutcome.set(outcome);
+    if (outcome.cancelled) {
+      return outcome;
+    }
     await refreshToolsStatus();
     void refreshSuiteStatus();
     const w = get(wizard);

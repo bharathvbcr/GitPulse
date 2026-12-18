@@ -26,6 +26,10 @@
 use crate::engine::git_cli::{git_captured, resolve_git_common_dir, validate_repo};
 use crate::engine::process::is_deferred_under_load;
 use crate::ipc_error::CommandError;
+use crate::mutation_plan::{
+    global_store, MutationActionDescriptor, MutationActionKind, MutationPlan, MutationPlanStore,
+    MutationTarget,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -50,6 +54,10 @@ pub enum ExcludeOutcome {
     /// There is nothing to ignore — `DEVMAP_HOME` puts this repository's state
     /// outside the work tree.
     NotNeeded { reason: String },
+    /// The state directory is not yet ignored, and this call ran read-only
+    /// without a confirmed [`MutationPlan`] token. Nothing was written to
+    /// `$GIT_COMMON_DIR/info/exclude`.
+    PendingApproval { file: String, pattern: String },
     /// Nothing was written. `reason` says which: git confirmed the directory
     /// is still not ignored, or the check that would have said so did not run.
     /// Those are different facts, and [`registry_withheld_reason`] keeps them
@@ -187,6 +195,82 @@ fn append_exclude(exclude: &Path, pattern: &str, marker: &str) -> Result<(), Str
         .map_err(|e| format!("cannot write {}: {e}", exclude.display()))?;
     file.flush()
         .map_err(|e| format!("cannot flush {}: {e}", exclude.display()))
+}
+
+/// Probe whether this repository's DevMap state directory is ignored without
+/// modifying `$GIT_COMMON_DIR/info/exclude`.
+pub fn probe_state_dir_excluded(repo: &Path) -> ExcludeOutcome {
+    let Some(paths) = state_dir_paths(repo) else {
+        return ExcludeOutcome::NotNeeded {
+            reason: "this repository's DevMap state directory is outside its work tree".into(),
+        };
+    };
+    match ignore_source(repo, &paths.query) {
+        Ok(Some(source)) => ExcludeOutcome::AlreadyIgnored { source },
+        Ok(None) => match resolve_git_common_dir(repo) {
+            Ok(common) => ExcludeOutcome::PendingApproval {
+                file: common
+                    .join("info")
+                    .join("exclude")
+                    .to_string_lossy()
+                    .into_owned(),
+                pattern: paths.pattern,
+            },
+            Err(reason) => ExcludeOutcome::Refused {
+                reason: reason.into_message(),
+            },
+        },
+        Err(reason) => ExcludeOutcome::Refused {
+            reason: reason.into_message(),
+        },
+    }
+}
+
+/// Build a dry-run [`MutationPlan`] for excluding this repository's DevMap
+/// state directory via `$GIT_COMMON_DIR/info/exclude`, issuing a short-lived
+/// single-use token in the global [`MutationPlanStore`].
+pub fn preview_initialize_plan(repo_path: &str) -> Result<MutationPlan, CommandError> {
+    preview_initialize_plan_in(global_store(), repo_path)
+}
+
+/// Testable counterpart of [`preview_initialize_plan`] accepting an explicit store.
+pub(crate) fn preview_initialize_plan_in(
+    store: &MutationPlanStore,
+    repo_path: &str,
+) -> Result<MutationPlan, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let canonical_repo = repo.to_string_lossy().into_owned();
+    let probe = probe_state_dir_excluded(&repo);
+    let descriptor = MutationActionDescriptor::DevcouncilExclude {
+        repo_path: canonical_repo,
+    };
+
+    match probe {
+        ExcludeOutcome::PendingApproval { file, pattern } => Ok(store.issue(
+            descriptor,
+            format!(
+                "Append `{pattern}` to local Git exclude so DevMap state stays out of git status"
+            ),
+            vec![MutationTarget {
+                path: file,
+                action: MutationActionKind::AppendLine,
+                command: None,
+                detail: Some(format!("Append `{pattern}`")),
+            }],
+            true,
+        )),
+        ExcludeOutcome::AlreadyIgnored { source } => Ok(store.issue(
+            descriptor,
+            format!("DevMap state directory is already ignored ({source})"),
+            Vec::new(),
+            false,
+        )),
+        ExcludeOutcome::NotNeeded { reason } => {
+            Ok(store.issue(descriptor, reason, Vec::new(), false))
+        }
+        ExcludeOutcome::Refused { reason } => Err(CommandError::plain(reason)),
+        ExcludeOutcome::Added { .. } => unreachable!("probe_state_dir_excluded never writes"),
+    }
 }
 
 /// Keep this repository's DevMap state directory out of `git status`.
@@ -387,23 +471,73 @@ pub struct InitReport {
     pub devmap_available: bool,
 }
 
-/// Initialize one opened repository.
+/// Probe one opened repository read-only (no exclude or state writes).
 ///
-/// `open_repos` is the full set of repositories currently open in the app; the
-/// registry this repository hosts is made to match it, which is what gives
-/// cross-repository search and import links anything to read. Passing an empty
-/// set skips the registry without touching it.
+/// To authorize writing `$GIT_COMMON_DIR/info/exclude` and syncing the
+/// workspace registry, preview via [`preview_initialize_plan`] and pass the
+/// returned `plan_id` to [`initialize_with_plan`].
 pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+    initialize_with_plan(repo_path, open_repos, None)
+}
+
+/// Initialize one opened repository, executing exclude and registry writes only
+/// when a valid, unexpired `plan_id` matching `repo_path` is supplied and
+/// atomically consumed.
+///
+/// When `plan_id` is `None`, this runs strictly read-only: it probes `devmap`
+/// availability and ignore status without modifying `$GIT_COMMON_DIR/info/exclude`
+/// or creating state directories.
+pub fn initialize_with_plan(
+    repo_path: &str,
+    open_repos: &[String],
+    plan_id: Option<&str>,
+) -> Result<InitReport, CommandError> {
+    initialize_with_plan_in(global_store(), repo_path, open_repos, plan_id)
+}
+
+/// Testable counterpart of [`initialize_with_plan`] accepting an explicit store.
+pub(crate) fn initialize_with_plan_in(
+    store: &MutationPlanStore,
+    repo_path: &str,
+    open_repos: &[String],
+    plan_id: Option<&str>,
+) -> Result<InitReport, CommandError> {
     let repo = validate_repo(repo_path)?;
+    let canonical_repo = repo.to_string_lossy().into_owned();
     let state_dir = devmap_extract::paths::state_dir(&repo);
-    let exclude = ensure_state_dir_excluded(&repo);
     let devmap_available = super::cli::resolve_binary().is_ok();
+
+    let authorized = if let Some(token) = plan_id {
+        let expected = MutationActionDescriptor::DevcouncilExclude {
+            repo_path: canonical_repo.clone(),
+        };
+        store
+            .consume(Some(token), &expected)
+            .map_err(|err| err.into_command_error())?;
+        true
+    } else {
+        false
+    };
+
+    let exclude = if authorized {
+        ensure_state_dir_excluded(&repo)
+    } else {
+        probe_state_dir_excluded(&repo)
+    };
 
     let mut workspace_registry = None;
     let mut workspace_reason = None;
     let mut skipped_untrusted = Vec::new();
     let mut skipped_unavailable = Vec::new();
-    if open_repos.is_empty() {
+    if !authorized {
+        workspace_reason = match &exclude {
+            ExcludeOutcome::PendingApproval { .. } => Some(
+                "DevMap exclude setup requires confirmation before writing local exclude rules"
+                    .into(),
+            ),
+            _ => None,
+        };
+    } else if open_repos.is_empty() {
         workspace_reason = Some("no open repositories to register".into());
     } else if !devmap_available && !state_dir.is_dir() {
         // Creating a state directory for a tool that is not installed would
@@ -427,7 +561,7 @@ pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, 
     }
 
     Ok(InitReport {
-        repo: repo.to_string_lossy().into_owned(),
+        repo: canonical_repo,
         state_dir: state_dir.to_string_lossy().into_owned(),
         exclude,
         workspace_registry,
@@ -699,13 +833,24 @@ mod tests {
     #[test]
     fn initialize_registers_the_open_tab_set() {
         let _stub = super::super::cli::bind_test_binary("devmap");
+        let store = MutationPlanStore::new();
         let repo = init_repo();
         let other = init_repo();
         let repo_path = repo.path().to_string_lossy().into_owned();
         let other_path = other.path().to_string_lossy().into_owned();
 
-        let report =
-            initialize(&repo_path, &[repo_path.clone(), other_path.clone()]).expect("initialize");
+        let plan = preview_initialize_plan_in(&store, &repo_path).expect("preview plan");
+        assert!(plan.requires_mutation);
+        assert_eq!(plan.targets.len(), 1);
+        assert!(plan.targets[0].path.ends_with("info/exclude"));
+
+        let report = initialize_with_plan_in(
+            &store,
+            &repo_path,
+            &[repo_path.clone(), other_path.clone()],
+            Some(&plan.plan_id),
+        )
+        .expect("initialize");
         assert!(report.exclude.is_clean(), "{:?}", report.exclude);
         let registry = report
             .workspace_registry
@@ -726,6 +871,7 @@ mod tests {
     #[test]
     fn initialize_keeps_the_registry_when_one_open_tab_is_untrusted() {
         let _stub = super::super::cli::bind_test_binary("devmap");
+        let store = MutationPlanStore::new();
         let repo = init_repo();
         let other = init_repo();
         let untrusted = tempfile::TempDir::new().expect("tempdir");
@@ -734,9 +880,12 @@ mod tests {
         let repo_path = repo.path().to_string_lossy().into_owned();
         let other_path = other.path().to_string_lossy().into_owned();
         let untrusted_path = untrusted.path().to_string_lossy().into_owned();
-        let report = initialize(
+        let plan = preview_initialize_plan_in(&store, &repo_path).expect("preview plan");
+        let report = initialize_with_plan_in(
+            &store,
             &repo_path,
             &[repo_path.clone(), other_path, untrusted_path.clone()],
+            Some(&plan.plan_id),
         )
         .expect("initialize");
 
@@ -754,13 +903,21 @@ mod tests {
         // With no devmap binary the registry is withheld for that reason
         // first, and the refused ignore rule this test is about never speaks.
         let _stub = super::super::cli::bind_test_binary("devmap");
+        let store = MutationPlanStore::new();
         let repo = init_repo();
         let exclude = repo.path().join(".git/info/exclude");
         std::fs::create_dir_all(exclude.parent().expect("parent")).expect("info");
         std::fs::write(&exclude, "/.devmap/\n!/.devmap/\n").expect("exclude");
 
         let repo_path = repo.path().to_string_lossy().into_owned();
-        let report = initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("initialize");
+        let plan = preview_initialize_plan_in(&store, &repo_path).expect("preview plan");
+        let report = initialize_with_plan_in(
+            &store,
+            &repo_path,
+            std::slice::from_ref(&repo_path),
+            Some(&plan.plan_id),
+        )
+        .expect("initialize");
         assert!(matches!(report.exclude, ExcludeOutcome::Refused { .. }));
         assert!(report.workspace_registry.is_none());
         let reason = report.workspace_reason.expect("registry withheld");
@@ -769,6 +926,103 @@ mod tests {
             "a rule git confirmed does not hide the directory must say so: {reason}"
         );
         assert!(!Path::new(&report.state_dir).exists(), "no state written");
+    }
+
+    #[test]
+    fn initialize_without_plan_is_read_only_regardless_of_devmap_availability() {
+        let repo = init_repo();
+        let exclude_path = repo.path().join(".git/info/exclude");
+        let before = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+
+        // Without devmap available
+        let report_no_cli =
+            initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("read-only init");
+        assert!(matches!(
+            report_no_cli.exclude,
+            ExcludeOutcome::PendingApproval { .. }
+        ));
+        assert!(report_no_cli.workspace_registry.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&exclude_path).unwrap_or_default(),
+            before,
+            "info/exclude must not be modified without a plan_id"
+        );
+        assert!(!Path::new(&report_no_cli.state_dir).exists());
+
+        // With devmap available
+        let _stub = super::super::cli::bind_test_binary("devmap");
+        let report_with_cli =
+            initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("read-only init");
+        assert!(matches!(
+            report_with_cli.exclude,
+            ExcludeOutcome::PendingApproval { .. }
+        ));
+        assert!(report_with_cli.workspace_registry.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&exclude_path).unwrap_or_default(),
+            before,
+            "info/exclude must not be modified without a plan_id even when devmap is available"
+        );
+        assert!(!Path::new(&report_with_cli.state_dir).exists());
+    }
+
+    #[test]
+    fn initialize_with_plan_rejects_expired_mismatched_and_replayed_tokens() {
+        let repo_a = init_repo();
+        let repo_b = init_repo();
+        let path_a = repo_a.path().to_string_lossy().into_owned();
+        let path_b = repo_b.path().to_string_lossy().into_owned();
+        let exclude_a = repo_a.path().join(".git/info/exclude");
+        let exclude_b = repo_b.path().join(".git/info/exclude");
+        let before_a = std::fs::read_to_string(&exclude_a).unwrap_or_default();
+        let before_b = std::fs::read_to_string(&exclude_b).unwrap_or_default();
+
+        // Expired token fails closed and writes nothing.
+        let expiring = MutationPlanStore::with_config(std::time::Duration::from_millis(15), 8);
+        let expired_plan = preview_initialize_plan_in(&expiring, &path_a).expect("plan");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let err = initialize_with_plan_in(&expiring, &path_a, &[], Some(&expired_plan.plan_id))
+            .expect_err("expired plan must fail");
+        assert_eq!(
+            err.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exclude_a).unwrap_or_default(),
+            before_a
+        );
+
+        // Mismatched repo_path fails closed and writes nothing.
+        let store = MutationPlanStore::new();
+        let plan_a = preview_initialize_plan_in(&store, &path_a).expect("plan a");
+        let mismatch = initialize_with_plan_in(&store, &path_b, &[], Some(&plan_a.plan_id))
+            .expect_err("mismatched repo must fail");
+        assert_eq!(
+            mismatch.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exclude_b).unwrap_or_default(),
+            before_b
+        );
+
+        // Valid consumption succeeds once, then replay fails closed without duplicating lines.
+        let ok = initialize_with_plan_in(&store, &path_a, &[], Some(&plan_a.plan_id))
+            .expect("valid plan succeeds");
+        assert!(matches!(ok.exclude, ExcludeOutcome::Added { .. }));
+        let after_first = std::fs::read_to_string(&exclude_a).expect("exclude written");
+
+        let replay = initialize_with_plan_in(&store, &path_a, &[], Some(&plan_a.plan_id))
+            .expect_err("replayed token must fail");
+        assert_eq!(
+            replay.kind(),
+            crate::ipc_error::IpcErrorKind::MutationPlanInvalid
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exclude_a).expect("exclude unchanged"),
+            after_first
+        );
     }
 
     #[test]
