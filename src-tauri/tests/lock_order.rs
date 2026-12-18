@@ -86,3 +86,70 @@ fn retention_is_never_taken_after_the_environment_lock_in_one_function() {
         inversions.join("\n")
     );
 }
+
+#[test]
+fn worktree_lock_is_never_taken_after_common_repo_lock_in_one_function() {
+    let mut files = Vec::new();
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    assert!(
+        files.len() > 100,
+        "the walk found only {} files",
+        files.len()
+    );
+    let mut inversions = Vec::new();
+    let mut worktree_calls = 0usize;
+    let mut common_calls = 0usize;
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("read source");
+        let production = text.split("\n#[cfg(test)]").next().unwrap_or(&text);
+        let mut common_line: Option<usize> = None;
+        for (number, line) in production.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") || code.starts_with("use ") {
+                continue;
+            }
+            let starts_fn = code.starts_with("fn ")
+                || code.starts_with("pub fn ")
+                || code.starts_with("pub(crate) fn ")
+                || code.starts_with("pub async fn ")
+                || code.starts_with("async fn ");
+            if starts_fn {
+                common_line = None;
+                continue;
+            }
+            if code.contains("worktree_mutation_lock(") {
+                worktree_calls += 1;
+                if let Some(first) = common_line {
+                    inversions.push(format!(
+                        "{}:{} takes worktree_mutation_lock() after repo_mutation_lock() at line {}",
+                        file.display(),
+                        number + 1,
+                        first + 1
+                    ));
+                }
+            }
+            if code.contains("repo_mutation_lock(") {
+                common_calls += 1;
+                if common_line.is_none() {
+                    common_line = Some(number);
+                }
+            }
+        }
+    }
+    assert!(
+        worktree_calls >= 10,
+        "expected >= 10 worktree_mutation_lock calls, saw {worktree_calls}"
+    );
+    assert!(
+        common_calls >= 10,
+        "expected >= 10 repo_mutation_lock calls, saw {common_calls}"
+    );
+    assert!(
+        inversions.is_empty(),
+        "tiered lock-order inversions (canonical order is worktree_mutation_lock before repo_mutation_lock):\n{}",
+        inversions.join("\n")
+    );
+}

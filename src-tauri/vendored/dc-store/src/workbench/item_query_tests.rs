@@ -61,6 +61,8 @@ fn sparse_queries_do_not_visit_unrelated_profile_rows() {
             status,
             archived: None,
             deleted: false,
+            label: None,
+            updated_since: None,
         };
         let (query, values) = item_query(workspace, repo, filter, search, false);
         let mut statement = store
@@ -517,4 +519,97 @@ fn stress_search_profile() {
     }
     drop(store);
     remove_store_files(&path);
+}
+
+#[test]
+fn list_items_filters_by_label_and_updated_since() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .workbench_request(
+            "repositories.put",
+            r#"{"id":"r1","request_id":"r1","expected_revision":0,"name":"r1","identity_key":"fixture:r1"}"#,
+        )
+        .unwrap();
+
+    for (id, status, labels, updated_at) in [
+        ("t1", "backlog", r#"["agent-proposed"]"#, 1000_i64),
+        ("t2", "backlog", r#"["agent-proposed","urgent"]"#, 2000_i64),
+        ("t3", "ready", r#"["agent-proposed"]"#, 3000_i64),
+        ("t4", "backlog", r#"["other"]"#, 3000_i64),
+        ("t5", "backlog", r#"[]"#, 4000_i64),
+    ] {
+        store
+            .workbench_request(
+                "items.put",
+                &format!(
+                    r#"{{"id":"{id}","request_id":"req-{id}","expected_revision":0,"title":"Task {id}","description":"body","status":"{status}","labels":{labels},"repository_ids":["r1"],"primary_repository_id":"r1","position":0}}"#
+                ),
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE work_items SET body=json_set(body,'$.updated_at',?2) WHERE id=?1",
+                params![id, updated_at],
+            )
+            .unwrap();
+    }
+
+    let query_total_and_ids = |req: &str| -> (i64, Vec<String>) {
+        let resp = store.workbench_request("items.list", req).unwrap();
+        let total: i64 = store
+            .connection()
+            .query_row("SELECT json_extract(?1,'$.total')", [&resp], |r| r.get(0))
+            .unwrap();
+        let mut stmt = store
+            .connection()
+            .prepare("SELECT json_extract(value,'$.id') FROM json_each(?1,'$.items')")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([&resp], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        (total, ids)
+    };
+
+    // Label + status + limit: 1 returns exact server-side total.
+    let (total, ids) = query_total_and_ids(
+        r#"{"repository_id":"r1","deleted":false,"status":"backlog","label":"agent-proposed","limit":1}"#,
+    );
+    assert_eq!(total, 2);
+    assert_eq!(ids.len(), 1);
+
+    // Label + updated_since (inclusive >=) across all statuses.
+    let (total, ids) = query_total_and_ids(
+        r#"{"repository_id":"r1","deleted":false,"label":"agent-proposed","updated_since":2000,"limit":10}"#,
+    );
+    assert_eq!(total, 2);
+    assert_eq!(ids, vec!["t2", "t3"]);
+
+    // updated_since alone.
+    let (total, _) = query_total_and_ids(
+        r#"{"repository_id":"r1","deleted":false,"updated_since":3000,"limit":1}"#,
+    );
+    assert_eq!(total, 3);
+
+    // Global FTS search with label must not bypass label filter via global_search_total.
+    let (total, ids) = query_total_and_ids(r#"{"query":"Task","label":"urgent","limit":10}"#);
+    assert_eq!(total, 1);
+    assert_eq!(ids, vec!["t2"]);
+
+    // Invalid inputs are rejected.
+    for bad in [
+        r#"{"label":""}"#,
+        r#"{"label":"   "}"#,
+        r#"{"label":123}"#,
+        r#"{"updated_since":-1}"#,
+        r#"{"updated_since":"2000"}"#,
+    ] {
+        let err = store.workbench_request("items.list", bad).unwrap_err();
+        assert_eq!(
+            err.code, "invalid_input",
+            "expected invalid_input for {bad}"
+        );
+    }
 }

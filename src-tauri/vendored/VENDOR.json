@@ -109,7 +109,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "7c66c6dbbec26e36963e8bb0a7e0162607ed8c7d"
       },
       "omitted": [
         "tests/",
@@ -122,7 +122,7 @@
       ],
       "files": {
         "Cargo.toml": "f926f726ce54502333f89422d668e145a7bec9b947e0f96feb46b00193e7617f",
-        "src/lib.rs": "ba17ef84b9d9ef654e9ef690a42a909ae5d7ff0e6ebcfbefb88dbb5137cbe959"
+        "src/lib.rs": "ddac38960e5f0e4c20b19df21a94a7426aac86e22928a7771b5024223b5a651d"
       }
     },
     {
@@ -195,7 +195,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "7c66c6dbbec26e36963e8bb0a7e0162607ed8c7d"
       },
       "omitted": [
         "tests/",
@@ -209,47 +209,50 @@
       ],
       "files": {
         "Cargo.toml": "f9d431f0df685b11c19ebbbfc317cb3541a414ab9e19e6d3120948301e6342ff",
-        "src/bin/dcstore.rs": "b6374a8e8201874eb044533be0efa71f2c2203d845015ca4f74979e541d35a22",
+        "src/bin/dcstore.rs": "e9e9cb4ffbc1cfbbd3114357860b8a27831df2df3d27412a7dc304472fa95354",
         "src/commit_wire.rs": "895897f5a2f3146bd70a43197ac78891bb50c22f56727403b0a9bf7c3aa6f3d6",
         "src/json.rs": "1592c71d3accb24200c55ac4294d0c832fc0e7b87ab669f71baae7c932489176",
-        "src/lib.rs": "0573558ab9e69c6e3cdc47f7c2d1df861878a9417bbb603cbcb134d481632281",
+        "src/lib.rs": "3ae1636dce02cfbcaada757de2889bddb2ceba2d66121c8c4f0b30411c681d7e",
         "src/records.rs": "6cac69b5ffc3b30a931e40ca97aa49dbbf619391c5e75f9bd6b0ae231fb70766",
-        "src/schema.rs": "fb221538a708c95cccecb601eec41d3fb9c23fde4f2a6fbde08380f836bd7e07",
-        "src/tasks.rs": "f8e1567cea344e31b6c1917073a8f6579d2dbec814555e10855d9b156f2010b2",
+        "src/schema.rs": "dec4260c464bbb9b766457696b4f803db1ecdd2faf6b7f49e3cd921573d9b6f8",
+        "src/tasks.rs": "8c300e5c71a593d07275420e6387cdf6d777701954596108ff20489da99bdeae",
+        "src/workbench/agent.rs": "13a7466239e3259e8ef3ee251251205d3ba0e8a2e7e035a2ba8837fc064a4222",
         "src/workbench/agent_guidance.md": "5a007db06918ceffc8303fa0bccad91714202620a62d2af6eb0b8c9760b5d536",
-        "src/workbench/attention.rs": "fc550745816dc0bc57b37753d31c2bead8b059f7e5cbfa73ca61c6370f9cc016",
+        "src/workbench/attention.rs": "8bb96957713fb7a2a314918409fb3dc81084381786bd5e6c21e9b39707f7aa10",
         "src/workbench/attention.sql": "09b96497ba44f1141a64b2a5a86aff06114cb13b1c0b2a3bdab2345ce4915ad3",
-        "src/workbench/automation.rs": "802914d535b8431f24fa920575098c858a15039fa1dbc04880340a5fc6451047",
+        "src/workbench/automation.rs": "83742de80a6ff2a73039bdbe12cab25dd022b094018845295d17c6dd646da466",
         "src/workbench/automation.sql": "dd8d201b530e49fa7fe1a245ca267d879be35298ab7703723d0c2eb33ac514df",
         "src/workbench/backup_lock_tests.rs": "626d3042931d14a21cfb56d49a293a82f828e2f36ba620a16283a485eaaba398",
         "src/workbench/backups.rs": "337819e17d6cf0aae4006e938ab4f9c04f20cf7324a515fd4e50c6a3ce1485e6",
-        "src/workbench/briefs.rs": "dabf3b9179007b29430448a95e1740ad6d33312381c7ac1fb8d39230f6dfefa1",
+        "src/workbench/briefs.rs": "0fa24309a38e62fd10d9494015c288ea9eec7edfc4c99d2e1805a6da1183ec0a",
         "src/workbench/compaction.rs": "0a07f2c35bb17edd1ab4892beab4830f02dc5929d01a4881e9b315e978002acd",
-        "src/workbench/decisions.rs": "f9143366189dc3f107ef58dda4d24b99de316e5f0f61d3f6fe6a67f5ff08e69f",
+        "src/workbench/decisions.rs": "011eb69158bca65026908b555d210f291cf1f21bcc1fcb99f68378dc79d11aa4",
         "src/workbench/decisions.sql": "e4acc6c419065ac479262a6ef861e4c1cec9b0234a9662641d48743fa2c25985",
         "src/workbench/enhancement_lifecycle_tests.rs": "f6e534cec50f4baa0d3e0a2a19e1c6f6247d57d4876a85f840582baabfe70616",
-        "src/workbench/enhancements.rs": "d9eb49772be7e25481184ef698b316cb3f2066cd0874b70340a027bbf43be0ce",
+        "src/workbench/enhancements.rs": "5854c88629fbe6f9f9e3d83b5d452252c08b31103785eb842c0d40409dfb3b0f",
         "src/workbench/enhancements.sql": "fea69b449c9e7122df25e0f0bb24517e9f17b1ec5472b034f6cc534eaf616372",
         "src/workbench/input.rs": "97bd201f1426afe5f2347e30c5e7788624813ecf004d6cc1cbc6358f434cb034",
-        "src/workbench/item_query_tests.rs": "e09e587de78a27c93326446b53c2ea03410ec2d54c09c3dffc989df3f04dd690",
-        "src/workbench/items.rs": "6cb40268217b016838c0f8d66df213b915973e3002b3c067ee2176866b279423",
+        "src/workbench/item_query_tests.rs": "b36ad2975dd7f16a6a91dc487ec627b40817d1db118c09c293d4cdc6854d3f85",
+        "src/workbench/items.rs": "07a41366cf03cf8a1d948a7b8ea9075ea661a132c89840ded42aece6abdd1dbd",
         "src/workbench/items.sql": "a0fa95047257e7433582b892878daa37275ef26877a45034d6dd069eaab31252",
-        "src/workbench/legacy.rs": "4564b8af58f5e5532719cad5071bd5d20ef89da740fa8aa0dcbe72d2518d1b49",
+        "src/workbench/legacy.rs": "a179c743f2ab71b9b1be4e1e58b38afacd6dc1eaf45382128eadb87664c21ec1",
         "src/workbench/logs_tests.rs": "b547962f24085c7a42404afba6026037719947d124d014332eae7684a8307030",
-        "src/workbench/mod.rs": "3cd8434064510b9efef0075fc177268883c3223fbefeb1166a5e2fdbbb653645",
-        "src/workbench/notifications.rs": "b845ec5c599f621a3c57f5b807f75c09c911d1c01df3fce60d39e107c6f60e8e",
+        "src/workbench/mod.rs": "864c3ce97884102662c32b7eada4badd2431da1452f6e524d4446f6177ad3fd3",
+        "src/workbench/notifications.rs": "7d8f36ee803bd793acc06b379ed1985dc5aa4810e8817f6c13dd767a63728edc",
         "src/workbench/notifications.sql": "35d39f5bcd61a1750aeeee661b053fa1ee7298271c90b6f4357180b7323489c5",
-        "src/workbench/outbox.rs": "73bd8664f0995efa65210f721ad6b56edf503e91dffde8bec88f1f76203ff8ef",
-        "src/workbench/queue.rs": "1ff08247b9c3a3780cb5f70d05a498bdd90ecb6d48ebb2041b6884f6f028fca7",
+        "src/workbench/outbox.rs": "4b66c2c469f83ab1368e81573440a858ca0f7e879be2e1d397b17c17c64046f0",
+        "src/workbench/queue.rs": "f24d5fe85d3e31844c9b06976be1e4af02ba8810bb6dd2138bf0614bc24bf847",
         "src/workbench/queue_outbox.sql": "ba4e41e1288b39e67573c9c3c37633d30dae438da8a225c813b8995254898a4f",
         "src/workbench/refine.rs": "727f556c56fa2f518b15ca69f623c72cc938677ac83c5a112ce1a1581fa95252",
-        "src/workbench/runs.rs": "b14a98befcef88a2604af6496578b9fe90ef015301cc2472ee7305ffd7f7074a",
+        "src/workbench/runs.rs": "8fd1080b1b7f53567563a8f6f2af79a86b286e6a98d9bcfb0912548fa028dde4",
         "src/workbench/runs.sql": "03b207aafb7c99df78b3ab465314b322e36e8056f339c3db26af001bd92cbe59",
+        "src/workbench/schema.rs": "ab68d5eea2160f8b6a95d1c6d5fb8caa384d2d579dd15ea5def4d2f59ef82ebc",
         "src/workbench/schema.sql": "d1e7452b7a5eb0e5bf2fdf71aa0b6a0590cd0f130665dfd2f00e9bfd511b2c19",
-        "src/workbench/scope.rs": "526f28122b77aa9dc1590976dafefd7918a707e4a559732009bcdd78b0a859b1",
-        "src/workbench/signals.rs": "a89bfe71f37513af9ba5dbb0c26a73134a640e7691b48227776cfca23d61cccf",
+        "src/workbench/schemas.json": "a7c122530f7320a4cc53e9e5396fc4bb1abd20759abb39ddde7bcb4ba4fea2a8",
+        "src/workbench/scope.rs": "87f563efa5944a90c97b114e87123ff2ddfe363bf2e2aa050a1d7b05cb50ad11",
+        "src/workbench/signals.rs": "15b26c12a9d6156bb0e6a4445cb5f0912190d0164459f2c963098fdda0caa828",
         "src/workbench/status_merge.sql": "575cd6d54cdd9cccaed9ac0b88dcaf5568577c42040ab751dcb8471a9999b91f",
-        "src/workbench/vacuum.rs": "cc06ae85043721d71d00d04c5564750449943bb5eaa488a88e2b56e49fc64f59"
+        "src/workbench/vacuum.rs": "8dfaa5c24fba33de6d747ce802616770e960c620d508e2c4a6b0713237457a52"
       }
     },
     {
