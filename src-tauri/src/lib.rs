@@ -813,6 +813,8 @@ pub fn run() {
             cmd_repo_operation_action,
             cmd_stash_list,
             cmd_stash_show,
+            cmd_stash_files,
+            cmd_stash_file_diff,
             cmd_stash_action,
             cmd_cherry_pick,
             cmd_revert,

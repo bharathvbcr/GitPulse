@@ -264,6 +264,17 @@ describe("DiffFileRail tabs", () => {
     });
     expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain("Compared files");
   });
+
+  it("heads a stash's file list as stashed files", () => {
+    const stashed = buildFileRail({
+      selectionKind: "stash",
+      commitFiles: [{ path: "src/a.ts", status_code: "M", additions: 1, deletions: 1 }],
+      commitFilesTruncated: false,
+      commitFilesTotal: 0,
+      statuses: [],
+    });
+    expect(render(DiffFileRail, { props: props({ rail: stashed }) }).body).toContain("Stashed files");
+  });
 });
 
 const graphRow = (id: string, over: Partial<VisualCommitRow> = {}): VisualCommitRow => ({

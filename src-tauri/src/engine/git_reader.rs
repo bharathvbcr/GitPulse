@@ -5233,7 +5233,7 @@ fn compute_branch_churn(
 /// metacharacters in filenames (`*?[`) cannot widen the query beyond the
 /// intended file. Applies to every path: a leading `:` would otherwise be
 /// read as magic-pathspec syntax too.
-fn literal_pathspec(path: &str) -> String {
+pub(crate) fn literal_pathspec(path: &str) -> String {
     format!(":(literal){path}")
 }
 
@@ -7108,7 +7108,7 @@ fn parse_numstat_with_issues(stdout: &str) -> NumstatParse {
 /// Same wire format as [`parse_numstat`], but every record becomes a
 /// [`CommitFileChange`]; renames are reported once under their post-image
 /// path with status "R", binary files keep status "B".
-fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
+pub(crate) fn parse_numstat_files(stdout: &str) -> Vec<CommitFileChange> {
     parse_numstat_records(stdout)
         .records
         .into_iter()

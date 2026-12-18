@@ -79,6 +79,16 @@ describe("buildFileRail", () => {
     expect(truncationNote(rail)).toBe("showing the first 1 files");
   });
 
+  it("lists a stash entry's files as a stash rail", () => {
+    const rail = buildFileRail(
+      input({ selectionKind: "stash", commitFiles: [commitFile("src/a.ts"), commitFile("untracked.txt")] }),
+    );
+    expect(rail.source).toBe("stash");
+    expect(rail.entries.map((e) => e.path)).toEqual(["src/a.ts", "untracked.txt"]);
+    expect(isCurrent(rail.entries[1], "untracked.txt", false, rail.source)).toBe(true);
+    expect(buildFileRail(input({ selectionKind: "stash", commitFiles: null }))).toEqual(EMPTY_RAIL);
+  });
+
   it("renders nothing for a range diff rather than inventing a list", () => {
     // The backend returns one combined patch for `from..to`; parsing file
     // names out of the diff text would produce a list that silently disagrees

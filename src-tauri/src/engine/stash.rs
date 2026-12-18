@@ -18,8 +18,10 @@
 //! object id directly (git allows it there), so it addresses the exact commit
 //! and needs no index at all.
 
-use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::git_reader::DiffPayload;
+use crate::engine::git_cli::{
+    git_captured, git_text, git_text_capped, sandbox_join, validate_repo,
+};
+use crate::engine::git_reader::{literal_pathspec, parse_numstat_files, CompareFiles, DiffPayload};
 use crate::engine::git_writer::{repo_mutation_lock, validate_oid};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -364,11 +366,82 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
     // invisible in the preview and then appear on apply.
     // Budgeted like every other diff: a stash of a large refactor is the same
     // 40 MB payload a commit diff is, and it lands in the same viewer.
-    let (text, incomplete) = crate::engine::git_cli::git_text_capped(
+    let (text, incomplete) = git_text_capped(
         repo.as_path(),
         &["stash", "show", "-p", "-u", oid],
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
+    Ok(DiffPayload {
+        text: if incomplete.is_some() {
+            crate::engine::budget::drop_partial_last_line(text)
+        } else {
+            text
+        },
+        truncated: incomplete.is_some(),
+        truncation_reason: incomplete.map(|reason| reason.describe()),
+    })
+}
+
+/// Lists the files changed by a stash entry (including untracked files when
+/// captured with `-u`), addressed by object id and capped at
+/// [`crate::engine::budget::MAX_COMMIT_NUMSTAT_BYTES`].
+pub fn files(repo_path: &str, oid: &str) -> Result<CompareFiles, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let (stdout, cut) = git_text_capped(
+        repo.as_path(),
+        &["stash", "show", "--numstat", "-z", "-u", oid],
+        crate::engine::budget::MAX_COMMIT_NUMSTAT_BYTES,
+    )?;
+    Ok(CompareFiles {
+        files: parse_numstat_files(&stdout),
+        truncated: cut.is_some(),
+        truncation_reason: cut.map(|reason| reason.describe()),
+    })
+}
+
+/// Renders the diff of a single file within a stash entry, addressed by object id.
+///
+/// `git stash show` rejects pathspecs, so this diffs `<oid>^1` against `<oid>`
+/// with a literal pathspec for tracked changes; when that returns empty and the
+/// stash has a third parent (`<oid>^3`, created by `git stash push -u`), it
+/// falls back to `git diff-tree -p --root --no-commit-id <oid>^3` so untracked
+/// stashed files remain inspectable past the monolithic 8 MiB cutoff.
+pub fn show_file(repo_path: &str, oid: &str, file_path: &str) -> Result<DiffPayload, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid(oid)?;
+    let _ = sandbox_join(&repo, file_path)?;
+    let pathspec = literal_pathspec(file_path);
+    let base = format!("{oid}^1");
+    let (mut text, mut incomplete) = git_text_capped(
+        repo.as_path(),
+        &["diff", &base, oid, "--", &pathspec],
+        crate::engine::budget::MAX_DIFF_BYTES,
+    )?;
+    if text.is_empty() && incomplete.is_none() {
+        let untracked_parent = format!("{oid}^3");
+        let has_untracked = git_captured(
+            repo.as_path(),
+            &["rev-parse", "--verify", "-q", &untracked_parent],
+        )?;
+        if has_untracked.success {
+            let (u_text, u_incomplete) = git_text_capped(
+                repo.as_path(),
+                &[
+                    "diff-tree",
+                    "-p",
+                    "--root",
+                    "--no-commit-id",
+                    &untracked_parent,
+                    "--",
+                    &pathspec,
+                ],
+                crate::engine::budget::MAX_DIFF_BYTES,
+            )?;
+            text = u_text;
+            incomplete = u_incomplete;
+        }
+    }
     Ok(DiffPayload {
         text: if incomplete.is_some() {
             crate::engine::budget::drop_partial_last_line(text)
@@ -1186,6 +1259,129 @@ mod tests {
                     vec!["clean", "-fd"],
                 ]
             );
+        }
+
+        #[test]
+        fn files_and_show_file_cover_tracked_deleted_untracked_and_binary_files() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            std::fs::write(path.join("delete_me.txt"), "to be deleted\n").unwrap();
+            git(path, &["add", "delete_me.txt"]);
+            git(path, &["commit", "-m", "add delete_me"]);
+
+            // Modify tracked, delete tracked, add untracked text, add untracked binary.
+            std::fs::write(path.join("a.txt"), "base\nmodified line\n").unwrap();
+            std::fs::remove_file(path.join("delete_me.txt")).unwrap();
+            std::fs::write(path.join("untracked.txt"), "brand new untracked\n").unwrap();
+            std::fs::write(path.join("bin.dat"), [0u8, 1, 2, 0, 255, 254]).unwrap();
+            git(path, &["stash", "push", "-u", "-m", "mixed stash"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let repo = path.to_str().unwrap();
+
+            let listed = files(repo, &oid).expect("stash::files should succeed");
+            assert!(!listed.truncated);
+            let paths: Vec<&str> = listed.files.iter().map(|f| f.path.as_str()).collect();
+            assert!(paths.contains(&"a.txt"), "paths: {paths:?}");
+            assert!(paths.contains(&"delete_me.txt"), "paths: {paths:?}");
+            assert!(paths.contains(&"untracked.txt"), "paths: {paths:?}");
+            assert!(paths.contains(&"bin.dat"), "paths: {paths:?}");
+
+            let bin = listed
+                .files
+                .iter()
+                .find(|f| f.path == "bin.dat")
+                .expect("binary file listed");
+            assert_eq!(bin.status_code, "B");
+
+            let tracked_diff = show_file(repo, &oid, "a.txt").expect("tracked file diff");
+            assert!(!tracked_diff.truncated);
+            assert!(tracked_diff.text.contains("+modified line"));
+
+            let deleted_diff = show_file(repo, &oid, "delete_me.txt").expect("deleted file diff");
+            assert!(!deleted_diff.truncated);
+            assert!(deleted_diff.text.contains("-to be deleted"));
+
+            let untracked_diff =
+                show_file(repo, &oid, "untracked.txt").expect("untracked file diff");
+            assert!(!untracked_diff.truncated);
+            assert!(untracked_diff.text.contains("+brand new untracked"));
+        }
+
+        #[test]
+        fn files_and_show_file_work_when_stash_has_no_third_parent() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            std::fs::write(path.join("a.txt"), "changed without -u\n").unwrap();
+            git(path, &["stash", "push", "-m", "tracked only"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let repo = path.to_str().unwrap();
+
+            let listed = files(repo, &oid).expect("stash::files without ^3");
+            assert_eq!(listed.files.len(), 1);
+            assert_eq!(listed.files[0].path, "a.txt");
+
+            let diff = show_file(repo, &oid, "a.txt").expect("tracked file diff");
+            assert!(diff.text.contains("+changed without -u"));
+
+            // Asking for a path not in the stash returns an empty diff rather
+            // than failing when `<oid>^3` does not exist.
+            let missing = show_file(repo, &oid, "not_in_stash.txt").expect("absent file diff");
+            assert!(missing.text.is_empty());
+        }
+
+        #[test]
+        fn show_file_reaches_trailing_file_past_monolithic_8mib_cutoff() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            // Create a >8 MiB tracked change in `00_huge.txt` so it sorts before
+            // `zz_trailing.txt` and exhausts `budget::MAX_DIFF_BYTES` in
+            // monolithic `stash::show`.
+            let chunk = "0123456789abcdef".repeat(64); // 1024 bytes per line
+            let mut huge = String::with_capacity(9 * 1024 * 1024);
+            for _ in 0..(9 * 1024) {
+                huge.push_str(&chunk);
+                huge.push('\n');
+            }
+            std::fs::write(path.join("00_huge.txt"), &huge).unwrap();
+            std::fs::write(
+                path.join("zz_trailing.txt"),
+                "sentinel line past 8 MiB cutoff\n",
+            )
+            .unwrap();
+            git(path, &["stash", "push", "-u", "-m", "over 8 mib"]);
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+            let repo = path.to_str().unwrap();
+
+            // Monolithic `show` is truncated and cannot reach `zz_trailing.txt`.
+            let monolithic = show(repo, &oid).expect("monolithic show");
+            assert!(monolithic.truncated, "monolithic show must truncate >8 MiB");
+            assert!(
+                !monolithic.text.contains("sentinel line past 8 MiB cutoff"),
+                "trailing file must be past the monolithic cutoff"
+            );
+
+            // Per-file listing and diff reach `zz_trailing.txt` completely.
+            let listed = files(repo, &oid).expect("stash::files");
+            assert!(
+                listed.files.iter().any(|f| f.path == "zz_trailing.txt"),
+                "trailing file must appear in stash::files"
+            );
+            let trailing = show_file(repo, &oid, "zz_trailing.txt").expect("trailing file diff");
+            assert!(!trailing.truncated);
+            assert!(trailing.text.contains("+sentinel line past 8 MiB cutoff"));
+        }
+
+        #[test]
+        fn files_and_show_file_reject_stale_oid_and_path_traversal() {
+            let dir = repo_with_base();
+            let repo = dir.path().to_str().unwrap();
+            let nonexistent = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+            assert!(files(repo, nonexistent).is_err());
+            assert!(show_file(repo, nonexistent, "a.txt").is_err());
+
+            stash_of(dir.path(), "changed", "valid stash");
+            let oid = git(dir.path(), &["rev-parse", "refs/stash"]);
+            assert!(show_file(repo, &oid, "../outside.txt").is_err());
         }
     }
 

@@ -141,6 +141,28 @@ pub async fn cmd_stash_show(repo_path: String, oid: String) -> Result<DiffPayloa
     off_thread(move || crate::engine::stash::show(&repo_path, &oid)).await
 }
 
+/// Lists the files changed by a stash entry, addressed by object id.
+#[tauri::command(async)]
+pub async fn cmd_stash_files(repo_path: String, oid: String) -> Result<CompareFiles, IpcError> {
+    off_thread(move || crate::engine::stash::files(&repo_path, &oid)).await
+}
+
+/// Renders the diff of one file in a stash entry, addressed by object id.
+#[tauri::command(async)]
+pub async fn cmd_stash_file_diff(
+    repo_path: String,
+    oid: String,
+    file_path: String,
+    request_id: Option<String>,
+) -> Result<DiffPayload, IpcError> {
+    let read = ReadScope::open(request_id.as_deref());
+    off_thread(move || {
+        let _cancellable = read.enter();
+        crate::engine::stash::show_file(&repo_path, &oid, &file_path)
+    })
+    .await
+}
+
 /// Applies, pops, or drops a stash entry.
 ///
 /// `expected_oid` is what the client believed `index` held. The engine

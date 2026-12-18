@@ -1,9 +1,3 @@
-<script module lang="ts">
-  import type { ViewLoader } from "./LazyView.svelte";
-
-  const loadCodeViewer: ViewLoader = () => import("./files/CodeViewer.svelte");
-</script>
-
 <script lang="ts">
   /**
    * Remotes, submodules and the stash stack in one place.
@@ -17,8 +11,6 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
-  import type { DiffPayload } from "../stores/repoStore";
-  import LazyView from "./LazyView.svelte";
 
   let { embedded = false }: { embedded?: boolean } = $props();
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -105,10 +97,6 @@
   let autoFetchOn = $state(false);
   let autoFetchMinutes = $state(DEFAULT_AUTO_FETCH_MINUTES);
   const changedPaths = $derived([...new Set($repoStore.statuses.map((status) => status.path))]);
-  let previewKey = $state<string | null>(null);
-  let preview = $state<DiffPayload | null>(null);
-  let previewError = $state<string | null>(null);
-  let previewGuard: AsyncGuard | null = null;
   /**
    * Two-stage confirm for the actions that can lose work.
    *
@@ -149,10 +137,6 @@
   });
   function resetForRepository(path: string | null) {
     armed = null;
-    previewGuard?.cancel();
-    previewKey = null;
-    preview = null;
-    previewError = null;
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
@@ -180,23 +164,10 @@
     void load();
   }
 
-  $effect(() => () => { guard?.cancel(); previewGuard?.cancel(); });
+  $effect(() => () => { guard?.cancel(); });
 
-  async function previewStash(entry: StashEntry) {
-    const key = stashEntryKey(entry);
-    previewGuard?.cancel();
-    preview = null;
-    previewError = null;
-    if (previewKey === key) { previewKey = null; return; }
-    previewKey = key;
-    const active = createAsyncGuard();
-    previewGuard = active;
-    try {
-      const payload = await repoStore.stashShow(entry.oid);
-      if (active.isLive()) preview = payload;
-    } catch (error) {
-      if (active.isLive()) previewError = formatError(error);
-    }
+  function previewStash(entry: StashEntry) {
+    void repoStore.selectStashDiff(entry.oid);
   }
 
   async function saveStash() {
@@ -836,7 +807,7 @@
               <p class="truncate font-medium text-textPrimary">{stashTitle(entry)}</p>
               <p class="mt-0.5 font-mono text-meta text-textMuted">{stashSubtitle(entry)}</p>
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                <button type="button" class="gp-btn" data-size="sm" aria-expanded={previewKey === stashEntryKey(entry)} onclick={() => void previewStash(entry)}>{previewKey === stashEntryKey(entry) ? "Close preview" : "Preview"}</button>
+                <button type="button" class="gp-btn" data-size="sm" onclick={() => previewStash(entry)}>Preview</button>
                 {#each STASH_ACTIONS as action (action)}
                   {@const key = `stash-${action}-${stashEntryKey(entry)}`}
                   {@const isArmed = armed?.kind === "stash" && armed.key === key}
@@ -866,15 +837,6 @@
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {stashActionConsequence(armed.action)}
                 </p>
-              {/if}
-              {#if previewKey === stashEntryKey(entry)}
-                <div class="mt-3" aria-label="Stash preview">
-                  {#if previewError}<p role="alert" class="text-meta text-danger">{previewError}</p>
-                  {:else if preview}
-                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."}</p>{/if}
-                    <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft"><LazyView load={loadCodeViewer} name="Stash preview" props={{ filePath: `stash-${entry.index}.diff`, content: preview.text, readOnly: true }} /></div>
-                  {:else}<Skeleton variant="rect" height="20rem" />{/if}
-                </div>
               {/if}
             </li>
           {/each}

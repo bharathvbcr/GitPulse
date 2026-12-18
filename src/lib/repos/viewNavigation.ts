@@ -180,6 +180,38 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
+  /** Opens a stash entry in the diff viewer so its files can be browsed in the rail. */
+  function selectStashDiff(oid: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: (invoke, repoPath) =>
+        invoke<DiffPayload>("cmd_stash_show", { repoPath, oid }),
+      filePath: null,
+      commitId: oid,
+      isStaged: false,
+      kind: "stash",
+      history: "always",
+    });
+  }
+
+  /** Opens one file of a stash entry in the diff viewer. */
+  function selectStashFileDiff(oid: string, filePath: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
+    return diffSelection.select({
+      read: (invoke, repoPath) =>
+        invoke<DiffPayload>("cmd_stash_file_diff", {
+          repoPath,
+          oid,
+          filePath,
+        }),
+      filePath,
+      commitId: oid,
+      isStaged: false,
+      kind: "stash",
+      history: "always",
+    });
+  }
+
   async function previewUncommitted(
     repoPath?: string,
     isStaged?: boolean,
@@ -282,6 +314,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
       selectComparison(base, target, filePath),
+    selectStashDiff,
+    selectStashFileDiff,
     setActiveTab: (tab: ViewTab, section?: string) => {
       if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();

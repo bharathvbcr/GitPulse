@@ -63,7 +63,7 @@ export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
 /** How the current selection was created; decides what a preference flip may refetch. */
-export type SelectionKind = "file" | "commit" | "range" | "compare";
+export type SelectionKind = "file" | "commit" | "range" | "compare" | "stash";
 
 export interface FileStatus {
   path: string;

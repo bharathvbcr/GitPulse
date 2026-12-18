@@ -589,6 +589,7 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  const isStash = $derived($repoStore.selectionKind === "stash");
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -747,9 +748,11 @@
       $repoStore.selectedFilePath ||
         (compareBase && $repoStore.selectedCommitId
           ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
-            : "Diff"),
+          : isStash && $repoStore.selectedCommitId
+            ? `stash ${$repoStore.selectedCommitId.slice(0, 8)}`
+            : $repoStore.selectedCommitId
+              ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
+              : "Diff"),
     ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
@@ -1341,9 +1344,10 @@
     const commitId = currentCommitId;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
-    // details already cover this one, or when a comparison is on screen (its
-    // files are the comparison's, read below, not the target commit's own).
-    if (!repo || !commitId || compareBase !== null || details?.id === commitId) return;
+    // details already cover this one, when a comparison is on screen (its
+    // files are the comparison's, read below, not the target commit's own), or
+    // when a stash is on screen (its files come from `cmd_stash_files`).
+    if (!repo || !commitId || compareBase !== null || isStash || details?.id === commitId) return;
     if (fetchedFor === commitId) return;
     fetchedFor = commitId;
     filesGuard?.cancel();
@@ -1417,9 +1421,57 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
+  /**
+   * The stash entry's file list, while a stash is on screen. Read once per
+   * stash OID (and again on Retry); a failed read is recorded as one, never as
+   * an empty stash.
+   */
+  let fetchedStash = $state<
+    | { key: string; files: CompareFiles; error: null }
+    | { key: string; files: null; error: string }
+    | null
+  >(null);
+  let stashFetchedFor: string | null = null;
+  let stashGuard: AsyncGuard | null = null;
+  const stashOid = $derived(isStash ? currentCommitId : null);
+  const stashKey = $derived(
+    $currentRepoPath && stashOid ? `${$currentRepoPath}\u0000${stashOid}` : null,
+  );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const key = stashKey;
+    const oid = stashOid;
+    void filesRetry;
+    if (!repo || !key || !oid || stashFetchedFor === key) return;
+    stashFetchedFor = key;
+    stashGuard?.cancel();
+    const guard = createAsyncGuard();
+    stashGuard = guard;
+    void (async () => {
+      try {
+        const files = await invoke<CompareFiles>("cmd_stash_files", {
+          repoPath: repo,
+          oid,
+        });
+        if (guard.isLive()) fetchedStash = { key, files, error: null };
+      } catch (error) {
+        if (guard.isLive()) fetchedStash = { key, files: null, error: formatError(error) };
+      }
+    })();
+  });
+
+  $effect(() => () => stashGuard?.cancel());
+
+  /** The current stash's read, when it has landed for this repo + OID. */
+  const stashRead = $derived(
+    stashKey !== null && fetchedStash?.key === stashKey ? fetchedStash : null,
+  );
+
   /** The files of the change on screen, from whichever source has them. */
   const commitFiles = $derived.by<CommitFileChange[] | null>(() => {
     if (compareKey !== null) return compareRead?.files?.files ?? null;
+    if (stashKey !== null) return stashRead?.files?.files ?? null;
     const commitId = $repoStore.selectedCommitId;
     if (!commitId) return null;
     if (details?.id === commitId) return details.changed_files;
@@ -1431,15 +1483,25 @@
   const filesError = $derived(
     compareKey !== null
       ? (compareRead?.error ?? null)
-      : fetchedFiles?.commitId === $repoStore.selectedCommitId
-        ? (fetchedFiles?.error ?? null)
-        : null,
+      : stashKey !== null
+        ? (stashRead?.error ?? null)
+        : fetchedFiles?.commitId === $repoStore.selectedCommitId
+          ? (fetchedFiles?.error ?? null)
+          : null,
   );
 
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              compareBase !== null
+                ? "the files of the compared commits"
+                : isStash
+                  ? "the files of this stash"
+                  : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1448,6 +1510,7 @@
   function retryCommitFiles(): void {
     fetchedFor = null;
     compareFetchedFor = null;
+    stashFetchedFor = null;
     filesRetry += 1;
   }
 
@@ -1465,8 +1528,11 @@
       commitFilesTruncated:
         compareKey !== null
           ? compareRead?.files?.truncated === true
-          : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+          : stashKey !== null
+            ? stashRead?.files?.truncated === true
+            : details?.files_list_truncated === true,
+      commitFilesTotal:
+        compareKey !== null || stashKey !== null ? 0 : (details?.files_total_count ?? 0),
       statuses: $repoStore.statuses,
     }),
   );
@@ -1492,6 +1558,11 @@
       return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
         ? `Range ${$repoStore.selectedFilePath}`
         : "Uncommitted changes";
+    }
+    if (isStash) {
+      const entry = $repoStore.stashEntries.find((e) => e.oid === commitId);
+      if (entry) return entry.message || entry.subject || `Stash ${shortHash(commitId)}`;
+      return `Stash ${shortHash(commitId)}`;
     }
     const row = historyRows.find((r) => r.id === commitId || r.id.startsWith(commitId));
     if (row) return commitLabel(row.summary);
@@ -1979,6 +2050,10 @@
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
       return;
     }
+    if (rail.source === "stash" && commitId) {
+      void repoStore.selectStashFileDiff(commitId, entry.path);
+      return;
+    }
     if (rail.source === "commit" && commitId) {
       void repoStore.selectCommitFileDiff(commitId, entry.path);
       return;
@@ -2370,6 +2445,9 @@
     } else if (selectionKind === "compare" && base && commitId) {
       if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
       else void repoStore.selectCompareDiff(base, commitId);
+    } else if (selectionKind === "stash" && commitId) {
+      if (path) void repoStore.selectStashFileDiff(commitId, path);
+      else void repoStore.selectStashDiff(commitId);
     } else if (commitId && path) void repoStore.selectCommitFileDiff(commitId, path);
     else if (commitId) void repoStore.selectCommitDiff(commitId);
     else if (path) void repoStore.selectFileDiff(path, staged);
