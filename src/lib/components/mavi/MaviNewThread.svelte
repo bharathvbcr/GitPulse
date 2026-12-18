@@ -380,7 +380,7 @@
           : "Claude Code",
   );
   let ready = $derived(
-    (message.trim().length > 0 || attachments.length > 0 || sharedContexts.length > 0) &&
+    ((message.trim().length > 0 || attachments.length > 0) || sharedContexts.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
@@ -694,7 +694,7 @@
     starting = true;
     error = null;
     try {
-      const finalMessage = message.trim();
+      const trimmedMessage = message.trim();
       if (agent === "agy") {
         let repoPath = $currentRepoPath;
         if (!repoPath) return;
@@ -707,8 +707,8 @@
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
-        const messageWithContext = composeWithSharedContext(finalMessage, sharedContexts);
-        const launchPrompt = formatAttachmentsForPlainPrompt(messageWithContext, attachments, repoPath);
+        const finalMessage = composeWithSharedContext(trimmedMessage, sharedContexts);
+        const launchPrompt = formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath);
         const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
@@ -735,7 +735,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
-        firstMessage: finalMessage,
+        firstMessage: trimmedMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
         initialSharedContext: sharedContexts.length > 0 ? [...sharedContexts] : undefined,
       });
