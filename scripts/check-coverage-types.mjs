@@ -867,7 +867,76 @@ function parseInterfaceBody(body, name, unparseable) {
 }
 
 /**
- * Parse `export interface Name { ... }` bodies from the TS source.
+ * Parse one class body into wire-name -> type/presence.
+ *
+ * Extracts public/readonly property declarations and constructor parameter
+ * properties (`constructor(readonly code: string, ...)`); methods and
+ * constructor bodies are skipped so class-backed wire shapes like
+ * `WorkbenchError extends Error` can be checked without a duplicate merged
+ * interface (which TypeScript 7 rejects with TS2540 on `readonly` assignment
+ * in constructors).
+ *
+ * @param {string} body comment-stripped class body
+ * @param {string} name class name, for diagnostics
+ * @param {Array<{ interface: string, segment: string }>} unparseable sink
+ */
+function parseClassBody(body, name, unparseable) {
+  /** @type {Map<string, { type: string, optional: boolean }>} */
+  const props = new Map();
+  let depth = 0;
+  let current = "";
+  const flush = () => {
+    const segment = current.trim();
+    current = "";
+    if (segment === "") return;
+    // Constructor: extract parameter properties (`public`/`readonly` params), ignore body.
+    const ctor = /^constructor\s*\(([\s\S]*?)\)\s*\{[\s\S]*\}$/.exec(segment);
+    if (ctor) {
+      for (const rawParam of splitTopLevel(ctor[1], ",")) {
+        const param = rawParam.trim();
+        const paramProp = /^(?:(?:public|readonly)\s+)+(\w+)\s*(\?)?:\s*([^=]+?)(?:\s*=[\s\S]+)?$/.exec(param);
+        if (paramProp) {
+          props.set(paramProp[1], { type: normalizeTsType(paramProp[3]), optional: paramProp[2] === "?" });
+        }
+      }
+      return;
+    }
+    // Skip methods, getters, setters, static blocks, and private/protected members.
+    if (
+      /^(?:(?:public|private|protected|static|async|override|get|set)\s+)*\w+\s*(?:<[^>]*>)?\s*\([\s\S]*\)\s*(?::\s*[\s\S]+?)?\{[\s\S]*\}$/.test(
+        segment,
+      ) ||
+      /^(?:private|protected|static)\s+/.test(segment)
+    ) {
+      return;
+    }
+    const prop = /^(?:public\s+)?(?:readonly\s+)?(\w+)\s*(\?)?:\s*([^=]+?)(?:\s*=[\s\S]+)?$/.exec(segment);
+    if (!prop) {
+      unparseable.push({ interface: name, segment: segment.replace(/\s+/g, " ").slice(0, 80) });
+      return;
+    }
+    props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
+  };
+  for (const ch of body) {
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    if (ch === "}" || ch === ")" || ch === "]") {
+      depth -= 1;
+      if (ch === "}" && depth === 0) {
+        current += ch;
+        flush();
+        continue;
+      }
+    }
+    if ((ch === ";" || ch === "\n") && depth === 0) flush();
+    else current += ch;
+  }
+  flush();
+  return props;
+}
+
+/**
+ * Parse `export interface Name { ... }` (and `export class Name { ... }`)
+ * bodies from the TS source.
  *
  * @param {string} tsSource raw types.ts contents
  * @returns {{
@@ -887,15 +956,17 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const violations = [];
 
   for (const name of checked) {
-    const declRe = new RegExp(`export interface ${name}\\b`);
-    const decl = declRe.exec(stripped);
+    const ifaceDecl = new RegExp(`export interface ${name}\\b`).exec(stripped);
+    const classDecl = ifaceDecl ? null : new RegExp(`export class ${name}\\b`).exec(stripped);
+    const decl = ifaceDecl ?? classDecl;
+    const isClass = !ifaceDecl && Boolean(classDecl);
     if (!decl) {
       violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
       continue;
     }
     const openBrace = stripped.indexOf("{", decl.index);
     if (openBrace === -1) {
-      violations.push(`ts: interface ${name} has no brace body`);
+      violations.push(`ts: ${isClass ? "class" : "interface"} ${name} has no brace body`);
       continue;
     }
     // `interface A extends B` splits one wire shape across two declarations.
@@ -911,11 +982,15 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       for (const raw of bases[1].split(",")) {
         const base = raw.trim();
         if (base === "") continue;
+        if (isClass && base === "Error") {
+          inherited.set("message", { type: "string", optional: false });
+          continue;
+        }
         const baseDecl = new RegExp(`(?:export\\s+)?interface ${base}\\b`).exec(stripped);
         const baseBrace = baseDecl ? stripped.indexOf("{", baseDecl.index) : -1;
         if (!baseDecl || baseBrace === -1) {
           violations.push(
-            `ts: interface ${name} extends ${base}, which is not declared in this file — the wire shape cannot be assembled`,
+            `ts: ${isClass ? "class" : "interface"} ${name} extends ${base}, which is not declared in this file — the wire shape cannot be assembled`,
           );
           continue;
         }
@@ -930,15 +1005,15 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
     try {
       const body = balancedBody(stripped, openBrace);
-      // Own props last: an interface narrowing an inherited one wins, exactly
+      // Own props last: a declaration narrowing an inherited one wins, exactly
       // as TypeScript resolves it.
-      const props = new Map([
-        ...inherited,
-        ...parseInterfaceBody(body, name, unparseable),
-      ]);
+      const ownProps = isClass
+        ? parseClassBody(body, name, unparseable)
+        : parseInterfaceBody(body, name, unparseable);
+      const props = new Map([...inherited, ...ownProps]);
       interfaces.set(name, { props, line: lineOf(tsSource, decl.index) });
     } catch (err) {
-      violations.push(`ts: could not parse interface ${name}: ${/** @type {Error} */ (err).message}`);
+      violations.push(`ts: could not parse ${isClass ? "class" : "interface"} ${name}: ${/** @type {Error} */ (err).message}`);
     }
   }
   return { interfaces, unparseable, violations, stringAliases };
