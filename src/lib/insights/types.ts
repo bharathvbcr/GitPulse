@@ -408,6 +408,25 @@ export interface PairVerdict {
   verdict: MergeCandidate;
 }
 
+/** Wire shape of `devmap_query::MergeQueuePlanReport`. */
+export interface MergeQueuePlanReport {
+  status: string;
+  verified: boolean;
+  csr_graph_available: boolean;
+  csr_generation: number | null;
+  base_head_sha: string | null;
+  degraded_reason: string | null;
+  diagnostic_note?: string | null;
+  has_conflicts: boolean | null;
+  targets_requested: number;
+  targets_analyzed: number;
+  truncated?: boolean;
+  targets?: unknown[];
+  recommended_order?: string[];
+  conflict_matrix?: unknown[];
+  compatible_batches?: unknown[];
+}
+
 /** `gitpulse_merge_conflicts`: wire shape of `insights::merge_conflicts::MergeConflicts`. */
 export interface MergeConflicts {
   /** False when the answer is incomplete (past the pair cap) or unavailable. */
@@ -423,4 +442,6 @@ export interface MergeConflicts {
   /** True when `pairs_checked < pairs_total`: the counts are a floor. */
   truncated: boolean;
   items: PairVerdict[];
+  /** DevMap N-by-N merge-queue plan combining semantic and merge-tree conflicts. */
+  merge_queue_plan?: MergeQueuePlanReport;
 }

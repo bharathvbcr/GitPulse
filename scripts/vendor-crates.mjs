@@ -241,6 +241,10 @@ export function sources(env = process.env, from = REPO) {
         // its one owner, so dcverify and the code graph agree. A re-vendor
         // without it fails to resolve.
         "dc-evidence",
+        // Parse-repair heuristics for malformed or truncated source files.
+        // `devmap-extract` took it as a hard dependency upstream, so a
+        // re-vendor without it fails to resolve.
+        "dc-parse-repair",
         // The credential table the ledger redacts with — the same one
         // dc-verify's secret gate blocks on, so the two cannot disagree about
         // what a secret is. GitPulse vendored all of dc-verify for this until

@@ -53,6 +53,32 @@
       }
     },
     {
+      "name": "dc-parse-repair",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/dc-parse-repair",
+        "commit": "b717f575cf017d79a16912f6242f034d957f663d"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "dependencies.tree-sitter from the workspace",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "205daa4fdd99379ac6f0ec328b953ab133c483853e5eb20292165538edeee457",
+        "src/lib.rs": "7788d1df3ba0f0ce235d47ec42b57600127f432baa6bcb352f7e431bc1d64034"
+      }
+    },
+    {
       "name": "dc-proc",
       "origin": {
         "repo": "devcouncil",
