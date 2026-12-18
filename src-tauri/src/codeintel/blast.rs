@@ -538,6 +538,7 @@ mod tests {
                 qualified_name: "src/api.rs::handle".into(),
                 file_path: "src/api.rs".into(),
                 distance: 1,
+                confidence: 0.75,
             }],
             vec![
                 ImpactedFile {
@@ -576,6 +577,7 @@ mod tests {
         assert!(payload.complete);
         assert_eq!(payload.response.items.len(), 1);
         assert_eq!(payload.impacted.len(), 1);
+        assert_eq!(payload.impacted[0].confidence, 0.75);
         assert_eq!(payload.seeds.len(), 1);
         assert_eq!(payload.files.len(), 2);
         assert_eq!(payload.modules.len(), 1);
@@ -593,6 +595,7 @@ mod tests {
                 Unavailable::ImpactIncomplete {
                     depth: 3,
                     reached: 12,
+                    reason: None,
                 },
                 Unavailable::GraphEmpty {
                     reason: "unbuilt".into(),
