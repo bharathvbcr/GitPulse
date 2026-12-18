@@ -2804,6 +2804,7 @@ pub(crate) fn adapt_batch_size_with_health(
 }
 
 /// AIMD batch sizing rule (latency-only shorthand assuming clean health).
+#[cfg(test)]
 pub(crate) fn adapt_batch_size(
     current: usize,
     took: Duration,
