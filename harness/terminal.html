@@ -351,7 +351,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // reference land on the same named line.
           // Repository logos: GitPulse ships an icon, Other has none, so the
           // session list draws one logo and one set of initials.
-          case "cmd_list_repo_files": return args?.repoPath === "/fixture/GitPulse" ? ["src-tauri/icons/128x128.png", "src/lib.ts", "src/main.ts"] : ["src/main.ts"];
+          case "cmd_list_repo_files": {
+            const files = args?.repoPath === "/fixture/GitPulse" ? ["src-tauri/icons/128x128.png", "src/lib.ts", "src/main.ts"] : ["src/main.ts"];
+            return { files, truncated: false, total_count: files.length };
+          }
           case "cmd_resolve_path_target": {
             const raw = String(args?.path ?? "").replace(/\\/g, "/");
             const base = String(args?.baseDir ?? "/fixture/GitPulse").replace(/\\/g, "/").replace(/\/+$/, "");

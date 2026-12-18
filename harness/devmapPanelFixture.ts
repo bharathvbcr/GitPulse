@@ -205,7 +205,7 @@ export function installPanelIpc(): void {
       case "cmd_branch_stats": return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
       case "cmd_get_commit_graph": return { nodes: [], edges: [], total_commits: 0, truncated: false };
       case "cmd_daemon_status": return { running: false, pid: null, version: null, app_version: "0.0.0", mismatch: false, error: null };
-      case "cmd_list_repo_files": return [];
+      case "cmd_list_repo_files": return { files: [], truncated: false, total_count: 0 };
       case "cmd_repo_operation": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_last_fetch_at":
       case "cmd_note_tab_activated": case "cmd_set_recent_menu": return null;
       default:

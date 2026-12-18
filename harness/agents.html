@@ -133,7 +133,7 @@
         cmd_last_fetch_at: () => null,
         cmd_note_tab_activated: () => null,
         cmd_get_commit_graph: () => ({ nodes: [], edges: [], total_commits: 0, truncated: false }),
-        cmd_list_repo_files: () => [],
+        cmd_list_repo_files: () => ({ files: [], truncated: false, total_count: 0 }),
         cmd_workspace_sync: () => ({ repos: [] }),
         cmd_devcouncil_init: (args) => ({
           repo: args.repoPath, state_dir: `${args.repoPath}/.devmap`,

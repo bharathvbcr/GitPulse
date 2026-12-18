@@ -310,8 +310,8 @@
         return 1;
       case "cmd_markdown_render":
         return { html: md(args.text), headings: [], frontmatter: [], omittedBytes: 0 };
-      case "cmd_list_repo_files":
-        return [
+      case "cmd_list_repo_files": {
+        const files = [
           "src/charge.ts",
           "src/charge.test.ts",
           "src/refund.ts",
@@ -329,6 +329,8 @@
           "package.json",
           "docs/MAVI.md",
         ];
+        return { files, truncated: false, total_count: files.length };
+      }
       case "cmd_agent_models": {
         const launcher = args?.launcher === "agy" ? "agy" : "claude";
         if (launcher === "agy") {

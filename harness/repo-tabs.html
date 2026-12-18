@@ -99,7 +99,7 @@
           path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: COMMON[a.repoPath] ?? null,
         }),
         cmd_list_branches: (a) => [branch(BRANCH[a.repoPath] ?? "main")],
-        cmd_list_repo_files: (a) => { listings.push(a.repoPath); return LOGO_FILES[a.repoPath] ?? []; },
+        cmd_list_repo_files: (a) => { listings.push(a.repoPath); const files = LOGO_FILES[a.repoPath] ?? []; return { files, truncated: false, total_count: files.length }; },
         cmd_get_file_blob: (a) => {
           const blob = LOGO_BLOBS[a.filePath];
           if (!blob) throw new Error(`No such file: ${a.filePath}`);

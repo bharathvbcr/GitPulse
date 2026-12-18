@@ -370,7 +370,7 @@
         // Same array every call: a repository whose changed files did not
         // change must read as unchanged, as it does from the real backend.
         cmd_get_status: () => statusFixture,
-        cmd_list_repo_files: () => repoFileFixture,
+        cmd_list_repo_files: () => ({ files: repoFileFixture, truncated: false, total_count: repoFileFixture.length }),
         // Complete TagList, per src/lib/branches/types.ts. A bare array here is
         // the retired Vec<TagInfo> shape, which parseTagList treats as a FAILED
         // read — the fixture would have been testing the error path.

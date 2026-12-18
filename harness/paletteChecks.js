@@ -33,7 +33,7 @@ const fixture = {
  cmd_get_commit_graph: () => ({ rows: [], refs: [], head_id: null, has_more: false }),
  cmd_workspace_sync: () => ({ repos: [] }),
  cmd_workspace_list: () => ({ version: 1, registry_root: "/fixture/GitPulse", registry_path: "fixture", repos: missingRegistry ? [] : [{ name: "other", root: "/fixture/other", db: "", db_path: "" }] }),
- cmd_list_repo_files: () => files,
+ cmd_list_repo_files: () => ({ files, truncated: false, total_count: files.length }),
  cmd_create_branch: () => "", cmd_fetch: () => "",
  cmd_codeintel_search: a => new Promise(resolve => pending.set(a.query, resolve)),
  cmd_workspace_search: () => { if (failWorkspace) throw Error("Workspace offline"); return { items: [symbol("workspaceResult", "other")], shown: 1, total: partialWorkspace ? 75 : 1, hidden: partialWorkspace ? 74 : 0, truncated: partialWorkspace, unavailable: partialWorkspace ? [{repo:"unavailable-repo",reason:"Index missing"}] : [], repos_queried: 1, semantic: false }; },

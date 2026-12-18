@@ -32,7 +32,7 @@
     cmd_degraded_subsystems: () => [], cmd_daemon_status: () => ({running:false,pid:null,version:null,app_version:"0.0.0",mismatch:false,error:null}),
     cmd_repo_operation: () => null, cmd_stash_list: () => ({ entries: [], truncated: false }), cmd_watch_repo: () => null,
     cmd_last_fetch_at: () => null, cmd_note_tab_activated: () => null,
-    cmd_unwatch_repo: () => null, cmd_list_repo_files: () => ["A.md", "B.md"],
+    cmd_unwatch_repo: () => null, cmd_list_repo_files: () => ({ files: ["A.md", "B.md"], truncated: false, total_count: 2 }),
     cmd_get_commit_graph: () => ({nodes:[],edges:[],total_commits:0,truncated:false}),
     cmd_get_file_blame: a => defer("blame",a),
     cmd_get_file_coverage: () => ({path:"A.md",lines:[],functions:[],branches:[]}),

@@ -85,7 +85,7 @@
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_stash_list: () => ({ entries: [], truncated: false }),
         cmd_watch_repo: (a) => a.repoPath, cmd_unwatch_repo: () => null,
-        cmd_list_repo_files: () => ["README.md", "src/a.ts"],
+        cmd_list_repo_files: () => ({ files: ["README.md", "src/a.ts"], truncated: false, total_count: 2 }),
         cmd_get_commit_graph: () => ({ nodes: [graphNode("c".repeat(40))], edges: [], total_commits: 1, truncated: false }),
         cmd_set_recent_menu: () => null, cmd_workspace_sync: () => ({ repos: [] }),
         cmd_devcouncil_init: () => ({ repo: REPO, state_dir: `${REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" },

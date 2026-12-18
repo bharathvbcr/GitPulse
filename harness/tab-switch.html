@@ -277,7 +277,7 @@
         // it mounts (once); the answer here is none, so the pill says why. The
         // glance checks answer with a snapshot whose collision scan found overlap.
         cmd_insights_snapshot: (a) => (glanceFacts.on ? glanceSnapshot(a.repoPath) : null),
-        cmd_list_repo_files: (a) => (DATA[a.repoPath]?.statuses ?? []).map((entry) => entry.path),
+        cmd_list_repo_files: (a) => { const files = (DATA[a.repoPath]?.statuses ?? []).map((entry) => entry.path); return { files, truncated: false, total_count: files.length }; },
         cmd_workbench_request: (a) => workbenchFixture(a),
       };
       // The workbench answers with a JSON string, and `page()` in

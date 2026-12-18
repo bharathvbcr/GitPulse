@@ -47,7 +47,12 @@ const guarded = { policy: null, output: null };
 mockIPC((cmd, args) => {
   switch (cmd) {
     case "cmd_resolve_repo": return { path: args.repoPath, name: "GitPulse", is_bare: false };
-    case "cmd_list_repo_files": if (listFails) throw new Error("listing refused by fixture"); if (holding.has(cmd)) return park(cmd).then(() => listing); return listing;
+    case "cmd_list_repo_files": {
+      if (listFails) throw new Error("listing refused by fixture");
+      const wrap = () => ({ files: listing, truncated: false, total_count: listing.length });
+      if (holding.has(cmd)) return park(cmd).then(wrap);
+      return wrap();
+    }
     case "cmd_get_status": return statuses;
     case "cmd_stage_file": case "cmd_unstage_file": indexCalls.push({ cmd, ...args }); return guarded;
     case "cmd_discard_changes": discards.push(args); return guarded;
