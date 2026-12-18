@@ -330,10 +330,9 @@ fn select_tasks_respects_thresholds() {
 }
 
 #[test]
-fn conditional_fsmonitor_pin_matches_apple_git_flag() {
-    assert!(should_pin_fsmonitor_false(&["status", "-u"], true));
-    assert!(!should_pin_fsmonitor_false(&["status", "-u"], false));
-    assert!(!should_pin_fsmonitor_false(&["config", "--list"], true));
-    assert!(!should_pin_fsmonitor_false(&["version"], true));
-    assert!(!should_pin_fsmonitor_false(&["--version"], true));
+fn fsmonitor_pin_covers_every_git_but_config_and_version() {
+    assert!(should_pin_fsmonitor_false(&["status", "-u"]));
+    assert!(!should_pin_fsmonitor_false(&["config", "--list"]));
+    assert!(!should_pin_fsmonitor_false(&["version"]));
+    assert!(!should_pin_fsmonitor_false(&["--version"]));
 }
