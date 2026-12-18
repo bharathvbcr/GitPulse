@@ -675,6 +675,44 @@ pub async fn cmd_tool_preflight(
     off_thread(move || Ok(crate::tool_install::preflight(tool))).await
 }
 
+/// Unified read-only preflight probe for all core runtime dependencies on the host OS.
+#[tauri::command(async)]
+pub async fn cmd_runtime_deps_preflight(
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepsPreflightReport, IpcError> {
+    off_thread(|| Ok(crate::tool_install::runtime_catalog::RuntimeDependencyCatalog::preflight()))
+        .await
+}
+
+/// Return a dry-run, constant-defined install plan for `dep` without running any subprocess.
+#[tauri::command(async)]
+pub async fn cmd_runtime_dep_install_plan(
+    dep: crate::tool_install::runtime_catalog::RuntimeDepId,
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepInstallPlan, IpcError> {
+    off_thread(move || {
+        Ok(crate::tool_install::runtime_catalog::RuntimeDependencyCatalog::install_plan(dep))
+    })
+    .await
+}
+
+/// Execute the vetted install plan for `dep` after explicit user confirmation (`confirmed == true`).
+#[tauri::command(async)]
+pub async fn cmd_runtime_dep_install_run(
+    dep: crate::tool_install::runtime_catalog::RuntimeDepId,
+    confirmed: bool,
+) -> Result<crate::tool_install::runtime_catalog::RuntimeDepInstallOutcome, IpcError> {
+    off_thread(move || {
+        crate::tool_install::runtime_catalog::RuntimeDependencyCatalog::run_install(dep, confirmed)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Cancel an in-flight [`cmd_runtime_dep_install_run`] subprocess (best-effort).
+#[tauri::command]
+pub fn cmd_runtime_dep_install_cancel() {
+    crate::tool_install::runtime_catalog::request_cancel();
+}
+
 #[tauri::command(async)]
 pub async fn cmd_tool_verify(
     tool: crate::tool_install::ExternalTool,

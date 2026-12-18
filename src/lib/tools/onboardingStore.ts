@@ -30,6 +30,16 @@ import {
 import { getDevcouncilSuite } from "../codeintel/client";
 import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
+import {
+  cancelRuntimeDepInstall,
+  getRuntimeDepInstallPlan,
+  getRuntimeDepsPreflight,
+  runRuntimeDepInstall,
+  type RuntimeDepId,
+  type RuntimeDepInstallOutcome,
+  type RuntimeDepInstallPlan,
+  type RuntimeDepsPreflightReport,
+} from "./onboardingPreflight";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -85,6 +95,16 @@ const verifying = writable<boolean>(false);
  */
 const actionError = writable<string | null>(null);
 
+/** Unified runtime dependency preflight state (git, gh, cargo, go, cc, bwrap, claude, codex). */
+const runtimeDeps = writable<RuntimeDepsPreflightReport | null>(null);
+const runtimeDepsLoading = writable<boolean>(false);
+const runtimeDepsError = writable<string | null>(null);
+const runtimeInstallPlan = writable<RuntimeDepInstallPlan | null>(null);
+const runtimePlanLoading = writable<RuntimeDepId | null>(null);
+const runtimeInstalling = writable<RuntimeDepId | null>(null);
+const runtimeProgressLine = writable<string | null>(null);
+const runtimeLastOutcome = writable<RuntimeDepInstallOutcome | null>(null);
+
 // Single in-flight/settled registration: concurrent callers share one
 // listen() so a second open before the first await resolves cannot leak.
 let progressListener: Promise<UnlistenFn> | null = null;
@@ -107,6 +127,14 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
+  runtimeDeps,
+  runtimeDepsLoading,
+  runtimeDepsError,
+  runtimeInstallPlan,
+  runtimePlanLoading,
+  runtimeInstalling,
+  runtimeProgressLine,
+  runtimeLastOutcome,
   /** True when either tool is missing and onboarding was not dismissed. */
   showFirstRunCard: derived([status, config], ([$status, $config]) => {
     if (!$status || !$config) return false;
@@ -183,6 +211,7 @@ export function openSetupWizard(tool: ExternalTool = "devmap", step: WizardStep 
   void refreshSuiteStatus();
   void refreshToolConfig();
   void loadLadderAndPreflight(tool);
+  void refreshRuntimeDepsPreflight();
 }
 
 export function closeSetupWizard() {
@@ -214,6 +243,7 @@ export function retryWizardLoad(tool: ExternalTool) {
   void refreshSuiteStatus();
   void refreshToolConfig();
   void loadLadderAndPreflight(tool);
+  void refreshRuntimeDepsPreflight();
 }
 
 async function loadLadderAndPreflight(tool: ExternalTool) {
@@ -238,7 +268,12 @@ async function loadLadderAndPreflight(tool: ExternalTool) {
 function ensureProgressListener(): Promise<UnlistenFn> {
   if (!progressListener) {
     progressListener = listen<ToolInstallProgress>("tool-install-progress", (event) => {
-      progressLine.set(event.payload.line);
+      const activeRuntime = get(runtimeInstalling);
+      if (activeRuntime && event.payload.tool === activeRuntime) {
+        runtimeProgressLine.set(event.payload.line);
+      } else {
+        progressLine.set(event.payload.line);
+      }
     }).catch((e) => {
       // A failed registration must be retryable, not cached forever.
       progressListener = null;
@@ -246,6 +281,94 @@ function ensureProgressListener(): Promise<UnlistenFn> {
     });
   }
   return progressListener;
+}
+
+/** Re-probe all unified runtime dependencies (git, gh, cargo, c_compiler, go, bwrap, claude, codex). */
+export async function refreshRuntimeDepsPreflight(): Promise<RuntimeDepsPreflightReport | null> {
+  runtimeDepsLoading.set(true);
+  try {
+    const report = await getRuntimeDepsPreflight();
+    if (report && Array.isArray(report.dependencies)) {
+      runtimeDeps.set(report);
+      runtimeDepsError.set(null);
+      return report;
+    }
+    return null;
+  } catch (e) {
+    runtimeDepsError.set(describeError(e, "setup"));
+    return null;
+  } finally {
+    runtimeDepsLoading.set(false);
+  }
+}
+
+/** Load the dry-run install plan for `dep` without running any subprocess. */
+export async function previewRuntimeDepInstall(
+  dep: RuntimeDepId,
+): Promise<RuntimeDepInstallPlan | null> {
+  runtimePlanLoading.set(dep);
+  actionError.set(null);
+  try {
+    const plan = await getRuntimeDepInstallPlan(dep);
+    runtimeInstallPlan.set(plan);
+    return plan;
+  } catch (e) {
+    actionError.set(`Couldn't preview install command: ${formatError(e)}`);
+    return null;
+  } finally {
+    runtimePlanLoading.set(null);
+  }
+}
+
+/** Collapse the inline dry-run install preview panel. */
+export function closeRuntimeDepPreview() {
+  runtimeInstallPlan.set(null);
+}
+
+/**
+ * Execute the confirmed install plan for `dep`, streaming progress over
+ * `tool-install-progress` and automatically re-probing runtime and ExternalTool
+ * readiness once the installer exits.
+ */
+export async function confirmRuntimeDepInstall(
+  dep: RuntimeDepId,
+): Promise<RuntimeDepInstallOutcome | null> {
+  if (get(runtimeInstalling) || get(installing)) return null;
+  runtimeInstalling.set(dep);
+  runtimeProgressLine.set(null);
+  runtimeLastOutcome.set(null);
+  actionError.set(null);
+  await ensureProgressListener().catch(() => {});
+  try {
+    const outcome = await runRuntimeDepInstall(dep, true);
+    runtimeLastOutcome.set(outcome);
+    if (outcome.ok) {
+      runtimeInstallPlan.set(null);
+    }
+    // Invalidate tool capability cache and re-probe both runtime catalog and ExternalTool status.
+    await refreshToolsStatus();
+    await refreshRuntimeDepsPreflight();
+    const w = get(wizard);
+    if (w.open) {
+      void loadLadderAndPreflight(w.tool);
+    }
+    return outcome;
+  } catch (e) {
+    actionError.set(describeError(e, "setup"));
+    return null;
+  } finally {
+    runtimeInstalling.set(null);
+  }
+}
+
+/** Cancel any in-flight runtime dependency install. */
+export async function cancelRuntimeDepInstallAction() {
+  actionError.set(null);
+  try {
+    await cancelRuntimeDepInstall();
+  } catch (e) {
+    actionError.set(`Couldn't cancel the install. ${formatError(e)}`);
+  }
 }
 
 export async function runInstall(

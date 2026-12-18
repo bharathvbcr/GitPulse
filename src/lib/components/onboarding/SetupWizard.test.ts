@@ -84,4 +84,15 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("renders unified runtime preflight with dry-run preview and confirmation gate", () => {
+    expect(source).toContain('data-testid="runtime-deps-preflight"');
+    expect(source).toContain("previewRuntimeDepInstall");
+    expect(source).toContain("confirmRuntimeDepInstall");
+    expect(source).toContain("cancelRuntimeDepInstallAction");
+    expect(source).toContain("Preview & Install");
+    expect(source).toContain("Confirm &amp; Install");
+    expect(source).toContain("no shell rc changes");
+    expect(source).toContain("Re-check");
+  });
 });

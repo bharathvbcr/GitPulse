@@ -68,11 +68,13 @@ export interface PrereqRemediation {
   command?: string;
 }
 
-export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+export type HostOsKey = "macos" | "linux" | "windows";
+
+const MACOS_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
   cargo: {
     label: "Rust / Cargo",
-    installHint: "Install Rust & Cargo via rustup, then restart Waylode so PATH refreshes.",
-    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+    installHint: "Install Rust & Cargo via rustup without modifying shell rc files.",
+    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path",
   },
   c_compiler: {
     label: "C compiler",
@@ -81,7 +83,7 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
   },
   go: {
     label: "Go toolchain",
-    installHint: "Install Go (matching go.mod) via Homebrew or go.dev/dl/, then reopen Waylode.",
+    installHint: "Install Go (matching go.mod) via Homebrew or go.dev/dl/.",
     command: "brew install go",
   },
   curl: {
@@ -89,6 +91,75 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
     installHint: "Required only when fetching prebuilt GitHub release archives.",
   },
 };
+
+const LINUX_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via rustup without modifying shell rc files.",
+    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint: "Required to compile tree-sitter grammars for DevMap. Install build-essential or gcc.",
+    command: "sudo apt-get install -y build-essential",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go via your distro package manager (or official tarball from go.dev/dl/).",
+    command: "sudo apt-get install -y golang-go",
+  },
+  bwrap: {
+    label: "Bubblewrap (bwrap)",
+    installHint: "Required for Linux process sandbox isolation.",
+    command: "sudo apt-get install -y bubblewrap",
+  },
+  curl: {
+    label: "curl",
+    installHint: "Required when fetching prebuilt GitHub release archives or rustup.",
+    command: "sudo apt-get install -y curl",
+  },
+};
+
+const WINDOWS_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via winget or rustup.rs.",
+    command: "winget install --id Rustlang.Rustup -e --source winget",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint: "Required to compile tree-sitter grammars for DevMap. Install LLVM or Visual Studio Build Tools.",
+    command: "winget install --id LLVM.LLVM -e --source winget",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go via winget or go.dev/dl/.",
+    command: "winget install --id GoLang.Go -e --source winget",
+  },
+  curl: {
+    label: "curl",
+    installHint: "Required only when fetching prebuilt GitHub release archives.",
+  },
+};
+
+export const PREREQ_REMEDIATION_BY_OS: Record<HostOsKey, Record<string, PrereqRemediation>> = {
+  macos: MACOS_PREREQ_REMEDIATION,
+  linux: LINUX_PREREQ_REMEDIATION,
+  windows: WINDOWS_PREREQ_REMEDIATION,
+};
+
+/** Default remediation table (macOS-oriented for backward compatibility). */
+export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = MACOS_PREREQ_REMEDIATION;
+
+/** Look up OS-appropriate prerequisite remediation copy and fallback command. */
+export function getPrereqRemediation(
+  name: string,
+  os?: string | null,
+): PrereqRemediation | undefined {
+  const key: HostOsKey =
+    os === "linux" ? "linux" : os === "windows" ? "windows" : "macos";
+  return PREREQ_REMEDIATION_BY_OS[key][name] ?? PREREQ_REMEDIATION[name];
+}
 
 export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
   already_on_path: {

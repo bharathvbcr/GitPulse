@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   MANVI_GO_INSTALL_LATEST,
+  PREREQ_REMEDIATION_BY_OS,
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
+  getPrereqRemediation,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
@@ -147,5 +149,21 @@ describe("buildManviInstallCommand", () => {
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
+  });
+});
+
+describe("PREREQ_REMEDIATION_BY_OS", () => {
+  it("provides a valid copyable Go install command on Linux, macOS, and Windows", () => {
+    expect(PREREQ_REMEDIATION_BY_OS.linux.go.command).toBeTruthy();
+    expect(PREREQ_REMEDIATION_BY_OS.macos.go.command).toBe("brew install go");
+    expect(PREREQ_REMEDIATION_BY_OS.windows.go.command).toContain("winget");
+    expect(getPrereqRemediation("go", "linux")?.command).toBe(
+      PREREQ_REMEDIATION_BY_OS.linux.go.command,
+    );
+  });
+
+  it("never edits shell rc files in rustup remediation commands", () => {
+    expect(PREREQ_REMEDIATION_BY_OS.macos.cargo.command).toContain("--no-modify-path");
+    expect(PREREQ_REMEDIATION_BY_OS.linux.cargo.command).toContain("--no-modify-path");
   });
 });

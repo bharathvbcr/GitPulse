@@ -7,9 +7,12 @@
     X,
     Download,
     Check,
+    CheckCircle2,
     ChevronLeft,
     ChevronRight,
     Clipboard,
+    Loader2,
+    RefreshCw,
     Terminal,
     AlertTriangle,
     FolderOpen,
@@ -19,10 +22,15 @@
   import { LAYERS } from "../../ui/layers";
   import {
     cancelInstall,
+    cancelRuntimeDepInstallAction,
     cloneSource,
+    closeRuntimeDepPreview,
     closeSetupWizard,
+    confirmRuntimeDepInstall,
     finishSetup,
     onboardingStore,
+    previewRuntimeDepInstall,
+    refreshRuntimeDepsPreflight,
     retryWizardLoad,
     runInstall,
     runInstallStack,
@@ -33,6 +41,10 @@
     setWizardTool,
     type WizardStep,
   } from "../../tools/onboardingStore";
+  import {
+    groupRuntimeDependencies,
+    groupStatusSummary,
+  } from "../../tools/onboardingPreflight";
   import {
     bestInstallRung,
     toolStatusSummary,
@@ -46,6 +58,7 @@
     RUNG_LABELS,
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
+    getPrereqRemediation,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
@@ -73,6 +86,14 @@
   const verifying = onboardingStore.verifying;
   const loadError = onboardingStore.loadError;
   const actionError = onboardingStore.actionError;
+  const runtimeDeps = onboardingStore.runtimeDeps;
+  const runtimeDepsLoading = onboardingStore.runtimeDepsLoading;
+  const runtimeDepsError = onboardingStore.runtimeDepsError;
+  const runtimeInstallPlan = onboardingStore.runtimeInstallPlan;
+  const runtimePlanLoading = onboardingStore.runtimePlanLoading;
+  const runtimeInstalling = onboardingStore.runtimeInstalling;
+  const runtimeProgressLine = onboardingStore.runtimeProgressLine;
+  const runtimeLastOutcome = onboardingStore.runtimeLastOutcome;
 
   const steps: { id: WizardStep; label: string }[] = [
     { id: "explain", label: t("setup.step.explain") },
@@ -133,6 +154,9 @@
 
   const quickChecks = $derived(
     $wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS,
+  );
+  const runtimeGroups = $derived(
+    $runtimeDeps ? groupRuntimeDependencies($runtimeDeps.dependencies) : [],
   );
 
   const repoPath = $derived($currentRepoPath);
@@ -515,9 +539,203 @@
         {:else if $wizard.step === "preflight"}
           {#if $preflight}
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
+          {/if}
+          {#if $runtimeDeps && runtimeGroups.length > 0}
+            <div class="space-y-3" data-testid="runtime-deps-preflight">
+              {#each runtimeGroups as section (section.id)}
+                {@const badge = groupStatusSummary(section, $runtimeInstalling)}
+                <div class="rounded-xl border border-edge bg-background/50 overflow-hidden" data-testid={`runtime-group-${section.id}`}>
+                  <div class="px-3.5 py-2 bg-surfaceHover/45 flex items-center justify-between gap-2">
+                    <h3 class="text-meta font-medium text-textPrimary">{section.title}</h3>
+                    <span
+                      class="font-mono text-micro {badge.tone === 'ok'
+                        ? 'text-ok'
+                        : badge.tone === 'warn'
+                          ? 'text-warn'
+                          : 'text-textMuted'}"
+                    >
+                      {badge.text}
+                    </span>
+                  </div>
+                  <div class="p-1.5 space-y-1">
+                    {#each section.items as dep (dep.id)}
+                      {@const isInstalling = $runtimeInstalling === dep.id}
+                      {@const isPreviewOpen = $runtimeInstallPlan?.dep === dep.id}
+                      {@const isLoadingPlan = $runtimePlanLoading === dep.id}
+                      {@const outcomeForDep = $runtimeLastOutcome?.dep === dep.id ? $runtimeLastOutcome : null}
+                      {@const fallbackCopy = dep.copy_command || getPrereqRemediation(dep.id, $runtimeDeps.host_os)?.command || PREREQ_REMEDIATION[dep.id]?.command || ""}
+                      <div class="px-2.5 py-2 rounded-lg bg-surface/55 text-meta" data-testid={`runtime-dep-${dep.id}`}>
+                        {#if isInstalling}
+                          <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                              <Loader2 size={15} class="text-accent animate-spin shrink-0" />
+                              <span class="font-medium text-textPrimary shrink-0">{dep.label}</span>
+                              <div class="flex-1 max-w-[220px] h-1.5 bg-surfaceHover rounded-full overflow-hidden">
+                                <div class="h-full w-3/5 bg-accent rounded-full animate-pulse"></div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              class="gp-btn shrink-0"
+                              data-size="sm"
+                              onclick={() => void cancelRuntimeDepInstallAction()}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                          <p class="mt-1.5 pl-6 font-mono text-micro text-textMuted truncate" data-testid={`runtime-progress-${dep.id}`}>
+                            {$runtimeProgressLine ?? "Starting installer…"}
+                          </p>
+                        {:else if dep.satisfies}
+                          <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                              <CheckCircle2 size={15} class="text-ok shrink-0" />
+                              <span class="text-textPrimary font-medium truncate">
+                                {dep.label}{#if dep.version}<span class="text-textSecondary font-normal">&nbsp;· {dep.version}</span>{/if}
+                              </span>
+                            </div>
+                            {#if dep.path}
+                              <span class="font-mono text-micro text-textMuted truncate max-w-[260px]" title={dep.path}>
+                                {dep.path}
+                              </span>
+                            {/if}
+                          </div>
+                          {#if dep.path_guidance}
+                            <p class="mt-1.5 pl-6 text-micro text-warn leading-snug" data-testid={`runtime-path-guidance-${dep.id}`}>
+                              {dep.path_guidance}
+                            </p>
+                          {/if}
+                        {:else}
+                          <div class="flex items-center justify-between gap-2">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                              <AlertTriangle size={15} class="text-warn shrink-0" />
+                              <span class="text-textPrimary font-medium shrink-0">{dep.label}</span>
+                              {#if dep.note}
+                                <span class="text-micro text-textMuted truncate" title={dep.note}>{dep.note}</span>
+                              {/if}
+                            </div>
+                            {#if !isPreviewOpen}
+                              <div class="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  disabled={isLoadingPlan || $runtimeInstalling !== null || $installing !== null}
+                                  data-testid={`runtime-preview-btn-${dep.id}`}
+                                  onclick={() => void previewRuntimeDepInstall(dep.id)}
+                                >
+                                  {isLoadingPlan ? "Loading…" : "Preview & Install"}
+                                </button>
+                                {#if fallbackCopy}
+                                  <button
+                                    type="button"
+                                    class="gp-btn inline-flex items-center justify-center"
+                                    data-size="sm"
+                                    aria-label={`Copy ${dep.label} install command`}
+                                    title={copiedQuick === `runtime:${dep.id}` ? "Copied" : `Copy: ${fallbackCopy}`}
+                                    onclick={() => void copyQuick(`runtime:${dep.id}`, fallbackCopy)}
+                                  >
+                                    <Clipboard size={12} />
+                                  </button>
+                                {/if}
+                              </div>
+                            {/if}
+                          </div>
+
+                          {#if isPreviewOpen && $runtimeInstallPlan}
+                            <div
+                              class="mt-2.5 ml-6 p-3 rounded-lg bg-surface border border-edge space-y-2.5"
+                              data-testid={`runtime-preview-card-${dep.id}`}
+                            >
+                              <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="text-micro text-textMuted">
+                                  Command preview ({$runtimeInstallPlan.package_manager} · no shell rc changes)
+                                </span>
+                                {#if $runtimeInstallPlan.requires_elevation}
+                                  <span class="gp-chip text-micro" data-tone="warn" data-kind="label">
+                                    Requires elevation
+                                  </span>
+                                {/if}
+                              </div>
+                              {#if $runtimeInstallPlan.display_command || $runtimeInstallPlan.copy_command}
+                                {@const cmdText = $runtimeInstallPlan.display_command || $runtimeInstallPlan.copy_command}
+                                <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-background border border-edge">
+                                  <code class="font-mono text-micro text-textPrimary break-all">{cmdText}</code>
+                                  <button
+                                    type="button"
+                                    class="gp-btn shrink-0 inline-flex items-center gap-1"
+                                    data-size="sm"
+                                    onclick={() => void copyQuick(`runtime-plan:${dep.id}`, $runtimeInstallPlan?.copy_command || cmdText)}
+                                  >
+                                    <Clipboard size={11} />
+                                    {copiedQuick === `runtime-plan:${dep.id}` ? "Copied" : "Copy"}
+                                  </button>
+                                </div>
+                              {/if}
+                              {#if !$runtimeInstallPlan.can_execute && $runtimeInstallPlan.unavailable_reason}
+                                <p class="text-micro text-warn leading-snug" data-testid={`runtime-unavailable-${dep.id}`}>
+                                  {$runtimeInstallPlan.unavailable_reason}
+                                </p>
+                              {/if}
+                              {#if $runtimeInstallPlan.path_guidance}
+                                <p class="text-micro text-textMuted leading-snug">
+                                  {$runtimeInstallPlan.path_guidance}
+                                </p>
+                              {/if}
+                              <div class="flex items-center justify-end gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  onclick={closeRuntimeDepPreview}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  class="gp-btn gp-btn-primary"
+                                  data-size="sm"
+                                  disabled={!$runtimeInstallPlan.can_execute || $runtimeInstalling !== null || $installing !== null}
+                                  data-testid={`runtime-confirm-btn-${dep.id}`}
+                                  onclick={() => void confirmRuntimeDepInstall(dep.id)}
+                                >
+                                  Confirm &amp; Install
+                                </button>
+                              </div>
+                            </div>
+                          {/if}
+
+                          {#if outcomeForDep && !outcomeForDep.ok}
+                            <div class="mt-2 ml-6 gp-notice" data-tone="warn" role="status">
+                              <div class="space-y-1 text-micro">
+                                <p>{outcomeForDep.reason ?? "Installation did not complete."}</p>
+                                {#if outcomeForDep.path_guidance}
+                                  <p class="text-textMuted">{outcomeForDep.path_guidance}</p>
+                                {/if}
+                              </div>
+                            </div>
+                          {/if}
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else if $runtimeDepsError}
+            <div class="gp-notice" data-tone="danger" role="alert">
+              <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <p class="text-meta">Couldn't check runtime dependencies. {$runtimeDepsError}</p>
+                <button type="button" class="gp-btn" data-size="sm" onclick={() => void refreshRuntimeDepsPreflight()}>
+                  Try again
+                </button>
+              </div>
+            </div>
+          {:else if $preflight}
             <ul class="space-y-2">
               {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
-                {@const remediation = PREREQ_REMEDIATION[req.name]}
+                {@const remediation = getPrereqRemediation(req.name, $hostPlatform.os) ?? PREREQ_REMEDIATION[req.name]}
                 <li class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5 text-meta">
                   <div class="flex items-start gap-2">
                     <span class="mt-0.5 font-mono font-semibold {req.satisfies ? 'text-ok' : 'text-warn'}">
@@ -909,9 +1127,23 @@
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "preflight"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("install")}>
-              Continue <ChevronRight size={12} />
-            </button>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn text-meta inline-flex items-center gap-1"
+                disabled={$runtimeDepsLoading}
+                onclick={() => {
+                  void refreshRuntimeDepsPreflight();
+                  retryWizardLoad($wizard.tool);
+                }}
+              >
+                <RefreshCw size={12} class={$runtimeDepsLoading ? "animate-spin" : ""} />
+                Re-check
+              </button>
+              <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("install")}>
+                Continue to Install <ChevronRight size={12} />
+              </button>
+            </div>
           {:else if $wizard.step === "install"}
             <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("verify")}>
               Continue <ChevronRight size={12} />

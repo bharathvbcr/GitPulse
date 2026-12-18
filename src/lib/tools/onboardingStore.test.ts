@@ -3,14 +3,19 @@ import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import {
   cancelInstall,
+  cancelRuntimeDepInstallAction,
   cloneSource,
+  closeRuntimeDepPreview,
   closeSetupWizard,
+  confirmRuntimeDepInstall,
   dismissFirstRun,
   ensureToolsStatus,
   finishSetup,
   markOnboardingComplete,
   onboardingStore,
   openSetupWizard,
+  previewRuntimeDepInstall,
+  refreshRuntimeDepsPreflight,
   refreshToolsStatus,
   resetEnsureToolsStatus,
   retryWizardLoad,
@@ -535,5 +540,110 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+});
+
+describe("unified runtime dependency catalog actions", () => {
+  beforeEach(() => {
+    onboardingStore.runtimeDeps.set(null);
+    onboardingStore.runtimeDepsError.set(null);
+    onboardingStore.runtimeInstallPlan.set(null);
+    onboardingStore.runtimeLastOutcome.set(null);
+    onboardingStore.actionError.set(null);
+  });
+
+  it("previewRuntimeDepInstall fetches dry-run plan without invoking cmd_runtime_dep_install_run", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_runtime_dep_install_plan") {
+        return {
+          dep: "go",
+          label: "Go toolchain",
+          host_os: "macos",
+          package_manager: "Homebrew",
+          argv: ["brew", "install", "go"],
+          display_command: "brew install go",
+          copy_command: "brew install go",
+          requires_elevation: false,
+          can_execute: true,
+          unavailable_reason: null,
+          modifies_shell_rc: false,
+          path_guidance: null,
+        };
+      }
+      return {};
+    });
+
+    const plan = await previewRuntimeDepInstall("go");
+    expect(plan?.display_command).toBe("brew install go");
+    expect(get(onboardingStore.runtimeInstallPlan)?.dep).toBe("go");
+    const runCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_runtime_dep_install_run");
+    expect(runCalls).toHaveLength(0);
+
+    closeRuntimeDepPreview();
+    expect(get(onboardingStore.runtimeInstallPlan)).toBeNull();
+  });
+
+  it("confirmRuntimeDepInstall passes confirmed=true and re-probes tools and runtime deps", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_runtime_dep_install_run") {
+        return {
+          dep: "go",
+          ok: true,
+          command: "brew install go",
+          package_manager: "Homebrew",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+          status: {
+            id: "go",
+            label: "Go toolchain",
+            group: "build_toolchains",
+            optional: false,
+            found: true,
+            satisfies: true,
+            path: "/opt/homebrew/bin/go",
+            version: "go1.24.2",
+            note: null,
+            copy_command: "brew install go",
+            path_guidance: null,
+          },
+          path_guidance: null,
+        };
+      }
+      if (cmd === "cmd_runtime_deps_preflight") {
+        return { host_os: "macos", dependencies: [], core_ready: true };
+      }
+      if (cmd === "cmd_external_tools_status") {
+        return { devmap: { installed: false }, manvi: { installed: false } };
+      }
+      return {};
+    });
+
+    const outcome = await confirmRuntimeDepInstall("go");
+    expect(outcome?.ok).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_runtime_dep_install_run", { dep: "go", confirmed: true });
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).toHaveBeenCalledWith("cmd_runtime_deps_preflight");
+    expect(get(onboardingStore.runtimeInstalling)).toBeNull();
+  });
+
+  it("cancelRuntimeDepInstallAction invokes cmd_runtime_dep_install_cancel and reports errors", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    await cancelRuntimeDepInstallAction();
+    expect(invoke).toHaveBeenCalledWith("cmd_runtime_dep_install_cancel");
+
+    vi.mocked(invoke).mockRejectedValue(new Error("cancel failed"));
+    await cancelRuntimeDepInstallAction();
+    expect(get(onboardingStore.actionError)).toContain("cancel failed");
+  });
+
+  it("refreshRuntimeDepsPreflight records runtimeDepsError on IPC rejection", async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error("probe exploded"));
+    const res = await refreshRuntimeDepsPreflight();
+    expect(res).toBeNull();
+    expect(get(onboardingStore.runtimeDepsError)).toContain("probe exploded");
   });
 });

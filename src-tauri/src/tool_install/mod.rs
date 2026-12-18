@@ -11,6 +11,7 @@
 
 pub mod components;
 pub mod release;
+pub mod runtime_catalog;
 
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
@@ -392,7 +393,7 @@ pub fn set_app_handle(handle: tauri::AppHandle) {
 }
 
 #[cfg(feature = "gui")]
-fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
+pub(crate) fn emit_progress_for(tool: &str, line: &str, rung: Option<&str>) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return;
@@ -413,9 +414,9 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         let _ = app.emit(
             "tool-install-progress",
             ToolInstallProgress {
-                tool: tool.as_str().into(),
+                tool: tool.into(),
                 line: trimmed.chars().take(400).collect(),
-                rung: rung.map(|r| format!("{r:?}").to_ascii_lowercase()),
+                rung: rung.map(String::from),
             },
         );
     }
@@ -423,7 +424,12 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
 
 /// No window to tell without the desktop shell.
 #[cfg(not(feature = "gui"))]
-fn emit_progress(_tool: ExternalTool, _line: &str, _rung: Option<InstallRung>) {}
+pub(crate) fn emit_progress_for(_tool: &str, _line: &str, _rung: Option<&str>) {}
+
+fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
+    let rung_str = rung.map(|r| format!("{r:?}").to_ascii_lowercase());
+    emit_progress_for(tool.as_str(), line, rung_str.as_deref());
+}
 
 pub fn request_cancel() {
     cancel_flag().store(true, Ordering::SeqCst);
