@@ -381,6 +381,11 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             }
         }
 
+        let entry_points = string_list(sub, "entry_points", ENTRY_CRITICAL_CAP);
+        let boundary_surfaces = boundary_surface_list(sub, ENTRY_CRITICAL_CAP);
+        let is_entry = !entry_points.is_empty();
+        let is_boundary_hub = !is_entry && !boundary_surfaces.is_empty();
+
         let mut entry = Map::new();
         entry.insert("id".into(), json!(area));
         entry.insert("area".into(), json!(area));
@@ -389,10 +394,9 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             json!(area.rsplit_once('/').map(|(_, n)| n).unwrap_or(&area)),
         );
         entry.insert("summary".into(), json!(as_str(sub, "summary")));
-        entry.insert(
-            "entry_points".into(),
-            json!(string_list(sub, "entry_points", ENTRY_CRITICAL_CAP)),
-        );
+        entry.insert("entry_points".into(), json!(entry_points));
+        entry.insert("boundary_surfaces".into(), Value::Array(boundary_surfaces));
+        entry.insert("boundary_hub".into(), json!(is_boundary_hub));
         entry.insert(
             "critical_files".into(),
             json!(string_list(sub, "critical_files", ENTRY_CRITICAL_CAP)),
@@ -443,16 +447,21 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             let neighbors = s["neighbors"].as_array().map(Vec::len).unwrap_or(0);
             let handoffs = s["handoff_paths"].as_array().map(Vec::len).unwrap_or(0);
             let entries = s["entry_points"].as_array().map(Vec::len).unwrap_or(0);
+            let boundaries = s["boundary_surfaces"].as_array().map(Vec::len).unwrap_or(0);
+            let is_entry = entries > 0;
+            let is_boundary_hub = !is_entry && boundaries > 0;
             json!({
                 "id": s["id"],
                 "name": s["name"],
                 "area": s["area"],
                 "summary": s["summary"],
-                "val": std::cmp::max(1, neighbors + handoffs + entries),
+                "val": std::cmp::max(1, neighbors + handoffs + entries + boundaries),
                 "file_count": s["file_count"],
                 "lang": s["primary_language"],
                 "documentation": s["documentation"],
-                "entry": entries > 0,
+                "entry": is_entry,
+                "boundary_hub": is_boundary_hub,
+                "boundary_count": boundaries,
             })
         })
         .collect();
@@ -591,8 +600,41 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             "graph_html": "graph/graph.html",
             "handoff_paths_computed": handoff_paths_computed(repo_map),
             "role_files_computed": role_files_computed(repo_map),
+            "boundary_surfaces_computed": boundary_surfaces_computed(repo_map),
         },
     })
+}
+
+fn boundary_surface_list(sub: &Value, cap: usize) -> Vec<Value> {
+    sub.get("boundary_surfaces")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let path = obj.get("path")?.as_str()?.trim();
+                    if path.is_empty() {
+                        return None;
+                    }
+                    let cross_area_callers = obj
+                        .get("cross_area_callers")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let public_symbols = obj
+                        .get("public_symbols")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    Some(json!({
+                        "path": path,
+                        "cross_area_callers": cross_area_callers,
+                        "public_symbols": public_symbols,
+                    }))
+                })
+                .take(cap)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether this map carries evidence that handoff paths were derived at all.
@@ -616,6 +658,15 @@ fn role_files_computed(repo_map: &Value) -> bool {
         sub.get("role_files")
             .and_then(Value::as_object)
             .is_some_and(|roles| !roles.is_empty())
+    })
+}
+
+/// Whether this map carries evidence that `boundary_surfaces` were derived.
+fn boundary_surfaces_computed(repo_map: &Value) -> bool {
+    marker_or_evidence(repo_map, "boundary_surfaces_computed", |sub| {
+        sub.get("boundary_surfaces")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
     })
 }
 
@@ -806,6 +857,44 @@ mod tests {
         let cli = nodes.iter().find(|n| n["area"] == "src/cli").unwrap();
         assert_eq!(cli["lang"], "python");
         assert_eq!(cli["entry"], true);
+        assert_eq!(cli["boundary_hub"], false);
+    }
+
+    #[test]
+    fn executable_entry_subsystems_and_library_boundary_hubs_emit_distinct_metadata() {
+        let mut map = sample_map();
+        map["subsystems"][1]["boundary_surfaces"] = json!([
+            {
+                "path": "crates/core/lib.rs",
+                "cross_area_callers": 4,
+                "public_symbols": 9,
+            }
+        ]);
+        let payload = build_preview_payload(&map);
+        assert_eq!(payload["meta"]["boundary_surfaces_computed"], true);
+
+        let nodes = payload["nodes"].as_array().unwrap();
+        let cli = nodes.iter().find(|n| n["area"] == "src/cli").unwrap();
+        assert_eq!(cli["entry"], true);
+        assert_eq!(cli["boundary_hub"], false);
+        assert_eq!(cli["boundary_count"], 0);
+
+        let core = nodes.iter().find(|n| n["area"] == "crates/core").unwrap();
+        assert_eq!(core["entry"], false);
+        assert_eq!(core["boundary_hub"], true);
+        assert_eq!(core["boundary_count"], 1);
+
+        let subs = payload["subsystems"].as_array().unwrap();
+        let core_sub = subs.iter().find(|s| s["area"] == "crates/core").unwrap();
+        assert_eq!(core_sub["boundary_hub"], true);
+        assert_eq!(
+            core_sub["boundary_surfaces"],
+            json!([{
+                "path": "crates/core/lib.rs",
+                "cross_area_callers": 4,
+                "public_symbols": 9,
+            }])
+        );
     }
 
     #[test]

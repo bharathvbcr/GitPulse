@@ -33,13 +33,14 @@ use std::time::Duration;
 use devmap_extract::subprocess::{self, run_bounded, Bounds};
 use serde::{Deserialize, Serialize};
 
-use crate::digest::{hex, sha1_hex, Blake2b};
+use crate::digest::sha1_hex;
 use crate::stat_memo::{read_bounded, stat_key};
 
-/// Bumped whenever the digest algorithm changes, and identical to
-/// `indexing.graph.build._CONTENT_SCHEME`: a fingerprint stamped under an older
-/// scheme must never compare equal to one computed under a newer one.
-pub const CONTENT_SCHEME: &str = "c2";
+/// Bumped whenever the digest algorithm changes: a fingerprint stamped under an
+/// older scheme must never compare equal to one computed under a newer one, and
+/// `load_content_cache` ignores memos written under older schemes (such as
+/// legacy `"c2"` BLAKE2b caches).
+pub const CONTENT_SCHEME: &str = "c3";
 
 /// Ceiling on the memo this module will read back.
 ///
@@ -52,11 +53,6 @@ pub const CONTENT_SCHEME: &str = "c2";
 /// rehash and never a wrong answer. Unbounded, a memo something else had grown
 /// would be read into memory whole on a path whose entire purpose is cheapness.
 const MAX_CONTENT_CACHE_BYTES: u64 = 64 << 20;
-
-/// Read size for file digests, matching `_HASH_CHUNK` in the Python writer.
-/// The value does not affect the digest — only how much of a file is resident
-/// while it is hashed.
-const HASH_CHUNK: usize = 1 << 20;
 
 /// `(include_untracked, max_indexed_files)` — `RepoMapper._inventory_limits`.
 ///
@@ -469,22 +465,14 @@ fn save_content_cache(root: &Path, entries: &BTreeMap<String, Vec<String>>) {
 }
 
 fn file_digest(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Blake2b::new(16);
-    let mut buffer = vec![0u8; HASH_CHUNK];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex(&hasher.finish()))
+    let file = std::fs::File::open(path)?;
+    let hash = devmap_extract::source_identity_reader(file)?;
+    Ok(format!("{hash:016x}"))
 }
 
-/// `indexing.graph.build.content_fingerprint`: `"c2:" + sha1` over sorted
-/// `"{rel}\0{digest}"` lines, with per-file digests memoised behind a stat key.
+/// `"c3:" + sha1` over sorted `"{rel}\0{digest}"` lines, where each per-file
+/// digest is the 16-hex 64-bit `source_identity` hash memoised behind a stat
+/// key.
 ///
 /// `persist_cache=false` reads the memo and never writes it, for callers that
 /// must not modify the project.
@@ -756,7 +744,7 @@ mod tests {
         let first = content_fingerprint(&dir, &files, false);
         let second = content_fingerprint(&dir, &files, false);
         assert_eq!(first, second, "an absent file must not move the digest");
-        assert!(first.starts_with("c2:"), "{first}");
+        assert!(first.starts_with("c3:"), "{first}");
 
         // The digest is over bytes, so a byte-identical rewrite must not move
         // it even though it moves mtime and ctime.
@@ -797,6 +785,60 @@ mod tests {
                 digests.unavailable_reason
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_fingerprint_matches_generation_content_fingerprint_and_ignores_legacy_c2_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-freshness-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let a_bytes = b"def alpha():\n    return 1\n";
+        let b_bytes = b"def beta():\n    return 2\n";
+        std::fs::write(dir.join("src/a.py"), a_bytes).unwrap();
+        std::fs::write(dir.join("src/b.py"), b_bytes).unwrap();
+
+        // Seed a legacy c2 cache entry with bogus 32-hex Blake2b digests and
+        // matching stat keys; load_content_cache must ignore it under c3.
+        let cache_path = content_cache_path(&dir);
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let a_key = stat_key(&std::fs::metadata(dir.join("src/a.py")).unwrap());
+        let b_key = stat_key(&std::fs::metadata(dir.join("src/b.py")).unwrap());
+        let legacy = serde_json::json!({
+            "scheme": "c2",
+            "entries": {
+                "src/a.py": [a_key, "00000000000000000000000000000000"],
+                "src/b.py": [b_key, "ffffffffffffffffffffffffffffffff"],
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let files = vec!["src/a.py".to_string(), "src/b.py".to_string()];
+        let from_disk = content_fingerprint(&dir, &files, false);
+
+        let mut file_hashes = BTreeMap::new();
+        file_hashes.insert(
+            "src/a.py".to_string(),
+            devmap_extract::source_identity_bytes(a_bytes),
+        );
+        file_hashes.insert(
+            "src/b.py".to_string(),
+            devmap_extract::source_identity_bytes(b_bytes),
+        );
+        let from_generation = generation_content_fingerprint(&file_hashes);
+
+        assert!(from_disk.starts_with("c3:"), "{from_disk}");
+        assert_eq!(
+            from_disk, from_generation,
+            "content_fingerprint and generation_content_fingerprint must agree on the same bytes"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -187,14 +187,29 @@ pub fn validate_retention(days: u32, scheduled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Bounds for explicit human-confirmed manual single-target cleanups.
+/// Distinct from saved/scheduled retention policy (`validate_retention`), this
+/// permits `0` days ("clean now") when a person explicitly chooses to reclaim a
+/// freshly built target directory.
+pub fn validate_manual_cleanup_age(days: u32) -> Result<(), String> {
+    if days > 3650 {
+        return Err("Retention must be between 0 and 3650 days".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod hygiene_tests {
-    use super::{protected_artifact, validate_retention, AGENT_RULES};
+    use super::{protected_artifact, validate_manual_cleanup_age, validate_retention, AGENT_RULES};
     #[test]
     fn every_host_gets_bounded_retention_and_preservation_rules() {
         for days in [0, 3651, u32::MAX] {
             assert!(validate_retention(days, false).is_err());
         }
+        assert!(validate_manual_cleanup_age(0).is_ok());
+        assert!(validate_manual_cleanup_age(3650).is_ok());
+        assert!(validate_manual_cleanup_age(3651).is_err());
+        assert!(validate_manual_cleanup_age(u32::MAX).is_err());
         for days in 1..7 {
             assert!(validate_retention(days, true).is_err());
         }

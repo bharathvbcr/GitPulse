@@ -36,13 +36,24 @@ pub const ASK_DEFAULT_MIN_CONFIDENCE: f32 = {
 /// Share of a hit's final score that is its lexical match; the rest is its
 /// personalized PageRank. Both are normalised to the best in the answer first.
 ///
-/// PageRank alone let a helper every seed calls outrank the symbol whose name
-/// says what was asked: on ScholarLM "where does the Go backend decode seeded
-/// papers" put `AsOptionalString` first and `decodeSearchPapers` 44th
-/// (2026-10-07). The graph still moves a hit up — a seed its neighbours call
-/// beats an equally named one nothing reaches — but it cannot carry a symbol
-/// the question does not describe past one it does.
+/// With SQLite FTS5 `bm25()` (inverted to positive scores via
+/// [`devmap_store::ask_fts::positive_bm25_score`] and max-normalised to
+/// `(0, 1]`), a 0.7 lexical weight keeps strong multi-term name/docstring
+/// matches ahead of central single-term hub helpers while allowing call-graph
+/// centrality to break ties among comparable lexical hits.
 pub const ASK_LEXICAL_WEIGHT: f32 = 0.7;
+
+/// Maximum number of top BM25 candidates fetched from `ask_fts` per `ask`
+/// query before personalized PageRank re-ranking.
+pub const ASK_FTS_CANDIDATE_LIMIT: usize = 512;
+
+/// Maximum BFS hop depth from seed symbols when building the local call-graph
+/// neighborhood for personalized PageRank.
+pub const ASK_NEIGHBORHOOD_MAX_DEPTH: usize = 3;
+
+/// Hard cap on nodes expanded in the local call-graph neighborhood for
+/// personalized PageRank so dense graphs remain bounded.
+pub const ASK_NEIGHBORHOOD_MAX_NODES: usize = 4_096;
 
 /// The words a plain-language question is phrased in, which name nothing in a
 /// code base. Dropped from an `ask` query before scoring, so "where does the
@@ -152,6 +163,111 @@ pub fn call_adjacency(
         neighbours.dedup();
     }
     (outbound, any_call_touched_seed, admitted_call_touched_seed)
+}
+
+/// Build call-edge adjacency only over the directed call-graph neighborhood
+/// reachable from `seed_names` (up to [`ASK_NEIGHBORHOOD_MAX_DEPTH`] hops and
+/// [`ASK_NEIGHBORHOOD_MAX_NODES`] nodes), rather than scanning every edge in
+/// the repository.
+///
+/// Returns `(nodes, outbound, any_call_touched_seed, admitted_call_touched_seed)`.
+#[allow(clippy::type_complexity)]
+pub fn call_neighborhood_adjacency(
+    index: &GenerationEdges,
+    seed_names: &[String],
+    scope: Option<&crate::scope::ResolvedScope>,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> Result<(Vec<String>, Vec<Vec<usize>>, bool, bool), QueryCancelled> {
+    use std::collections::VecDeque;
+
+    let mut nodes: Vec<String> = Vec::with_capacity(seed_names.len());
+    let mut node_rank: HashMap<String, usize> = HashMap::with_capacity(seed_names.len());
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(seed_names.len());
+
+    let mut any_call_touched_seed = false;
+    let mut admitted_call_touched_seed = false;
+
+    let edge_in_scope = |id: u32| -> bool {
+        scope.is_none_or(|s| s.contains(index.source_file(id)) && s.contains(index.target_file(id)))
+    };
+
+    for (i, seed) in seed_names.iter().enumerate() {
+        cancel.check_every(i)?;
+        if !node_rank.contains_key(seed) {
+            let idx = nodes.len();
+            nodes.push(seed.clone());
+            node_rank.insert(seed.clone(), idx);
+            queue.push_back((idx, 0));
+        }
+        // Check both outgoing and incoming Calls edges touching this seed so
+        // `any_call_touched_seed` / `admitted_call_touched_seed` match the
+        // whole-graph withholding contract.
+        for &id in index
+            .from_source_symbol(seed)
+            .iter()
+            .chain(index.into_target_symbol(seed).iter())
+        {
+            if index.kind(id) != EdgeKind::Calls {
+                continue;
+            }
+            any_call_touched_seed = true;
+            if index.admits(id, min_confidence) {
+                admitted_call_touched_seed = true;
+            }
+        }
+    }
+
+    if any_call_touched_seed && !admitted_call_touched_seed {
+        return Ok((Vec::new(), Vec::new(), true, false));
+    }
+
+    let mut outbound: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut steps = 0usize;
+    while let Some((from_idx, depth)) = queue.pop_front() {
+        steps += 1;
+        cancel.check_every(steps)?;
+        if depth >= ASK_NEIGHBORHOOD_MAX_DEPTH {
+            continue;
+        }
+        let from_name = nodes[from_idx].clone();
+        for &id in index.from_source_symbol(&from_name) {
+            if index.kind(id) != EdgeKind::Calls
+                || !index.admits(id, min_confidence)
+                || !edge_in_scope(id)
+            {
+                continue;
+            }
+            let target = index.target_symbol(id);
+            let to_idx = if let Some(&existing) = node_rank.get(target) {
+                existing
+            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                let idx = nodes.len();
+                nodes.push(target.to_string());
+                node_rank.insert(target.to_string(), idx);
+                outbound.push(Vec::new());
+                queue.push_back((idx, depth + 1));
+                idx
+            } else {
+                continue;
+            };
+            if from_idx != to_idx {
+                outbound[from_idx].push(to_idx);
+            }
+        }
+    }
+
+    for neighbours in &mut outbound {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+
+    Ok((
+        nodes,
+        outbound,
+        any_call_touched_seed,
+        admitted_call_touched_seed,
+    ))
 }
 
 /// Personalized PageRank with restart probability [`ASK_RESTART`].

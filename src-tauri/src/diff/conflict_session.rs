@@ -7,7 +7,7 @@ use crate::engine::git_cli::{
     git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_dir,
     sandbox_join, validate_repo,
 };
-use crate::engine::git_writer::{absent_oid_for_len, repo_mutation_lock};
+use crate::engine::git_writer::{absent_oid_for_len, worktree_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -943,7 +943,7 @@ pub fn save_with_gate(
         }
     }
     let repo = validate_repo(repo_path)?;
-    let mutex = repo_mutation_lock(&repo);
+    let mutex = worktree_mutation_lock(&repo);
     let _guard = mutex
         .lock()
         .map_err(|_| "A previous repository mutation panicked; restart Waylode before resolving")?;

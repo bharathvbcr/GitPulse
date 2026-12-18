@@ -64,6 +64,116 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     write_atomic_once(path, content)
 }
 
+/// Stream bytes into a newly created sibling temporary file inside a pinned
+/// parent directory and atomically rename it onto `path`.
+///
+/// Enforces the exact same symlink and ownership boundaries as [`write_atomic`]
+/// (`preflight_write` + `PinnedDir`) without buffering the full document in
+/// memory. Returns the closure's value and the total byte count written.
+pub fn write_atomic_streaming<T, F>(path: &Path, write_fn: F) -> anyhow::Result<(T, usize)>
+where
+    F: FnOnce(&mut dyn std::io::Write) -> anyhow::Result<T>,
+{
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    use std::io::{BufWriter, Write};
+
+    struct CountingWriter<W> {
+        inner: W,
+        bytes: usize,
+    }
+    impl<W: Write> Write for CountingWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.bytes += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    devmap_extract::safe_fs::preflight_write(path)?;
+    let parent = PinnedDir::open(path.parent().unwrap_or(Path::new(".")), true)?;
+    let target = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "artifact has no filename")
+    })?;
+
+    // Verify any existing target file is owned and not a symlink, matching `write_atomic`.
+    match parent.open_file(target, Access::Read, Creation::Never) {
+        Ok(existing) => existing.require_owned()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut created = None;
+    for _ in 0..16 {
+        let stamp = WRITE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = target.to_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), stamp));
+        match parent.open_file(&name, Access::ReadWrite, Creation::New) {
+            Ok(file) => {
+                created = Some((name, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (temporary, file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "all 16 artifact temporary names already exist",
+        )
+    })?;
+
+    struct SafeFileWriter(devmap_extract::safe_fs::SafeFile);
+    impl Write for SafeFileWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let result = (|| -> anyhow::Result<(T, usize)> {
+        let mut writer = CountingWriter {
+            inner: BufWriter::with_capacity(64 * 1024, SafeFileWriter(file)),
+            bytes: 0,
+        };
+        let value = write_fn(&mut writer)?;
+        writer.flush()?;
+        let bytes = writer.bytes;
+        let SafeFileWriter(file) = writer.inner.into_inner().map_err(|err| err.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + WINDOWS_SHARING_DEADLINE;
+            loop {
+                match parent.rename_child(&temporary, target) {
+                    Ok(()) => break,
+                    Err(error)
+                        if is_sharing_violation(&error) && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        parent.rename_child(&temporary, target)?;
+        Ok((value, bytes))
+    })();
+
+    if result.is_err() {
+        let _ = parent.remove_child(&temporary);
+    }
+    result
+}
+
 fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
     devmap_extract::safe_fs::preflight_write(path)?;
@@ -924,6 +1034,489 @@ pub(crate) fn is_foreign_artifact(path: &Path, engine_pointer: &str) -> anyhow::
         .pointer(engine_pointer)
         .and_then(serde_json::Value::as_str)
         != Some(CONSUMER_MAP_ENGINE))
+}
+
+/// `<db>.artifacts.json` — the stamp beside the store the artifacts came from.
+///
+/// Beside the store rather than beside the artifacts: it describes what *this*
+/// store's current generation produced, and two stores pointed at one output
+/// path must not share one stamp. It also keeps it out of the git inventory,
+/// so it can never change the fingerprint it helps compute.
+pub fn artifact_stamp_path(db: &Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.artifacts.json", db.display()))
+}
+
+/// Sentinel error returned when a cancellable artifact write stops early
+/// because its cancellation token was tripped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactWriteCancelled;
+
+impl std::fmt::Display for ArtifactWriteCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("artifact refresh cancelled")
+    }
+}
+
+impl std::error::Error for ArtifactWriteCancelled {}
+
+/// How guide files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/devmap.mdc`,
+/// `agent_reference.md`) should be handled during a consumer artifact write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideRefreshMode {
+    /// Do not read or write guide files.
+    None,
+    /// Explicitly requested (`--guides` / `--adopt-guides`): creates or updates
+    /// the guide set according to `HandWrittenGuides`.
+    Explicit(crate::guides::HandWrittenGuides),
+    /// Background settled refresh: update marker-guarded guides and
+    /// `agent_reference.md` only when those files already exist on disk.
+    /// Never creates new `AGENTS.md`, `CLAUDE.md`, or reference files.
+    ExistingOnly,
+}
+
+/// Optional phase timing and diagnostic callbacks for [`write_consumer_artifacts`].
+pub trait ArtifactHooks {
+    fn run_phase(
+        &mut self,
+        _label: &str,
+        work: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        work()
+    }
+
+    fn diagnostic(&mut self, _message: String) {}
+}
+
+/// Default no-op hooks for callers that do not report CLI progress.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopArtifactHooks;
+
+impl ArtifactHooks for NoopArtifactHooks {}
+
+/// Everything one generation-to-artifact write needs, shared across
+/// `devmap manifest`, `devmap build --manifest/--repo-map`, and the watch daemon.
+pub struct ConsumerArtifactRequest<'a> {
+    /// The tree the caller named. Used only when the store cannot say where its
+    /// repository root is.
+    pub path: &'a Path,
+    pub db: &'a Path,
+    pub output: &'a Path,
+    pub graph_output: &'a Path,
+    pub compact_graph_output: Option<&'a Path>,
+    /// When `false` (`--repo-map` / `--repo-map-only`), emit `repo_map.json`
+    /// only and skip generating or rewriting `code_graph.json`.
+    pub include_code_graph: bool,
+    pub force: bool,
+    pub supplied_stamps: Option<crate::StampedFreshness>,
+    pub inventory: crate::freshness::InventoryLimits,
+    pub guides: GuideRefreshMode,
+    /// Optional cooperative cancellation token checked between phases.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Optional `Cancel` handle (e.g. daemon shutdown) checked alongside `cancel`.
+    pub build_cancel: Option<&'a crate::Cancel>,
+}
+
+/// What a consumer artifact write did.
+#[derive(Debug, Clone)]
+pub struct ConsumerArtifactOutcome {
+    pub guides: Vec<crate::guides::GuideOutcome>,
+    pub output: std::path::PathBuf,
+    pub graph_output: Option<std::path::PathBuf>,
+    pub compact_graph_output: Option<std::path::PathBuf>,
+    pub generation_id: u32,
+    /// True when the artifacts on disk were already exactly the ones this run
+    /// would have written, and the store was therefore never read.
+    pub artifacts_unchanged: bool,
+    /// `caller` / `kernel` / `unavailable` — where the three stamps came from.
+    pub freshness_source: &'static str,
+    pub freshness_unavailable_reason: String,
+}
+
+fn check_artifact_cancel(request: &ConsumerArtifactRequest<'_>) -> anyhow::Result<()> {
+    if request
+        .cancel
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        || request
+            .build_cancel
+            .is_some_and(crate::Cancel::is_cancelled)
+    {
+        return Err(anyhow::Error::new(ArtifactWriteCancelled));
+    }
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_hook_phase<T>(
+    hooks: &mut dyn ArtifactHooks,
+    label: &str,
+    work: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut work = Some(work);
+    let mut out: Option<T> = None;
+    hooks.run_phase(label, &mut || {
+        let f = work
+            .take()
+            .expect("ArtifactHooks::run_phase must invoke its closure at most once");
+        out = Some(f()?);
+        Ok(())
+    })?;
+    out.ok_or_else(|| anyhow::anyhow!("artifact phase {label:?} did not run"))
+}
+
+fn relative_guide_path(tree: &Path, absolute: &Path) -> String {
+    let text = absolute
+        .strip_prefix(tree)
+        .unwrap_or(absolute)
+        .to_string_lossy()
+        .replace('\\', "/");
+    text.strip_prefix("./").unwrap_or(&text).to_string()
+}
+
+fn write_guides_for_mode(
+    store: &devmap_store::Store,
+    request: &ConsumerArtifactRequest<'_>,
+    tree: &Path,
+) -> anyhow::Result<Vec<crate::guides::GuideOutcome>> {
+    let map_rel = relative_guide_path(tree, &devmap_extract::paths::repo_map_path(tree));
+    let graph_rel = relative_guide_path(tree, &devmap_extract::paths::code_graph_path(tree));
+    let store_rel = relative_guide_path(tree, request.db);
+
+    match request.guides {
+        GuideRefreshMode::None => return Ok(Vec::new()),
+        GuideRefreshMode::ExistingOnly => {
+            if !crate::guides::has_existing_guides(tree, &map_rel) {
+                return Ok(Vec::new());
+            }
+        }
+        GuideRefreshMode::Explicit(_) => {}
+    }
+
+    check_artifact_cancel(request)?;
+    let extractions = store.latest_extractions()?;
+    let analysis = store
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("guides unavailable: build a persisted generation first"))?;
+    let edges = store
+        .latest_edges(0.0)?
+        .into_iter()
+        .map(crate::resolved_edge_from_stored)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let package_manifests = store.latest_package_manifests()?;
+    check_artifact_cancel(request)?;
+
+    let placeholder = crate::FreshnessInfo {
+        head_sha: String::new(),
+        generation_id: 0,
+        pending_count: 0,
+        stamped: crate::StampedFreshness::default(),
+    };
+    let (_manifest, json_str) = crate::generate_manifest_with_edges_and_packages(
+        &extractions,
+        &analysis,
+        placeholder,
+        &edges,
+        Some(tree),
+        None,
+        Some(&package_manifests),
+    );
+    let map: serde_json::Value = serde_json::from_str(&json_str)?;
+    check_artifact_cancel(request)?;
+
+    match request.guides {
+        GuideRefreshMode::None => Ok(Vec::new()),
+        GuideRefreshMode::Explicit(hand_written) => Ok(crate::guides::agent_guides(
+            tree,
+            &map,
+            &map_rel,
+            &graph_rel,
+            &store_rel,
+            hand_written,
+            crate::guides::GuidePass::Write,
+        )?),
+        GuideRefreshMode::ExistingOnly => Ok(crate::guides::refresh_existing_agent_guides(
+            tree,
+            &map,
+            &map_rel,
+            &graph_rel,
+            &store_rel,
+            crate::guides::GuidePass::Write,
+        )?),
+    }
+}
+
+/// Convenience wrapper for [`write_consumer_artifacts`] with [`NoopArtifactHooks`].
+pub fn write_consumer_artifacts_default(
+    store: &devmap_store::Store,
+    request: ConsumerArtifactRequest<'_>,
+) -> anyhow::Result<ConsumerArtifactOutcome> {
+    write_consumer_artifacts(store, request, &mut NoopArtifactHooks)
+}
+
+/// Write `repo_map.json` (and optionally `code_graph.json`, compact graph, and
+/// guides) from the store's current generation — or prove they are already
+/// written and touch nothing.
+///
+/// Single deterministic writer shared by `devmap manifest`, `devmap build`,
+/// and `devmap serve`.
+pub fn write_consumer_artifacts(
+    store: &devmap_store::Store,
+    request: ConsumerArtifactRequest<'_>,
+    hooks: &mut dyn ArtifactHooks,
+) -> anyhow::Result<ConsumerArtifactOutcome> {
+    check_artifact_cancel(&request)?;
+    let gen_id = store.latest_generation_id()?.ok_or_else(|| {
+        anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+    })?;
+    let status = run_hook_phase(hooks, "artifacts:status", || {
+        Ok(store.status(&request.db.display().to_string())?)
+    })?;
+    check_artifact_cancel(&request)?;
+    let built_head = store
+        .latest_generation_head()?
+        .unwrap_or_else(|| devmap_store::UNAVAILABLE_HEAD.to_string());
+    let repo_root = store.latest_repo_root()?.or_else(|| {
+        request
+            .path
+            .canonicalize()
+            .ok()
+            .map(|root| root.to_string_lossy().into_owned())
+    });
+
+    let tree = repo_root
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| request.path.to_path_buf());
+
+    let guides = write_guides_for_mode(store, &request, &tree)?;
+    check_artifact_cancel(&request)?;
+
+    let (stamped, freshness_source, freshness_unavailable_reason, inventory_capped_from) =
+        match request.supplied_stamps.clone() {
+            Some(supplied) => (supplied, "caller", String::new(), None),
+            None => {
+                let file_hashes = run_hook_phase(hooks, "artifacts:file_hashes", || {
+                    Ok(store.latest_file_hashes()?)
+                })?;
+                check_artifact_cancel(&request)?;
+                let digests = run_hook_phase(hooks, "artifacts:freshness", || {
+                    Ok(crate::freshness::compute_from_generation(
+                        &tree,
+                        &file_hashes,
+                        request.inventory,
+                    ))
+                })?;
+                check_artifact_cancel(&request)?;
+                let source = if digests.unavailable_reason.is_empty() {
+                    "kernel"
+                } else {
+                    "unavailable"
+                };
+                (
+                    crate::StampedFreshness {
+                        generated_head: digests.generated_head,
+                        indexed_hash: digests.indexed_hash,
+                        content_fingerprint: digests.content_fingerprint,
+                    },
+                    source,
+                    digests.unavailable_reason,
+                    digests.inventory_capped_from,
+                )
+            }
+        };
+
+    let dest = crate::resolve_manifest_output(repo_root.as_deref(), request.output);
+    let graph_dest = crate::resolve_manifest_output(repo_root.as_deref(), request.graph_output);
+    let compact_dest = request
+        .compact_graph_output
+        .map(|destination| crate::resolve_manifest_output(repo_root.as_deref(), destination));
+
+    let mut inputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    inputs.insert("generation_id".into(), gen_id.into());
+    inputs.insert("pending_count".into(), status.pending_count.into());
+    inputs.insert("built_head".into(), built_head.clone().into());
+    inputs.insert("repo_root".into(), repo_root.clone().into());
+    inputs.insert(
+        "generated_head".into(),
+        stamped.generated_head.clone().into(),
+    );
+    inputs.insert("indexed_hash".into(), stamped.indexed_hash.clone().into());
+    inputs.insert(
+        "content_fingerprint".into(),
+        stamped.content_fingerprint.clone().into(),
+    );
+    inputs.insert("inventory_capped_from".into(), inventory_capped_from.into());
+    inputs.insert(
+        "code_graph_schema".into(),
+        crate::CODE_GRAPH_SCHEMA_VERSION.into(),
+    );
+    inputs.insert(
+        "churn_window_day".into(),
+        crate::inventory::churn_window_day().into(),
+    );
+    inputs.insert(
+        "compact".into(),
+        match &compact_dest {
+            Some(path) => path.to_string_lossy().into_owned().into(),
+            None => serde_json::Value::Null,
+        },
+    );
+
+    let stamp_generated_head = stamped.generated_head.clone();
+
+    let stamp_path = artifact_stamp_path(request.db);
+    let previous_stamp = ArtifactStamp::read(&stamp_path);
+    let mut outputs: Vec<(&str, &Path)> = vec![("repo_map", dest.as_path())];
+    if request.include_code_graph {
+        outputs.push(("code_graph", graph_dest.as_path()));
+        if let Some(compact) = &compact_dest {
+            outputs.push(("compact_graph", compact.as_path()));
+        }
+    }
+    let stamp_holds = run_hook_phase(hooks, "artifacts:stamp_check", || {
+        Ok(previous_stamp.as_ref().is_some_and(|stamp| {
+            if request.include_code_graph {
+                stamp.still_current(&inputs, &outputs)
+            } else {
+                stamp.still_current_roles(&inputs, &outputs)
+            }
+        }))
+    })?;
+    if stamp_holds {
+        return Ok(ConsumerArtifactOutcome {
+            output: dest,
+            graph_output: request.include_code_graph.then_some(graph_dest),
+            compact_graph_output: if request.include_code_graph {
+                compact_dest
+            } else {
+                None
+            },
+            generation_id: gen_id,
+            artifacts_unchanged: true,
+            guides,
+            freshness_source,
+            freshness_unavailable_reason,
+        });
+    }
+
+    check_artifact_cancel(&request)?;
+    let (extractions, analysis, edges, package_manifests) =
+        run_hook_phase(hooks, "artifacts:load", || {
+            let extractions = store.latest_extractions()?;
+            let analysis = store.latest_analysis()?.ok_or_else(|| {
+                anyhow::anyhow!("manifest unavailable: build a persisted generation first")
+            })?;
+            let edges = store
+                .latest_edges(0.0)?
+                .into_iter()
+                .map(crate::resolved_edge_from_stored)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let package_manifests = store.latest_package_manifests()?;
+            Ok((extractions, analysis, edges, package_manifests))
+        })?;
+    check_artifact_cancel(&request)?;
+
+    let freshness = crate::FreshnessInfo {
+        head_sha: built_head,
+        generation_id: gen_id,
+        pending_count: status.pending_count,
+        stamped,
+    };
+    let (json_str, graph_json, compact_graph_json) =
+        run_hook_phase(hooks, "artifacts:render", || {
+            let (_manifest, json_str) = crate::manifest::generate_manifest_with_edges_and_packages(
+                &extractions,
+                &analysis,
+                freshness.clone(),
+                &edges,
+                Some(tree.as_path()),
+                inventory_capped_from,
+                Some(&package_manifests),
+            );
+            let (graph_json, compact_graph_json) = if request.include_code_graph {
+                let (graph, compact) =
+                    crate::code_graph::generate_code_graph_encodings_with_inventory_cap(
+                        &extractions,
+                        &analysis,
+                        &edges,
+                        &freshness,
+                        repo_root.as_deref(),
+                        compact_dest.is_some(),
+                        inventory_capped_from,
+                    )?;
+                (Some(graph), compact)
+            } else {
+                (None, None)
+            };
+            Ok((json_str, graph_json, compact_graph_json))
+        })?;
+    check_artifact_cancel(&request)?;
+
+    run_hook_phase(hooks, "artifacts:write", || {
+        ensure_parent_dir(&dest)?;
+        crate::write_manifest_atomically(&dest, &json_str, request.force)?;
+        if let Some(graph_json) = &graph_json {
+            ensure_parent_dir(&graph_dest)?;
+            crate::write_verbose_code_graph_atomically(&graph_dest, graph_json, request.force)?;
+        }
+        if let (Some(destination), Some(json)) = (&compact_dest, &compact_graph_json) {
+            ensure_parent_dir(destination)?;
+            crate::write_code_graph_atomically(destination, json, request.force)?;
+        }
+        Ok(())
+    })?;
+
+    let mut note_message: Option<String> = None;
+    run_hook_phase(hooks, "artifacts:stamp_write", || {
+        match ArtifactStamp::of(inputs, stamp_generated_head, &outputs) {
+            Ok(stamp) => {
+                let stamp = if request.include_code_graph {
+                    stamp
+                } else {
+                    stamp.with_preserved_outputs(previous_stamp.as_ref())
+                };
+                if let Err(error) = stamp.write(&stamp_path) {
+                    note_message = Some(format!(
+                        "  note: could not record the artifact stamp at {} ({error}); \
+                         the next manifest will regenerate rather than skip",
+                        stamp_path.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                note_message = Some(format!(
+                    "  note: could not stat the artifacts just written ({error}); \
+                     the next manifest will regenerate rather than skip"
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(message) = note_message {
+        hooks.diagnostic(message);
+    }
+
+    Ok(ConsumerArtifactOutcome {
+        output: dest,
+        graph_output: request.include_code_graph.then_some(graph_dest),
+        compact_graph_output: if request.include_code_graph {
+            compact_dest
+        } else {
+            None
+        },
+        generation_id: gen_id,
+        artifacts_unchanged: false,
+        guides,
+        freshness_source,
+        freshness_unavailable_reason,
+    })
 }
 
 #[cfg(all(test, feature = "parse"))]
