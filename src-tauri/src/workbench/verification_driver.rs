@@ -1018,22 +1018,34 @@ fn missing_parent(err: &str) -> bool {
 /// A git question that was not asked is returned as that error. It is not
 /// rewritten into "no parent" or "no default branch".
 pub(crate) fn verification_base(worktree: &Path, head: &str) -> Result<String, CommandError> {
-    // The base is a function of `head`, the default branch and the other refs,
-    // all of which the ref stamp covers, so an unchanged repository is
-    // answered without the three or four reads below. The "argv" is a key
-    // for the cache, never run. Only an answer is kept: a deferral or a root
-    // commit is an `Err` and is asked again.
-    crate::engine::ref_cache::through(
-        worktree,
-        &[crate::engine::ref_cache::ALL_REFS],
-        &["verification-base", head],
-        || {
-            crate::engine::process::with_spawn_source(VERIFICATION_BASE_SOURCE, || {
-                verification_base_uncached(worktree, head)
-            })
-            .map(|base| (base, true))
-        },
-    )
+    // The base is a function of `head` and the default base branch (plus
+    // `HEAD`, `packed-refs`, `config`, `reftable`, and `refs/replace`, which
+    // `RefStamp::read` always stamps). Narrowing to those exact ref paths keeps
+    // unrelated sibling branch commits from invalidating the stamp or resetting
+    // `RACY_WINDOW`. The "argv" is a key for the cache, never run. Only an
+    // answer is kept: a deferral or a root commit is an `Err` and is asked again.
+    let mut namespaces = crate::engine::ref_cache::revision_namespaces(worktree, head);
+    let base_namespaces = crate::engine::git_reader::default_base_stamp_namespaces(worktree);
+    if namespaces
+        .iter()
+        .any(|ns| ns == crate::engine::ref_cache::ALL_REFS)
+        || base_namespaces
+            .iter()
+            .any(|ns| ns == crate::engine::ref_cache::ALL_REFS)
+    {
+        namespaces = vec![crate::engine::ref_cache::ALL_REFS.to_string()];
+    } else {
+        namespaces.extend(base_namespaces);
+        namespaces.sort();
+        namespaces.dedup();
+    }
+    let ns_refs: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    crate::engine::ref_cache::through(worktree, &ns_refs, &["verification-base", head], || {
+        crate::engine::process::with_spawn_source(VERIFICATION_BASE_SOURCE, || {
+            verification_base_uncached(worktree, head)
+        })
+        .map(|base| (base, true))
+    })
 }
 
 /// What the spawn-gate report calls the launches [`verification_base`] makes
