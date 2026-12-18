@@ -317,7 +317,7 @@ impl Resolver {
             return false;
         };
         let name = target.rsplit(['.', ':']).next().unwrap_or(target);
-        if self.swift_type_aliases.contains(name) {
+        if self.swift_type_aliases.contains_key(name) {
             return false;
         }
         let Some(caller_type) =
@@ -572,5 +572,104 @@ impl Resolver {
             frontier = next;
         }
         false
+    }
+
+    /// Swift: a bare call to a `Method` declared on some type `Owner` is only
+    /// in scope inside `Owner` or a subtype of `Owner`. Outside that hierarchy
+    /// a `UniqueGlobal` hit on an unrelated type's method is a false edge.
+    pub(super) fn swift_method_is_out_of_scope(
+        &self,
+        file: &str,
+        caller: Option<&str>,
+        target_file: &str,
+        target: &str,
+    ) -> bool {
+        let bare = target.rsplit(['.', ':']).next().unwrap_or(target);
+        // Swift custom operators (`static func <+>(lhs:rhs:)`) are declared as
+        // `Method` symbols on a type but invoked bare from any scope.
+        if !bare.is_empty() && !bare.chars().any(|c| c.is_alphanumeric() || c == '_') {
+            return false;
+        }
+        let target_is_method = self.symbol_index.get(bare).into_iter().flatten().any(
+            |(path, kind, family, identity)| {
+                path == target_file
+                    && *family == LangFamily::Swift
+                    && *kind == SymbolKind::Method
+                    && **identity == *target
+            },
+        );
+        if !target_is_method {
+            return false;
+        }
+        let Some(target_owner) = self.declaring_type_of(target_file, target) else {
+            return false;
+        };
+        let target_owner_bare = target_owner.rsplit('.').next().unwrap_or(target_owner);
+        let Some(caller_type) = caller.and_then(|c| self.self_type_at(file, LangFamily::Swift, c))
+        else {
+            return true;
+        };
+        let caller_bare = caller_type
+            .rsplit('.')
+            .next()
+            .unwrap_or(&caller_type)
+            .to_string();
+        if caller_type == target_owner || caller_bare == target_owner_bare {
+            return false;
+        }
+        // Walk supertypes of `caller_type` to see if `target_owner` is inherited.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = vec![caller_type, caller_bare];
+        for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
+            let mut next = Vec::new();
+            for name in frontier.drain(..) {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                for sup in self
+                    .supertypes
+                    .get(&(LangFamily::Swift, name))
+                    .into_iter()
+                    .flatten()
+                {
+                    let sup_bare = sup.rsplit('.').next().unwrap_or(sup.as_str());
+                    if sup == target_owner || sup_bare == target_owner_bare {
+                        return false;
+                    }
+                    next.push(sup.clone());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        true
+    }
+
+    /// Swift: a bare call cannot reach a declaration in a different Swift
+    /// module unless the caller's file shares a module with the target or
+    /// explicitly imports one of the target's modules.
+    pub(super) fn swift_module_is_out_of_scope(&self, ext: &Extraction, target_file: &str) -> bool {
+        if ext.file_path == target_file {
+            return false;
+        }
+        let Some(target_modules) = self
+            .swift_module_by_file
+            .get(target_file)
+            .filter(|mods| !mods.is_empty())
+        else {
+            return false;
+        };
+        if let Some(caller_modules) = self.swift_module_by_file.get(&ext.file_path) {
+            if caller_modules.iter().any(|m| target_modules.contains(m)) {
+                return false;
+            }
+        }
+        let imported = ext.imports.iter().any(|imp| {
+            self.swift_module_named_by(&imp.module_specifier)
+                .is_some_and(|m| target_modules.iter().any(|tm| tm == m))
+        });
+        !imported
     }
 }

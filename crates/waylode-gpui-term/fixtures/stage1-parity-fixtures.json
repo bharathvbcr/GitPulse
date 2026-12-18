@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "description": "Shared Stage 1 cross-engine parity fixture corpus executed identically by crates/waylode-gpui-term (Rust) and @xterm/xterm (Vitest).",
+  "scrollback_policy": [
+    { "name": "shell_default", "is_agent": false, "configured": null, "expected": 10000 },
+    { "name": "agent_default", "is_agent": true, "configured": null, "expected": 4000 },
+    { "name": "clamp_below_min", "is_agent": false, "configured": 10, "expected": 100 },
+    { "name": "clamp_above_max", "is_agent": true, "configured": 999999, "expected": 50000 },
+    { "name": "preserve_in_bounds", "is_agent": false, "configured": 8000, "expected": 8000 }
+  ],
+  "scrollback_bottom_pin": {
+    "cols": 40,
+    "rows": 5,
+    "scrollback": 200,
+    "initial_lines": 20,
+    "scroll_up_rows": 5,
+    "streaming_lines": 5
+  },
+  "selection_normalization": [
+    {
+      "name": "strip_trailing_spaces_before_lf",
+      "raw": "hello   \nworld  ",
+      "expected": "hello\nworld"
+    },
+    {
+      "name": "strip_trailing_tabs_before_crlf",
+      "raw": "alpha\t\t\r\nbeta \t\r\n",
+      "expected": "alpha\r\nbeta\r\n"
+    },
+    {
+      "name": "preserve_leading_indent_and_interior_spacing",
+      "raw": "    fn  main()   \n\tlet  x  =  1;   ",
+      "expected": "    fn  main()\n\tlet  x  =  1;"
+    },
+    {
+      "name": "empty_selection",
+      "raw": "",
+      "expected": ""
+    }
+  ],
+  "drag_coalesced_copy": {
+    "drag_steps": ["h", "he", "hello   ", "  hello  world  "],
+    "expected_after_drag": ["  hello  world"],
+    "immediate_select": "  second   \n  line\t",
+    "expected_after_immediate": ["  hello  world", "  second\n  line"],
+    "whitespace_only": "   \t  \n  ",
+    "expected_after_whitespace": ["  hello  world", "  second\n  line"]
+  },
+  "search": [
+    {
+      "name": "case_insensitive_soft_wrap",
+      "cols": 10,
+      "rows": 6,
+      "scrollback": 200,
+      "stream": "12345678foobarbaz\r\n",
+      "query": "FOOBAR",
+      "case_sensitive": false,
+      "expected_count": 1,
+      "expected_truncated": false
+    },
+    {
+      "name": "case_sensitive_miss",
+      "cols": 10,
+      "rows": 6,
+      "scrollback": 200,
+      "stream": "12345678foobarbaz\r\n",
+      "query": "FOOBAR",
+      "case_sensitive": true,
+      "expected_count": 0,
+      "expected_truncated": false
+    },
+    {
+      "name": "case_sensitive_multi_match",
+      "cols": 40,
+      "rows": 6,
+      "scrollback": 200,
+      "stream": "Error: disk full\r\nerror: ignored\r\nError: retry\r\n",
+      "query": "Error",
+      "case_sensitive": true,
+      "expected_count": 2,
+      "expected_truncated": false
+    },
+    {
+      "name": "query_cap_256_chars",
+      "cols": 40,
+      "rows": 6,
+      "scrollback": 200,
+      "stream": "hello world\r\n",
+      "query_repeat_char": "x",
+      "query_repeat_count": 300,
+      "expected_effective_query_len": 256,
+      "case_sensitive": false,
+      "expected_count": 0,
+      "expected_truncated": false
+    },
+    {
+      "name": "highlight_cap_1000_matches",
+      "cols": 40,
+      "rows": 10,
+      "scrollback": 2000,
+      "repeat_line": "hit hit hit hit hit\r\n",
+      "repeat_line_count": 220,
+      "query": "hit",
+      "case_sensitive": false,
+      "expected_count": 1000,
+      "expected_truncated": true
+    }
+  ],
+  "unicode11": [
+    {
+      "name": "single_emoji_wide",
+      "stream": "🚀",
+      "expected_cursor_x": 2,
+      "expected_widths": [2, 0]
+    },
+    {
+      "name": "ascii_emoji_ascii",
+      "stream": "a🚀b",
+      "expected_cursor_x": 4,
+      "expected_widths": [1, 2, 0, 1]
+    },
+    {
+      "name": "multiple_emojis",
+      "stream": "🚀🔥✅",
+      "expected_cursor_x": 6,
+      "expected_widths": [2, 0, 2, 0, 2, 0]
+    },
+    {
+      "name": "cjk_wide",
+      "stream": "世界",
+      "expected_cursor_x": 4,
+      "expected_widths": [2, 0, 2, 0]
+    },
+    {
+      "name": "astral_cjk_wide",
+      "stream": "𠀀",
+      "expected_cursor_x": 2,
+      "expected_widths": [2, 0]
+    },
+    {
+      "name": "precomposed_latin",
+      "stream": "café",
+      "expected_cursor_x": 4,
+      "expected_widths": [1, 1, 1, 1]
+    },
+    {
+      "name": "combining_acute_zero_width",
+      "stream": "cafe\u0301",
+      "expected_cursor_x": 4,
+      "expected_widths": [1, 1, 1, 1]
+    },
+    {
+      "name": "vs16_selector_zero_width",
+      "stream": "❤️x",
+      "expected_last_width": 1,
+      "check_cursor_equals_widths_len": true
+    }
+  ]
+}
