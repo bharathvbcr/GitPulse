@@ -887,8 +887,10 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const violations = [];
 
   for (const name of checked) {
-    const declRe = new RegExp(`export interface ${name}\\b`);
-    const decl = declRe.exec(stripped);
+    const interfaceDecl = new RegExp(`export interface ${name}\\b`).exec(stripped);
+    const classDecl = interfaceDecl ? null : new RegExp(`export class ${name}\\b`).exec(stripped);
+    const decl = interfaceDecl ?? classDecl;
+    const isClass = Boolean(classDecl);
     if (!decl) {
       violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
       continue;
@@ -911,6 +913,10 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       for (const raw of bases[1].split(",")) {
         const base = raw.trim();
         if (base === "") continue;
+        if (isClass && base === "Error") {
+          inherited.set("message", { type: "string", optional: false });
+          continue;
+        }
         const baseDecl = new RegExp(`(?:export\\s+)?interface ${base}\\b`).exec(stripped);
         const baseBrace = baseDecl ? stripped.indexOf("{", baseDecl.index) : -1;
         if (!baseDecl || baseBrace === -1) {
@@ -930,11 +936,14 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
     try {
       const body = balancedBody(stripped, openBrace);
+      const parsedBody = isClass
+        ? parseClassFields(body)
+        : parseInterfaceBody(body, name, unparseable);
       // Own props last: an interface narrowing an inherited one wins, exactly
       // as TypeScript resolves it.
       const props = new Map([
         ...inherited,
-        ...parseInterfaceBody(body, name, unparseable),
+        ...parsedBody,
       ]);
       interfaces.set(name, { props, line: lineOf(tsSource, decl.index) });
     } catch (err) {
@@ -942,6 +951,42 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
   }
   return { interfaces, unparseable, violations, stringAliases };
+}
+
+/**
+ * Extract top-level public field declarations from an exported TypeScript class
+ * body (e.g., `export class WorkbenchError extends Error`), ignoring methods
+ * and constructors.
+ *
+ * @param {string} body comment-stripped class body
+ */
+function parseClassFields(body) {
+  /** @type {Map<string, { type: string, optional: boolean }>} */
+  const props = new Map();
+  let depth = 0;
+  let current = "";
+  const flush = () => {
+    const segment = current.trim();
+    current = "";
+    if (segment === "" || segment.includes("(") || segment.includes("{")) return;
+    const prop = /^(?:(?:public|readonly|declare)\s+)*(\w+)\s*(\?)?:\s*([\s\S]+)$/.exec(segment);
+    if (!prop) return;
+    props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
+  };
+  for (const ch of body) {
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    if (ch === "}" || ch === ")" || ch === "]") {
+      depth -= 1;
+      if (depth === 0 && ch === "}") {
+        current = "";
+        continue;
+      }
+    }
+    if ((ch === ";" || ch === "\n") && depth === 0) flush();
+    else current += ch;
+  }
+  flush();
+  return props;
 }
 
 /**

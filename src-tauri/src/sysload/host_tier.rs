@@ -13,16 +13,13 @@
 
 use std::sync::OnceLock;
 
-use serde::Serialize;
-
 use super::governor::{self, Binding};
 use crate::tool_config::HostLoadSessions;
 
 const GIB: u64 = 1 << 30;
 
 /// Hardware tier derived from logical CPU count and installed physical RAM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostTier {
     /// <= 8 GiB RAM or <= 4 logical cores (or unreadable memory on <= 4 cores).
     Constrained,
@@ -46,7 +43,7 @@ impl HostTier {
 }
 
 /// Dynamic concurrency and resource caps derived for this host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostTierCaps {
     pub tier: HostTier,
     pub logical_cores: usize,

@@ -19469,10 +19469,27 @@ mod scan_once_tests {
             expected,
             "the second listing diffed again"
         );
-        assert_eq!(
-            serde_json::to_value(&first).unwrap(),
-            serde_json::to_value(&second).unwrap()
-        );
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert!(
+                a.last_scanned_at.is_some() && b.last_scanned_at >= a.last_scanned_at,
+                "expected monotonic last_scanned_at across consecutive listings: first={:?}, second={:?}",
+                a.last_scanned_at,
+                b.last_scanned_at
+            );
+        }
+        let strip_scan_ts = |list: &[WorktreeInfo]| -> serde_json::Value {
+            let mut val = serde_json::to_value(list).unwrap();
+            if let Some(arr) = val.as_array_mut() {
+                for item in arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("last_scanned_at");
+                    }
+                }
+            }
+            val
+        };
+        assert_eq!(strip_scan_ts(&first), strip_scan_ts(&second));
     }
 
     /// Whatever changes a diff, the next listing says what a fresh measurement
