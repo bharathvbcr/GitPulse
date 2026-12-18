@@ -3,10 +3,24 @@ import { get } from "svelte/store";
 
 const invokeMock = vi.fn();
 const listenMock = vi.fn();
+const askConfirmMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listenMock(...args) }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirmMock(...args) }));
 
 const ladderFor = (tool: string, selected: string) => ({ tool, selected, rungs: [] });
+const readyPlanFor = (tool = "devmap") => ({
+  tool,
+  preset: "devmap",
+  selected_rung: "toolchain_remote",
+  command: `cargo install ${tool}`,
+  binary_path: `/tmp/${tool}`,
+  binary_paths: [`/tmp/${tool}`],
+  config_path: "/tmp/tools.json",
+  source_checkout: null,
+  ready: true,
+  block: null,
+});
 
 type Gate = { resolve: (value: unknown) => void };
 
@@ -18,6 +32,8 @@ async function freshStore() {
 beforeEach(() => {
   invokeMock.mockReset();
   listenMock.mockReset();
+  askConfirmMock.mockReset();
+  askConfirmMock.mockResolvedValue(true);
   listenMock.mockImplementation(async () => () => {});
 });
 
@@ -65,7 +81,9 @@ describe("tool-install-progress listener", () => {
   it("registers exactly one listener for quick open + install", async () => {
     let release!: (fn: () => void) => void;
     listenMock.mockImplementation(() => new Promise((resolve) => { release = resolve; }));
-    invokeMock.mockResolvedValue({});
+    invokeMock.mockImplementation(async (cmd: string, args?: { tool?: string }) =>
+      cmd === "cmd_external_tool_install_plan" ? readyPlanFor(args?.tool) : {},
+    );
     const store = await freshStore();
     store.openSetupWizard("devmap");
     const install = store.runInstall("devmap");
@@ -78,7 +96,9 @@ describe("tool-install-progress listener", () => {
 
   it("retries registration after a failed listen instead of caching the failure", async () => {
     listenMock.mockRejectedValueOnce(new Error("no bridge"));
-    invokeMock.mockResolvedValue({});
+    invokeMock.mockImplementation(async (cmd: string, args?: { tool?: string }) =>
+      cmd === "cmd_external_tool_install_plan" ? readyPlanFor(args?.tool) : {},
+    );
     const store = await freshStore();
     await store.runInstall("devmap");
     await store.runInstall("devmap");

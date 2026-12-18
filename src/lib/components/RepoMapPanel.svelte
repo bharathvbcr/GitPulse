@@ -62,6 +62,7 @@
 
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { crossfade } from "svelte/transition";
   import { beginGeneration } from "../async/guard";
   import { paneDetails } from "../diagnostics/paneCrash";
@@ -702,7 +703,7 @@
     const repoPath = currentRepo;
     const target = needsExclude;
     if (!repoPath || !target || applyingExclude) return;
-    const openRepos = $repoStore.openTabs.map((tab) => tab.path).filter(Boolean);
+    const openRepos = get(repoStore.openTabs).map((tab) => tab.path).filter(Boolean);
     const scopeRepos = openRepos.length > 0 ? openRepos : [repoPath];
     applyingExclude = true;
     try {
