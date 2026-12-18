@@ -1018,15 +1018,14 @@ fn missing_parent(err: &str) -> bool {
 /// A git question that was not asked is returned as that error. It is not
 /// rewritten into "no parent" or "no default branch".
 pub(crate) fn verification_base(worktree: &Path, head: &str) -> Result<String, CommandError> {
-    // The base is a function of `head`, the default branch and the other refs,
-    // all of which the ref stamp covers, so an unchanged repository is
-    // answered without the three or four reads below. The "argv" is a key
-    // for the cache, never run. Only an answer is kept: a deferral or a root
-    // commit is an `Err` and is asked again.
-    crate::engine::ref_cache::through(
+    // The base is a function of `head` and the default branch candidates.
+    // Scoping the stamp to those refs (rather than ALL_REFS) keeps sibling
+    // branch commits from invalidating unrelated worktrees' verification bases.
+    let stamp = crate::engine::git_reader::verification_base_stamp(worktree, head);
+    crate::engine::ref_cache::through_stamped_with_key(
         worktree,
-        &[crate::engine::ref_cache::ALL_REFS],
         &["verification-base", head],
+        stamp.as_ref(),
         || {
             crate::engine::process::with_spawn_source(VERIFICATION_BASE_SOURCE, || {
                 verification_base_uncached(worktree, head)

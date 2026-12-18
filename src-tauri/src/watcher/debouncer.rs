@@ -23,6 +23,9 @@ const MAX_ANNOUNCED_ENTRIES: usize = 32;
 
 pub struct RepoFileWatcher {
     registration: Arc<Registration>,
+    /// Shared common-dir watcher hub subscription (owns the shared
+    /// `RecommendedWatcher` and `RefEpochTable` for `<common_dir>`).
+    hub_subscription: Option<super::common_dir_hub::HubSubscription>,
     retired: Receiver<()>,
     pub receiver: Receiver<Result<Event, notify::Error>>,
     overflow: Arc<AtomicBool>,
@@ -46,7 +49,7 @@ pub(crate) struct Forwarder {
 }
 
 impl Forwarder {
-    fn deliver(&self, res: Result<Event, notify::Error>) {
+    pub(crate) fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
@@ -845,6 +848,9 @@ impl RepoFileWatcher {
     pub(crate) fn shutdown(&mut self) -> Result<(), String> {
         // Whatever this watch said before it ended is not to be relied on after.
         self.filter.skip().end();
+        // Drop the common-dir hub subscription first so no hub callbacks fire
+        // after shutdown begins.
+        drop(self.hub_subscription.take());
         let started = Instant::now();
         if self.registration.shutdown() {
             let budget = Duration::from_secs(2).saturating_sub(started.elapsed());
@@ -998,9 +1004,27 @@ impl RepoFileWatcher {
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
         });
+        let linked_common = common_dir.filter(|common| *common != git_dir && common.exists());
+        let hub_common = linked_common.unwrap_or(git_dir);
+        let hub_forwarder = linked_common.map(|_| Arc::clone(&forwarder));
+        let hub_subscription = match super::common_dir_hub::CommonDirHub::global()
+            .subscribe(hub_common, hub_forwarder)
+        {
+            Ok(sub) => Some(sub),
+            Err(err) if linked_common.is_some() => return Err(err),
+            Err(err) => {
+                log::warn!(
+                    target: "watcher",
+                    "common-dir hub unavailable for {}; falling back to fs ref stamps: {err}",
+                    hub_common.display()
+                );
+                None
+            }
+        };
         let target = Target {
             git_dir: git_dir.to_path_buf(),
-            common: common_dir.map(Path::to_path_buf),
+            // Linked common dirs are watched once by `CommonDirHub` above.
+            common: None,
             root: root.map(Path::to_path_buf),
             root_mode,
             narrowable: cfg!(target_os = "macos")
@@ -1008,9 +1032,13 @@ impl RepoFileWatcher {
                 && root.is_some(),
         };
         let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        if let Some(diag) = hub_subscription.as_ref().and_then(|sub| sub.degradation()) {
+            registration.note_inotify_limit(diag.fallback_non_recursive, &diag.message);
+        }
 
         Ok(Self {
             registration,
+            hub_subscription,
             retired,
             receiver: rx,
             overflow,

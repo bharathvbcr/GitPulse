@@ -26,9 +26,11 @@
 //!   a partial clone fetches later.
 
 use crate::ipc_error::CommandError;
+use crate::watcher::common_dir_hub::{self, CommonDirHub, EpochSnapshot};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::git_cli;
@@ -45,8 +47,8 @@ pub(crate) const TTL: Duration = Duration::from_secs(60);
 /// refs than this is answered by git every time, as it was before.
 const MAX_STAMP_ENTRIES: usize = 4096;
 
-/// Answers kept at once, across every repository and listing.
-const MAX_ENTRIES: usize = 64;
+/// Answers kept at once per repository shard.
+const MAX_ENTRIES_PER_REPO: usize = 256;
 
 /// Bytes kept across every answer. A history page is far larger than a ref
 /// listing, and an entry count alone would let 64 of them hold hundreds of
@@ -201,6 +203,8 @@ impl RefStamp {
     /// directory, such as `refs/heads` or `logs/refs/stash`), in both the
     /// worktree's own git directory and the common one.
     fn read(repo: &Path, namespaces: &[&str]) -> Option<Self> {
+        #[cfg(test)]
+        note_fs_walk();
         let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
         let mut walk = Walk::default();
         for file in [
@@ -280,6 +284,93 @@ impl RefStamp {
     }
 }
 
+/// Hub-managed monotonic epoch tuple for a watched repository.
+///
+/// Captures only `O(1)` atomic counters from [`CommonDirHub`] with zero
+/// filesystem directory walks and zero `RACY_WINDOW` stall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EpochStamp {
+    common_dir: PathBuf,
+    private_rel_head: Option<String>,
+    namespaces: Vec<String>,
+    snapshot: EpochSnapshot,
+}
+
+impl EpochStamp {
+    fn read(repo: &Path, namespaces: &[&str]) -> Option<Self> {
+        let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
+        let canonical_common = common_dir_hub::canonicalize_common_dir(&common);
+        let epochs = CommonDirHub::global().healthy_epochs(&canonical_common)?;
+        let private_rel_head = if private == common {
+            None
+        } else {
+            let canonical_private = common_dir_hub::canonicalize_common_dir(&private);
+            let rel = canonical_private
+                .strip_prefix(&canonical_common)
+                .or_else(|_| private.strip_prefix(&common))
+                .ok()?;
+            let head_path = rel.join("HEAD");
+            let head_str = head_path.to_string_lossy();
+            #[cfg(windows)]
+            let head_str = head_str.replace('\\', "/");
+            #[cfg(not(windows))]
+            let head_str = head_str.into_owned();
+            Some(head_str)
+        };
+        let snapshot = epochs.snapshot_for(private_rel_head.as_deref(), namespaces);
+        Some(Self {
+            common_dir: canonical_common,
+            private_rel_head,
+            namespaces: namespaces.iter().map(|s| (*s).to_string()).collect(),
+            snapshot,
+        })
+    }
+
+    /// Verifies that the hub is still healthy and the target epoch tuple has
+    /// not moved since this stamp was captured.
+    fn is_still_current(&self) -> bool {
+        let Some(epochs) = CommonDirHub::global().healthy_epochs(&self.common_dir) else {
+            return false;
+        };
+        let ns: Vec<&str> = self.namespaces.iter().map(String::as_str).collect();
+        epochs.snapshot_for(self.private_rel_head.as_deref(), &ns) == self.snapshot
+    }
+
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.common_dir.hash(&mut hasher);
+        self.private_rel_head.hash(&mut hasher);
+        self.snapshot.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StampInner {
+    Fs(RefStamp),
+    Epoch(EpochStamp),
+}
+
+impl StampInner {
+    fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Fs(fs) => fs.fingerprint(),
+            Self::Epoch(epoch) => epoch.fingerprint(),
+        }
+    }
+
+    fn settled(&self, now: SystemTime) -> bool {
+        match self {
+            Self::Fs(fs) => fs.settled(now),
+            // Epoch stamps are updated synchronously by the watcher callback
+            // before event fan-out and verified unchanged before storing, so
+            // they do not suffer from filesystem mtime granularity races.
+            Self::Epoch(_) => true,
+        }
+    }
+}
+
 /// The state of the files a ref listing over some namespaces is a function of,
 /// for a caller that coalesces concurrent asks itself and needs to know
 /// whether anything moved between two of them. Opaque: the only operation is
@@ -292,7 +383,7 @@ impl RefStamp {
 /// that was inside the window at read time pass as old enough by the time a
 /// later answer is stored. Equality is the state alone.
 #[derive(Clone, Debug)]
-pub(crate) struct Stamp(RefStamp, bool);
+pub(crate) struct Stamp(StampInner, bool);
 
 impl PartialEq for Stamp {
     fn eq(&self, other: &Self) -> bool {
@@ -301,17 +392,30 @@ impl PartialEq for Stamp {
 }
 
 impl Stamp {
-    /// A stamp of `state`, judged against the clock as of this call.
+    /// A filesystem-walk stamp of `state`, judged against the clock as of this call.
     fn new(state: RefStamp) -> Self {
         let settled_at_read = state.settled(wall_now());
-        Self(state, settled_at_read)
+        Self(StampInner::Fs(state), settled_at_read)
+    }
+
+    /// A hub-managed epoch stamp (always settled; bypasses `RACY_WINDOW`).
+    fn from_epoch(state: EpochStamp) -> Self {
+        Self(StampInner::Epoch(state), true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_epoch(&self) -> bool {
+        matches!(self.0, StampInner::Epoch(_))
     }
 }
 
-/// [`Stamp`] of `namespaces`; `None` when the walk cannot describe the state
-/// (a symlink, an unreadable entry, too many refs), which is never equal to
-/// anything.
+/// [`Stamp`] of `namespaces`: uses the `O(1)` [`CommonDirHub`] epoch table
+/// when the repository has a healthy, baseline-ready watcher, and falls back
+/// transparently to a filesystem [`RefStamp`] walk otherwise.
 pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
+    if let Some(epoch) = EpochStamp::read(repo, namespaces) {
+        return Some(Stamp::from_epoch(epoch));
+    }
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
@@ -396,37 +500,242 @@ impl Walk {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Key {
-    repo: PathBuf,
-    argv: Vec<String>,
-}
-
 struct Kept {
-    stamp: RefStamp,
+    stamp: StampInner,
     stored_at: Instant,
+    last_used_seq: u64,
     value: String,
 }
 
-type KeptTable = Mutex<HashMap<Key, Kept>>;
-
-#[cfg(not(test))]
-fn kept() -> &'static KeptTable {
-    static KEPT: OnceLock<KeptTable> = OnceLock::new();
-    KEPT.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct RepoLru {
+    entries: HashMap<Vec<String>, Kept>,
+    bytes: usize,
 }
 
-/// One table per test thread, and libtest runs each test on a thread of its
-/// own: the production table holds 64 answers for the whole process and evicts
-/// oldest first, so tests sharing it evicted each other's answers (under load a
-/// test outlives the racy window between writing its repository and reading it,
-/// and then its answers are stored too). A test that counts on an answer staying
-/// kept now has a table nobody else writes to. The table is leaked, once per
-/// test thread, to have the process-wide table's `'static` type.
+/// Per-repository sharded LRU cache bounded by [`MAX_ENTRIES_PER_REPO`] per
+/// shard and [`MAX_KEPT_BYTES`] process-wide.
+///
+/// Sharding by repository path eliminates cross-repository mutex contention
+/// when 100+ parallel worktrees read and write simultaneously.
+struct ShardedKept {
+    shards: RwLock<HashMap<PathBuf, Arc<Mutex<RepoLru>>>>,
+    total_bytes: AtomicUsize,
+    access_seq: AtomicU64,
+}
+
+impl ShardedKept {
+    fn new() -> Self {
+        Self {
+            shards: RwLock::new(HashMap::new()),
+            total_bytes: AtomicUsize::new(0),
+            access_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn shard_for_read(&self, repo: &Path) -> Option<Arc<Mutex<RepoLru>>> {
+        let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
+        shards.get(repo).cloned()
+    }
+
+    fn shard_for_write(&self, repo: &Path) -> Arc<Mutex<RepoLru>> {
+        if let Some(shard) = self.shard_for_read(repo) {
+            return shard;
+        }
+        let mut shards = self.shards.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            shards
+                .entry(repo.to_path_buf())
+                .or_insert_with(|| Arc::new(Mutex::new(RepoLru::default()))),
+        )
+    }
+
+    fn get(&self, repo: &Path, argv: &[String], stamp: &StampInner) -> Option<String> {
+        let shard = self.shard_for_read(repo)?;
+        let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = lru.entries.get_mut(argv)?;
+        // An entry stamped after `now` (the clock stepped back) has no
+        // age, and is not trusted rather than treated as brand new.
+        let fresh = mono_now()
+            .checked_duration_since(entry.stored_at)
+            .is_some_and(|age| age < TTL);
+        if &entry.stamp == stamp && fresh {
+            entry.last_used_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            note_hit();
+            return Some(entry.value.clone());
+        }
+        None
+    }
+
+    fn insert(&self, repo: &Path, argv: Vec<String>, stamp: StampInner, value: String) {
+        let value_len = value.len();
+        let shard = self.shard_for_write(repo);
+        {
+            let mut lru = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = lru.entries.remove(&argv) {
+                let prev_len = prev.value.len();
+                lru.bytes = lru.bytes.saturating_sub(prev_len);
+                self.total_bytes.fetch_sub(prev_len, Ordering::Relaxed);
+            }
+            while lru.entries.len() >= MAX_ENTRIES_PER_REPO
+                || lru.bytes + value_len > MAX_KEPT_BYTES
+            {
+                let Some(oldest) = lru
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = lru.entries.remove(&oldest) {
+                    let removed_len = removed.value.len();
+                    lru.bytes = lru.bytes.saturating_sub(removed_len);
+                    self.total_bytes.fetch_sub(removed_len, Ordering::Relaxed);
+                }
+            }
+            let seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            lru.bytes += value_len;
+            self.total_bytes.fetch_add(value_len, Ordering::Relaxed);
+            lru.entries.insert(
+                argv,
+                Kept {
+                    stamp,
+                    stored_at: mono_now(),
+                    last_used_seq: seq,
+                    value,
+                },
+            );
+        }
+
+        if self.total_bytes.load(Ordering::Relaxed) > MAX_KEPT_BYTES {
+            self.enforce_global_byte_budget(repo);
+        }
+    }
+
+    fn enforce_global_byte_budget(&self, current_repo: &Path) {
+        let snapshot: Vec<(PathBuf, Arc<Mutex<RepoLru>>)> = {
+            let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
+            shards
+                .iter()
+                .map(|(path, shard)| (path.clone(), Arc::clone(shard)))
+                .collect()
+        };
+        // Evict oldest entries across shards until within MAX_KEPT_BYTES.
+        // Prefer other shards first if they have older entries, using try_lock
+        // so active readers on other repos are never blocked.
+        for _ in 0..1024 {
+            if self.total_bytes.load(Ordering::Relaxed) <= MAX_KEPT_BYTES {
+                break;
+            }
+            let mut best: Option<(u64, usize)> = None;
+            for (idx, (_, shard)) in snapshot.iter().enumerate() {
+                if let Ok(lru) = shard.try_lock() {
+                    if let Some(seq) = lru.entries.values().map(|e| e.last_used_seq).min() {
+                        if best.is_none_or(|(best_seq, _)| seq < best_seq) {
+                            best = Some((seq, idx));
+                        }
+                    }
+                }
+            }
+            let Some((_, victim_idx)) = best else {
+                // Fall back to evicting from current_repo if all others are contended.
+                if let Some((_, shard)) = snapshot.iter().find(|(p, _)| p == current_repo) {
+                    if let Ok(mut lru) = shard.try_lock() {
+                        if let Some(oldest) = lru
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.last_used_seq)
+                            .map(|(k, _)| k.clone())
+                        {
+                            if let Some(removed) = lru.entries.remove(&oldest) {
+                                let len = removed.value.len();
+                                lru.bytes = lru.bytes.saturating_sub(len);
+                                self.total_bytes.fetch_sub(len, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                break;
+            };
+            if let Ok(mut lru) = snapshot[victim_idx].1.try_lock() {
+                if let Some(oldest) = lru
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(removed) = lru.entries.remove(&oldest) {
+                        let len = removed.value.len();
+                        lru.bytes = lru.bytes.saturating_sub(len);
+                        self.total_bytes.fetch_sub(len, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn trim_idle(&self) -> usize {
+        let Ok(shards) = self.shards.try_read() else {
+            return 0;
+        };
+        let snapshot: Vec<Arc<Mutex<RepoLru>>> = shards.values().cloned().collect();
+        drop(shards);
+
+        let mut evicted = 0usize;
+        for shard in snapshot {
+            if let Ok(mut lru) = shard.try_lock() {
+                let count = lru.entries.len();
+                if count > 0 {
+                    evicted += count;
+                    let bytes = lru.bytes;
+                    lru.entries.clear();
+                    lru.entries.shrink_to_fit();
+                    lru.bytes = 0;
+                    self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Ok(mut shards) = self.shards.try_write() {
+            shards.retain(|_, shard| shard.try_lock().map_or(true, |lru| !lru.entries.is_empty()));
+            shards.shrink_to_fit();
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    fn bytes_for(&self, repo: &Path) -> usize {
+        self.shard_for_read(repo)
+            .map(|shard| shard.lock().unwrap().bytes)
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, repo: &Path, argv: &[String]) -> bool {
+        self.shard_for_read(repo)
+            .is_some_and(|shard| shard.lock().unwrap().entries.contains_key(argv))
+    }
+}
+
+#[cfg(not(test))]
+fn kept() -> &'static ShardedKept {
+    static KEPT: OnceLock<ShardedKept> = OnceLock::new();
+    KEPT.get_or_init(ShardedKept::new)
+}
+
+/// One sharded table per test thread, and libtest runs each test on a thread of
+/// its own: tests sharing a global table evicted each other's answers under
+/// load. Leaked once per test thread to match the production `'static` type.
 #[cfg(test)]
-fn kept() -> &'static KeptTable {
+fn kept() -> &'static ShardedKept {
     thread_local! {
-        static TABLE: &'static KeptTable = Box::leak(Box::new(Mutex::new(HashMap::new())));
+        static TABLE: &'static ShardedKept = Box::leak(Box::new(ShardedKept::new()));
     }
     TABLE.with(|table| *table)
 }
@@ -436,15 +745,7 @@ fn kept() -> &'static KeptTable {
 /// Non-blocking (`try_lock`) so an active reader/writer is never stalled, and
 /// returns the number of entries evicted.
 pub fn trim_idle() -> usize {
-    let Ok(mut table) = kept().try_lock() else {
-        return 0;
-    };
-    let evicted = table.len();
-    if evicted > 0 {
-        table.clear();
-        table.shrink_to_fit();
-    }
-    evicted
+    kept().trim_idle()
 }
 
 /// [`git_cli::git_text_shared`] for a ref listing over `namespaces`.
@@ -470,7 +771,7 @@ pub(crate) fn git_text(
 /// `HEAD` that is neither shape, a path that could leave the git directory,
 /// and a reftable repository (whose refs live in tables no single path names)
 /// all answer [`ALL_REFS`], the stamp that cannot be too narrow.
-fn head_namespaces(repo: &Path) -> (Vec<String>, Option<String>) {
+pub(crate) fn head_namespaces(repo: &Path) -> (Vec<String>, Option<String>) {
     let whole = || (vec![ALL_REFS.to_string()], None);
     let Ok((private, common)) = crate::repository_trust::git_directories(repo) else {
         return whole();
@@ -566,67 +867,50 @@ pub(crate) fn through(
 /// [`through`] with the stamp the caller already read for `namespaces`, so a
 /// caller that compares stamps itself (single-flight coalescing) reads the
 /// files once per call, not twice. `None` is a stamp that could not be read,
-/// as in [`stamp`]: the answer is computed and not kept. Whether the stamp was
-/// inside the racy window when it was read is carried by the stamp itself; the
-/// clock is read here only to refuse a stamp from the future.
+/// as in [`stamp`]: the answer is computed and not kept.
 pub(crate) fn through_stamped(
     repo: &Path,
     args: &[&str],
     stamp: Option<&Stamp>,
     run: impl FnOnce() -> Result<(String, bool), CommandError>,
 ) -> Result<String, CommandError> {
+    through_stamped_with_key(repo, args, stamp, run)
+}
+
+/// [`through_stamped`] with an explicit cache key (`key_args`).
+///
+/// For hub-managed [`EpochStamp`]s, `RACY_WINDOW` is bypassed and the target
+/// epoch tuple is re-verified unchanged against [`CommonDirHub`] before
+/// storing the computed value. For filesystem [`RefStamp`]s, `RACY_WINDOW` is
+/// enforced both at read time and at lookup/store time.
+pub(crate) fn through_stamped_with_key(
+    repo: &Path,
+    key_args: &[&str],
+    stamp: Option<&Stamp>,
+    run: impl FnOnce() -> Result<(String, bool), CommandError>,
+) -> Result<String, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
-    let key = Key {
-        repo: repo.to_path_buf(),
-        argv: args.iter().map(|arg| (*arg).to_string()).collect(),
-    };
-    // Settled when it was read AND now: the first is the racy-window rule, the
-    // second also refuses a stamp from the future after the clock stepped back.
+    let argv: Vec<String> = key_args.iter().map(|arg| (*arg).to_string()).collect();
+    // Settled when it was read AND now: for `Fs` stamps this enforces
+    // `RACY_WINDOW` and refuses future timestamps; for `Epoch` stamps both
+    // checks pass immediately so back-to-back commits remain cacheable.
     let stamp = stamp
         .filter(|stamp| stamp.1 && stamp.0.settled(wall_now()))
-        .map(|stamp| &stamp.0)
-        .cloned();
+        .map(|stamp| stamp.0.clone());
     if let Some(stamp) = &stamp {
-        let table = kept().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = table.get(&key) {
-            // An entry stamped after `now` (the clock stepped back) has no
-            // age, and is not trusted rather than treated as brand new.
-            let fresh = mono_now()
-                .checked_duration_since(entry.stored_at)
-                .is_some_and(|age| age < TTL);
-            if &entry.stamp == stamp && fresh {
-                note_hit();
-                return Ok(entry.value.clone());
-            }
+        if let Some(hit) = kept().get(repo, &argv, stamp) {
+            return Ok(hit);
         }
     }
     let (value, keep) = run()?;
     if let (Some(stamp), true) = (stamp, keep && value.len() <= MAX_ENTRY_BYTES) {
-        let mut table = kept().lock().unwrap_or_else(PoisonError::into_inner);
-        table.remove(&key);
-        // Oldest first, until both bounds hold with this answer added.
-        loop {
-            let bytes: usize = table.values().map(|entry| entry.value.len()).sum();
-            if table.len() < MAX_ENTRIES && bytes + value.len() <= MAX_KEPT_BYTES {
-                break;
-            }
-            let Some(oldest) = table
-                .iter()
-                .min_by_key(|(_, entry)| entry.stored_at)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            table.remove(&oldest);
+        let still_valid = match &stamp {
+            StampInner::Epoch(epoch) => epoch.is_still_current(),
+            StampInner::Fs(_) => true,
+        };
+        if still_valid {
+            kept().insert(repo, argv, stamp, value.clone());
         }
-        table.insert(
-            key,
-            Kept {
-                stamp,
-                stored_at: mono_now(),
-                value: value.clone(),
-            },
-        );
     }
     Ok(value)
 }
@@ -705,6 +989,7 @@ fn note_hit() {}
 thread_local! {
     static RACY_OVERRIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FS_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CLOCK: std::cell::Cell<Option<(Instant, SystemTime)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -785,6 +1070,11 @@ pub(crate) fn racy_window() -> Duration {
 #[cfg(test)]
 fn note_hit() {
     HITS.with(|cell| cell.set(cell.get() + 1));
+}
+
+#[cfg(test)]
+fn note_fs_walk() {
+    FS_WALKS.with(|cell| cell.set(cell.get() + 1));
 }
 
 /// Held by every test that counts on an answer staying kept, and by the one
@@ -1431,15 +1721,7 @@ mod tests {
         let _held = retention();
         let fx = fixture(None).unwrap();
         let chunk = MAX_ENTRY_BYTES;
-        let bytes_kept = || -> usize {
-            kept()
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(key, _)| key.repo == fx.main)
-                .map(|(_, entry)| entry.value.len())
-                .sum()
-        };
+        let bytes_kept = || -> usize { kept().bytes_for(&fx.main) };
         eager(|| {
             for n in 0..(MAX_KEPT_BYTES / chunk + 2) {
                 let marker = format!("page-{n}");
@@ -1451,34 +1733,28 @@ mod tests {
             }
         });
         assert!(bytes_kept() <= MAX_KEPT_BYTES, "{} kept", bytes_kept());
-        let newest = Key {
-            repo: fx.main.clone(),
-            argv: vec!["log".into(), format!("page-{}", MAX_KEPT_BYTES / chunk + 1)],
-        };
-        let oldest = Key {
-            repo: fx.main.clone(),
-            argv: vec!["log".into(), "page-0".into()],
-        };
-        {
-            let table = kept().lock().unwrap();
-            assert!(table.contains_key(&newest), "the newest answer was evicted");
-            assert!(
-                !table.contains_key(&oldest),
-                "the oldest answer outlived the budget"
-            );
-        }
+        let newest = vec![
+            "log".to_string(),
+            format!("page-{}", MAX_KEPT_BYTES / chunk + 1),
+        ];
+        let oldest = vec!["log".to_string(), "page-0".to_string()];
+        assert!(
+            kept().contains_key(&fx.main, &newest),
+            "the newest answer was evicted"
+        );
+        assert!(
+            !kept().contains_key(&fx.main, &oldest),
+            "the oldest answer outlived the budget"
+        );
 
-        let huge = Key {
-            repo: fx.main.clone(),
-            argv: vec!["log".into(), "huge".into()],
-        };
+        let huge = vec!["log".to_string(), "huge".to_string()];
         eager(|| {
             through(&fx.main, TAGS, &["log", "huge"], || {
                 Ok(("y".repeat(chunk + 1), true))
             })
         })
         .unwrap();
-        assert!(!kept().lock().unwrap().contains_key(&huge));
+        assert!(!kept().contains_key(&fx.main, &huge));
     }
 
     /// A 100,000-commit window is read as 5,000-commit chunks (about 1.3 MB
@@ -1494,13 +1770,11 @@ mod tests {
         assert!(chunk_bytes < MAX_ENTRY_BYTES, "a chunk must fit one entry");
         let chunks_in_window = 100_000 / 5_000;
         assert!(
-            chunks_in_window * chunk_bytes <= MAX_KEPT_BYTES && chunks_in_window < MAX_ENTRIES,
+            chunks_in_window * chunk_bytes <= MAX_KEPT_BYTES
+                && chunks_in_window < MAX_ENTRIES_PER_REPO,
             "the window must fit the budget it is meant to fit"
         );
-        let key = |n: usize| Key {
-            repo: fx.main.clone(),
-            argv: vec!["log".into(), format!("chunk-{n}")],
-        };
+        let key = |n: usize| vec!["log".to_string(), format!("chunk-{n}")];
         let keep_chunk = |n: usize| {
             eager(|| {
                 through(&fx.main, TAGS, &["log", &format!("chunk-{n}")], || {
@@ -1512,32 +1786,24 @@ mod tests {
         for n in 0..chunks_in_window {
             keep_chunk(n);
         }
-        {
-            let table = kept().lock().unwrap();
-            for n in 0..chunks_in_window {
-                assert!(
-                    table.contains_key(&key(n)),
-                    "chunk {n} of the window was not kept"
-                );
-            }
+        for n in 0..chunks_in_window {
+            assert!(
+                kept().contains_key(&fx.main, &key(n)),
+                "chunk {n} of the window was not kept"
+            );
         }
         // Growing past the budget evicts the oldest chunks, not the newest.
         for n in chunks_in_window..chunks_in_window + 12 {
             keep_chunk(n);
         }
-        let table = kept().lock().unwrap();
-        let bytes: usize = table
-            .iter()
-            .filter(|(k, _)| k.repo == fx.main)
-            .map(|(_, entry)| entry.value.len())
-            .sum();
+        let bytes = kept().bytes_for(&fx.main);
         assert!(bytes <= MAX_KEPT_BYTES, "{bytes} bytes kept");
         assert!(
-            !table.contains_key(&key(0)),
+            !kept().contains_key(&fx.main, &key(0)),
             "the oldest chunk outlived the budget"
         );
         assert!(
-            table.contains_key(&key(chunks_in_window + 11)),
+            kept().contains_key(&fx.main, &key(chunks_in_window + 11)),
             "the newest chunk was evicted"
         );
     }
@@ -2024,5 +2290,264 @@ mod tests {
         assert!(evicted >= 2, "expected >= 2 evicted, got {evicted}");
         assert_eq!(trim_idle(), 0, "second trim finds cache empty");
         assert!(computed(&fx, &["log", "trim-a"], &stamp));
+    }
+
+    fn fs_walks() -> u64 {
+        FS_WALKS.with(std::cell::Cell::get)
+    }
+
+    fn hub_modify(path: PathBuf) -> Result<notify::Event, notify::Error> {
+        Ok(
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(path),
+        )
+    }
+
+    #[test]
+    fn watched_repo_uses_epoch_stamps_with_zero_fs_walks_and_no_racy_window() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let common = fx.main.join(".git");
+        let (_sub, entry) = CommonDirHub::global().register_test_entry(&common, true);
+
+        let walks_before = fs_walks();
+        let hits_before = hits();
+
+        // No `eager()` wrapper: real 3-second `RACY_WINDOW` is active, yet
+        // back-to-back commits must cache immediately on a watched repo.
+        for step in 0..3 {
+            write(&fx.main.join("a.txt"), &format!("commit-{step}\n"));
+            git_in(&fx.main, &["commit", "-q", "-am", &format!("c{step}")]);
+            entry.handle_event(hub_modify(common.join("refs/heads/main")));
+
+            let first = git_text_head(&fx.main, HEAD_ARGS).unwrap();
+            let second = git_text_head(&fx.main, HEAD_ARGS).unwrap();
+            assert_eq!(first, second);
+        }
+
+        assert_eq!(
+            fs_walks(),
+            walks_before,
+            "watched repo must perform zero filesystem walks"
+        );
+        assert!(
+            hits() >= hits_before + 3,
+            "expected immediate cache hits without RACY_WINDOW stall, got {}",
+            hits() - hits_before
+        );
+    }
+
+    #[test]
+    fn sibling_branch_write_leaves_unrelated_branch_cached() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        git_in(&fx.main, &["branch", "branch-a"]);
+        git_in(&fx.main, &["branch", "branch-b"]);
+        let common = fx.main.join(".git");
+        let (_sub, entry) = CommonDirHub::global().register_test_entry(&common, true);
+
+        let runs_a = std::cell::Cell::new(0usize);
+        let runs_b = std::cell::Cell::new(0usize);
+        let runs_heads = std::cell::Cell::new(0usize);
+
+        let ask = |ns: &[&str], key: &[&str], counter: &std::cell::Cell<usize>| {
+            through(&fx.main, ns, key, || {
+                counter.set(counter.get() + 1);
+                Ok((format!("v-{}", counter.get()), true))
+            })
+            .unwrap()
+        };
+
+        ask(&["refs/heads/branch-a"], &["probe", "a"], &runs_a);
+        ask(&["refs/heads/branch-b"], &["probe", "b"], &runs_b);
+        ask(&["refs/heads"], &["probe", "heads"], &runs_heads);
+        assert_eq!((runs_a.get(), runs_b.get(), runs_heads.get()), (1, 1, 1));
+
+        // Mutate only branch-a.
+        entry.handle_event(hub_modify(common.join("refs/heads/branch-a")));
+
+        ask(&["refs/heads/branch-a"], &["probe", "a"], &runs_a);
+        ask(&["refs/heads/branch-b"], &["probe", "b"], &runs_b);
+        ask(&["refs/heads"], &["probe", "heads"], &runs_heads);
+
+        assert_eq!(runs_a.get(), 2, "branch-a must be invalidated");
+        assert_eq!(
+            runs_heads.get(),
+            2,
+            "refs/heads namespace must be invalidated"
+        );
+        assert_eq!(runs_b.get(), 1, "sibling branch-b must remain cached");
+    }
+
+    #[test]
+    fn packed_refs_rescan_and_watcher_error_invalidate_all_epoch_entries() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let common = fx.main.join(".git");
+        let (_sub, entry) = CommonDirHub::global().register_test_entry(&common, true);
+
+        let runs = std::cell::Cell::new(0usize);
+        let ask = || {
+            through(&fx.main, &["refs/heads/main"], &["probe", "global"], || {
+                runs.set(runs.get() + 1);
+                Ok((format!("v-{}", runs.get()), true))
+            })
+            .unwrap()
+        };
+
+        ask();
+        ask();
+        assert_eq!(runs.get(), 1);
+
+        entry.handle_event(hub_modify(common.join("packed-refs")));
+        ask();
+        assert_eq!(runs.get(), 2, "packed-refs must invalidate epoch entry");
+
+        let rescan =
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        entry.handle_event(Ok(rescan));
+        ask();
+        assert_eq!(runs.get(), 3, "need_rescan must invalidate epoch entry");
+
+        entry.handle_event(Err(notify::Error::generic("backend error")));
+        ask();
+        assert_eq!(runs.get(), 4, "watcher error must invalidate epoch entry");
+    }
+
+    #[test]
+    fn unwatched_or_inotify_degraded_repo_falls_back_to_fs_stamp() {
+        let fx = fixture(None).unwrap();
+        let common = fx.main.join(".git");
+
+        let walks0 = fs_walks();
+        let unwatched = stamp(&fx.main, TAGS).unwrap();
+        assert!(!unwatched.is_epoch(), "unwatched repo must use Fs stamp");
+        assert_eq!(fs_walks(), walks0 + 1);
+
+        let (_sub, entry) = CommonDirHub::global().register_test_entry(&common, true);
+        let walks1 = fs_walks();
+        let watched = stamp(&fx.main, TAGS).unwrap();
+        assert!(
+            watched.is_epoch(),
+            "healthy watched repo must use Epoch stamp"
+        );
+        assert_eq!(fs_walks(), walks1, "epoch stamp must do zero fs walks");
+
+        entry.handle_event(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+        let degraded = stamp(&fx.main, TAGS).unwrap();
+        assert!(
+            !degraded.is_epoch(),
+            "InotifyWatchLimit degraded hub must fall back to Fs stamp"
+        );
+        assert_eq!(fs_walks(), walks1 + 1);
+    }
+
+    #[test]
+    fn five_thousand_loose_refs_stay_cached_under_epoch_mode() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let heads = fx.main.join(".git/refs/heads/bulk");
+        std::fs::create_dir_all(&heads).unwrap();
+        let tip = git_cli::git_text(&fx.main, &["rev-parse", "HEAD"]).unwrap();
+        for index in 0..5_000 {
+            write(&heads.join(format!("r{index}")), &tip);
+        }
+
+        // Without hub, filesystem walk hits MAX_STAMP_ENTRIES (4096) and returns None.
+        assert!(stamp(&fx.main, BRANCHES).is_none());
+
+        // With healthy hub, epoch mode stays O(1) and caches cleanly.
+        let common = fx.main.join(".git");
+        let (_sub, _entry) = CommonDirHub::global().register_test_entry(&common, true);
+        let walks_before = fs_walks();
+        let epoch_stamp = stamp(&fx.main, BRANCHES).expect("epoch stamp succeeds for 5000+ refs");
+        assert!(epoch_stamp.is_epoch());
+        assert_eq!(fs_walks(), walks_before);
+
+        let runs = std::cell::Cell::new(0usize);
+        for _ in 0..4 {
+            let val = through(&fx.main, BRANCHES, &["probe", "bulk-5k"], || {
+                runs.set(runs.get() + 1);
+                Ok(("ok".to_string(), true))
+            })
+            .unwrap();
+            assert_eq!(val, "ok");
+        }
+        assert_eq!(runs.get(), 1, "all repeated reads must hit cache");
+        assert_eq!(fs_walks(), walks_before, "zero fs walks on 5000+ ref repo");
+    }
+
+    #[test]
+    fn mid_flight_epoch_bump_prevents_storing_racy_result() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let common = fx.main.join(".git");
+        let (_sub, entry) = CommonDirHub::global().register_test_entry(&common, true);
+
+        let runs = std::cell::Cell::new(0usize);
+        let first = through(&fx.main, &["refs/heads/main"], &["probe", "race"], || {
+            runs.set(runs.get() + 1);
+            // Simulate a concurrent write landing while `git` is running.
+            entry.handle_event(hub_modify(common.join("refs/heads/main")));
+            Ok(("racy-value".to_string(), true))
+        })
+        .unwrap();
+        assert_eq!(first, "racy-value");
+
+        // Next call must recompute because the mid-flight bump prevented storing.
+        let second = through(&fx.main, &["refs/heads/main"], &["probe", "race"], || {
+            runs.set(runs.get() + 1);
+            Ok(("fresh-value".to_string(), true))
+        })
+        .unwrap();
+        assert_eq!(second, "fresh-value");
+        assert_eq!(runs.get(), 2);
+    }
+
+    #[test]
+    fn sharded_lru_sustains_over_100_repos_and_enforces_byte_budget() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let clock = ManualClock::install();
+        let settled = stamp_aged(&clock, Duration::from_secs(10));
+
+        // 120 distinct shards (worktrees/repos) with small entries must all stay
+        // cached without cross-repo eviction thrashing.
+        for i in 0..120 {
+            let shard_repo = PathBuf::from(format!("/virtual/worktree-{i}"));
+            kept().insert(
+                &shard_repo,
+                vec!["rev-parse".into(), "HEAD".into()],
+                settled.0.clone(),
+                format!("commit-{i}"),
+            );
+        }
+        for i in 0..120 {
+            let shard_repo = PathBuf::from(format!("/virtual/worktree-{i}"));
+            assert!(
+                kept().contains_key(&shard_repo, &["rev-parse".into(), "HEAD".into()]),
+                "shard {i} was unexpectedly evicted"
+            );
+        }
+
+        // Large entries across shards must still honor global MAX_KEPT_BYTES.
+        let payload = "z".repeat(MAX_ENTRY_BYTES);
+        for i in 0..(MAX_KEPT_BYTES / MAX_ENTRY_BYTES + 3) {
+            let shard_repo = PathBuf::from(format!("/virtual/big-repo-{i}"));
+            kept().insert(
+                &shard_repo,
+                vec!["log".into(), "big".into()],
+                settled.0.clone(),
+                payload.clone(),
+            );
+        }
+        assert!(
+            kept().total_bytes() <= MAX_KEPT_BYTES,
+            "global byte budget exceeded: {} > {MAX_KEPT_BYTES}",
+            kept().total_bytes()
+        );
+        let _ = fx;
     }
 }

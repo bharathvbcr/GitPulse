@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]

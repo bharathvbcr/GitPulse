@@ -939,7 +939,7 @@ impl GitReader {
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         Ok(process::with_spawn_source("git_reader.head_id", || {
-            ref_cache::git_text(&repo, &["refs/heads"], &["rev-parse", "HEAD"])
+            ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
         })?
         .trim()
         .to_string())
@@ -1019,7 +1019,7 @@ impl GitReader {
         let wire = chunk.saturating_add(1);
         // One stamp for the whole window: every chunk is kept under the refs
         // as they were before the first walk started, as a lone walk is.
-        let stamp = ref_cache::stamp(&repo, history_namespaces(revision, scope));
+        let stamp = history_stamp(&repo, revision, scope);
         let stash = std::cell::RefCell::new(HashMap::new());
         let mut commits = if count <= wire {
             let run = ChunkRun {
@@ -4334,6 +4334,42 @@ fn narrow_default_base_namespaces(
     Some(candidates.into_iter().chain(heads).collect())
 }
 
+/// Scoped [`ref_cache::Stamp`] for `verification_base(worktree, head)`.
+///
+/// Stamps only the default-base candidate refs (and `head` itself when `head`
+/// is not an immutable commit OID) so sibling branch writes do not invalidate
+/// unrelated worktrees' cached verification bases.
+pub(crate) fn verification_base_stamp(worktree: &Path, head: &str) -> Option<ref_cache::Stamp> {
+    let bracket = ref_cache::stamp(worktree, &[]);
+    let config = config_snapshot_with(worktree, Reads::Cached);
+    let known = config.as_ref().ok();
+    let mut namespaces = default_base_namespaces(worktree, known);
+    let base_len = namespaces.len();
+    let head = head.trim();
+    let mut head_first: Option<String> = None;
+    let check_head = if is_full_commit_oid(head) {
+        false
+    } else if head == "HEAD" {
+        let (head_ns, first) = ref_cache::head_namespaces(worktree);
+        head_first = first;
+        namespaces.extend(head_ns);
+        true
+    } else if is_plain_ref_path(head) {
+        namespaces.push(head.to_string());
+        false
+    } else {
+        return ref_cache::stamp(worktree, &[ref_cache::ALL_REFS]);
+    };
+    let named: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+    let stamp = ref_cache::stamp(worktree, &named);
+    let steady = default_base_namespaces(worktree, known) == namespaces[..base_len]
+        && (!check_head || ref_cache::head_namespaces(worktree).1 == head_first)
+        && bracket.is_some_and(|before| {
+            ref_cache::stamp(worktree, &[]).is_some_and(|after| after == before)
+        });
+    stamp.filter(|_| steady)
+}
+
 /// What [`default_base`] stamps: [`narrow_default_base_namespaces`], or the
 /// whole of [`DEFAULT_BASE_NAMESPACES`] when that cannot be said exactly.
 fn default_base_namespaces(repo: &Path, config: Option<&HashMap<String, String>>) -> Vec<String> {
@@ -4698,7 +4734,7 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
-    match ref_cache::git_text(repo, &["refs/heads"], &["symbolic-ref", "--quiet", "HEAD"]) {
+    match ref_cache::git_text(repo, &[], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
     }
@@ -5606,15 +5642,60 @@ struct ChunkRun<'a> {
     ahead_tried: std::cell::Cell<bool>,
 }
 
-/// The refs a history walk starts from, as a ref listing is stamped: a named
-/// revision or `--all` may start anywhere in the ref store, every worktree's
-/// HEAD included.
-fn history_namespaces(revision: Option<&str>, scope: RefScope) -> &'static [&'static str] {
-    if revision.is_some() || scope == RefScope::All {
-        &[ref_cache::ALL_REFS]
-    } else {
-        &crate::graph::ref_scope::NAMED_REF_PATTERNS
+fn is_full_commit_oid(rev: &str) -> bool {
+    matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_plain_ref_path(rev: &str) -> bool {
+    rev.starts_with("refs/")
+        && !rev.contains("..")
+        && !rev.contains(['~', '^', ':', '@', '*', '?', '['])
+        && Path::new(rev)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn is_plain_short_ref(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev.contains(['~', '^', ':', '@', '*', '?', '[', ' ', '\t', '\n', '\r'])
+        && Path::new(rev)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+/// Scoped [`ref_cache::Stamp`] for a commit history walk: when a specific
+/// `revision` is requested, stamps only the ref(s) that revision names so
+/// sibling branch commits do not invalidate unrelated history views.
+fn history_stamp(repo: &Path, revision: Option<&str>, scope: RefScope) -> Option<ref_cache::Stamp> {
+    let Some(rev) = revision.map(str::trim).filter(|r| !r.is_empty()) else {
+        let namespaces: &[&str] = if scope == RefScope::All {
+            &[ref_cache::ALL_REFS]
+        } else {
+            &crate::graph::ref_scope::NAMED_REF_PATTERNS
+        };
+        return ref_cache::stamp(repo, namespaces);
+    };
+    if rev == "HEAD" {
+        let (namespaces, first) = ref_cache::head_namespaces(repo);
+        let named: Vec<&str> = namespaces.iter().map(String::as_str).collect();
+        let stamp = ref_cache::stamp(repo, &named);
+        let steady = named == [ref_cache::ALL_REFS] || ref_cache::head_namespaces(repo).1 == first;
+        return stamp.filter(|_| steady);
     }
+    if is_full_commit_oid(rev) {
+        return ref_cache::stamp(repo, &[]);
+    }
+    if is_plain_ref_path(rev) {
+        return ref_cache::stamp(repo, &[rev]);
+    }
+    if is_plain_short_ref(rev) {
+        let head_ref = format!("refs/heads/{rev}");
+        let tag_ref = format!("refs/tags/{rev}");
+        return ref_cache::stamp(repo, &[head_ref.as_str(), tag_ref.as_str()]);
+    }
+    ref_cache::stamp(repo, &[ref_cache::ALL_REFS])
 }
 
 /// The `git log` argv for `count` rows after `skip`.
