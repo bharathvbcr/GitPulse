@@ -44,6 +44,7 @@
     "check:workflows": "node scripts/check-workflows.mjs",
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
+    "check:edition-parity": "node scripts/check-edition-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "mcp:install": "cargo install --path src-tauri --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",

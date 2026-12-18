@@ -1,0 +1,205 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  checkLocalContractChecksum,
+  checkPublicBoundaryDenylist,
+  checkRelayCapabilityParity,
+  checkSharedSvelteParity,
+  checkSiblingContractParity,
+  collect,
+  parseArgs,
+  summarize,
+} from "./check-edition-parity.mjs";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFile(root: string, rel: string, content: string): void {
+  const full = path.join(root, rel);
+  mkdirSync(path.dirname(full), { recursive: true });
+  writeFileSync(full, content, "utf8");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("check-edition-parity (GitPulse Primary)", () => {
+  it("passes on the current GitPulse checkout in --mode primary with zero absent rows", () => {
+    const result = collect({ mode: "primary" });
+    const { ok, summary } = summarize(result.rows);
+    expect(ok, summary).toBe(true);
+    expect(result.rows.length).toBeGreaterThanOrEqual(3);
+    for (const row of result.rows) {
+      expect(row.verdict, `${row.reader}: ${row.detail}`).toBe("match");
+    }
+  });
+
+  it("fails in --mode primary when a denylisted Labs path is introduced", () => {
+    const repo = makeTempDir("primary-deny-");
+    writeFile(
+      repo,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({
+        schema_version: 1,
+        denied_paths: ["cloud", "src-tauri/src/commands/labs.rs"],
+      }),
+    );
+    writeFile(repo, "src-tauri/src/commands/labs.rs", "// leaked labs command\n");
+
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("src-tauri/src/commands/labs.rs");
+  });
+
+  it("passes denylist check when all denylisted Labs paths are absent", () => {
+    const repo = makeTempDir("primary-clean-");
+    writeFile(
+      repo,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({
+        schema_version: 1,
+        denied_paths: ["cloud", "src-tauri/src/commands/labs.rs"],
+      }),
+    );
+
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("match");
+  });
+
+  it("fails unverifiable when public-boundary-denylist.json is missing", () => {
+    const repo = makeTempDir("primary-missing-deny-");
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("public-boundary-denylist.json");
+  });
+
+  it("fails when public-boundary-denylist.json checksum mismatches contracts/CHECKSUMS", () => {
+    const repo = makeTempDir("primary-deny-sum-");
+    const contract = '{"schema_version":1}\n';
+    const denylist = '{"schema_version":1,"denied_paths":["cloud"]}\n';
+    writeFile(repo, "contracts/edition-boundary.schema.json", contract);
+    writeFile(repo, "specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json", contract);
+    writeFile(repo, "contracts/public-boundary-denylist.json", denylist);
+    const contractHash = createHash("sha256").update(contract).digest("hex");
+    const wrongDenyHash = createHash("sha256").update("tampered").digest("hex");
+    writeFile(
+      repo,
+      "contracts/CHECKSUMS",
+      `${contractHash}  edition-boundary.schema.json\n${wrongDenyHash}  public-boundary-denylist.json\n`,
+    );
+
+    const row = checkLocalContractChecksum(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("public-boundary-denylist.json");
+  });
+
+  it("enforces Tier::as_str parity in Primary core remote/config.rs", () => {
+    const repo = makeTempDir("primary-tier-");
+    writeFile(
+      repo,
+      "contracts/edition-boundary.schema.json",
+      JSON.stringify({
+        examples: [
+          {
+            wire_tiers: [
+              { tier_id: "free", capabilities: ["share_receiving_inbox"] },
+              { tier_id: "pro", capabilities: ["device_sync"] },
+            ],
+          },
+        ],
+      }),
+    );
+    writeFile(
+      repo,
+      "src-tauri/src/remote/config.rs",
+      `
+      pub enum Tier { Free }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Tier::Free => "free",
+          }
+        }
+      }
+      `,
+    );
+
+    const row = checkRelayCapabilityParity(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("pro");
+  });
+
+  it("fails closed under --mode labs --require-sibling when sibling checkout is missing", () => {
+    const repo = makeTempDir("labs-req-sibling-");
+    const contract = JSON.stringify({
+      examples: [{ wire_tiers: [{ tier_id: "free", capabilities: ["share_receiving_inbox"] }] }],
+    });
+    const hash = createHash("sha256").update(contract).digest("hex");
+    writeFile(repo, "contracts/edition-boundary.schema.json", contract);
+    writeFile(repo, "specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json", contract);
+    writeFile(repo, "contracts/CHECKSUMS", `${hash}  edition-boundary.schema.json\n`);
+    writeFile(
+      repo,
+      "src-tauri/src/remote/config.rs",
+      `
+      pub enum Tier { Free }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self { Tier::Free => "free" }
+        }
+      }
+      `,
+    );
+
+    const result = collect({
+      repoRoot: repo,
+      mode: "labs",
+      sibling: "/nonexistent/waylode-sibling-checkout",
+      requireSibling: true,
+    });
+    const { ok, summary } = summarize(result.rows, { requireSibling: true });
+    expect(ok, summary).toBe(false);
+    expect(checkSiblingContractParity(repo, null, { requireSibling: true }).verdict).toBe("unverifiable");
+    expect(checkSharedSvelteParity(repo, null, { requireSibling: true }).verdict).toBe("unverifiable");
+  });
+
+  it("parses --mode, --sibling, --require-sibling, and rejects invalid modes", () => {
+    expect(parseArgs(["--mode", "primary"])).toEqual({
+      mode: "primary",
+      sibling: undefined,
+      requireSibling: false,
+      json: false,
+    });
+    expect(parseArgs(["--mode=labs", "--sibling", "../GitPulse", "--require-sibling", "--json"])).toEqual({
+      mode: "labs",
+      sibling: "../GitPulse",
+      requireSibling: true,
+      json: true,
+    });
+    expect(parseArgs(["--mode", "invalid"])).toHaveProperty("error");
+  });
+
+  it("wires check:edition-parity -- --mode primary into GitPulse ci.yml frontend job with read-only permissions", () => {
+    const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");
+    expect(ci).toMatch(/^permissions:\n  contents: read$/m);
+    const frontendStart = ci.indexOf("\n  frontend:\n");
+    const rustLintStart = ci.indexOf("\n  rust-lint:\n");
+    expect(frontendStart).toBeGreaterThan(-1);
+    expect(rustLintStart).toBeGreaterThan(frontendStart);
+    const frontendJob = ci.slice(frontendStart, rustLintStart);
+    expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+});

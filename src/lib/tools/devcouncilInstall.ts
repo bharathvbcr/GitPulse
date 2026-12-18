@@ -5,6 +5,7 @@
  * The in-app ladder installs `devmap` or `manvi`; this module also powers the
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
+import type { HostOS } from "../platform";
 import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
@@ -89,6 +90,58 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
     installHint: "Required only when fetching prebuilt GitHub release archives.",
   },
 };
+
+export const WINDOWS_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via winget or rustup-init.exe, then reopen Waylode so PATH refreshes.",
+    command: "winget install --id Rustlang.Rustup -e",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint: "Required to compile tree-sitter grammars for DevMap. Install Visual Studio Build Tools (Desktop development with C++).",
+    command: "winget install --id Microsoft.VisualStudio.2022.BuildTools -e",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go (matching go.mod) via winget or go.dev/dl/, then reopen Waylode.",
+    command: "winget install --id GoLang.Go -e",
+  },
+  curl: {
+    label: "curl",
+    installHint: "Ships with Windows 10/11 (curl.exe); required only when fetching prebuilt GitHub release archives.",
+  },
+};
+
+export const LINUX_PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
+  cargo: {
+    label: "Rust / Cargo",
+    installHint: "Install Rust & Cargo via rustup, then restart Waylode so PATH refreshes.",
+    command: "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+  },
+  c_compiler: {
+    label: "C compiler",
+    installHint: "Required to compile tree-sitter grammars for DevMap. Install build-essential (Debian/Ubuntu) or gcc.",
+    command: "sudo apt-get update && sudo apt-get install -y build-essential",
+  },
+  go: {
+    label: "Go toolchain",
+    installHint: "Install Go (matching go.mod) via your package manager or go.dev/dl/, then reopen Waylode.",
+    command: "sudo apt-get update && sudo apt-get install -y golang-go",
+  },
+  curl: {
+    label: "curl",
+    installHint: "Required only when fetching prebuilt GitHub release archives.",
+    command: "sudo apt-get update && sudo apt-get install -y curl",
+  },
+};
+
+/** Returns OS-appropriate prerequisite remediation hints and copyable commands. */
+export function prereqRemediationFor(os: HostOS): Record<string, PrereqRemediation> {
+  if (os === "windows") return WINDOWS_PREREQ_REMEDIATION;
+  if (os === "linux") return LINUX_PREREQ_REMEDIATION;
+  return PREREQ_REMEDIATION;
+}
 
 export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
   already_on_path: {

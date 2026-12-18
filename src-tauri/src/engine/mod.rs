@@ -17,6 +17,7 @@ pub mod gix_status;
 pub mod handoff;
 pub mod land_proposals;
 pub mod land_queue;
+pub mod lfs;
 pub mod maintenance;
 pub mod merge_tree;
 #[cfg(test)]
@@ -31,6 +32,8 @@ pub mod ref_cache;
 pub mod ref_writer;
 pub mod remotes;
 pub mod repo_op;
+#[cfg(feature = "research-patch-fusion")]
+pub mod research_patch_fusion;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
