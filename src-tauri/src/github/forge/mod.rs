@@ -407,6 +407,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 releases_error: None,
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
+                last_synced_at: None,
+                sync_error: None,
             };
         }
     };
@@ -465,6 +467,8 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         releases_error: None,
         error: top_error,
         warnings,
+        last_synced_at: None,
+        sync_error: None,
     }
 }
 

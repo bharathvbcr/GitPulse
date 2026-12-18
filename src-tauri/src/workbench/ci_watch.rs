@@ -195,6 +195,12 @@ pub(crate) trait Backend {
     /// One `gh` listing for the repository at `checkout`. It folds a checked
     /// report into the shared baseline (`github::outcome`) before it returns.
     fn runs(&self, checkout: &str) -> GitHubRunsReport;
+    /// Active-lane-prioritized listing for `checkout`, refreshing `active_branches`
+    /// on the fast tier before sweeping idle branches. Defaults to [`Self::runs`]
+    /// for test doubles.
+    fn runs_for_lanes(&self, checkout: &str, _active_branches: &[String]) -> GitHubRunsReport {
+        self.runs(checkout)
+    }
     /// The finishes the baseline has seen since the last call, oldest first.
     fn take_finished(&self, max: usize) -> Vec<Finished>;
     /// Finishes that were lost because nobody drained them in time.
@@ -446,22 +452,34 @@ impl Watcher {
                 .get(checkout)
                 .is_some_and(|runs| runs.iter().any(|run| run.attempt))
         });
-        let mut due: Vec<String> = self
+        let mut due: Vec<(bool, String)> = self
             .repos
             .iter()
             .filter(|(_, repo)| {
                 repo.next_due <= now
                     && !(repo.status.state == WatchState::NoRemote && repo.remote.is_none())
             })
-            .map(|(checkout, _)| checkout.clone())
+            .map(|(checkout, repo)| (!repo.moving, checkout.clone()))
             .collect();
+        // Two-tier priority ordering: repositories with active in-flight runs
+        // (`moving == true`, so `!moving == false`) are always polled before
+        // idle repositories, with deterministic path order as tie-breaker.
         due.sort();
-        for checkout in due.into_iter().take(POLLS_PER_SWEEP) {
+        for (_, checkout) in due.into_iter().take(POLLS_PER_SWEEP) {
             if backend.cancelled() {
                 self.watch = Some(set);
                 return report;
             }
-            if self.poll(&checkout, backend, now, &mut report) {
+            let active_branches: Vec<String> = by_checkout
+                .get(&checkout)
+                .map(|runs| {
+                    runs.iter()
+                        .filter(|r| r.attempt)
+                        .filter_map(|r| r.branch.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if self.poll(&checkout, &active_branches, backend, now, &mut report) {
                 report.polled += 1;
             }
         }
@@ -507,6 +525,7 @@ impl Watcher {
     fn poll(
         &mut self,
         checkout: &str,
+        active_branches: &[String],
         backend: &dyn Backend,
         now: Instant,
         tally: &mut Report,
@@ -572,7 +591,7 @@ impl Watcher {
             return false;
         }
         self.calls.push_back(now);
-        let report = backend.runs(checkout);
+        let report = backend.runs_for_lanes(checkout, active_branches);
         if !report.owner.is_empty() {
             repo.remote = Some(crate::github::outcome::repository_key(
                 &report.owner,
@@ -992,6 +1011,9 @@ impl Backend for HostBackend {
     fn runs(&self, checkout: &str) -> GitHubRunsReport {
         // Not the panel's loader: that one moves the panel's own baseline.
         crate::github::watch_workflow_runs_report(checkout)
+    }
+    fn runs_for_lanes(&self, checkout: &str, active_branches: &[String]) -> GitHubRunsReport {
+        crate::github::watch_workflow_runs_report_for_lanes(checkout, active_branches)
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         crate::github::outcome::with_observer(|observer| observer.take_pending(max))

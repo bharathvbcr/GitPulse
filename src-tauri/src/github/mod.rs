@@ -6,6 +6,7 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod cache;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
@@ -175,6 +176,15 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// RFC 3339 timestamp of the most recent successful cache sync for this
+    /// repository. Surfaced explicitly so cached rows never masquerade as fresh
+    /// when a subsequent sync fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    /// Non-empty when the latest incremental or backfill sync failed while
+    /// cached rows may still be present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -209,6 +219,12 @@ pub struct GitHubRunsReport {
     /// `checked` is what says which.
     #[serde(default)]
     pub went_red: Vec<WorkflowRunInfo>,
+    /// RFC 3339 timestamp of the last successful workflow-run cache sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    /// Non-empty when the latest workflow-run sync failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
 }
 
 impl GitHubRunsReport {
@@ -224,7 +240,180 @@ impl GitHubRunsReport {
             truncated: false,
             error: Some(error),
             went_red: Vec::new(),
+            last_synced_at: None,
+            sync_error: None,
         }
+    }
+}
+
+/// Pull-request listing backed by the local SQLite cache with explicit sync
+/// watermark and error reporting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubPullRequestsReport {
+    pub available: bool,
+    pub checked: bool,
+    pub cli_present: bool,
+    pub owner: String,
+    pub repo: String,
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub truncated: bool,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
+}
+
+/// Loads all open pull requests for `repo_path` from the local WAL SQLite cache
+/// after applying backfill or `updated:>timestamp` delta sync.
+pub fn load_pull_requests_report(repo_path: &str) -> GitHubPullRequestsReport {
+    let gh = probe_gh_cli();
+    let cli_present = gh_cli_reported_present(&gh);
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => {
+            return GitHubPullRequestsReport {
+                available: false,
+                checked: false,
+                cli_present,
+                owner: String::new(),
+                repo: String::new(),
+                pull_requests: Vec::new(),
+                truncated: false,
+                error: Some("No GitHub remote configured".to_string()),
+                last_synced_at: None,
+                sync_error: None,
+            };
+        }
+        Err(error) => {
+            return GitHubPullRequestsReport {
+                available: false,
+                checked: false,
+                cli_present,
+                owner: String::new(),
+                repo: String::new(),
+                pull_requests: Vec::new(),
+                truncated: false,
+                error: Some(error.into_message()),
+                last_synced_at: None,
+                sync_error: None,
+            };
+        }
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        if let Ok(store) = cache::GitHubCache::open_for_repo(repo_path) {
+            let cached = store.read_open_pull_requests(&remote).unwrap_or_default();
+            let wm = store.read_watermark(&remote).unwrap_or_default();
+            return GitHubPullRequestsReport {
+                available: !cached.is_empty(),
+                checked: false,
+                cli_present,
+                owner: remote.owner,
+                repo: remote.name,
+                pull_requests: cached,
+                truncated: false,
+                error: Some(reason.clone()),
+                last_synced_at: wm.pr_last_sync_at,
+                sync_error: Some(reason),
+            };
+        }
+        return GitHubPullRequestsReport {
+            available: false,
+            checked: false,
+            cli_present,
+            owner: remote.owner,
+            repo: remote.name,
+            pull_requests: Vec::new(),
+            truncated: false,
+            error: Some(reason.clone()),
+            last_synced_at: None,
+            sync_error: Some(reason),
+        };
+    }
+
+    match cache::GitHubCache::open_for_repo(repo_path) {
+        Ok(store) => {
+            let policy = cache::CachePolicy::default();
+            let outcome = store.sync_pull_requests(
+                &remote,
+                &cache::GhCliTransport,
+                &policy,
+                cache::now_unix_secs(),
+                false,
+            );
+            let checked = outcome.error.is_none();
+            GitHubPullRequestsReport {
+                available: checked || !outcome.pull_requests.is_empty(),
+                checked,
+                cli_present: true,
+                owner: remote.owner,
+                repo: remote.name,
+                pull_requests: outcome.pull_requests,
+                truncated: false,
+                error: outcome.error.clone(),
+                last_synced_at: outcome.synced_at,
+                sync_error: outcome.error,
+            }
+        }
+        Err(_) => match list_pull_requests(&remote) {
+            Ok((pull_requests, truncated)) => GitHubPullRequestsReport {
+                available: true,
+                checked: true,
+                cli_present: true,
+                owner: remote.owner,
+                repo: remote.name,
+                pull_requests,
+                truncated,
+                error: None,
+                last_synced_at: None,
+                sync_error: None,
+            },
+            Err(error) => {
+                let msg = error.into_message();
+                GitHubPullRequestsReport {
+                    available: false,
+                    checked: false,
+                    cli_present: true,
+                    owner: remote.owner,
+                    repo: remote.name,
+                    pull_requests: Vec::new(),
+                    truncated: false,
+                    error: Some(msg.clone()),
+                    last_synced_at: None,
+                    sync_error: Some(msg),
+                }
+            }
+        },
+    }
+}
+
+/// Returns all cached open pull requests for stack topology / branch matching
+/// with zero 50/100-row truncation.
+pub fn list_pull_requests_for_stack(repo_path: &str) -> Result<Vec<PullRequestInfo>, CommandError> {
+    let report = load_pull_requests_report(repo_path);
+    if !report.checked && report.pull_requests.is_empty() {
+        return Err(CommandError::plain(
+            report
+                .error
+                .unwrap_or_else(|| "Could not load pull requests for stack".to_string()),
+        ));
+    }
+    Ok(report.pull_requests)
+}
+
+/// Immediately invalidates the local SQLite PR cache after a direct GitHub PR
+/// write succeeds so the next read forces a delta/reconcile refresh.
+pub fn invalidate_pr_cache(repo_path: &str, remote: &GitHubRepoRef) {
+    if let Ok(store) = cache::GitHubCache::open_for_repo(repo_path) {
+        let _ = store.invalidate_pull_requests(remote);
+    }
+}
+
+/// Immediately invalidates the local SQLite workflow-run cache after a direct
+/// GitHub Actions write (dispatch/rerun/cancel) succeeds.
+pub fn invalidate_runs_cache(repo_path: &str, remote: &GitHubRepoRef) {
+    if let Ok(store) = cache::GitHubCache::open_for_repo(repo_path) {
+        let _ = store.invalidate_workflow_runs(remote);
     }
 }
 
@@ -235,7 +424,8 @@ impl GitHubRunsReport {
 /// Every failure path returns `checked: false` with a reason. A poll that
 /// cannot reach `gh` must never look like a poll that found nothing.
 pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (mut report, requested_at) = fetch_workflow_runs_report(repo_path);
+    let active_branches = cache::active_worktree_branches(repo_path);
+    let (mut report, requested_at) = fetch_workflow_runs_report(repo_path, &active_branches);
     report.went_red = outcome::went_red(&report, requested_at);
     report
 }
@@ -244,21 +434,34 @@ pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
 /// shared baseline too, but leaves the panel's baseline alone and returns an
 /// empty `went_red`: the watcher takes its news from the observer's queue.
 pub fn watch_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
-    let (report, requested_at) = fetch_workflow_runs_report(repo_path);
+    let active_branches = cache::active_worktree_branches(repo_path);
+    watch_workflow_runs_report_for_lanes(repo_path, &active_branches)
+}
+
+/// CI watcher variant that prioritizes explicit active attempt/worktree
+/// branches on the fast tier before sweeping repository-wide deltas.
+pub fn watch_workflow_runs_report_for_lanes(
+    repo_path: &str,
+    active_branches: &[String],
+) -> GitHubRunsReport {
+    let (report, requested_at) = fetch_workflow_runs_report(repo_path, active_branches);
     outcome::observe_report(&report, requested_at);
     report
 }
 
 /// One listing, not yet folded into any baseline, and when it was asked for.
-fn fetch_workflow_runs_report(repo_path: &str) -> (GitHubRunsReport, Instant) {
+fn fetch_workflow_runs_report(
+    repo_path: &str,
+    active_branches: &[String],
+) -> (GitHubRunsReport, Instant) {
     // Stamped before the request, so a slow call that lands after a newer one
     // cannot move the baseline backwards (see `outcome::Observer::observe`).
     let requested_at = Instant::now();
-    let report = request_workflow_runs_report(repo_path);
+    let report = request_workflow_runs_report(repo_path, active_branches);
     (report, requested_at)
 }
 
-fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
+fn request_workflow_runs_report(repo_path: &str, active_branches: &[String]) -> GitHubRunsReport {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -275,21 +478,66 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
         }
     };
     if let Some(reason) = gh_unavailable_reason(&gh) {
+        if let Ok(store) = cache::GitHubCache::open_for_repo(repo_path) {
+            let runs = store.read_workflow_runs(&remote).unwrap_or_default();
+            let wm = store.read_watermark(&remote).unwrap_or_default();
+            return GitHubRunsReport {
+                available: !runs.is_empty(),
+                checked: false,
+                cli_present,
+                owner: remote.owner,
+                repo: remote.name,
+                runs,
+                truncated: false,
+                error: Some(reason.clone()),
+                went_red: Vec::new(),
+                last_synced_at: wm.runs_last_sync_at,
+                sync_error: Some(reason),
+            };
+        }
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
-        Ok((runs, truncated)) => GitHubRunsReport {
-            available: true,
-            checked: true,
-            cli_present: true,
-            owner: remote.owner.clone(),
-            repo: remote.name.clone(),
-            runs,
-            truncated,
-            error: None,
-            went_red: Vec::new(),
+    match cache::GitHubCache::open_for_repo(repo_path) {
+        Ok(store) => {
+            let policy = cache::CachePolicy::default();
+            let outcome = store.sync_workflow_runs(
+                &remote,
+                &cache::GhCliTransport,
+                &policy,
+                active_branches,
+                cache::now_unix_secs(),
+                false,
+            );
+            GitHubRunsReport {
+                available: outcome.checked || !outcome.runs.is_empty(),
+                checked: outcome.checked,
+                cli_present: true,
+                owner: remote.owner,
+                repo: remote.name,
+                runs: outcome.runs,
+                truncated: false,
+                error: outcome.error.clone(),
+                went_red: Vec::new(),
+                last_synced_at: outcome.synced_at,
+                sync_error: outcome.error,
+            }
+        }
+        Err(_) => match list_workflow_runs(&remote) {
+            Ok((runs, truncated)) => GitHubRunsReport {
+                available: true,
+                checked: true,
+                cli_present: true,
+                owner: remote.owner.clone(),
+                repo: remote.name.clone(),
+                runs,
+                truncated,
+                error: None,
+                went_red: Vec::new(),
+                last_synced_at: None,
+                sync_error: None,
+            },
+            Err(error) => GitHubRunsReport::unavailable(true, Some(&remote), error.into_message()),
         },
-        Err(error) => GitHubRunsReport::unavailable(true, Some(&remote), error.into_message()),
     }
 }
 
@@ -3193,6 +3441,8 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                last_synced_at: None,
+                sync_error: None,
             };
         }
         Err(e) => {
@@ -3217,11 +3467,45 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                last_synced_at: None,
+                sync_error: None,
             };
         }
     };
 
     if let Some(reason) = gh_unavailable_reason(&gh) {
+        if let Ok(store) = cache::GitHubCache::open_for_repo(repo_path) {
+            let pull_requests = store.read_open_pull_requests(&remote).unwrap_or_default();
+            let workflow_runs = store.read_workflow_runs(&remote).unwrap_or_default();
+            let wm = store.read_watermark(&remote).unwrap_or_default();
+            let last_synced_at = wm.pr_last_sync_at.or(wm.runs_last_sync_at);
+            if !pull_requests.is_empty() || !workflow_runs.is_empty() {
+                return GitHubContext {
+                    available: true,
+                    cli_present,
+                    host: remote.host.clone(),
+                    owner: remote.owner.clone(),
+                    repo: remote.name.clone(),
+                    html_url: remote.html_url(),
+                    pull_requests,
+                    prs_truncated: false,
+                    prs_error: Some(reason.clone()),
+                    issues: Vec::new(),
+                    issues_truncated: false,
+                    runs_error: Some(reason.clone()),
+                    issues_error: None,
+                    workflow_runs,
+                    runs_truncated: false,
+                    releases: Vec::new(),
+                    releases_truncated: false,
+                    releases_error: None,
+                    error: None,
+                    warnings: vec![format!("Showing cached GitHub state: {reason}")],
+                    last_synced_at,
+                    sync_error: Some(reason),
+                };
+            }
+        }
         return GitHubContext {
             available: false,
             cli_present,
@@ -3241,16 +3525,22 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases: Vec::new(),
             releases_truncated: false,
             releases_error: None,
-            error: Some(reason),
+            error: Some(reason.clone()),
             warnings: Vec::new(),
+            last_synced_at: None,
+            sync_error: Some(reason),
         };
     }
+
+    let active_branches = cache::active_worktree_branches(repo_path);
+    let now_secs = cache::now_unix_secs();
+    let policy = cache::CachePolicy::default();
 
     let (
         (issues, issues_truncated, issues_error),
         (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
+        pr_sync,
+        runs_sync,
     ) = std::thread::scope(|s| {
         let issues_handle = s.spawn(|| match list_issues(&remote) {
             Ok((issues, truncated)) => (issues, truncated, None),
@@ -3260,8 +3550,50 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let pr_handle = s.spawn(|| match cache::GitHubCache::open_for_repo(repo_path) {
+            Ok(store) => {
+                let outcome = store.sync_pull_requests(
+                    &remote,
+                    &cache::GhCliTransport,
+                    &policy,
+                    now_secs,
+                    false,
+                );
+                Ok(outcome)
+            }
+            Err(_) => list_pull_requests(&remote).map(|(prs, _)| cache::PrSyncOutcome {
+                pull_requests: prs,
+                synced_at: None,
+                error: None,
+                fetched_rows: 0,
+                reconciled_closed: 0,
+                pruned_rows: 0,
+                used_delta: false,
+            }),
+        });
+        let runs_handle = s.spawn(|| match cache::GitHubCache::open_for_repo(repo_path) {
+            Ok(store) => {
+                let outcome = store.sync_workflow_runs(
+                    &remote,
+                    &cache::GhCliTransport,
+                    &policy,
+                    &active_branches,
+                    now_secs,
+                    false,
+                );
+                Ok(outcome)
+            }
+            Err(_) => list_workflow_runs(&remote).map(|(runs, _)| cache::RunsSyncOutcome {
+                runs,
+                checked: true,
+                synced_at: None,
+                error: None,
+                fetched_rows: 0,
+                reconciled_removed: 0,
+                pruned_rows: 0,
+                used_delta: false,
+            }),
+        });
 
         (
             issues_handle
@@ -3279,13 +3611,67 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         )
     });
 
-    assemble_github_context(
+    let mut last_synced_at: Option<String> = None;
+    let mut sync_errors: Vec<String> = Vec::new();
+    let mut cached_prs_on_err: Vec<PullRequestInfo> = Vec::new();
+    let mut cached_runs_on_err: Vec<WorkflowRunInfo> = Vec::new();
+
+    let pr_outcome: ListingOutcome<PullRequestInfo> = match pr_sync {
+        Ok(outcome) => {
+            if let Some(ref ts) = outcome.synced_at {
+                last_synced_at = Some(ts.clone());
+            }
+            if let Some(err) = outcome.error {
+                cached_prs_on_err = outcome.pull_requests;
+                sync_errors.push(err.clone());
+                Err(CommandError::plain(err))
+            } else {
+                Ok((outcome.pull_requests, false))
+            }
+        }
+        Err(err) => {
+            sync_errors.push(err.message().to_string());
+            Err(err)
+        }
+    };
+
+    let run_outcome: ListingOutcome<WorkflowRunInfo> = match runs_sync {
+        Ok(outcome) => {
+            if last_synced_at.is_none() {
+                last_synced_at = outcome.synced_at.clone();
+            }
+            if let Some(err) = outcome.error {
+                cached_runs_on_err = outcome.runs;
+                sync_errors.push(err.clone());
+                Err(CommandError::plain(err))
+            } else {
+                Ok((outcome.runs, false))
+            }
+        }
+        Err(err) => {
+            sync_errors.push(err.message().to_string());
+            Err(err)
+        }
+    };
+
+    let mut ctx = assemble_github_context(
         remote,
         (issues, issues_truncated, issues_error),
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
-    )
+    );
+    if !cached_prs_on_err.is_empty() {
+        ctx.pull_requests = cached_prs_on_err;
+    }
+    if !cached_runs_on_err.is_empty() {
+        ctx.workflow_runs = cached_runs_on_err;
+    }
+    ctx.last_synced_at = last_synced_at;
+    if !sync_errors.is_empty() {
+        ctx.sync_error = Some(sync_errors.join("; "));
+    }
+    ctx
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
@@ -3383,6 +3769,8 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        last_synced_at: None,
+        sync_error: None,
     }
 }
 
@@ -5537,13 +5925,11 @@ mod tests {
         assert_eq!(picked.slug(), "winner/origin");
     }
 
-    /// A `gh` on PATH that rejects `--hostname` the way the real one does
-    /// (`unknown flag: --hostname`, verified against gh 2.102.0) and logs every
-    /// argv it is handed into `log_dir`. Returns `(log_dir, stub_path)`.
-    ///
-    /// Writing one file per subcommand pair (`pr_list.log`, `issue_list.log`,
-    /// ...) on Windows avoids `ERROR_SHARING_VIOLATION` when
-    /// `load_github_context` spawns four concurrent `gh` calls against `cmd.exe`.
+    /// A `gh` on PATH that mirrors real `gh` host-pinning rules:
+    /// - `gh api ...` accepts `--hostname HOST` and rejects `--repo`, returning
+    ///   empty GraphQL / REST payloads for PR and workflow-run cache backfill.
+    /// - `gh pr/issue/run/release ...` accept `--repo HOST/OWNER/REPO` and
+    ///   reject `--hostname` (`unknown flag: --hostname`).
     fn install_fake_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log_dir = dir.join("argv-logs");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -5552,6 +5938,15 @@ mod tests {
             "#!/bin/sh\n\
              echo \"$*\" >> {log}\n\
              case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             if [ \"$1\" = \"api\" ]; then\n\
+               for a in \"$@\"; do [ \"$a\" = --repo ] && {{ echo 'unknown flag: --repo' >&2; exit 1; }}; done\n\
+               if [ \"$2\" = \"graphql\" ]; then\n\
+                 echo '{{\"data\":{{\"repository\":{{\"pullRequests\":{{\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[]}}}}}}}}'\n\
+               else\n\
+                 echo '{{\"total_count\":0,\"workflow_runs\":[]}}'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
             log = crate::test_support::sh_quote(&unix_log)
@@ -5568,12 +5963,14 @@ mod tests {
                exit /b 0\r\n\
              )\r\n\
              set \"LINE=\"\r\n\
-             set \"BAD=0\"\r\n\
+             set \"BAD_HOST=0\"\r\n\
+             set \"BAD_REPO=0\"\r\n\
              :loop\r\n\
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
-             if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if \"!ARG!\"==\"--hostname\" set \"BAD_HOST=1\"\r\n\
+             if \"!ARG!\"==\"--repo\" set \"BAD_REPO=1\"\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5583,7 +5980,19 @@ mod tests {
              goto loop\r\n\
              :done\r\n\
              >> \"!LOGDIR!\\!FIRST!_!SECOND!.log\" echo(!LINE!\r\n\
-             if \"!BAD!\"==\"1\" (\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               if \"!BAD_REPO!\"==\"1\" (\r\n\
+                 echo unknown flag: --repo 1>&2\r\n\
+                 exit /b 1\r\n\
+               )\r\n\
+               if \"!SECOND!\"==\"graphql\" (\r\n\
+                 echo {{\"data\":{{\"repository\":{{\"pullRequests\":{{\"pageInfo\":{{\"hasNextPage\":false,\"endCursor\":null}},\"nodes\":[]}}}}}}}}\r\n\
+               ) else (\r\n\
+                 echo {{\"total_count\":0,\"workflow_runs\":[]}}\r\n\
+               )\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"!BAD_HOST!\"==\"1\" (\r\n\
                echo unknown flag: --hostname 1>&2\r\n\
                exit /b 1\r\n\
              )\r\n\
@@ -5613,9 +6022,10 @@ mod tests {
         combined
     }
 
-    /// Every repo-context call against a GHES remote must pin the host through
-    /// `--repo HOST/OWNER/REPO`; `gh pr/issue/run/release` have no
-    /// `--hostname` flag, so one in the argv fails the whole panel.
+    /// Every repo-context call against a GHES remote must pin the host using
+    /// the right flag for its subcommand: `--repo HOST/OWNER/REPO` for
+    /// `gh issue/release/pr checkout` (never `--hostname`), and `--hostname HOST`
+    /// for `gh api` PR/workflow-run cache sync (never `--repo`).
     #[test]
     fn ghes_remote_calls_pin_the_host_inside_repo_and_never_pass_hostname() {
         let serial = crate::harness::sidecar::test_serial();
@@ -5642,21 +6052,22 @@ mod tests {
         .expect("checkout must not be rejected for --hostname");
 
         let calls = read_fake_gh_logs(&log_dir);
-        for sub in [
-            "pr list",
-            "issue list",
-            "run list",
-            "release list",
-            "pr checkout",
-        ] {
+        for sub in ["issue list", "release list", "pr checkout"] {
             assert!(
                 calls
                     .lines()
-                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r")),
-                "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
+                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r") && !l.contains("--hostname")),
+                "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r (without --hostname):\n{calls}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        for api_prefix in ["api graphql", "api repos/o/r/actions/runs"] {
+            assert!(
+                calls
+                    .lines()
+                    .any(|l| l.starts_with(api_prefix) && l.contains("--hostname acme.ghe.com") && !l.contains("--repo")),
+                "`gh {api_prefix}` was not pinned with --hostname acme.ghe.com (without --repo):\n{calls}"
+            );
+        }
     }
 
     #[test]

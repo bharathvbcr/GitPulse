@@ -78,6 +78,10 @@ export interface GitHubRunsReport {
    * what says whether "none" means none.
    */
   went_red: WorkflowRunInfo[];
+  /** RFC 3339 timestamp of the last successful SQLite cache sync, if any. */
+  last_synced_at?: string;
+  /** Sync failure detail when the latest cache refresh failed (never masked as fresh). */
+  sync_error?: string;
 }
 
 /** One Actions workflow from `gh workflow list`. */
@@ -180,6 +184,10 @@ export interface GitHubContextBase {
    * PR-listing parse failure). Empty while everything fetched cleanly.
    */
   warnings?: string[];
+  /** RFC 3339 timestamp of the last successful SQLite cache sync, if any. */
+  last_synced_at?: string;
+  /** Sync failure detail when the latest cache refresh failed (never masked as fresh). */
+  sync_error?: string;
 }
 
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */

@@ -5,7 +5,9 @@ import {
   closedPollSession,
   decidePoll,
   DEFAULT_POLL_LIMITS,
+  DEFAULT_TIERED_POLL_LIMITS,
   idlePollState,
+  planTieredPoll,
   resolveLimits,
   type PollLimits,
   type PollState,
@@ -314,5 +316,69 @@ describe("shipped defaults", () => {
     // duration ceiling.
     expect(DEFAULT_POLL_LIMITS.maxPolls).toBeLessThanOrEqual(200);
     expect(DEFAULT_POLL_LIMITS.maxDurationMs).toBeLessThanOrEqual(30 * 60_000);
+  });
+});
+
+describe("two-tier cache polling", () => {
+  it("stays idle when there are no active lanes, in-flight runs, or open PRs", () => {
+    const decision = planTieredPoll({
+      activeWorktreeBranches: [],
+      inFlightBranches: [],
+      openPrBranches: [],
+      lastFastSyncAt: null,
+      lastBackgroundSyncAt: null,
+      lastReconcileAt: null,
+      failures: 0,
+      now: 10_000,
+    });
+    expect(decision.tier).toBe("idle");
+    expect(decision.delayMs).toBe(0);
+    expect(decision.priorityBranches).toEqual([]);
+  });
+
+  it("prioritizes active worktree lanes and in-flight CI runs on the fast tier", () => {
+    const decision = planTieredPoll({
+      activeWorktreeBranches: ["feat/a", "feat/b"],
+      inFlightBranches: ["feat/b", "fix/ci"],
+      openPrBranches: ["feat/a", "feat/b", "fix/ci", "chore/idle"],
+      lastFastSyncAt: 0,
+      lastBackgroundSyncAt: 0,
+      lastReconcileAt: 0,
+      failures: 0,
+      now: 2_000,
+    });
+    expect(decision.tier).toBe("fast");
+    expect(decision.delayMs).toBe(DEFAULT_TIERED_POLL_LIMITS.fastIntervalMs - 2_000);
+    expect(decision.priorityBranches).toEqual(["feat/a", "feat/b", "fix/ci"]);
+  });
+
+  it("sweeps idle open PRs on the slower background tier when no lane is active", () => {
+    const decision = planTieredPoll({
+      activeWorktreeBranches: [],
+      inFlightBranches: [],
+      openPrBranches: ["chore/idle"],
+      lastFastSyncAt: null,
+      lastBackgroundSyncAt: 10_000,
+      lastReconcileAt: 10_000,
+      failures: 0,
+      now: 20_000,
+    });
+    expect(decision.tier).toBe("background");
+    expect(decision.delayMs).toBe(DEFAULT_TIERED_POLL_LIMITS.backgroundIntervalMs - 10_000);
+  });
+
+  it("schedules periodic full-key reconciliation once the reconcile interval elapses", () => {
+    const decision = planTieredPoll({
+      activeWorktreeBranches: ["feat/a"],
+      inFlightBranches: [],
+      openPrBranches: ["feat/a"],
+      lastFastSyncAt: 300_000,
+      lastBackgroundSyncAt: 300_000,
+      lastReconcileAt: 0,
+      failures: 0,
+      now: 300_000,
+    });
+    expect(decision.tier).toBe("reconcile");
+    expect(decision.delayMs).toBe(0);
   });
 });

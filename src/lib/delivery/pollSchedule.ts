@@ -254,3 +254,148 @@ export function afterPoll(state: PollState, outcome: { ok: boolean }, now: numbe
 export function closedPollSession(): PollState {
   return idlePollState();
 }
+
+/**
+ * Two-tier cache sync scheduling for the local SQLite PR & CI cache.
+ *
+ * - `fast`: active worktree lanes and branches with in-flight CI runs.
+ * - `background`: slower delta sweep for idle open pull requests.
+ * - `reconcile`: periodic full-key reconciliation to prune closed/merged items.
+ */
+export type PollTier = "fast" | "background" | "reconcile";
+
+export interface TieredPollLimits {
+  /** Fast-tier cadence for active worktree lanes and in-flight CI runs. */
+  fastIntervalMs: number;
+  /** Slower background delta cadence for idle open PRs. */
+  backgroundIntervalMs: number;
+  /** Periodic full-key reconciliation cadence. */
+  reconcileIntervalMs: number;
+  /** Backoff ceiling when consecutive syncs fail. */
+  maxIntervalMs: number;
+}
+
+export const DEFAULT_TIERED_POLL_LIMITS: TieredPollLimits = {
+  fastIntervalMs: 6_000,
+  backgroundIntervalMs: 60_000,
+  reconcileIntervalMs: 5 * 60_000,
+  maxIntervalMs: 120_000,
+};
+
+export interface TieredPollInput {
+  /** Branches currently checked out in local worktree lanes. */
+  activeWorktreeBranches: readonly string[];
+  /** Branches with in-flight CI workflow runs. */
+  inFlightBranches: readonly string[];
+  /** All known open PR branches (including idle ones). */
+  openPrBranches: readonly string[];
+  lastFastSyncAt: number | null;
+  lastBackgroundSyncAt: number | null;
+  lastReconcileAt: number | null;
+  failures: number;
+  now: number;
+  limits?: TieredPollLimits;
+}
+
+export interface TieredPollDecision {
+  tier: PollTier | "idle";
+  delayMs: number;
+  priorityBranches: readonly string[];
+  reason: string;
+}
+
+function resolveTieredLimits(limits: TieredPollLimits = DEFAULT_TIERED_POLL_LIMITS): TieredPollLimits {
+  const fastIntervalMs = resolveLimit(limits.fastIntervalMs, DEFAULT_TIERED_POLL_LIMITS.fastIntervalMs);
+  const backgroundIntervalMs = Math.max(
+    fastIntervalMs,
+    resolveLimit(limits.backgroundIntervalMs, DEFAULT_TIERED_POLL_LIMITS.backgroundIntervalMs),
+  );
+  const reconcileIntervalMs = Math.max(
+    backgroundIntervalMs,
+    resolveLimit(limits.reconcileIntervalMs, DEFAULT_TIERED_POLL_LIMITS.reconcileIntervalMs),
+  );
+  const maxIntervalMs = Math.max(
+    backgroundIntervalMs,
+    resolveLimit(limits.maxIntervalMs, DEFAULT_TIERED_POLL_LIMITS.maxIntervalMs),
+  );
+  return { fastIntervalMs, backgroundIntervalMs, reconcileIntervalMs, maxIntervalMs };
+}
+
+function tierBackoff(baseMs: number, ceilingMs: number, failures: number): number {
+  if (!Number.isFinite(failures) || failures <= 0) return baseMs;
+  const exponent = Math.min(Math.floor(failures), 30);
+  return Math.min(ceilingMs, baseMs * 2 ** exponent);
+}
+
+function remainingDelay(lastAt: number | null, intervalMs: number, now: number): number {
+  if (lastAt === null || !Number.isFinite(lastAt)) return 0;
+  const elapsed = now - lastAt;
+  if (!Number.isFinite(elapsed) || elapsed < 0) return intervalMs;
+  return elapsed >= intervalMs ? 0 : intervalMs - elapsed;
+}
+
+/**
+ * Decide which cache sync tier should run next and when.
+ *
+ * Active worktree lanes and in-flight CI runs take priority on the fast tier;
+ * idle open PRs are swept on the slower background tier; periodic full-key
+ * reconciliation prunes closed, merged, or deleted records.
+ */
+export function planTieredPoll(input: TieredPollInput): TieredPollDecision {
+  const limits = resolveTieredLimits(input.limits ?? DEFAULT_TIERED_POLL_LIMITS);
+  const prioritySet = new Set<string>();
+  for (const branch of input.activeWorktreeBranches) {
+    const trimmed = branch.trim();
+    if (trimmed) prioritySet.add(trimmed);
+  }
+  for (const branch of input.inFlightBranches) {
+    const trimmed = branch.trim();
+    if (trimmed) prioritySet.add(trimmed);
+  }
+  const priorityBranches = Array.from(prioritySet);
+  const hasOpenPrs = input.openPrBranches.some((branch) => branch.trim().length > 0);
+
+  if (priorityBranches.length === 0 && !hasOpenPrs) {
+    return {
+      tier: "idle",
+      delayMs: 0,
+      priorityBranches: [],
+      reason: "no active worktree lanes, in-flight runs, or open PRs",
+    };
+  }
+
+  const candidates: Array<{ tier: PollTier; delayMs: number; priorityBranches: readonly string[]; reason: string }> = [];
+
+  if (priorityBranches.length > 0) {
+    const fastInterval = tierBackoff(limits.fastIntervalMs, limits.maxIntervalMs, input.failures);
+    candidates.push({
+      tier: "fast",
+      delayMs: remainingDelay(input.lastFastSyncAt, fastInterval, input.now),
+      priorityBranches,
+      reason: `fast tier for ${priorityBranches.length} active lane/in-flight branch(es)`,
+    });
+  }
+
+  if (hasOpenPrs) {
+    const bgInterval = tierBackoff(limits.backgroundIntervalMs, limits.maxIntervalMs, input.failures);
+    candidates.push({
+      tier: "background",
+      delayMs: remainingDelay(input.lastBackgroundSyncAt, bgInterval, input.now),
+      priorityBranches: [],
+      reason: "background delta sweep for idle open pull requests",
+    });
+  }
+
+  candidates.push({
+    tier: "reconcile",
+    delayMs: remainingDelay(input.lastReconcileAt, limits.reconcileIntervalMs, input.now),
+    priorityBranches,
+    reason: "periodic full-key reconciliation",
+  });
+
+  // Order of tie-breaking: fast > reconcile > background so active lanes stay hot
+  // and stale closed PRs are pruned before another idle sweep.
+  const rank: Record<PollTier, number> = { fast: 0, reconcile: 1, background: 2 };
+  candidates.sort((a, b) => (a.delayMs !== b.delayMs ? a.delayMs - b.delayMs : rank[a.tier] - rank[b.tier]));
+  return candidates[0];
+}

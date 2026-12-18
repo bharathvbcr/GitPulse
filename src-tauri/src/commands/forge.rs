@@ -32,6 +32,8 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_error: None,
             releases_truncated: false,
             warnings: Vec::new(),
+            last_synced_at: None,
+            sync_error: None,
         })
 }
 
@@ -58,6 +60,8 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         truncated: false,
         error: Some(e),
         went_red: Vec::new(),
+        last_synced_at: None,
+        sync_error: None,
     })
 }
 
@@ -217,6 +221,7 @@ pub async fn cmd_github_pr_action(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        crate::github::invalidate_pr_cache(&repo_path, &remote);
         Ok(Guarded { policy, output })
     })
     .await
@@ -255,6 +260,7 @@ pub async fn cmd_github_trigger_workflow(
         let policy = guard(&repo_path, &refs)?;
         let output =
             crate::github::actions::trigger_workflow(&repo_path, &remote, &workflow, &git_ref)?;
+        crate::github::invalidate_runs_cache(&repo_path, &remote);
         Ok(Guarded { policy, output })
     })
     .await
@@ -273,6 +279,7 @@ pub async fn cmd_github_rerun_run(
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        crate::github::invalidate_runs_cache(&repo_path, &remote);
         Ok(Guarded { policy, output })
     })
     .await
@@ -291,6 +298,7 @@ pub async fn cmd_github_cancel_run(
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id)?;
+        crate::github::invalidate_runs_cache(&repo_path, &remote);
         Ok(Guarded { policy, output })
     })
     .await

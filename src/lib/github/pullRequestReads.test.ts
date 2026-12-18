@@ -49,4 +49,21 @@ describe("pullRequestReads", () => {
     expect(reads.has("/r/bound-first")).toBe(false);
     expect(reads.has(`/r/bound-${MAX_REMEMBERED_REPOSITORIES - 1}`)).toBe(true);
   });
+
+  it("refuses to mark a sync_error context as fresh and preserves last_synced_at on clean reads", () => {
+    notePullRequests("/r/sync", context({ last_synced_at: "2026-04-10T12:00:00Z" }), 1000);
+    expect(get(pullRequestReads).get("/r/sync")).toEqual({
+      prs,
+      at: 1000,
+      lastSyncedAt: "2026-04-10T12:00:00Z",
+    });
+
+    notePullRequests(
+      "/r/sync",
+      context({ sync_error: "network offline", last_synced_at: "2026-04-10T12:00:00Z", pull_requests: [] }),
+      2000,
+    );
+    expect(get(pullRequestReads).get("/r/sync")?.at).toBe(1000);
+    expect(get(pullRequestReads).get("/r/sync")?.prs).toEqual(prs);
+  });
 });
