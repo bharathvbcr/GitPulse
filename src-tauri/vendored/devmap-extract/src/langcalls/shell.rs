@@ -84,6 +84,7 @@ pub fn extract_shell_call(
         assigned_to: None,
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,
@@ -92,6 +93,7 @@ pub fn extract_shell_call(
         // through, and `split_call_target` can only produce one for grammars
         // with member access, which this is not.
         receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }

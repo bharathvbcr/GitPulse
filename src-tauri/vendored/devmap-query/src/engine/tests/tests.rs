@@ -144,6 +144,7 @@ fn path_edge(source: &str, target: &str, confidence: f32) -> ResolvedEdge {
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     }
 }
 
@@ -619,4 +620,142 @@ fn g24_the_store_engine_truncates_callers_in_the_same_order() {
         response.shown,
         response.truncated,
     );
+}
+
+#[test]
+fn access_modes_filter_accounts_unrecorded_separately_and_preserves_back_compat() {
+    use devmap_resolve::model::AccessMode;
+
+    let ref_edge = |source: &str, target: &str| ResolvedEdge {
+        source_file: format!("{source}.py"),
+        target_file: format!("{target}.py"),
+        source_symbol: format!("{source}.py::{source}"),
+        target_symbol: format!("{target}.py::{target}"),
+        edge_kind: EdgeKind::References,
+        confidence: Confidence::DETERMINISTIC,
+        resolution: None,
+        details: None,
+        evidence: None,
+        access_mode: None,
+    };
+    let call_edge = |source: &str, target: &str| ResolvedEdge {
+        source_file: format!("{source}.py"),
+        target_file: format!("{target}.py"),
+        source_symbol: format!("{source}.py::{source}"),
+        target_symbol: format!("{target}.py::{target}"),
+        edge_kind: EdgeKind::Calls,
+        confidence: Confidence::DETERMINISTIC,
+        resolution: None,
+        details: None,
+        evidence: None,
+        access_mode: None,
+    };
+
+    let resolution = ResolutionResult {
+        edges: vec![
+            ref_edge("reader", "hub"),
+            call_edge("caller", "hub"),
+            ref_edge("hub", "state"),
+            call_edge("hub", "callee"),
+        ],
+        receiver_types: BTreeMap::new(),
+        reexport_chains: BTreeMap::new(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+    let engine = StoreQueryEngine::new(&store);
+
+    let req = || Request {
+        query: "hub.py::hub".to_string(),
+        token_budget: 4_000,
+        min_confidence: 0.0,
+        max_depth: 1,
+    };
+
+    // 1. Omitting access_modes is byte-compatible: no access_accounting and no access_mode field.
+    let plain_impact = engine.impact(req()).unwrap();
+    let none_impact = engine.impact_at_rung(req(), None, None).unwrap();
+    let plain_json = serde_json::to_value(&plain_impact).unwrap();
+    let none_json = serde_json::to_value(&none_impact).unwrap();
+    assert_eq!(plain_json, none_json);
+    assert!(plain_json.get("access_accounting").is_none());
+    for item in plain_json["items"].as_array().unwrap() {
+        assert!(item.get("access_mode").is_none());
+    }
+
+    // 2. Filtering for `read` on impact must NOT treat unrecorded References edges as `read`.
+    let read_impact = engine
+        .impact_at_rung(req(), None, Some(&[AccessMode::Read]))
+        .unwrap();
+    assert_eq!(read_impact.shown + read_impact.hidden, read_impact.total);
+    assert!(
+        read_impact
+            .items
+            .iter()
+            .all(|e| e.edge_kind != EdgeKind::References),
+        "unrecorded references must never leak into a read-only filter"
+    );
+    let acc = read_impact
+        .access_accounting
+        .as_ref()
+        .expect("access_accounting must be attached when access_modes is active");
+    assert_eq!(acc.read, 0);
+    assert_eq!(acc.write, 0);
+    assert_eq!(acc.read_write, 0);
+    assert_eq!(acc.unrecorded, 1);
+    assert_eq!(acc.filtered_out, 2);
+    assert!(!acc.truncated);
+    assert!(
+        read_impact
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("unrecorded")),
+        "unrecorded sites must propagate into walk_incomplete: {:?}",
+        read_impact.walk_incomplete
+    );
+
+    // 3. Filtering for `unrecorded` keeps the unrecorded reference edge and annotates access_mode.
+    let unrec_deps = engine
+        .dependencies_at_rung(req(), None, Some(&[AccessMode::Unrecorded]))
+        .unwrap();
+    assert_eq!(unrec_deps.shown + unrec_deps.hidden, unrec_deps.total);
+    let ref_items: Vec<_> = unrec_deps
+        .items
+        .iter()
+        .filter(|e| e.edge_kind == EdgeKind::References)
+        .collect();
+    assert_eq!(ref_items.len(), 1);
+    assert_eq!(ref_items[0].access_mode, Some(AccessMode::Unrecorded));
+    let deps_acc = unrec_deps
+        .access_accounting
+        .as_ref()
+        .expect("deps access_accounting");
+    assert_eq!(deps_acc.unrecorded, 1);
+    assert_eq!(deps_acc.filtered_out, 1);
+
+    // 4. neighbors_at_rung applies access_modes symmetrically to both callers and callees.
+    let targets = vec!["hub.py::hub".to_string()];
+    let neighbors = engine
+        .neighbors_at_rung(&targets, 4_000, 0.0, 1, None, Some(&[AccessMode::Read]))
+        .unwrap();
+    assert_eq!(neighbors.len(), 1);
+    for side in [&neighbors[0].callers, &neighbors[0].callees] {
+        assert_eq!(side.shown + side.hidden, side.total);
+        assert!(side
+            .items
+            .iter()
+            .all(|e| e.edge_kind != EdgeKind::References));
+        let side_acc = side
+            .access_accounting
+            .as_ref()
+            .expect("neighbors side must carry access_accounting");
+        assert_eq!(side_acc.unrecorded, 1);
+        assert_eq!(side_acc.filtered_out, 2);
+        assert!(side
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("unrecorded")));
+    }
 }

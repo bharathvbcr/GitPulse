@@ -22,7 +22,7 @@ use crate::budget::Budget;
 use crate::history::{commit_window_with_program, HistoryRefusal};
 use crate::join::{attribute, Attribution};
 use crate::rank::{rank, RankInputs, TouchedSymbol};
-use crate::{CodeGraph, SuspectReport, Unavailable};
+use crate::{CodeGraph, SuspectReport, Unavailable, WalkCompleteness, WalkReasonCollector};
 
 /// How deep the dependency walk goes by default.
 ///
@@ -136,10 +136,10 @@ pub fn suspects_bounded<G: CodeGraph>(
     //    qualified name, keeping the *shortest* distance — a symbol reachable
     //    from two targets is as close as its closest route.
     let mut cone: BTreeMap<String, (String, u32)> = BTreeMap::new();
-    let mut cone_incomplete = false;
+    let mut cone_completeness = WalkReasonCollector::default();
     for target in &targets {
-        let (entries, incomplete) = graph.cone(target, depth);
-        cone_incomplete |= incomplete;
+        let (entries, completeness) = graph.cone(target, depth);
+        cone_completeness.merge(completeness);
         for entry in entries {
             cone.entry(entry.qualified_name)
                 .and_modify(|held| {
@@ -163,10 +163,11 @@ pub fn suspects_bounded<G: CodeGraph>(
             }],
         );
     }
-    if cone_incomplete {
+    if let WalkCompleteness::Incomplete { reason } = cone_completeness.finish() {
         unavailable.push(Unavailable::ConeIncomplete {
             depth,
             reached: cone.len(),
+            reason,
         });
     }
     let cone_size = cone.len();

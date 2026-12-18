@@ -141,7 +141,7 @@ export const ATTENTION_TITLES = {
   run_ci_cancelled: "Coding agent branch CI was canceled",
 } as const;
 /** Where a CI result was observed. */
-export const CI_SOURCES = ["github", "ci_local"] as const;
+export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local"] as const;
 /**
  * The facts a CI notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
  * when the source gave none, and nothing here is output: the run's log never reaches the inbox.
@@ -398,6 +398,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
+/** Wire shape of `WorkbenchError` from `src-tauri/src/workbench.rs`; checked by `bun run check:types`. */
 export interface WorkbenchError {
   readonly code: string;
   message: string;
@@ -408,7 +409,11 @@ export class WorkbenchError extends Error {
   readonly code!: string;
   constructor(code: string, message: string) {
     super(message);
-    (this as { code: string }).code = canonicalWorkbenchCode(code);
+    Object.defineProperty(this, "code", {
+      value: canonicalWorkbenchCode(code),
+      enumerable: true,
+      configurable: true,
+    });
   }
 }
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }

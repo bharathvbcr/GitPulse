@@ -3,10 +3,13 @@
 // go.mod parsing, the ignore rules — does not, and is what a *query* consumer
 // actually uses.
 pub mod androidmanifest;
+pub mod buildfiles;
 pub mod cache;
 pub mod clonesig;
 #[cfg(feature = "parse")]
 mod cmacro;
+pub mod composer;
+pub mod csproj;
 pub mod deref;
 #[cfg(feature = "parse")]
 mod entry_names;
@@ -52,11 +55,13 @@ pub mod agent_text;
 // Where state lives. Below the `parse` gate on purpose: a query-only consumer
 // needs to find the store and the artifacts without linking a single grammar.
 mod git_metadata;
+pub mod packages;
 pub mod paths;
 #[cfg(windows)]
 pub mod process;
 pub mod progress;
 pub mod safe_fs;
+pub mod seams;
 pub mod secret;
 /// The bounded subprocess runner, re-exported at the path its callers have
 /// always used by the kernel crates. The implementation lives in `dc-proc`
@@ -108,6 +113,7 @@ mod sveltetext;
 mod parse_repair;
 // Python-only facts (dynamic dispatch). Walks a parse tree; its one caller is
 // `treesitter::extract_treesitter`.
+pub mod contracts;
 #[cfg(feature = "parse")]
 mod pyfacts;
 pub mod pyproject;
@@ -136,11 +142,17 @@ use std::path::{Path, PathBuf};
 // frontend is compiled in, so `scan_tree` needs rayon in both shapes.
 use rayon::prelude::*;
 
+pub use composer::{ComposerAutoloadEntry, ComposerAutoloadStandard, ComposerManifest};
+pub use contracts::{is_contract_artifact_path, ContractArtifact};
+pub use csproj::{
+    associate_csharp_projects, is_csproj_name, nearest_csharp_project_dir, parse_csproj,
+    CSharpProjectManifest,
+};
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
     git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
-    parse_cargo_crate_names, parse_go_mod, GoModule, GradleSettings, ProjectManifests,
-    RustCrateManifest, RustDependency, RustDependencyPath,
+    parse_cargo_crate_names, parse_go_mod, AssetBundleMapping, GoModule, GradleSettings,
+    ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath, WorkspaceBinary,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
@@ -148,6 +160,7 @@ pub use languages::{
     INDEX_EXCLUDES_ENV,
 };
 pub use model::*;
+pub use packages::{PackageBoundary, PackageDependency, PackageManifestSet};
 pub use paths::{
     code_graph_path, compact_code_graph_path, content_cache_path, csr_path_for_store,
     find_legacy_base_store_ref, main_checkout_of, plugin_dir, registered_common_git_dir,
@@ -487,6 +500,33 @@ fn fold_length(h: u64, len: u64) -> u64 {
 /// digest. Stored under the column and field name `content_hash`.
 pub fn source_identity_bytes(bytes: &[u8]) -> u64 {
     fold_length(fnv1a64(bytes), bytes.len() as u64)
+}
+
+/// Streaming equivalent of [`source_identity_bytes`]: updates FNV-1a 64 across
+/// chunks from `reader` and applies [`fold_length`] at EOF without buffering
+/// the whole file in memory.
+pub fn source_identity_reader<R: std::io::Read>(mut reader: R) -> std::io::Result<u64> {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    const CHUNK_SIZE: usize = 16 * 1024;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut len: u64 = 0;
+    let mut buffer = [0u8; CHUNK_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                for &byte in &buffer[..read] {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+                }
+                len = len.wrapping_add(read as u64);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(fold_length(hash, len))
 }
 
 /// [`source_identity_bytes`] over the UTF-8 bytes of `source`.
@@ -937,18 +977,22 @@ impl EntryStamp {
     /// recreated under the same name within about 15 seconds, because NTFS
     /// tunneling hands the new file the old one's creation time.
     fn moved_since(&self, before: &EntryStamp) -> bool {
-        if self.born != before.born {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            self.ino != before.ino
-                || (self.ctime != before.ctime && self.modified == before.modified)
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        self.born != before.born || self.identity_moved_since(before)
+    }
+
+    /// The part of [`Self::moved_since`] only Unix can see: a replaced inode (an
+    /// atomic save), or a status-change time that moved while the contents did
+    /// not.
+    #[cfg(unix)]
+    fn identity_moved_since(&self, before: &EntryStamp) -> bool {
+        self.ino != before.ino || (self.ctime != before.ctime && self.modified == before.modified)
+    }
+
+    /// Windows exposes neither an inode nor a status-change time through the
+    /// standard library, so only the birth time in [`Self::moved_since`] counts.
+    #[cfg(not(unix))]
+    fn identity_moved_since(&self, _before: &EntryStamp) -> bool {
+        false
     }
 
     /// Whether a directory's listing may have changed between the two stamps,
@@ -2289,44 +2333,100 @@ impl ScannedTree {
         previous: &BTreeMap<String, u64>,
         sample_cap: usize,
     ) -> (progress::FileDelta, Vec<String>) {
-        let mut delta = progress::FileDelta::default();
-        let mut samples = Vec::new();
-        let mut push = |path: &str| {
-            if samples.len() < sample_cap {
-                samples.push(path.to_string());
-            }
-        };
-        let current: BTreeMap<&str, u64> = self.file_hashes().into_iter().collect();
-        for (path, hash) in &current {
-            match previous.get(*path) {
-                None => {
-                    delta.added += 1;
-                    push(path);
-                }
-                Some(stored) if stored == hash => delta.unchanged += 1,
-                Some(_) => {
-                    delta.changed += 1;
-                    push(path);
-                }
-            }
+        file_delta_from_hashes(
+            self.file_hashes().into_iter(),
+            &self.report,
+            previous,
+            sample_cap,
+        )
+    }
+}
+
+/// Discovery output carrying only `(path, content_hash)` pairs instead of
+/// retaining every file's source text in memory.
+///
+/// Used by freshness checks (`Store::status`) that only need content hashes
+/// and discovery refusals, dropping each file's bytes immediately after
+/// hashing so memory stays bounded regardless of corpus size.
+#[derive(Debug, Default)]
+pub struct ScannedTreeHashes {
+    /// `(repo-relative path, content_hash)` for every admitted file, sorted by path.
+    pub hashes: Vec<(String, u64)>,
+    /// Every candidate discovery admitted or refused.
+    pub report: DiscoveryReport,
+}
+
+impl ScannedTreeHashes {
+    pub fn matches_file_hashes(&self, previous: &BTreeMap<String, u64>) -> bool {
+        previous.len() == self.hashes.len() && self.file_delta(previous).is_unchanged()
+    }
+
+    pub fn file_delta(&self, previous: &BTreeMap<String, u64>) -> progress::FileDelta {
+        self.file_delta_with_samples(previous, 0).0
+    }
+
+    pub fn file_delta_with_samples(
+        &self,
+        previous: &BTreeMap<String, u64>,
+        sample_cap: usize,
+    ) -> (progress::FileDelta, Vec<String>) {
+        file_delta_from_hashes(
+            self.hashes
+                .iter()
+                .map(|(path, hash)| (path.as_str(), *hash)),
+            &self.report,
+            previous,
+            sample_cap,
+        )
+    }
+}
+
+/// The name the CLI daemon-routing change gave the same hash-only walk; one
+/// type, so both names describe one result.
+pub type ScannedHashes = ScannedTreeHashes;
+
+fn file_delta_from_hashes<'a>(
+    current_hashes: impl Iterator<Item = (&'a str, u64)>,
+    report: &DiscoveryReport,
+    previous: &BTreeMap<String, u64>,
+    sample_cap: usize,
+) -> (progress::FileDelta, Vec<String>) {
+    let mut delta = progress::FileDelta::default();
+    let mut samples = Vec::new();
+    let mut push = |path: &str| {
+        if samples.len() < sample_cap {
+            samples.push(path.to_string());
         }
-        let over_limit: std::collections::BTreeSet<&str> = self
-            .report
-            .over_limit()
-            .map(|(path, _, _)| path.as_str())
-            .collect();
-        for path in previous.keys() {
-            if !current.contains_key(path.as_str()) {
-                if over_limit.contains(path.as_str()) {
-                    delta.over_limit += 1;
-                } else {
-                    delta.removed += 1;
-                }
+    };
+    let current: BTreeMap<&'a str, u64> = current_hashes.collect();
+    for (path, hash) in &current {
+        match previous.get(*path) {
+            None => {
+                delta.added += 1;
+                push(path);
+            }
+            Some(stored) if stored == hash => delta.unchanged += 1,
+            Some(_) => {
+                delta.changed += 1;
                 push(path);
             }
         }
-        (delta, samples)
     }
+    let over_limit: std::collections::BTreeSet<&str> = report
+        .over_limit()
+        .map(|(path, _, _)| path.as_str())
+        .collect();
+    for path in previous.keys() {
+        if !current.contains_key(path.as_str()) {
+            if over_limit.contains(path.as_str()) {
+                delta.over_limit += 1;
+            } else {
+                delta.removed += 1;
+            }
+            push(path);
+        }
+    }
+    (delta, samples)
 }
 
 /// Collect source files and report each admitted or rejected candidate.
@@ -2407,6 +2507,113 @@ pub fn read_source_with_limit(path: &Path, byte_limit: u64) -> std::io::Result<S
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// Stream a regular UTF-8 source file through a fixed stack buffer to compute
+/// `(source_identity, byte_len)` without retaining the file's contents in RAM.
+///
+/// Applies the exact same nonblocking open, regular-file check, size ceiling,
+/// UTF-8 validation, and replacement detection as [`read_source`].
+pub fn hash_source_streaming(path: &Path) -> std::io::Result<(u64, u64)> {
+    hash_source_streaming_with_limit(path, MAX_SOURCE_BYTES)
+}
+
+/// [`hash_source_streaming`] with a caller's tighter byte ceiling.
+pub fn hash_source_streaming_with_limit(
+    path: &Path,
+    byte_limit: u64,
+) -> std::io::Result<(u64, u64)> {
+    use std::io::Read;
+
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    const CHUNK_BYTES: usize = 64 * 1024;
+
+    let byte_limit = byte_limit.min(MAX_SOURCE_BYTES);
+    let refused = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(refused("source is not a regular file"));
+    }
+    if before.len() > byte_limit {
+        return Err(refused(&format!(
+            "source changed or exceeds the {byte_limit} byte read ceiling"
+        )));
+    }
+    let modified = before.modified()?;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut total_bytes: u64 = 0;
+    // Extra 4 bytes carry an incomplete trailing UTF-8 sequence across chunks.
+    let mut buf = [0u8; CHUNK_BYTES + 4];
+    let mut pending_len: usize = 0;
+    let mut limited = file.by_ref().take(byte_limit + 1);
+
+    loop {
+        let read = limited.read(&mut buf[pending_len..pending_len + CHUNK_BYTES])?;
+        if read == 0 {
+            break;
+        }
+        let fresh = &buf[pending_len..pending_len + read];
+        for &byte in fresh {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if total_bytes > byte_limit {
+            return Err(refused(&format!(
+                "source changed or exceeds the {byte_limit} byte read ceiling"
+            )));
+        }
+
+        let valid_window = pending_len + read;
+        match std::str::from_utf8(&buf[..valid_window]) {
+            Ok(_) => {
+                pending_len = 0;
+            }
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+                }
+                let start = error.valid_up_to();
+                let tail_len = valid_window - start;
+                buf.copy_within(start..valid_window, 0);
+                pending_len = tail_len;
+            }
+        }
+    }
+
+    if pending_len > 0 {
+        return Err(refused("stream did not contain valid UTF-8"));
+    }
+
+    let after = file.metadata()?;
+    let current = fs::metadata(path)?;
+    if !current.is_file()
+        || before.len() != after.len()
+        || after.len() != total_bytes
+        || modified != after.modified()?
+        || modified != current.modified()?
+        || before.len() != current.len()
+    {
+        return Err(refused("source changed while being read"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != current.dev() || before.ino() != current.ino() {
+            return Err(refused("source was replaced while being read"));
+        }
+    }
+
+    Ok((fold_length(hash, total_bytes), total_bytes))
+}
+
 pub fn scan_tree(root: &Path) -> anyhow::Result<ScannedTree> {
     scan_tree_with_progress(root, None)
 }
@@ -2445,6 +2652,96 @@ pub fn scan_tree_bounded(
     max_source_bytes: u64,
 ) -> anyhow::Result<ScannedTree> {
     scan_tree_inner(root, None, Some(cancel), Some(max_source_bytes))
+}
+
+/// Hash-only counterpart of [`scan_tree`]: streams each admitted file to compute
+/// its [`source_identity`] without retaining the file contents so memory
+/// usage stays O(number of files) instead of O(total corpus bytes).
+pub fn scan_tree_hashes(root: &Path) -> anyhow::Result<ScannedTreeHashes> {
+    scan_tree_hashes_inner(root, None, None)
+}
+
+/// Cancellable hash-only tree walk ([`scan_tree_hashes`]).
+pub fn scan_tree_hashes_cancellable(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<ScannedTreeHashes> {
+    scan_tree_hashes_inner(root, Some(cancel), None)
+}
+
+/// Cancellable and byte-bounded hash-only tree walk ([`scan_tree_hashes`]).
+pub fn scan_tree_hashes_bounded(
+    root: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    max_source_bytes: u64,
+) -> anyhow::Result<ScannedTreeHashes> {
+    scan_tree_hashes_inner(root, Some(cancel), Some(max_source_bytes))
+}
+
+fn scan_tree_hashes_inner(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_source_bytes: Option<u64>,
+) -> anyhow::Result<ScannedTreeHashes> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let (candidates, mut report) = walk_candidates(root, cancel)?;
+
+    let bytes_read = std::sync::atomic::AtomicU64::new(0);
+    let over_budget = || {
+        max_source_bytes
+            .is_some_and(|limit| bytes_read.load(std::sync::atomic::Ordering::Relaxed) > limit)
+    };
+    let read: Vec<Result<(String, u64), (String, DiscoverySkipReason)>> = candidates
+        .into_par_iter()
+        .map(|(relative, absolute)| {
+            if cancelled() || over_budget() {
+                return Err((
+                    relative,
+                    DiscoverySkipReason::Unreadable {
+                        reason: "scan cancelled".to_string(),
+                    },
+                ));
+            }
+            // Streamed through a fixed buffer: the same checks as
+            // `read_source`, without ever holding the file's text.
+            match hash_source_streaming(&absolute) {
+                Ok((hash, bytes)) => {
+                    bytes_read.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                    Ok((relative, hash))
+                }
+                Err(error) => Err((
+                    relative,
+                    DiscoverySkipReason::Unreadable {
+                        reason: error.to_string(),
+                    },
+                )),
+            }
+        })
+        .collect();
+    if cancelled() {
+        return Err(BuildCancelled.into());
+    }
+    if let Some(limit_bytes) = max_source_bytes.filter(|_| over_budget()) {
+        return Err(ScanBudgetExceeded { limit_bytes }.into());
+    }
+
+    let mut hashes = Vec::with_capacity(read.len());
+    for outcome in read {
+        match outcome {
+            Ok((relative, hash)) => {
+                report.yielded_paths.push(relative.clone());
+                hashes.push((relative, hash));
+            }
+            Err(skip) => report.skipped_paths.push(skip),
+        }
+    }
+
+    hashes.sort_by(|left, right| left.0.cmp(&right.0));
+    report.yielded_paths.sort();
+    report
+        .skipped_paths
+        .sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(ScannedTreeHashes { hashes, report })
 }
 
 fn scan_tree_inner(
@@ -3597,6 +3894,135 @@ mod ignore_walk_stability_tests {
         };
         assert!(settled(true)(&verdict("ignored.py")));
         assert!(settled(false)(&verdict("agent.py")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_identity_reader_matches_source_identity_bytes() {
+        use std::io::{self, Read};
+
+        struct ChunkedInterruptedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+            interrupted_once: bool,
+        }
+
+        impl Read for ChunkedInterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted_once && self.pos > 0 {
+                    self.interrupted_once = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = self.step.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let large: Vec<u8> = (0..(40 * 1024)).map(|i| (i % 251) as u8).collect();
+        for sample in [b"".as_slice(), b"def alpha():\n    return 1\n", &large] {
+            let expected = super::source_identity_bytes(sample);
+            let streamed = super::source_identity_reader(sample).unwrap();
+            assert_eq!(streamed, expected);
+
+            let chunked = super::source_identity_reader(ChunkedInterruptedReader {
+                data: sample,
+                pos: 0,
+                step: 7,
+                interrupted_once: false,
+            })
+            .unwrap();
+            assert_eq!(chunked, expected);
+        }
+    }
+
+    #[test]
+    fn scan_tree_hashes_matches_scan_tree_on_real_tree() {
+        let root = scratch_repo("hash-only-walk");
+        std::fs::write(root.join("extra.rs"), "pub fn extra() -> i32 { 42 }\n").unwrap();
+        let full = crate::scan_tree(&root).expect("scan_tree");
+        let hashes = crate::scan_tree_hashes(&root).expect("scan_tree_hashes");
+
+        let full_hashes: Vec<(String, u64)> = full
+            .file_hashes()
+            .into_iter()
+            .map(|(p, h)| (p.to_string(), h))
+            .collect();
+        assert_eq!(hashes.hashes, full_hashes);
+        assert_eq!(hashes.report.yielded_paths, full.report.yielded_paths);
+        assert_eq!(hashes.report.skipped_paths, full.report.skipped_paths);
+
+        let mut stored: std::collections::BTreeMap<String, u64> = full_hashes.into_iter().collect();
+        stored.insert("deleted.py".to_string(), 12345);
+        if let Some(hash) = stored.get_mut("extra.rs") {
+            *hash ^= 1;
+        }
+        let d_hashes = hashes.file_delta(&stored);
+        let d_full = full.file_delta(&stored);
+        assert_eq!(d_hashes.added, d_full.added);
+        assert_eq!(d_hashes.changed, d_full.changed);
+        assert_eq!(d_hashes.removed, d_full.removed);
+        assert_eq!(d_hashes.over_limit, d_full.over_limit);
+        assert_eq!(d_hashes.unchanged, d_full.unchanged);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hash_source_streaming_matches_read_source_identity_across_chunk_boundaries() {
+        let root = scratch_repo("streaming-hash");
+
+        // Empty file.
+        let empty = root.join("empty.py");
+        std::fs::write(&empty, "").unwrap();
+        let (h, len) = super::hash_source_streaming(&empty).unwrap();
+        assert_eq!(len, 0);
+        assert_eq!(
+            h,
+            super::source_identity(&super::read_source(&empty).unwrap())
+        );
+
+        // Multi-byte UTF-8 character straddling the 64 KiB chunk boundary.
+        let boundary = root.join("boundary.py");
+        let mut content = String::with_capacity(65_600);
+        content.push_str(&"a".repeat(64 * 1024 - 1));
+        content.push('🦀'); // 4-byte UTF-8 char split across chunk 0 and chunk 1
+        content.push_str("\ndef end():\n    return 42\n");
+        std::fs::write(&boundary, &content).unwrap();
+        let (h, len) = super::hash_source_streaming(&boundary).unwrap();
+        assert_eq!(len, content.len() as u64);
+        assert_eq!(
+            h,
+            super::source_identity(&super::read_source(&boundary).unwrap())
+        );
+
+        // Invalid UTF-8 is refused just like read_source.
+        let bad_utf8 = root.join("bad.py");
+        std::fs::write(&bad_utf8, [b'a', 0xff, 0xfe, b'\n']).unwrap();
+        assert!(super::hash_source_streaming(&bad_utf8).is_err());
+
+        // Truncated trailing UTF-8 at EOF is refused.
+        let truncated = root.join("truncated.py");
+        std::fs::write(&truncated, [b'a', 0xf0, 0x9f]).unwrap();
+        assert!(super::hash_source_streaming(&truncated).is_err());
+
+        // scan_tree_hashes matches scan_tree hashes and report.
+        let _ = std::fs::remove_file(&bad_utf8);
+        let _ = std::fs::remove_file(&truncated);
+        let full = super::scan_tree(&root).unwrap();
+        let streamed = super::scan_tree_hashes(&root).unwrap();
+        let full_hashes: Vec<(String, u64)> = full
+            .file_hashes()
+            .into_iter()
+            .map(|(p, h)| (p.to_string(), h))
+            .collect();
+        assert_eq!(streamed.hashes, full_hashes);
+        assert_eq!(streamed.report.yielded_paths, full.report.yielded_paths);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

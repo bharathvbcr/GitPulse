@@ -190,10 +190,11 @@ fn plan(
                 .push(index);
         }
     }
+    let damaged = damaged_ranges(extraction, errors);
     let mut installs = Vec::new();
     let mut reparses = 0usize;
     for statement in &scan.relations {
-        if !errors.overlaps(statement.start, statement.end) {
+        if !damaged.overlaps(statement.start, statement.end) {
             continue;
         }
         if past(deadline) {
@@ -219,6 +220,31 @@ fn plan(
         return Err(Abandon::Deadline);
     }
     Ok(Plan { scan, installs })
+}
+
+/// Where the grammar's reading is suspect: every error range, widened to the
+/// span of each declaration the grammar emitted across one.
+///
+/// The error range alone is not where the damage ends. tree-sitter 0.25 kept
+/// the tokens its recovery skipped inside the `ERROR` node, so after
+/// `DEFAULT 'O\'Brien');` the error ran on over the next statements. 0.26
+/// restarts recovery and confines the `ERROR` to the bad token (`'O\'`); the
+/// tokens after it are then read as a well-formed string that swallows the
+/// following `CREATE TABLE`s, inside a declaration that still starts at the
+/// broken statement. That declaration's span is the region the grammar
+/// misread, whichever runtime drew the error node. Only the install plan reads
+/// this: removal ([`drop_spurious`]) stays gated on the error ranges proper.
+fn damaged_ranges(extraction: &Extraction, errors: &ErrorRanges) -> ErrorRanges {
+    if errors.is_empty() {
+        return ErrorRanges::default();
+    }
+    let widened = extraction
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.kind != SymbolKind::File)
+        .map(|symbol| (symbol.span.start_byte, symbol.span.end_byte))
+        .filter(|&(start, end)| errors.overlaps(start, end));
+    ErrorRanges::new(errors.merged.iter().copied().chain(widened))
 }
 
 /// Qualified names that changed, old to new, and the symbols that hold each
@@ -460,6 +486,7 @@ fn synthesized(extraction: &Extraction, statement: &Statement) -> ExtractedSymbo
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 

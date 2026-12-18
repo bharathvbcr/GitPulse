@@ -250,8 +250,6 @@
     "allow-cmd-isolation-probe-backends",
     "allow-cmd-isolation-reconcile-lanes",
     "allow-cmd-isolation-set-policy",
-    "allow-cmd-lappi-settings",
-    "allow-cmd-lappi-settings-save",
     "allow-cmd-last-fetch-at",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-tail",

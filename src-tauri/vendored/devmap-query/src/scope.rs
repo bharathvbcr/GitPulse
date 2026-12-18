@@ -26,9 +26,7 @@ pub const MAX_SCOPE_PATHS: usize = 32;
 pub const MAX_SCOPE_LANGUAGES: usize = 16;
 /// Most symbol kinds one name query accepts.
 pub const MAX_SCOPE_KINDS: usize = 16;
-/// Most entries a refusal lists as alternatives, so a repository with a
-/// thousand top-level directories cannot turn an error into a page.
-const MAX_LISTED_ALTERNATIVES: usize = 20;
+use crate::params::MAX_LISTED_ALTERNATIVES;
 
 /// Path prefixes and languages a ranking is restricted to, as the caller gave
 /// them after normalisation.
@@ -203,6 +201,11 @@ impl ResolvedScope {
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains(path)
     }
+
+    /// The resolved set of in-scope repository-relative file paths.
+    pub(crate) fn files(&self) -> &HashSet<String> {
+        &self.files
+    }
 }
 
 /// What a scoped answer was ranked over, beside the whole corpus it was cut
@@ -370,44 +373,19 @@ pub(crate) fn under_prefix(path: &str, prefix: &str) -> bool {
             && path.as_bytes()[prefix.len()] == b'/')
 }
 
-/// Strip `./` and trailing separators, refuse what cannot name a repository
-/// path. An absolute path is kept absolute for [`relative_to_root`].
+/// Strip `./`, collapse redundant `.`/`/` segments, and refuse what cannot name
+/// a repository path. An absolute path is kept absolute for [`relative_to_root`].
 fn normalise_prefix(raw: &str) -> anyhow::Result<String> {
-    let mut path = raw.trim().replace('\\', "/");
-    while let Some(rest) = path.strip_prefix("./") {
-        path = rest.to_string();
-    }
-    let absolute = path.starts_with('/');
-    let trimmed = path.trim_end_matches('/');
-    let path = if trimmed.is_empty() && absolute {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    };
+    let path = crate::path_norm::normalize_lexical_path(raw);
     if path.is_empty() || path == "." {
         anyhow::bail!(
             "paths entry {raw:?} names the whole repository; omit `paths` instead of passing it"
         );
     }
-    if path.split('/').any(|segment| segment == "..") {
+    if crate::path_norm::has_parent_dir(&path) {
         anyhow::bail!("paths entry {raw:?} contains `..`; prefixes are repository-relative");
     }
     Ok(path)
-}
-
-/// `X:/...`: a Windows drive-letter path after its separators were normalised.
-fn drive_prefixed(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
-}
-
-/// A Windows verbatim spelling (`//?/C:/x`, from `canonicalize`) and the plain
-/// one (`C:/x`) name one place; compare them as the plain one.
-fn without_verbatim(path: &str) -> &str {
-    match path.strip_prefix("//?/") {
-        Some(rest) if drive_prefixed(rest) => rest,
-        _ => path,
-    }
 }
 
 /// An absolute prefix made relative to the indexed root; a relative one as is.
@@ -416,31 +394,28 @@ fn without_verbatim(path: &str) -> &str {
 /// Windows, a `\\?\` verbatim prefix), while a prefix arrives already
 /// normalised to `/`, so both are brought to one spelling before comparing.
 pub(crate) fn relative_to_root(prefix: &str, repo_root: Option<&str>) -> anyhow::Result<String> {
-    let prefix = without_verbatim(prefix);
-    if !(prefix.starts_with('/') || drive_prefixed(prefix)) {
+    let prefix = crate::path_norm::without_verbatim(prefix);
+    if !crate::path_norm::is_rooted_or_absolute(prefix) {
         return Ok(prefix.to_string());
     }
-    let Some(root) = repo_root.map(|root| root.replace('\\', "/")) else {
+    let Some(root) = repo_root else {
         anyhow::bail!(
             "paths entry {prefix:?} is absolute and this index recorded no repository root to \
              make it relative to; pass it repository-relative"
         );
     };
-    let root = without_verbatim(root.trim_end_matches('/'));
-    if prefix == root {
-        anyhow::bail!(
+    match crate::path_norm::strip_repo_root(prefix, root) {
+        Some(relative) if relative.is_empty() => anyhow::bail!(
             "paths entry {prefix:?} is the repository root itself; omit `paths` instead of passing it"
-        );
-    }
-    match prefix
-        .strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        Some(relative) if !relative.is_empty() => Ok(relative.to_string()),
-        _ => anyhow::bail!(
-            "paths entry {prefix:?} is outside the indexed repository {root:?}; pass a prefix \
-             inside it, repository-relative"
         ),
+        Some(relative) => Ok(relative),
+        None => {
+            let norm_root = crate::path_norm::normalize_lexical_path(root);
+            anyhow::bail!(
+                "paths entry {prefix:?} is outside the indexed repository {norm_root:?}; pass a prefix \
+                 inside it, repository-relative"
+            )
+        }
     }
 }
 
