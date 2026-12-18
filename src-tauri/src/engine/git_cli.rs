@@ -935,6 +935,24 @@ fn git_command_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Command {
+    let skip_fsmonitor_probe = subcommand_index(args)
+        .is_some_and(|at| matches!(args[at], "config" | "version"))
+        || args.first().is_some_and(|a| *a == "--version");
+    let is_apple_git = if skip_fsmonitor_probe {
+        false
+    } else {
+        crate::storage::repo_tuning::GitEnv::current().is_apple_git
+    };
+    git_command_with_env_for_git(repo, args, path_var, home, is_apple_git)
+}
+
+fn git_command_with_env_for_git(
+    repo: Option<&Path>,
+    args: &[&str],
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    is_apple_git: bool,
+) -> Command {
     let child_path = (!cfg!(windows))
         .then(|| extended_child_path(path_var, home))
         .flatten();
@@ -964,7 +982,7 @@ fn git_command_with_env(
     // subcommand of a patch-printing command.
     let is_config_cmd = subcommand_index(args).is_some_and(|at| args[at] == "config");
     for pin in PINNED_GIT_CONFIG {
-        if is_config_cmd && *pin == "core.fsmonitor=false" {
+        if *pin == "core.fsmonitor=false" && (is_config_cmd || !is_apple_git) {
             continue;
         }
         cmd.args(["-c", pin]);
@@ -4924,5 +4942,46 @@ mod tests {
         assert!(!take_post_action_credit(&missing, Instant::now()));
         assert!(note_tab_activated("relative/path").is_err());
         assert!(note_tab_activated("").is_err());
+    }
+
+    #[test]
+    fn core_fsmonitor_pin_is_applied_only_for_apple_git() {
+        let apple_cmd = git_command_with_env_for_git(None, &["status"], None, None, true);
+        let apple_args: Vec<String> = apple_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            apple_args.iter().any(|a| a == "core.fsmonitor=false"),
+            "Apple Git must pin core.fsmonitor=false: {apple_args:?}"
+        );
+
+        let non_apple_cmd = git_command_with_env_for_git(None, &["status"], None, None, false);
+        let non_apple_args: Vec<String> = non_apple_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !non_apple_args.iter().any(|a| a == "core.fsmonitor=false"),
+            "non-Apple Git must not pin core.fsmonitor=false: {non_apple_args:?}"
+        );
+        assert!(
+            non_apple_args.iter().any(|a| a == "core.quotepath=false"),
+            "non-Apple Git must still apply other pinned config: {non_apple_args:?}"
+        );
+
+        // Even on Apple Git, `git config` skips the fsmonitor pin so reads reflect repo config.
+        let apple_config_cmd =
+            git_command_with_env_for_git(None, &["config", "--list"], None, None, true);
+        let apple_config_args: Vec<String> = apple_config_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !apple_config_args
+                .iter()
+                .any(|a| a == "core.fsmonitor=false"),
+            "git config must not pin core.fsmonitor=false even on Apple Git: {apple_config_args:?}"
+        );
     }
 }

@@ -652,10 +652,13 @@ fn status_read_does_not_execute_an_untrusted_repository_fsmonitor() {
     repository_trust::grant(repo.to_str().unwrap(), &preview.identity, false).unwrap();
     let status = GitReader::get_status(repo.to_str().unwrap()).unwrap();
     assert!(status.iter().any(|file| file.path == "tracked.txt"));
-    assert!(
-        !repo.join("fsmonitor-executed").exists(),
-        "core.fsmonitor hooks must stay disabled even on trusted status reads"
-    );
+    if waylode_lib::storage::repo_tuning::GitEnv::current().is_apple_git {
+        assert!(
+            !repo.join("fsmonitor-executed").exists(),
+            "Apple Git must keep core.fsmonitor disabled even on trusted status reads"
+        );
+    }
+    let _ = std::fs::remove_file(repo.join("fsmonitor-executed"));
     repository_trust::revoke(repo.to_str().unwrap()).unwrap();
     assert!(GitReader::get_status(repo.to_str().unwrap()).is_err());
     assert!(!repo.join("fsmonitor-executed").exists());

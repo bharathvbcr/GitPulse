@@ -31,7 +31,7 @@ use rusqlite::{params, Connection};
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
-use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
     verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
@@ -42,6 +42,7 @@ use crate::engine::object_quarantine::{
     MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
+use crate::engine::ref_writer::{repo_writer_coordinator, RefUpdateOp};
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
@@ -1381,11 +1382,7 @@ impl LandQueueRegistry {
             }
         }
 
-        let repo_lock = repo_mutation_lock(repo);
-        let _guard = repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        let coordinator = repo_writer_coordinator(repo);
         let actual_tip = match read_target_tip(repo, target_branch) {
             Ok(tip) => tip,
             Err(err) => {
@@ -1408,7 +1405,6 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
         let is_verified = match verified_tip {
             Some(vt) => {
                 already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
@@ -1416,19 +1412,117 @@ impl LandQueueRegistry {
             None => false,
         };
 
-        match land_verified(
-            repo,
-            "land-queue",
-            target_branch,
-            expected_tip,
-            candidate_tip,
-            &touch,
-            // Only a candidate the scratch verifier passed (or one whose tree
-            // matches it) is a verified landing that advances the green ref.
-            is_verified,
-            &mut gate,
-        ) {
-            Ok(landed) => {
+        // Pure-ODB fast path: when no worktree holds `target_branch` checked out,
+        // route the compare-and-swap ref update directly through the single-writer
+        // transaction queue so concurrent publishes coalesce into `git update-ref --stdin`.
+        if touch.holders.is_empty() {
+            let refname = format!("refs/heads/{target_branch}");
+            let update_args = ["update-ref", refname.as_str(), candidate_tip, expected_tip];
+            if let Err(err) = harness_policy_gate(repo, &update_args) {
+                let _ = abort_land_intent(repo, &invocation_id);
+                return PublishOutcome::Failed(LandError::Failed {
+                    message: err.message().to_string(),
+                });
+            }
+            let update_res = if candidate_tip != expected_tip {
+                coordinator.submit_ref_update(
+                    repo,
+                    RefUpdateOp::Update {
+                        refname,
+                        new_oid: candidate_tip.to_string(),
+                        old_oid: Some(expected_tip.to_string()),
+                    },
+                )
+            } else {
+                Ok(())
+            };
+            match update_res {
+                Ok(()) => {
+                    let green_ref_note = if is_verified {
+                        let green_ref = format!("refs/gitpulse/green/{target_branch}");
+                        match coordinator.submit_ref_update(
+                            repo,
+                            RefUpdateOp::Update {
+                                refname: green_ref.clone(),
+                                new_oid: candidate_tip.to_string(),
+                                old_oid: None,
+                            },
+                        ) {
+                            Ok(()) => None,
+                            Err(err) => {
+                                let msg = format!(
+                                    "advisory: {green_ref} was not updated ({})",
+                                    err.message()
+                                );
+                                log::warn!("{msg}");
+                                Some(msg)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Err(err) = confirm_land_intent(repo, &invocation_id) {
+                        log::warn!(
+                            "LandQueue confirmed CAS but failed to update intent row: {err}"
+                        );
+                    }
+                    return PublishOutcome::Applied {
+                        checkout_advanced: false,
+                        checkout_note: Some(format!(
+                            "{target_branch} is not checked out in any worktree; ref updated directly"
+                        )),
+                        green_ref_note,
+                    };
+                }
+                Err(err) => {
+                    let _ = abort_land_intent(repo, &invocation_id);
+                    let msg = err.message().to_string();
+                    if msg.contains("is at")
+                        || msg.contains("cannot lock ref")
+                        || msg.contains("expected")
+                    {
+                        return PublishOutcome::LostCas(format!(
+                            "{target_branch} changed while land-queue was being integrated: {msg}"
+                        ));
+                    }
+                    return PublishOutcome::Failed(LandError::Failed { message: msg });
+                }
+            }
+        }
+
+        // Checked-out worktree path: advancing the checkout must stay atomic with
+        // the ref move, so run on the single-writer coordinator's exclusive turn.
+        let repo_owned = repo.to_path_buf();
+        let target_owned = target_branch.to_string();
+        let expected_owned = expected_tip.to_string();
+        let candidate_owned = candidate_tip.to_string();
+        let landed_res = coordinator.run_exclusive(move || {
+            let actual_tip = read_target_tip(&repo_owned, &target_owned)
+                .map_err(|e| CommandError::from(format!("read_target_tip: {e:?}")))?;
+            if actual_tip != expected_owned {
+                return Ok(Err(IntegrateFailure::Refused {
+                    message: format!(
+                        "{target_owned} changed while land-queue was being integrated: moved from {expected_owned} to {actual_tip}"
+                    ),
+                }));
+            }
+            let mut gate = |args: &[&str]| harness_policy_gate(&repo_owned, args);
+            Ok(land_verified(
+                &repo_owned,
+                "land-queue",
+                &target_owned,
+                &expected_owned,
+                &candidate_owned,
+                &touch,
+                // Only a candidate the scratch verifier passed (or one whose tree
+                // matches it) is a verified landing that advances the green ref.
+                is_verified,
+                &mut gate,
+            ))
+        });
+
+        match landed_res {
+            Ok(Ok(landed)) => {
                 if let Err(err) = confirm_land_intent(repo, &invocation_id) {
                     log::warn!("LandQueue confirmed CAS but failed to update intent row: {err}");
                 }
@@ -1438,13 +1532,19 @@ impl LandQueueRegistry {
                     green_ref_note: landed.green_ref_note,
                 }
             }
-            Err(IntegrateFailure::Refused { message }) if message.contains("changed while") => {
+            Ok(Err(IntegrateFailure::Refused { message })) if message.contains("changed while") => {
                 let _ = abort_land_intent(repo, &invocation_id);
                 PublishOutcome::LostCas(message)
             }
-            Err(failure) => {
+            Ok(Err(failure)) => {
                 let _ = abort_land_intent(repo, &invocation_id);
                 PublishOutcome::Failed(map_integrate_failure(failure))
+            }
+            Err(err) => {
+                let _ = abort_land_intent(repo, &invocation_id);
+                PublishOutcome::Failed(LandError::Failed {
+                    message: err.message().to_string(),
+                })
             }
         }
     }

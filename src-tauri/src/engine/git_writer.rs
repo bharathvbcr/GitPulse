@@ -259,6 +259,37 @@ pub(crate) fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
         .clone()
 }
 
+/// Per-worktree mutation guard keyed by `resolve_git_dir(canon)`.
+///
+/// Serializes worktree-local index and working-tree writes (`change_index_with`,
+/// `discard_changes`, `stash_save_with`, `checkout_branch_locked`,
+/// `restore_turn_checkpoint`) without waiting on the repository-wide single-writer
+/// queue or blocking sibling linked worktrees.
+pub(crate) fn worktree_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RepoMutationLock>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let git_dir = resolve_git_dir(canon).ok();
+    let cross_proc_path = git_dir
+        .as_ref()
+        .filter(|dir| dir.is_dir())
+        .map(|dir| dir.join("gitpulse").join("worktree-mutation.lock"));
+    let key = git_dir.unwrap_or_else(|| canon.to_path_buf());
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= 64 {
+        map.retain(|_, arc| Arc::strong_count(arc) > 1);
+    }
+    map.entry(key)
+        .or_insert_with(|| {
+            Arc::new(RepoMutationLock {
+                in_proc: Mutex::new(()),
+                cross_proc_path,
+            })
+        })
+        .clone()
+}
+
 /// Upper bound on commits replayed by one cherry-pick or revert call.
 ///
 /// A replay is a sequence of merges; an unbounded list from a "select all"
@@ -1142,8 +1173,8 @@ impl GitWriter {
     {
         let repo = validate_repo(repo_path)?;
         let paths = literal_paths(&repo, files)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prefix = action.argv();
@@ -1839,6 +1870,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Commit message must not be empty".into());
         }
         Self::require_identity(&repo)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -1891,6 +1926,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -1933,6 +1972,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let paths = literal_paths(&repo, files)?;
         Self::require_commit_identity(&repo)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -2086,8 +2129,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         judged: Option<&[String]>,
     ) -> Result<CheckoutOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::checkout_branch_argv_in(&repo, branch_name)?;
@@ -2123,8 +2166,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<CheckoutOutcome, CommandError> {
         let argv = Self::checkout_detached_argv(revision)?;
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
@@ -2556,12 +2599,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         start_point: Option<&str>,
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let argv = Self::create_branch_argv(branch_name, start_point)?;
-        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        let _argv = Self::create_branch_argv(branch_name, start_point)?;
+        let target_rev = start_point.unwrap_or("HEAD");
+        let target_oid = Self::rev_parse_commit_oid(&repo, target_rev)?;
+        let coordinator = crate::engine::ref_writer::repo_writer_coordinator(&repo);
+        coordinator.submit_ref_update(
+            &repo,
+            crate::engine::ref_writer::RefUpdateOp::Create {
+                refname: format!("refs/heads/{branch_name}"),
+                new_oid: target_oid,
+            },
+        )?;
         let resolved_parent = match start_point {
             None | Some("HEAD") => match crate::engine::git_reader::head_branch(&repo)? {
                 Some(cur) if cur != branch_name => {
@@ -2878,8 +2926,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// A fetch nobody clicked: from the opt-in timer. Runs as background
     /// work, so the spawn gate sheds it under load instead of queueing it
-    /// ahead of the user's own commands, and skips rather than waits when
-    /// another git operation holds the repository.
+    /// ahead of the user's own commands, and runs network packfile transfer
+    /// outside the exclusive common-dir ref lock so active agent ref batches
+    /// are never stalled.
     pub fn auto_fetch(repo_path: &str) -> Result<AutoFetchOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let skipped = |reason: &str| {
@@ -2887,14 +2936,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 reason: reason.to_string(),
             })
         };
+        let coordinator = crate::engine::ref_writer::repo_writer_coordinator(&repo);
         let repo_lock = repo_mutation_lock(&repo);
-        let _guard = match repo_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return skipped("another git operation is running in this repository")
-            }
-        };
+        let busy = coordinator.has_pending_writes() || repo_lock.try_lock().is_err();
+        if busy {
+            return skipped("another git operation is running in this repository");
+        }
         match with_background_processes(|| {
             git_with_timeout(&repo, &AUTO_FETCH_ARGV[1..], AUTO_FETCH_TIMEOUT)
         }) {
@@ -2911,17 +2958,86 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     pub fn fetch(repo_path: &str, remote: Option<&str>) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
+            if let Some(output) = Self::try_fetch_two_phase(&repo, r)? {
+                return Ok(output);
+            }
+            // Fallback for custom multi-refspec remotes: still keep network I/O
+            // outside the exclusive common-dir lock.
             git_text_network(&repo, &["fetch", r])
         } else {
             git_text_network(&repo, &["fetch", "--all", "--prune"])
         }
+    }
+
+    /// Two-phase fetch for standard single-refspec remotes: downloads packfiles
+    /// into a temporary staging ref namespace outside any exclusive ref lock, then
+    /// promotes the fetched tips into `refs/remotes/<remote>/*` via the repository's
+    /// single-writer `git update-ref --stdin` queue.
+    fn try_fetch_two_phase(repo: &Path, remote: &str) -> Result<Option<String>, CommandError> {
+        static FETCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = format!("remote.{remote}.fetch");
+        let refspecs_raw = match git_captured(repo, &["config", "--get-all", &key]) {
+            Ok(run) if run.success => String::from_utf8_lossy(&run.stdout).into_owned(),
+            _ => return Ok(None),
+        };
+        let refspecs: Vec<&str> = refspecs_raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let expected_rhs = format!("refs/remotes/{remote}/*");
+        let is_standard = refspecs.len() == 1
+            && (refspecs[0] == format!("+refs/heads/*:{expected_rhs}")
+                || refspecs[0] == format!("refs/heads/*:{expected_rhs}"));
+        if !is_standard {
+            return Ok(None);
+        }
+
+        let seq = FETCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging_prefix = format!("refs/gitpulse/fetch-tmp/{}-{seq}/", std::process::id());
+        let staging_refspec = format!("+refs/heads/*:{staging_prefix}*");
+        // Phase 1: network transfer outside exclusive common-dir lock.
+        let output = git_text_network(repo, &["fetch", remote, &staging_refspec])?;
+
+        // Phase 2: collect staged refs and apply atomically via the single-writer queue.
+        let staged_list = git_text(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &staging_prefix,
+            ],
+        )?;
+        let mut ops = Vec::new();
+        for line in staged_list.lines() {
+            let Some((staged_ref, oid)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some(branch_suffix) = staged_ref.strip_prefix(&staging_prefix) else {
+                continue;
+            };
+            let target_ref = format!("refs/remotes/{remote}/{branch_suffix}");
+            ops.push(crate::engine::ref_writer::RefUpdateOp::Update {
+                refname: target_ref,
+                new_oid: oid.trim().to_string(),
+                old_oid: None,
+            });
+            ops.push(crate::engine::ref_writer::RefUpdateOp::Delete {
+                refname: staged_ref.to_string(),
+                old_oid: Some(oid.trim().to_string()),
+            });
+        }
+        if !ops.is_empty() {
+            let coordinator = crate::engine::ref_writer::repo_writer_coordinator(repo);
+            let results = coordinator.submit_ref_batch(repo, ops);
+            for res in results {
+                res?;
+            }
+        }
+        Ok(Some(output))
     }
 
     /// The line a confirmed commit-graph write runs, program included: the one
@@ -3246,8 +3362,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for name in remote.into_iter().chain(branch) {
             validate_agent_ref_name(name)?;
         }
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        // Serialize only this worktree's checkout/index so slow network pulls
+        // do not stall the common-dir single-writer ref queue or other worktrees.
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A pull that does not fast-forward records a merge or replays local
@@ -3342,14 +3460,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         {
             validate_push_branch(branch)?;
         }
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The first word that is not a flag is git's repository slot. It is
-        // re-checked here, under the lock, so a planned argv that was edited
-        // or went stale between plan and run cannot reach an unconfigured
-        // repository.
+        // Network upload runs outside the common-dir exclusive ref lock so
+        // slow 120-second transfers do not stall local ref transactions.
         let mut positionals = args
             .iter()
             .skip(1)
@@ -3379,10 +3491,6 @@ Unset the local override with `git config --local --unset-all user.name` and \
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
@@ -4020,8 +4128,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// also an error: the tree is half-discarded, and the caller must know.
     pub fn discard_changes(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dest = sandbox_join(&repo, file_path)?;
@@ -4061,8 +4169,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: StashSaveOptions,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        let _repo_lock = repo_mutation_lock(&repo);
-        let _guard = _repo_lock
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _guard = _wt_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         options.validate_paths(&repo)?;

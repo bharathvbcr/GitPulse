@@ -3820,6 +3820,7 @@ fn validate_target_path(target: &str) -> Result<(), String> {
 }
 
 use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::ref_writer::repo_writer_coordinator;
 
 /// Creates a linked worktree. Exactly one of `new_branch` / `detach` shapes the
 /// checkout; `start_point` may name any commit-ish.
@@ -3831,10 +3832,6 @@ pub fn add_worktree(
     detach: bool,
 ) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let _repo_lock = repo_mutation_lock(&repo);
-    let _guard = _repo_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     validate_target_path(target_path)?;
     if let Some(branch) = new_branch {
@@ -3847,30 +3844,42 @@ pub fn add_worktree(
     // The spelling the gate judged ([`add_worktree_argv`]): a verbatim
     // `\\?\` path from a canonicalized checkout is not one git can create.
     let target_path = plain_path_text(target_path);
-    let target_path = target_path.as_str();
 
-    #[cfg(target_os = "macos")]
-    if let Some(created_path) =
-        try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
-    {
-        propagate_claude_account_marker(&repo, Path::new(&created_path));
-        return Ok(created_path);
-    }
+    let repo_owned = repo.clone();
+    let target_owned = target_path.clone();
+    let branch_owned = new_branch.map(str::to_string);
+    let start_owned = start_point.map(str::to_string);
 
-    let mut args: Vec<&str> = vec!["worktree", "add"];
-    if let Some(branch) = new_branch {
-        args.push("-b");
-        args.push(branch);
-    } else if detach {
-        args.push("--detach");
-    }
-    args.push(target_path);
-    if let Some(start) = start_point {
-        args.push(start);
-    }
-    git_text(&repo, &args)?;
-    propagate_claude_account_marker(&repo, Path::new(target_path));
-    Ok(target_path.to_string())
+    let coordinator = repo_writer_coordinator(&repo);
+    let created_path = coordinator.run_exclusive(move || {
+        #[cfg(target_os = "macos")]
+        if let Some(created_path) = try_add_worktree_cow_macos(
+            &repo_owned,
+            &target_owned,
+            branch_owned.as_deref(),
+            start_owned.as_deref(),
+            detach,
+        )? {
+            return Ok(created_path);
+        }
+
+        let mut args: Vec<&str> = vec!["worktree", "add"];
+        if let Some(branch) = branch_owned.as_deref() {
+            args.push("-b");
+            args.push(branch);
+        } else if detach {
+            args.push("--detach");
+        }
+        args.push(&target_owned);
+        if let Some(start) = start_owned.as_deref() {
+            args.push(start);
+        }
+        git_text(&repo_owned, &args)?;
+        Ok(target_owned)
+    })?;
+
+    propagate_claude_account_marker(&repo, Path::new(&created_path));
+    Ok(created_path)
 }
 
 const CLAUDE_ACCOUNT_FILE: &str = ".claude-account";
@@ -9444,10 +9453,7 @@ fn add_sparse_worktree_zero_copy_optional_branch(
     let target = Path::new(&target_plain);
 
     let head_sha = {
-        let _repo_lock = repo_mutation_lock(&anchor);
-        let _guard = _repo_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = repo_writer_coordinator(&anchor);
 
         let mut add_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
         if let Some(branch) = new_branch {
@@ -9461,7 +9467,12 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             add_args.push(start);
         }
         gate(&add_args)?;
-        git_text(&repo, &add_args)?;
+        let repo_for_add = repo.clone();
+        let add_args_owned: Vec<String> = add_args.iter().map(|s| (*s).to_string()).collect();
+        coordinator.run_exclusive(move || {
+            let refs: Vec<&str> = add_args_owned.iter().map(String::as_str).collect();
+            git_text(&repo_for_add, &refs).map(|_| ())
+        })?;
 
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
@@ -9479,7 +9490,10 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             if !worktree_config_already_enabled || cone_dirs.is_empty() {
                 let init: &[&str] = &["sparse-checkout", "init", "--cone"];
                 gate(init)?;
-                git_text(target, init)?;
+                let target_for_init = target.to_path_buf();
+                coordinator.run_exclusive(move || {
+                    git_text(&target_for_init, &["sparse-checkout", "init", "--cone"]).map(|_| ())
+                })?;
             }
             if !cone_dirs.is_empty() {
                 let mut set_args: Vec<&str> = Vec::with_capacity(4 + cone_dirs.len());
@@ -9506,15 +9520,32 @@ fn add_sparse_worktree_zero_copy_optional_branch(
                 // what is still there when an undo is refused or fails.
                 let mut left_behind = Vec::new();
                 let remove: Vec<&str> = vec!["worktree", "remove", "--force", &target_plain];
-                if let Err(e) = gate(&remove).and_then(|()| git_text(&repo, &remove).map(drop)) {
+                let remove_res = gate(&remove).and_then(|()| {
+                    let repo_for_rm = repo.clone();
+                    let target_for_rm = target_plain.clone();
+                    coordinator.run_exclusive(move || {
+                        git_text(
+                            &repo_for_rm,
+                            &["worktree", "remove", "--force", &target_for_rm],
+                        )
+                        .map(|_| ())
+                    })
+                });
+                if let Err(e) = remove_res {
                     left_behind.push(format!(
                         "worktree {target_plain} was not removed: {}",
                         e.message()
                     ));
                 } else if let Some(branch) = new_branch {
                     let delete: Vec<&str> = vec!["branch", "-D", branch];
-                    if let Err(e) = gate(&delete).and_then(|()| git_text(&repo, &delete).map(drop))
-                    {
+                    let del_res = gate(&delete).and_then(|()| {
+                        let repo_for_del = repo.clone();
+                        let branch_for_del = branch.to_string();
+                        coordinator.run_exclusive(move || {
+                            git_text(&repo_for_del, &["branch", "-D", &branch_for_del]).map(|_| ())
+                        })
+                    });
+                    if let Err(e) = del_res {
                         left_behind
                             .push(format!("branch {branch} was not deleted: {}", e.message()));
                     }
