@@ -331,46 +331,30 @@ fn file_strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u32>> {
     components
 }
 
-/// Scan `extractions` and `edges` for production code files with no inbound
-/// production wiring evidence.
-pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
-    // Files whose *import* of something is not evidence that a human wired it.
-    //
-    // Only the *source* side is filtered. A vendored file can still be an
-    // unwired candidate itself — that question is answered by the
-    // `WiringKind::Vendored` exemption further down, on its own grounds.
-    let non_authoring_importers: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| {
-            ext.wiring.iter().any(|w| {
-                matches!(
-                    w.kind,
-                    WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
-                )
-            })
-        })
-        .map(|ext| ext.file_path.as_str())
-        .collect();
-    // W3.3: files a *dynamic* reference reaches, which no import edge records.
-    // Filtered by `non_authoring_importers` (tests, vendored bundles and
-    // generated files) for the same reason static edges are: a dynamic import
-    // from one of those is not production wiring (#303).
-    let dynamic_forms: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| !non_authoring_importers.contains(ext.file_path.as_str()))
-        .flat_map(|ext| ext.wiring.iter())
-        .filter(|wiring| wiring.kind == WiringKind::DynamicImport)
-        .map(|wiring| wiring.target_symbol.as_str())
-        .collect();
+/// Compact per-file metadata needed for file-level unwiredness analysis without
+/// retaining full `Extraction` payloads in memory.
+#[derive(Debug, Clone)]
+pub struct UnwiredFileSummary {
+    pub file_path: String,
+    pub language: String,
+    pub file_liveness: FileLiveness,
+    pub has_entry_wiring: bool,
+    pub is_non_authoring_importer: bool,
+    pub is_parse_failure_or_fallback: bool,
+    pub has_imports_capability: bool,
+    pub dynamic_import_targets: Vec<String>,
+}
 
-    // Assign compact node ids to every extracted file, plus any external file
-    // referenced by wiring edges.
-    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(extractions.len());
-    let mut is_peelable: Vec<bool> = Vec::with_capacity(extractions.len());
-    let mut go_files_by_dir: HashMap<&str, Vec<u32>> = HashMap::new();
-
-    for ext in extractions {
-        let path = ext.file_path.as_str();
+impl UnwiredFileSummary {
+    /// Summarize one extraction into the minimal metadata required by
+    /// [`unwired_candidates_from_summaries`].
+    pub fn from_extraction(ext: &Extraction) -> Self {
+        let is_non_authoring_importer = ext.wiring.iter().any(|w| {
+            matches!(
+                w.kind,
+                WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
+            )
+        });
         let has_entry_wiring = ext.wiring.iter().any(|w| {
             matches!(
                 w.kind,
@@ -381,11 +365,131 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
                     | WiringKind::ScriptEntry
             )
         });
-        let peelable = matches!(ext.file_liveness(), FileLiveness::Candidate)
-            && !has_entry_wiring
-            && !ext.is_parse_failure()
-            && !matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
-            && ext.capabilities().contains(Capability::Imports)
+        let dynamic_import_targets = if is_non_authoring_importer {
+            Vec::new()
+        } else {
+            ext.wiring
+                .iter()
+                .filter(|w| w.kind == WiringKind::DynamicImport)
+                .map(|w| w.target_symbol.clone())
+                .collect()
+        };
+        Self {
+            file_path: ext.file_path.clone(),
+            language: ext.language.clone(),
+            file_liveness: ext.file_liveness(),
+            has_entry_wiring,
+            is_non_authoring_importer,
+            is_parse_failure_or_fallback: ext.is_parse_failure()
+                || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }),
+            has_imports_capability: ext.capabilities().contains(Capability::Imports),
+            dynamic_import_targets,
+        }
+    }
+}
+
+/// Extract compact per-file unwired summaries and deduplicated file-to-file
+/// wiring edges from one repository's extractions and resolved edges.
+pub fn extract_unwired_repo_summary(
+    extractions: &[Extraction],
+    edges: &[ResolvedEdge],
+) -> (Vec<UnwiredFileSummary>, Vec<(String, String)>) {
+    let files: Vec<UnwiredFileSummary> = extractions
+        .iter()
+        .map(UnwiredFileSummary::from_extraction)
+        .collect();
+    let non_authoring: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| f.is_non_authoring_importer)
+        .map(|f| f.file_path.as_str())
+        .collect();
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut wiring_edges: Vec<(String, String)> = Vec::new();
+    for edge in edges {
+        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+            continue;
+        }
+        if non_authoring.contains(edge.source_file.as_str()) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        if seen.insert((edge.source_file.as_str(), edge.target_file.as_str())) {
+            wiring_edges.push((edge.source_file.clone(), edge.target_file.clone()));
+        }
+    }
+    (files, wiring_edges)
+}
+
+/// Filter resolved edges down to deduplicated `(source_file, target_file)`
+/// wiring edges, excluding edges from `non_authoring_importers`.
+pub fn extract_wiring_file_edges(
+    edges: &[ResolvedEdge],
+    non_authoring_importers: &BTreeSet<&str>,
+) -> Vec<(String, String)> {
+    let mut seen: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+    let mut wiring_edges: Vec<(String, String)> = Vec::new();
+    for edge in edges {
+        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+            continue;
+        }
+        if non_authoring_importers.contains(edge.source_file.as_str()) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        if seen.insert((edge.source_file.as_str(), edge.target_file.as_str())) {
+            wiring_edges.push((edge.source_file.clone(), edge.target_file.clone()));
+        }
+    }
+    wiring_edges
+}
+
+/// Scan `extractions` and `edges` for production code files with no inbound
+/// production wiring evidence.
+pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
+    let (files, wiring_edges) = extract_unwired_repo_summary(extractions, edges);
+    unwired_candidates_from_summaries(&files, &wiring_edges)
+}
+
+/// Scan compact [`UnwiredFileSummary`] records and deduplicated file-to-file
+/// `(source_file, target_file)` wiring edges for unwired production files.
+///
+/// Produces identical results to [`unwired_candidates`] while using O(files)
+/// memory instead of retaining full `Extraction` and `ResolvedEdge` payloads.
+pub fn unwired_candidates_from_summaries(
+    files: &[UnwiredFileSummary],
+    wiring_edges: &[(String, String)],
+) -> UnwiredScan {
+    let non_authoring_importers: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| f.is_non_authoring_importer)
+        .map(|f| f.file_path.as_str())
+        .collect();
+    // W3.3: files a *dynamic* reference reaches, which no import edge records.
+    // Filtered by `non_authoring_importers` (tests, vendored bundles and
+    // generated files) for the same reason static edges are: a dynamic import
+    // from one of those is not production wiring (#303).
+    let dynamic_forms: BTreeSet<&str> = files
+        .iter()
+        .filter(|f| !non_authoring_importers.contains(f.file_path.as_str()))
+        .flat_map(|f| f.dynamic_import_targets.iter().map(String::as_str))
+        .collect();
+
+    // Assign compact node ids to every extracted file, plus any external file
+    // referenced by wiring edges.
+    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(files.len());
+    let mut is_peelable: Vec<bool> = Vec::with_capacity(files.len());
+    let mut go_files_by_dir: HashMap<&str, Vec<u32>> = HashMap::new();
+
+    for file in files {
+        let path = file.file_path.as_str();
+        let peelable = matches!(file.file_liveness, FileLiveness::Candidate)
+            && !file.has_entry_wiring
+            && !file.is_parse_failure_or_fallback
+            && file.has_imports_capability
             && !reached_dynamically(path, &dynamic_forms);
         let id = match id_of.get(path) {
             Some(&existing) => {
@@ -400,7 +504,7 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
                 id
             }
         };
-        if ext.language == "go" {
+        if file.language == "go" {
             let directory = match path.rsplit_once('/') {
                 Some((directory, _file)) => directory,
                 None => "",
@@ -412,35 +516,30 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
     let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
 
-    for edge in edges {
-        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+    for (source_file, target_file) in wiring_edges {
+        if source_file == target_file {
             continue;
         }
-        if non_authoring_importers.contains(edge.source_file.as_str()) {
+        if non_authoring_importers.contains(source_file.as_str()) {
             continue;
         }
-        if edge.target_file.starts_with("module:") {
+        if target_file.starts_with("module:") {
             continue;
         }
-        let source_id = match id_of.get(edge.source_file.as_str()) {
+        let source_id = match id_of.get(source_file.as_str()) {
             Some(&id) => id,
             None => {
                 let id = is_peelable.len() as u32;
-                id_of.insert(edge.source_file.as_str(), id);
+                id_of.insert(source_file.as_str(), id);
                 is_peelable.push(false);
                 out_adj.push(Vec::new());
                 in_adj.push(Vec::new());
                 id
             }
         };
-        if let Some(package_node) = edge.target_file.strip_prefix("package:") {
+        if let Some(package_node) = target_file.strip_prefix("package:") {
             // `package:<dir>/<pkg>` — expand to every Go file in `<dir>` so
             // Go package imports participate in both peeling and cycle checks.
-            // The resolver spells the repository root `.` (`package:./pkg`,
-            // from `parent_dir`), and a slashless `package:pkg` names it too; a
-            // root file's directory is keyed `""` above. Without this a root Go
-            // package imported by name has no inbound edge and is reported
-            // unwired.
             let directory = match package_node.rsplit_once('/') {
                 Some((".", _)) | None => "",
                 Some((directory, _package)) => directory,
@@ -455,11 +554,11 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
             }
             continue;
         }
-        let target_id = match id_of.get(edge.target_file.as_str()) {
+        let target_id = match id_of.get(target_file.as_str()) {
             Some(&id) => id,
             None => {
                 let id = is_peelable.len() as u32;
-                id_of.insert(edge.target_file.as_str(), id);
+                id_of.insert(target_file.as_str(), id);
                 is_peelable.push(false);
                 out_adj.push(Vec::new());
                 in_adj.push(Vec::new());
@@ -483,9 +582,6 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut unwired_reason: Vec<Option<UnwiredReason>> = vec![None; n];
 
     // Phase 1: Kahn-style iterative peeling over the file dependency graph.
-    // Any peelable candidate whose only authoring importers are themselves
-    // unwired is peeled, uncovering multi-hop dead import chains (`A -> B -> C`)
-    // and dead entries into import cycles (`A -> B <-> C`).
     let mut in_degree: Vec<usize> = in_adj.iter().map(Vec::len).collect();
     let mut queue: VecDeque<u32> = VecDeque::new();
     for id in 0..n {
@@ -508,10 +604,6 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     }
 
     // Phase 2: Residual file-level SCC check in topological order.
-    // An isolated import cycle (`A <-> B`) or a tail off an isolated import
-    // cycle (`A <-> B -> C`) whose members are all peelable candidates and
-    // whose external inbound edges come only from already-unwired files is
-    // marked unwired as well.
     let mut residual_id_of: Vec<u32> = vec![u32::MAX; n];
     let mut orig_id_of: Vec<u32> = Vec::new();
     for id in 0..n {
@@ -583,24 +675,24 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut excluded_directory_unit = 0usize;
     let mut unwired_items: Vec<(String, UnwiredReason)> = Vec::new();
 
-    for ext in extractions {
-        let id = id_of[ext.file_path.as_str()] as usize;
+    for file in files {
+        let id = id_of[file.file_path.as_str()] as usize;
         if is_peelable[id] {
             if let Some(reason) = unwired_reason[id] {
-                unwired_items.push((ext.file_path.clone(), reason));
+                unwired_items.push((file.file_path.clone(), reason));
             }
             continue;
         }
         // Wiring evidence first, and uncounted: a file something live depends
         // on is not *excluded* from the finding, it simply is not one.
-        let has_live_wiring = reached_dynamically(&ext.file_path, &dynamic_forms)
+        let has_live_wiring = reached_dynamically(&file.file_path, &dynamic_forms)
             || in_adj[id]
                 .iter()
                 .any(|&src| unwired_reason[src as usize].is_none());
         if has_live_wiring {
             continue;
         }
-        match ext.file_liveness() {
+        match file.file_liveness {
             FileLiveness::NotCode { reason } => {
                 excluded_not_code += 1;
                 *excluded_not_code_reasons
@@ -617,13 +709,13 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
             }
             FileLiveness::Candidate => {}
         }
-        if ext.is_parse_failure() || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
+        if file.is_parse_failure_or_fallback {
             excluded_coverage_loss += 1;
             continue;
         }
-        if !ext.capabilities().contains(Capability::Imports) {
+        if !file.has_imports_capability {
             excluded_import_blind += 1;
-            excluded_import_blind_paths.push(ext.file_path.clone());
+            excluded_import_blind_paths.push(file.file_path.clone());
             continue;
         }
     }

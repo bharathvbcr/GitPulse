@@ -112,6 +112,37 @@ impl Resolver {
                 }
             }
         }
+        // Root-relative `<script src="/...">` specifiers in standalone HTML
+        // resolve against the repository root first (e.g. `/harness/Primitives.ts`,
+        // `/src/main.ts`), then `public/` (Vite/SvelteKit static root, e.g.
+        // `/theme-boot.js` -> `public/theme-boot.js`), then the HTML file's own
+        // directory as a fallback for self-contained example/sub-app roots.
+        if lang == "html" && clean_spec.starts_with('/') && !clean_spec.starts_with("//") {
+            let stripped = clean_spec.trim_start_matches('/');
+            if let Some(root_rel) = Self::normalize_rel("", stripped) {
+                let mut bases = vec![root_rel.clone(), format!("public/{root_rel}")];
+                if !dir.is_empty() {
+                    if let Some(local_base) = Self::normalize_rel(&dir, &root_rel) {
+                        if !bases.contains(&local_base) {
+                            bases.push(local_base);
+                        }
+                    }
+                }
+                for base in bases {
+                    for cand in Self::js_module_candidates(&base) {
+                        if self.file_symbols.contains_key(&cand) {
+                            return Some(ResolvedImportTarget::exact(cand));
+                        }
+                    }
+                    if let Some(found) = Self::nodenext_source_siblings(&base)
+                        .into_iter()
+                        .find(|candidate| self.file_symbols.contains_key(candidate))
+                    {
+                        return Some(ResolvedImportTarget::exact(found));
+                    }
+                }
+            }
+        }
         // A non-relative specifier names a file in this tree only through the
         // config that governs the importer: `paths`, then `baseUrl`.
         if LangFamily::from_lang(lang) == LangFamily::JsTs && !clean_spec.starts_with('.') {

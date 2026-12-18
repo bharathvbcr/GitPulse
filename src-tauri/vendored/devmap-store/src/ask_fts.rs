@@ -11,6 +11,18 @@ use std::collections::{BTreeSet, HashMap};
 /// auto-generated docstrings while keeping full coverage of normal docstrings.
 pub const MAX_ASK_FTS_DOCSTRING_TOKENS: usize = 256;
 
+/// Maximum number of pre-tokenized body terms stored per symbol in
+/// `ask_body_fts`. Bounds on-disk SQLite database growth and incremental write
+/// latency while capturing string literals, error messages, and config keys.
+pub const MAX_ASK_FTS_BODY_TOKENS: usize = 512;
+
+/// Longest single token kept, in bytes, matching `dc-grep`'s lexical tokenizer.
+/// Drops minified lines, base64 blobs, and pathological generated identifiers.
+const MAX_ASK_FTS_TERM_BYTES: usize = 64;
+
+/// Shortest single token kept, in characters.
+const MIN_ASK_FTS_TERM_CHARS: usize = 2;
+
 /// Column weights passed to SQLite FTS5 `bm25(ask_fts, name, qualified_name, docstring)`.
 ///
 /// Bare symbol names carry the strongest signal (weight 2.0), while
@@ -20,58 +32,111 @@ pub const ASK_FTS_BM25_WEIGHT_NAME: f64 = 2.0;
 pub const ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME: f64 = 1.0;
 pub const ASK_FTS_BM25_WEIGHT_DOCSTRING: f64 = 1.0;
 
-/// Split an identifier or prose string into lowercase terms on camelCase and
-/// non-alphanumerics.
+/// Column weight for `ask_body_fts` (`bm25(ask_body_fts, body)`).
 ///
-/// `parseHTTPResponse` yields `parse`, `http`, `response`: the run of capitals
-/// is one term, not three, because `HTTP` is a word and `H`, `T`, `T`, `P` are
-/// not. Digits attach to the term they sit in, so `utf8` stays whole.
-/// Single-character terms are dropped.
-pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut terms: Vec<String> = Vec::new();
-    let mut current = String::new();
+/// Kept strictly below `name` (2.0), `qualified_name` (1.0), and `docstring`
+/// (1.0) so direct symbol-name matches stay above noisy body-only matches.
+pub const ASK_FTS_BM25_WEIGHT_BODY: f64 = 0.5;
 
-    for index in 0..chars.len() {
-        let ch = chars[index];
-        if !ch.is_alphanumeric() {
-            if !current.is_empty() {
-                terms.push(std::mem::take(&mut current));
-            }
+/// Split an identifier or prose string into lowercase terms, emitting both the
+/// intact alphanumeric identifier and its split camelCase/acronym/digit parts,
+/// matching `dc-grep`'s lexical tokenizer.
+///
+/// `parseHTTPResponse` yields `parsehttpresponse`, `parse`, `http`, `response`.
+/// A run with no internal boundary (such as `cache`) is emitted only once.
+/// Single-character terms and terms longer than 64 bytes are dropped.
+pub fn tokenize(text: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        if raw.len() > MAX_ASK_FTS_TERM_BYTES || raw.chars().count() < MIN_ASK_FTS_TERM_CHARS {
+            return;
+        }
+        terms.push(raw.to_lowercase());
+    };
+
+    for run in text.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
             continue;
         }
-        let previous_was_upper = index > 0 && chars[index - 1].is_uppercase();
-        let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
-
-        // Two boundaries, and the second is the one that matters. A
-        // lower-to-upper transition ends a word (`computeFreshness`). Inside a
-        // run of capitals, the boundary is *before the last one* when a
-        // lowercase follows: `LLMCache` is `llm` + `cache`, and
-        // `parseHTTPResponse` is `parse` + `http` + `response`.
-        let starts_new_word =
-            ch.is_uppercase() && !current.is_empty() && (!previous_was_upper || next_is_lower);
-        if starts_new_word {
-            terms.push(std::mem::take(&mut current));
-        }
-        current.extend(ch.to_lowercase());
+        push(run);
+        split_identifier(run, &mut push);
     }
-    if !current.is_empty() {
-        terms.push(current);
-    }
-    // Single characters are dropped: `a`, `x`, `i` appear everywhere and
-    // separate nothing.
-    terms.retain(|term| term.chars().count() > 1);
     terms
 }
 
+/// Emit each part of one alphanumeric run split at case, acronym, and digit
+/// boundaries. Emits nothing when `run` has no internal boundary so single
+/// words are not emitted twice.
+fn split_identifier(run: &str, emit: &mut impl FnMut(&str)) {
+    let chars: Vec<(usize, char)> = run.char_indices().collect();
+    let mut cuts: Vec<usize> = vec![0];
+    for window in 0..chars.len().saturating_sub(1) {
+        let (_, current) = chars[window];
+        let (next_at, next) = chars[window + 1];
+        let upper_run_then_word = current.is_uppercase()
+            && next.is_lowercase()
+            && window > 0
+            && chars[window - 1].1.is_uppercase();
+        let boundary = (current.is_lowercase() && next.is_uppercase())
+            || (current.is_numeric() != next.is_numeric())
+            || upper_run_then_word;
+        if !boundary {
+            continue;
+        }
+        let at = if upper_run_then_word {
+            chars[window].0
+        } else {
+            next_at
+        };
+        if at > *cuts.last().unwrap_or(&0) {
+            cuts.push(at);
+        }
+    }
+    if cuts.len() < 2 {
+        return;
+    }
+    cuts.push(run.len());
+    for pair in cuts.windows(2) {
+        let part = &run[pair[0]..pair[1]];
+        if !part.is_empty() {
+            emit(part);
+        }
+    }
+}
+
 /// Pre-tokenize `text` into space-separated lowercase terms suitable for
-/// insertion into `ask_fts`, optionally truncating to `max_tokens`.
+/// insertion into `ask_fts` or `ask_body_fts`, optionally truncating to
+/// `max_tokens`.
 pub fn tokenize_for_fts(text: &str, max_tokens: Option<usize>) -> String {
     let mut terms = tokenize(text);
     if let Some(limit) = max_tokens {
         terms.truncate(limit);
     }
     terms.join(" ")
+}
+
+/// Extract bounded pre-tokenized body terms for a symbol's byte span
+/// (`span_start..span_end`) within `source`, capped at
+/// [`MAX_ASK_FTS_BODY_TOKENS`].
+///
+/// Clamps out-of-range or mid-codepoint offsets safely so callers never panic
+/// on stale or synthetic spans.
+pub fn extract_symbol_body_tokens(source: &str, span_start: usize, span_end: usize) -> String {
+    if source.is_empty() || span_start >= span_end {
+        return String::new();
+    }
+    let mut start = span_start.min(source.len());
+    let mut end = span_end.min(source.len());
+    while start > 0 && !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end > start && !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    if start >= end {
+        return String::new();
+    }
+    tokenize_for_fts(&source[start..end], Some(MAX_ASK_FTS_BODY_TOKENS))
 }
 
 /// Build an FTS5 `MATCH` expression that matches any of `terms` (OR-ed quoted
@@ -158,13 +223,43 @@ pub fn bm25_score_columns(
     doc_freqs: &HashMap<String, f64>,
     names_only: bool,
 ) -> f32 {
+    bm25_score_columns_with_body(
+        query_terms,
+        name_tokens,
+        qname_tokens,
+        doc_tokens,
+        "",
+        total_docs,
+        avg_doc_len,
+        doc_freqs,
+        names_only,
+    )
+}
+
+/// Compute a positive Okapi BM25 score across `(name, qualified_name, docstring,
+/// body)` columns using explicit per-column weights so symbol-name matches stay
+/// above noisy body-only matches.
+///
+/// When `names_only` is `true`, both `doc_tokens` and `body_tokens` are ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn bm25_score_columns_with_body(
+    query_terms: &[String],
+    name_tokens: &str,
+    qname_tokens: &str,
+    doc_tokens: &str,
+    body_tokens: &str,
+    total_docs: f64,
+    avg_doc_len: f64,
+    doc_freqs: &HashMap<String, f64>,
+    names_only: bool,
+) -> f32 {
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
 
     let mut weighted_tf: HashMap<&str, f64> = HashMap::new();
     let mut doc_len = 0.0f64;
 
-    let columns: [(&str, f64); 3] = [
+    let columns: [(&str, f64); 4] = [
         (name_tokens, ASK_FTS_BM25_WEIGHT_NAME),
         (qname_tokens, ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME),
         (
@@ -173,6 +268,14 @@ pub fn bm25_score_columns(
                 0.0
             } else {
                 ASK_FTS_BM25_WEIGHT_DOCSTRING
+            },
+        ),
+        (
+            body_tokens,
+            if names_only {
+                0.0
+            } else {
+                ASK_FTS_BM25_WEIGHT_BODY
             },
         ),
     ];
@@ -224,15 +327,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokenize_preserves_camelcase_and_acronyms() {
-        assert_eq!(tokenize("computeFreshness"), vec!["compute", "freshness"]);
+    fn tokenize_preserves_whole_and_split_camelcase_and_acronyms() {
+        assert_eq!(
+            tokenize("computeFreshness"),
+            vec!["computefreshness", "compute", "freshness"]
+        );
         assert_eq!(
             tokenize("parseHTTPResponse"),
-            vec!["parse", "http", "response"]
+            vec!["parsehttpresponse", "parse", "http", "response"]
         );
-        assert_eq!(tokenize("LLMCache"), vec!["llm", "cache"]);
-        assert_eq!(tokenize("decode_utf8_line"), vec!["decode", "utf8", "line"]);
+        assert_eq!(tokenize("LLMCache"), vec!["llmcache", "llm", "cache"]);
+        assert_eq!(
+            tokenize("decode_utf8_line"),
+            vec!["decode", "utf8", "utf", "line"]
+        );
         assert_eq!(tokenize("a x i foo"), vec!["foo"]);
+        // Single-word lowercase run has no internal boundary and is emitted once.
+        assert_eq!(tokenize("cache"), vec!["cache"]);
+    }
+
+    #[test]
+    fn extract_symbol_body_tokens_bounds_and_clamps_spans() {
+        let src = "fn f() { let msg = \"clouds.yaml missing\"; }\n";
+        let toks = extract_symbol_body_tokens(src, 0, src.len());
+        assert!(toks.contains("clouds"), "{toks}");
+        assert!(toks.contains("yaml"), "{toks}");
+        assert!(toks.contains("missing"), "{toks}");
+        // Out-of-range end clamps safely without panicking.
+        assert_eq!(extract_symbol_body_tokens(src, 0, src.len() + 100), toks);
+        assert_eq!(extract_symbol_body_tokens(src, 10, 5), "");
+
+        // Token cap is enforced strictly.
+        let many: String = (0..1000).map(|i| format!("tok{i} ")).collect();
+        let capped = extract_symbol_body_tokens(&many, 0, many.len());
+        assert_eq!(capped.split_whitespace().count(), MAX_ASK_FTS_BODY_TOKENS);
     }
 
     #[test]

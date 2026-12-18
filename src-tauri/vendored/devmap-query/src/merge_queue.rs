@@ -11,13 +11,17 @@
 //! returns `status = "degraded"`, `verified = false`, and `has_conflicts = None` so callers
 //! fall back safely to `git merge-tree` and FIFO ordering.
 
+use crate::change_risk::{
+    is_change_risk_enabled, load_change_risk_sidecar, ChangeRiskFeatures, SidecarLoadOutcome,
+};
 use crate::engine::StoreQueryEngine;
+use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use crate::overlay::{
     compare_dirty_bitmaps_with_csr_and_deltas, CsrDigestLookup, RoaringBitmap, SemanticSymbolLink,
     SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
     MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
-use crate::stacked::{collect_target_dirty_nodes, run_git_checked};
+use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
 use serde::{Deserialize, Serialize};
@@ -139,6 +143,13 @@ pub struct MergeQueueTargetRisk {
     pub batch_index: usize,
     /// 1-based rank in `recommended_order` (1 = lowest risk, land first).
     pub rank: usize,
+    /// Experimental tree-ensemble risk probability in basis points (0..=10000).
+    /// Omitted unless `DEVMAP_EXP_CHANGE_RISK` is enabled and a valid sidecar is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_risk_bps: Option<u32>,
+    /// Top contributing split features when `DEVMAP_EXP_CHANGE_RISK` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_top_features: Option<Vec<String>>,
 }
 
 /// One zero-conflict compatible batch of targets that can be verified and landed together.
@@ -153,6 +164,12 @@ pub struct CompatibleBatch {
 /// Full N-by-N merge-queue plan returned by [`plan_merge_queue`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MergeQueuePlanReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    #[serde(default)]
+    pub source_freshness: SourceFreshness,
     /// `"clean"`, `"conflicts"`, or `"degraded"`.
     pub status: String,
     /// `true` only when the CSR graph and base revision were verified without degradation.
@@ -177,6 +194,11 @@ pub struct MergeQueuePlanReport {
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
     #[serde(default)]
     pub compatible_batches: Vec<CompatibleBatch>,
+    /// Experimental change-risk scorer status when `DEVMAP_EXP_CHANGE_RISK` is enabled
+    /// (`"active"`, `"degraded_missing_sidecar"`, `"degraded_cold_start"`, or
+    /// `"degraded_invalid_sidecar"`). Omitted when the flag is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_risk_status: Option<String>,
 }
 
 impl MergeQueuePlanReport {
@@ -186,6 +208,9 @@ impl MergeQueuePlanReport {
         reason: impl Into<String>,
     ) -> Self {
         Self {
+            index_state: IndexState::Ready,
+            recovery_action: None,
+            source_freshness: SourceFreshness::default(),
             status: "degraded".to_string(),
             verified: false,
             csr_graph_available: false,
@@ -201,6 +226,7 @@ impl MergeQueuePlanReport {
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
             compatible_batches: Vec::new(),
+            experimental_risk_status: None,
         }
     }
 }
@@ -231,6 +257,16 @@ pub fn plan_merge_queue(
     targets: &[String],
     opts: &MergeQueuePlanOptions,
 ) -> Result<MergeQueuePlanReport> {
+    StoreQueryEngine::new(store).merge_queue_plan(repo_root, targets, opts)
+}
+
+pub(crate) fn plan_merge_queue_inner(
+    engine: &StoreQueryEngine<'_>,
+    repo_root: &Path,
+    targets: &[String],
+    opts: &MergeQueuePlanOptions,
+) -> Result<MergeQueuePlanReport> {
+    let store = engine.store();
     let started = Instant::now();
     let budget = if opts.budget_ms == 0 {
         Duration::from_millis(DEFAULT_MERGE_QUEUE_BUDGET_MS)
@@ -239,72 +275,108 @@ pub fn plan_merge_queue(
     };
     let deadline = started.checked_add(budget).unwrap_or(started);
 
-    let candidate_base = opts
+    let explicit_base = opts
         .base_ref
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .latest_generation_head_sha()
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            run_git_checked(repo_root, &["rev-parse", "HEAD"])
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .map(str::to_owned);
+    let indexed_head = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let current_head = run_git_checked(repo_root, &["rev-parse", "HEAD"])
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let head_drifted = explicit_base.is_none()
+        && matches!(
+            (indexed_head.as_deref(), current_head.as_deref()),
+            (Some(indexed), Some(current)) if indexed != current
+        );
+    let candidate_base = explicit_base.or(indexed_head).or(current_head);
+    let has_built_generation = store.latest_generation_id().ok().flatten().is_some();
+
+    let apply_head_drift = |report: &mut MergeQueuePlanReport| {
+        if head_drifted {
+            report.index_state = IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+            report.verified = false;
+        }
+    };
 
     if targets.is_empty() {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             candidate_base,
             "merge-queue planner requires at least one target",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             candidate_base,
             "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable merge-queue planning",
-        ));
+        );
+        if has_built_generation {
+            report.index_state = IndexState::Degraded;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        return Ok(report);
     };
 
     let Some(raw_base) = candidate_base else {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             None,
             "base revision could not be resolved for merge-queue planning",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
 
     let verify_base_spec = format!("{raw_base}^{{commit}}");
     let Ok(resolved_base_bytes) =
         run_git_checked(repo_root, &["rev-parse", "--verify", &verify_base_spec])
     else {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             None,
             format!("base revision '{raw_base}' could not be resolved for merge-queue planning"),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
     let Some(base_sha) = String::from_utf8(resolved_base_bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             None,
             format!("base revision '{raw_base}' resolved to an invalid commit SHA"),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
+
+    if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
+        let mut report = MergeQueuePlanReport::degraded(targets, Some(base_sha), reason);
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
+    }
 
     // Deduplicate while preserving deterministic caller order, capped at max_targets.
     let cap = opts.max_targets.clamp(1, MAX_MERGE_QUEUE_TARGETS);
@@ -320,11 +392,13 @@ pub fn plan_merge_queue(
         }
     }
     if unique_targets.is_empty() {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             Some(base_sha),
             "merge-queue planner requires at least one non-empty target",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     let mut truncated = unique_targets.len() > cap;
@@ -333,7 +407,6 @@ pub fn plan_merge_queue(
     }
 
     let lookup = CsrDigestLookup::from_reader(&csr_reader);
-    let query_engine = StoreQueryEngine::new(store);
     let mut precollected: Vec<PrecollectedMergeTarget> = Vec::with_capacity(unique_targets.len());
 
     for target in &unique_targets {
@@ -344,11 +417,13 @@ pub fn plan_merge_queue(
         let col = match collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target) {
             Ok(col) => col,
             Err(err) => {
-                return Ok(MergeQueuePlanReport::degraded(
+                let mut report = MergeQueuePlanReport::degraded(
                     targets,
                     Some(base_sha),
                     format!("failed to collect dirty nodes for target '{target}': {err}"),
-                ));
+                );
+                apply_head_drift(&mut report);
+                return Ok(report);
             }
         };
 
@@ -357,7 +432,7 @@ pub fn plan_merge_queue(
         let blast_radius = if seeds.is_empty() {
             0
         } else {
-            match query_engine.impact_layered_many(
+            match engine.impact_layered_many(
                 &seeds,
                 BLAST_IMPACT_TOKEN_BUDGET,
                 BLAST_IMPACT_MIN_CONFIDENCE,
@@ -384,11 +459,13 @@ pub fn plan_merge_queue(
     }
 
     if precollected.is_empty() {
-        return Ok(MergeQueuePlanReport::degraded(
+        let mut report = MergeQueuePlanReport::degraded(
             targets,
             Some(base_sha),
             "merge-queue planner wall-clock budget expired before analyzing any target",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     #[cfg(feature = "parse")]
@@ -399,12 +476,19 @@ pub fn plan_merge_queue(
             .to_string(),
     );
 
-    let mut report = plan_merge_queue_from_targets(
+    let exp_outcome = if is_change_risk_enabled() {
+        Some(load_change_risk_sidecar(store, repo_root))
+    } else {
+        None
+    };
+
+    let mut report = plan_merge_queue_from_targets_with_change_risk(
         &precollected,
         &csr_reader,
         Some(base_sha),
         opts,
         diagnostic_note,
+        exp_outcome.as_ref(),
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
@@ -418,6 +502,7 @@ pub fn plan_merge_queue(
             report.targets_analyzed, report.targets_requested
         ));
     }
+    apply_head_drift(&mut report);
     Ok(report)
 }
 
@@ -454,6 +539,27 @@ pub fn plan_merge_queue_from_targets(
     base_head_sha: Option<String>,
     opts: &MergeQueuePlanOptions,
     diagnostic_note: Option<String>,
+) -> MergeQueuePlanReport {
+    plan_merge_queue_from_targets_with_change_risk(
+        targets,
+        csr,
+        base_head_sha,
+        opts,
+        diagnostic_note,
+        None,
+    )
+}
+
+/// Pure N-by-N merge-queue planner with optional experimental per-repo tree-ensemble
+/// risk scoring (`DEVMAP_EXP_CHANGE_RISK`). When `change_risk_sidecar` is `None`,
+/// output is byte-identical to [`plan_merge_queue_from_targets`].
+pub fn plan_merge_queue_from_targets_with_change_risk(
+    targets: &[PrecollectedMergeTarget],
+    csr: &CsrGraphReader,
+    base_head_sha: Option<String>,
+    opts: &MergeQueuePlanOptions,
+    mut diagnostic_note: Option<String>,
+    change_risk_sidecar: Option<&SidecarLoadOutcome>,
 ) -> MergeQueuePlanReport {
     let n = targets.len();
     let cap = opts.limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
@@ -612,6 +718,40 @@ pub fn plan_merge_queue_from_targets(
     // Compute deterministic topological rank (Kahn's algorithm; cycles break deterministically).
     let topo_rank = compute_topological_ranks(n, &topo_edges, targets);
 
+    // Resolve experimental change-risk model status (only when flag was enabled).
+    let (active_model, experimental_risk_status) = match change_risk_sidecar {
+        None => (None, None),
+        Some(SidecarLoadOutcome::Loaded(model)) => (Some(model), Some("active".to_string())),
+        Some(SidecarLoadOutcome::Missing) => {
+            append_diagnostic_note(
+                &mut diagnostic_note,
+                "DEVMAP_EXP_CHANGE_RISK enabled but change-risk sidecar is missing; falling back to default heuristic scorer",
+            );
+            (None, Some("degraded_missing_sidecar".to_string()))
+        }
+        Some(SidecarLoadOutcome::ColdStart {
+            labeled_fix_commits,
+            min_required,
+        }) => {
+            append_diagnostic_note(
+                &mut diagnostic_note,
+                &format!(
+                    "DEVMAP_EXP_CHANGE_RISK cold-start fallback ({labeled_fix_commits} labeled fix commits < threshold {min_required}); falling back to default heuristic scorer"
+                ),
+            );
+            (None, Some("degraded_cold_start".to_string()))
+        }
+        Some(SidecarLoadOutcome::Invalid(reason)) => {
+            append_diagnostic_note(
+                &mut diagnostic_note,
+                &format!(
+                    "DEVMAP_EXP_CHANGE_RISK sidecar invalid ({reason}); falling back to default heuristic scorer"
+                ),
+            );
+            (None, Some("degraded_invalid_sidecar".to_string()))
+        }
+    };
+
     // Score each target deterministically.
     struct ScoredTarget {
         idx: usize,
@@ -622,6 +762,8 @@ pub fn plan_merge_queue_from_targets(
         touched_symbols: usize,
         hot_file_overlap: usize,
         topo_rank: usize,
+        experimental_risk_bps: Option<u32>,
+        experimental_top_features: Option<Vec<String>>,
     }
 
     let mut scored: Vec<ScoredTarget> = Vec::with_capacity(n);
@@ -644,29 +786,85 @@ pub fn plan_merge_queue_from_targets(
             }
         }
 
-        let risk_score = (t.blast_radius as u64)
+        let default_risk_score = (t.blast_radius as u64)
             .saturating_mul(10)
             .saturating_add((conflict_degree as u64).saturating_mul(25))
             .saturating_add((touched_symbols as u64).saturating_mul(3))
             .saturating_add((hot_overlap as u64).saturating_mul(15));
 
-        let risk_tier = if risk_score >= 80 || conflict_degree >= 2 {
+        let default_risk_tier = if default_risk_score >= 80 || conflict_degree >= 2 {
             "high"
-        } else if risk_score >= 20 || conflict_degree == 1 {
+        } else if default_risk_score >= 20 || conflict_degree == 1 {
             "medium"
         } else {
             "low"
         };
 
+        let (risk_score, risk_tier, experimental_risk_bps, experimental_top_features) =
+            if let Some(model) = active_model {
+                let mut call_fan_in = 0usize;
+                if !t.dirty.is_empty() {
+                    for u in 0..csr.node_count() as u32 {
+                        for &dst in csr.outgoing_edges(u) {
+                            if dst != u && t.dirty.contains(dst) {
+                                call_fan_in = call_fan_in.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                let diff_dispersion = t
+                    .touched_files
+                    .len()
+                    .saturating_add(t.delta.added_files.len());
+                let features = ChangeRiskFeatures {
+                    blast_radius: t.blast_radius as f64,
+                    call_fan_in: call_fan_in as f64,
+                    touched_symbols: touched_symbols as f64,
+                    hot_file_overlap: hot_overlap as f64,
+                    diff_dispersion: diff_dispersion as f64,
+                    ..Default::default()
+                };
+                match model.score(&features) {
+                    Ok(eval) => {
+                        let top = eval
+                            .top_features
+                            .into_iter()
+                            .map(|c| format!("{} ({:+.3})", c.feature, c.contribution))
+                            .collect();
+                        (
+                            eval.risk_score,
+                            eval.risk_tier,
+                            Some(eval.risk_bps),
+                            Some(top),
+                        )
+                    }
+                    Err(_) => (
+                        default_risk_score,
+                        default_risk_tier.to_string(),
+                        None,
+                        None,
+                    ),
+                }
+            } else {
+                (
+                    default_risk_score,
+                    default_risk_tier.to_string(),
+                    None,
+                    None,
+                )
+            };
+
         scored.push(ScoredTarget {
             idx,
             risk_score,
-            risk_tier: risk_tier.to_string(),
+            risk_tier,
             blast_radius: t.blast_radius,
             conflict_degree,
             touched_symbols,
             hot_file_overlap: hot_overlap,
             topo_rank: topo_rank[idx],
+            experimental_risk_bps,
+            experimental_top_features,
         });
     }
 
@@ -749,6 +947,8 @@ pub fn plan_merge_queue_from_targets(
             hot_file_overlap: s.hot_file_overlap,
             batch_index: assigned_batch[s.idx],
             rank: pos + 1,
+            experimental_risk_bps: s.experimental_risk_bps,
+            experimental_top_features: s.experimental_top_features,
         })
         .collect();
 
@@ -756,6 +956,9 @@ pub fn plan_merge_queue_from_targets(
     let status = if has_conflicts { "conflicts" } else { "clean" };
 
     MergeQueuePlanReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
+        source_freshness: SourceFreshness::default(),
         status: status.to_string(),
         verified: true,
         csr_graph_available: true,
@@ -771,6 +974,17 @@ pub fn plan_merge_queue_from_targets(
         recommended_order,
         conflict_matrix,
         compatible_batches,
+        experimental_risk_status,
+    }
+}
+
+fn append_diagnostic_note(slot: &mut Option<String>, message: &str) {
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(message);
+        }
+        _ => *slot = Some(message.to_string()),
     }
 }
 
@@ -1083,5 +1297,512 @@ mod tests {
         assert!(!report.csr_graph_available);
         assert_eq!(report.has_conflicts, None);
         assert!(report.degraded_reason.is_some());
+        assert_eq!(report.index_state, IndexState::Unbuilt);
+        assert!(report.recovery_action.is_some());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn merge_queue_plan_index_health_unbuilt_degraded_and_head_drift() {
+        use std::process::Command;
+
+        let root = scratch_path("mq-health-states");
+        let anchor = root.join("anchor");
+        std::fs::create_dir_all(anchor.join("src")).unwrap();
+        std::fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&anchor)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&anchor)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let db = anchor.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+        // 1. Unbuilt store -> IndexState::Unbuilt, recovery_action, verified == false.
+        let unbuilt_store = Store::open(&db).unwrap();
+        let unbuilt = plan_merge_queue(
+            &anchor,
+            &unbuilt_store,
+            &["main".to_string()],
+            &MergeQueuePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(unbuilt.index_state, IndexState::Unbuilt);
+        assert!(!unbuilt.verified);
+        assert!(
+            unbuilt
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "unbuilt store must attach recovery_action: {unbuilt:?}"
+        );
+        drop(unbuilt_store);
+
+        // Build index at initial commit.
+        let build_store = Store::open(&db).unwrap();
+        build_store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![devmap_extract::extract_file(
+            "src/lib.rs",
+            &std::fs::read_to_string(anchor.join("src/lib.rs")).unwrap(),
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        build_store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        let _ = build_store.write_latest_csr_sidecar().unwrap();
+        drop(build_store);
+
+        // 2. HEAD advances past the indexed commit with base_ref omitted ->
+        //    IndexState::Stale, verified == false, recovery_action.
+        run_git(&["commit", "--allow-empty", "-m", "advance head"]);
+        let stale_store = Store::open(&db).unwrap();
+        let stale = plan_merge_queue(
+            &anchor,
+            &stale_store,
+            &["main".to_string()],
+            &MergeQueuePlanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            stale.index_state,
+            IndexState::Stale,
+            "HEAD drift with omitted base_ref must stamp IndexState::Stale: {stale:?}"
+        );
+        assert!(!stale.verified);
+        assert!(
+            stale
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "stale HEAD drift must attach recovery_action: {stale:?}"
+        );
+        drop(stale_store);
+
+        // 3. Built store with missing/unreadable CSR sidecar ->
+        //    IndexState::Degraded, verified == false, recovery_action.
+        let degraded_store = Store::open_read_only(&db).unwrap();
+        let _ = std::fs::remove_file(Store::csr_sidecar_path(&db));
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+        raw.execute("DROP VIEW generation_edges", []).unwrap();
+        drop(raw);
+        let degraded = plan_merge_queue(
+            &anchor,
+            &degraded_store,
+            &["main".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some("main".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            degraded.index_state,
+            IndexState::Degraded,
+            "built store with missing CSR sidecar must stamp IndexState::Degraded: {degraded:?}"
+        );
+        assert!(!degraded.verified);
+        assert!(
+            degraded
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_plan_omits_experimental_fields_and_preserves_heuristic_scores() {
+        let csr = build_csr(4, &[(0, 1)]);
+        let targets = vec![
+            make_target("low", &[2], &["src/low.rs"], &[], 1),
+            make_target("high", &[0], &["src/high.rs"], &[], 10),
+        ];
+        let opts = MergeQueuePlanOptions::default();
+
+        let default_report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        let json = serde_json::to_string(&default_report).expect("serialize default report");
+        assert!(
+            !json.contains("experimental_risk_status"),
+            "default JSON must omit experimental_risk_status"
+        );
+        assert!(
+            !json.contains("experimental_risk_bps"),
+            "default JSON must omit experimental_risk_bps"
+        );
+        assert!(
+            !json.contains("experimental_top_features"),
+            "default JSON must omit experimental_top_features"
+        );
+        // Heuristic: low => 1*10 + 0*25 + 1*3 + 0*15 = 13; high => 10*10 + 0*25 + 1*3 + 0*15 = 103
+        assert_eq!(default_report.targets[0].target, "low");
+        assert_eq!(default_report.targets[0].risk_score, 13);
+        assert_eq!(default_report.targets[1].target, "high");
+        assert_eq!(default_report.targets[1].risk_score, 103);
+    }
+
+    #[test]
+    fn experimental_change_risk_scores_with_model_and_falls_back_on_missing_or_cold_start() {
+        use crate::change_risk::{
+            ChangeRiskModel, DecisionTree, TreeNode, CHANGE_RISK_SCHEMA_VERSION,
+            DEFAULT_MIN_LABELED_FIXES,
+        };
+
+        let csr = build_csr(4, &[(0, 1)]);
+        let targets = vec![
+            make_target("t_small", &[2], &["src/small.rs"], &[], 1),
+            make_target("t_big", &[0], &["src/big.rs"], &[], 10),
+        ];
+        let opts = MergeQueuePlanOptions::default();
+        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        // 1. Missing sidecar falls back to baseline scores and reports degraded experimental status.
+        let missing = plan_merge_queue_from_targets_with_change_risk(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            Some(&SidecarLoadOutcome::Missing),
+        );
+        assert_eq!(
+            missing.experimental_risk_status.as_deref(),
+            Some("degraded_missing_sidecar")
+        );
+        assert_eq!(missing.targets, baseline.targets);
+        assert_eq!(missing.recommended_order, baseline.recommended_order);
+
+        // 2. Cold-start sidecar falls back to baseline scores and reports cold-start status.
+        let cold = plan_merge_queue_from_targets_with_change_risk(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            Some(&SidecarLoadOutcome::ColdStart {
+                labeled_fix_commits: 4,
+                min_required: DEFAULT_MIN_LABELED_FIXES,
+            }),
+        );
+        assert_eq!(
+            cold.experimental_risk_status.as_deref(),
+            Some("degraded_cold_start")
+        );
+        assert_eq!(cold.targets, baseline.targets);
+
+        // 3. Valid sidecar scores targets deterministically with top contributing features.
+        let model = ChangeRiskModel {
+            schema_version: CHANGE_RISK_SCHEMA_VERSION,
+            model_id: "mq-test-v1".to_string(),
+            repo_id: "example/repo".to_string(),
+            trained_at_commit: None,
+            feature_names: vec!["blast_radius".to_string()],
+            labeled_fix_commits: 50,
+            total_training_commits: 500,
+            min_labeled_fixes: DEFAULT_MIN_LABELED_FIXES,
+            base_score: 0.0,
+            learning_rate: 1.0,
+            trees: vec![DecisionTree {
+                nodes: vec![
+                    TreeNode::Split {
+                        feature_index: 0,
+                        threshold: 5.0,
+                        left: 1,
+                        right: 2,
+                    },
+                    TreeNode::Leaf { value: -1.5 },
+                    TreeNode::Leaf { value: 2.0 },
+                ],
+            }],
+        };
+        let active = plan_merge_queue_from_targets_with_change_risk(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            Some(&SidecarLoadOutcome::Loaded(model)),
+        );
+        assert_eq!(active.experimental_risk_status.as_deref(), Some("active"));
+        assert_eq!(active.recommended_order, vec!["t_small", "t_big"]);
+        assert!(active.targets[0].risk_score < active.targets[1].risk_score);
+        assert!(active.targets[0].experimental_risk_bps.is_some());
+        assert!(active.targets[1]
+            .experimental_top_features
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|s| s.starts_with("blast_radius"))));
+    }
+
+    #[cfg(feature = "parse")]
+    fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "DevMap Test")
+            .env("GIT_AUTHOR_EMAIL", "test@devmap.local")
+            .env("GIT_COMMITTER_NAME", "DevMap Test")
+            .env("GIT_COMMITTER_EMAIL", "test@devmap.local")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    }
+
+    #[cfg(feature = "parse")]
+    fn index_git_tree_at_head(repo: &Path, rels: &[&str]) -> (PathBuf, String) {
+        let db_path = repo.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let canon = repo.canonicalize().unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        let exts: Vec<_> = rels
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &std::fs::read_to_string(repo.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let head_sha = run_git_ok(repo, &["rev-parse", "HEAD"]);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+        (db_path, head_sha)
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn mismatched_head_indexed_store_returns_degraded_unverified() {
+        let repo = scratch_path("base-sha-mismatch");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        std::fs::write(repo.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-A prepends code shifting byte offsets and edits alpha().
+        run_git_ok(&repo, &["checkout", "-b", "pr-a"]);
+        let pr_a_src = format!(
+            "pub fn spacer() -> i32 {{\n    let pad = 10;\n    pad * 2\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        std::fs::write(repo.join("src/shared.rs"), pr_a_src).unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-a"]);
+        let head_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-B edits alpha() relative to base.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-b"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-b"]);
+        let sib_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Build DevMap store + CSR sidecar at PR-A head commit (mismatched vs base_sha).
+        run_git_ok(&repo, &["checkout", &head_sha]);
+        let (db_path, indexed_sha) = index_git_tree_at_head(&repo, &["src/shared.rs"]);
+        assert_eq!(indexed_sha, head_sha);
+
+        let store = Store::open(&db_path).unwrap();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &[head_sha.clone(), sib_sha],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(
+            report.status, "degraded",
+            "mismatched store must degrade: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be populated");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed commit ({head_sha}) and base commit ({base_sha}): {reason}"
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn base_indexed_store_returns_verified_plan_with_accurate_symbol_conflicts() {
+        let repo = scratch_path("base-sha-verified");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        std::fs::write(repo.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/shared.rs"]);
+
+        // PR-A expands alpha() body (shifting beta() byte offsets on its branch) without touching beta().
+        run_git_ok(&repo, &["checkout", "-b", "pr-a"]);
+        let pr_a_src = base_src.replace(
+            "    let x = 1;\n    x + 1",
+            "    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let x = 10;\n    x + pad_c",
+        );
+        std::fs::write(repo.join("src/shared.rs"), pr_a_src).unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-a"]);
+        let pr_a_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-B also edits alpha() from base -> direct symbol conflict with PR-A.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-b"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-b"]);
+        let pr_b_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-C edits only beta() -> disjoint from PR-A and PR-B.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-c"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let y = 2;", "let y = 200;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-c"]);
+        let pr_c_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        let store = Store::open(&db_path).unwrap();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &[pr_a_sha.clone(), pr_b_sha.clone(), pr_c_sha.clone()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "expected conflicts: {report:?}");
+        assert!(report.verified, "base-indexed store must be verified");
+        assert!(report.csr_graph_available);
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(report.targets_analyzed, 3);
+        assert!(
+            report.conflict_matrix.iter().any(|edge| {
+                ((edge.target_a == pr_a_sha && edge.target_b == pr_b_sha)
+                    || (edge.target_a == pr_b_sha && edge.target_b == pr_a_sha))
+                    && edge.direct_symbol_overlap > 0
+                    && edge
+                        .direct_symbols
+                        .iter()
+                        .any(|sym| sym.qualified_name.contains("alpha"))
+            }),
+            "expected direct conflict on alpha between PR-A and PR-B: {:?}",
+            report.conflict_matrix
+        );
+        assert!(
+            !report
+                .conflict_matrix
+                .iter()
+                .any(|edge| edge.target_a == pr_c_sha || edge.target_b == pr_c_sha),
+            "disjoint PR-C editing beta must not conflict: {:?}",
+            report.conflict_matrix
+        );
     }
 }

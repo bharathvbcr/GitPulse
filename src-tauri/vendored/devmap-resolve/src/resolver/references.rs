@@ -598,24 +598,61 @@ impl Resolver {
                     .is_none()
                     .then_some(reference.span.start_byte);
                 match self.object_member_target(&ext.file_path, receiver, name, use_at) {
+                    jsobjects::ObjectMember::Absent => {
+                        match self.structural_member_target(
+                            &ext.file_path,
+                            reference.enclosing_symbol.as_deref(),
+                            receiver,
+                            None,
+                            None,
+                            chained_call,
+                            name,
+                            true,
+                        ) {
+                            jsobjects::ObjectMember::Absent => self.factory_member_target(
+                                &ext.file_path,
+                                reference.enclosing_symbol.as_deref(),
+                                receiver,
+                                None,
+                                chained_call,
+                                name,
+                            ),
+                            decided => decided,
+                        }
+                    }
+                    decided => decided,
+                }
+            } else if exact_binding.is_some() {
+                match self.structural_member_target(
+                    &ext.file_path,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                    first_binding,
+                    exact_binding,
+                    false,
+                    name,
+                    true,
+                ) {
                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                         &ext.file_path,
                         reference.enclosing_symbol.as_deref(),
                         receiver,
-                        None,
-                        chained_call,
+                        exact_binding,
+                        false,
                         name,
                     ),
                     decided => decided,
                 }
-            } else if exact_binding.is_some() {
-                self.factory_member_target(
+            } else if first_binding.is_some() {
+                self.structural_member_target(
                     &ext.file_path,
                     reference.enclosing_symbol.as_deref(),
                     receiver,
-                    exact_binding,
+                    first_binding,
+                    None,
                     false,
                     name,
+                    true,
                 )
             } else {
                 jsobjects::ObjectMember::Absent

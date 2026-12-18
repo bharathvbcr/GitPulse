@@ -2935,8 +2935,8 @@ mod tests {
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(
             manifest.tools.len(),
-            35,
-            "manifest must declare all 35 tools"
+            38,
+            "manifest must declare all 38 tools"
         );
 
         let core_count = manifest

@@ -840,6 +840,16 @@ pub(super) fn collect_site_bindings<'tree>(
                     .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
         });
     let mut js_blocks = JsBlockIndex::default();
+    let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    fn dotted_root(recv: &str) -> Option<&str> {
+        let (first, _) = recv.split_once('.')?;
+        (!first.is_empty()
+            && !matches!(first, "this" | "super")
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .then_some(first)
+    }
     let inputs = calls
         .iter()
         .map(|call| {
@@ -849,6 +859,15 @@ pub(super) fn collect_site_bindings<'tree>(
                 false,
             )
         })
+        .chain(
+            calls
+                .iter()
+                .filter(move |_| is_js_ts)
+                .filter_map(move |call| {
+                    let root = dotted_root(call.receiver_expr.as_deref()?)?;
+                    Some((&call.span, root, false))
+                }),
+        )
         .chain(
             references
                 .iter()
@@ -864,6 +883,21 @@ pub(super) fn collect_site_bindings<'tree>(
                         r.receiver_expr.as_deref().unwrap_or(&r.name),
                         r.kind == ReferenceKind::Name,
                     )
+                }),
+        )
+        .chain(
+            references
+                .iter()
+                .filter(move |r| {
+                    is_js_ts
+                        && matches!(
+                            r.kind,
+                            ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+                        )
+                })
+                .filter_map(move |r| {
+                    let root = dotted_root(r.receiver_expr.as_deref()?)?;
+                    Some((&r.span, root, false))
                 }),
         );
     for (span, name, is_name_reference) in inputs {
@@ -1016,6 +1050,22 @@ pub(super) fn collect_site_bindings<'tree>(
                             let mut declared_type =
                                 binding_declared_type_for(&declared_types, &scope_name, name);
                             let mut initializer = initializer_at(&initializers, name, node, scope);
+                            if initializer.is_none()
+                                && declared_type.is_none()
+                                && matches!(lang, "javascript" | "typescript" | "tsx")
+                            {
+                                // `const { store, graph } = makeStore(); store.openRepo()`:
+                                // record the destructured call property (`makeStore().store`)
+                                // so the resolver's structural object-type table can resolve
+                                // downstream member calls on `store`.
+                                if let Some((member, receiver)) =
+                                    with_destructured_call_members(scope, source, |members| {
+                                        members.get(name).cloned().flatten()
+                                    })
+                                {
+                                    initializer = Some(format!("{receiver}.{member}"));
+                                }
+                            }
                             // The binder above this very use, where the
                             // function's text states its type — a `MutexGuard`
                             // from `Ok(guard)`, a loop variable over a `Vec<T>`.
@@ -1030,8 +1080,13 @@ pub(super) fn collect_site_bindings<'tree>(
                             if lang == "rust" {
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
-                                } else if let Some(hint) = binders.binder_hint(node, name, scope) {
-                                    initializer = Some(hint);
+                                } else {
+                                    if binders.binder_shadows_param(node, name, scope) {
+                                        declared_type = None;
+                                    }
+                                    if let Some(hint) = binders.binder_hint(node, name, scope) {
+                                        initializer = Some(hint);
+                                    }
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
@@ -1040,17 +1095,13 @@ pub(super) fn collect_site_bindings<'tree>(
                                 && declared_type.is_none())
                             .then(|| kotlin_lambda_param_of(scope, source, name))
                             .flatten();
-                            let element_of = (has_js_elements && declared_type.is_none())
-                                .then(|| {
-                                    js_ts_element_of_at(
-                                        node,
-                                        Some(scope),
-                                        source,
-                                        name,
-                                        &mut js_blocks,
-                                    )
-                                })
-                                .flatten();
+                            let element_of = if lang == "rust" && declared_type.is_none() {
+                                binders.binder_element_of(node, name, scope)
+                            } else if has_js_elements && declared_type.is_none() {
+                                js_ts_element_of_at(node, Some(scope), source, name, &mut js_blocks)
+                            } else {
+                                None
+                            };
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -1274,6 +1325,9 @@ pub(super) fn binding_initializers(
         let Some(shape) = reference.initializer_shape(calls) else {
             continue;
         };
+        if is_transparent_svelte_rune_shape(&shape) {
+            continue;
+        }
         let extent_end = calls
             .iter()
             .filter(|call| {
@@ -2187,8 +2241,12 @@ pub(super) fn collect_scope_locals(
                     collect_parameter_names(node, source, entry);
                     // X40. A type parameter is bound by this signature exactly as a
                     // value parameter is, and the resolver reads both from the same
-                    // per-scope set.
-                    collect_type_parameter_names(node, source, entry);
+                    // per-scope set. Rust skips in-scope generic type parameters at
+                    // reference-extraction time and separates value/type namespaces,
+                    // so Rust type parameters must not pollute value `scope_locals`.
+                    if lang != "rust" {
+                        collect_type_parameter_names(node, source, entry);
+                    }
                     if lang == "swift" {
                         // A dotted key (`open.transform`) types a member path, not a name.
                         entry.extend(
@@ -2651,11 +2709,26 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
 
 pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String> {
     let origin = node;
-    for _ in 0..4 {
+    let mut steps = 0usize;
+    let mut rune_hops = 0usize;
+    while steps < 4 {
         // The child of `node` this climb came up through: `origin` is in
         // exactly that child's subtree and no other.
         let came_from = node;
         node = bounded_parent(node)?;
+        // Transparent Svelte 5 rune wrappers (`$state(untrack(fn()))`) add
+        // `arguments` + `call_expression` levels that should not exhaust the
+        // 4-step climb budget.
+        if rune_hops < 6
+            && (is_transparent_svelte_rune_call(node, source)
+                || (node.kind() == "arguments"
+                    && bounded_parent(node)
+                        .is_some_and(|p| is_transparent_svelte_rune_call(p, source))))
+        {
+            rune_hops += 1;
+        } else {
+            steps += 1;
+        }
         if node.kind() == "assignment" {
             if let Some(field) = python_self_field_binding(node, origin, source) {
                 return Some(field);
@@ -3082,14 +3155,34 @@ fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a
                 current = parent;
             }
             "type_arguments" => {
-                let generic = bounded_parent(parent).filter(|p| p.kind() == "generic_type")?;
-                let head = generic
-                    .child_by_field_name("name")
-                    .or_else(|| generic.named_child(0))?;
-                if get_node_text(head, source) != "Readonly" || parent.named_child_count() != 1 {
+                let owner = bounded_parent(parent)?;
+                if owner.kind() == "generic_type" {
+                    let head = owner
+                        .child_by_field_name("name")
+                        .or_else(|| owner.named_child(0))?;
+                    if get_node_text(head, source) != "Readonly" || parent.named_child_count() != 1
+                    {
+                        return None;
+                    }
+                    current = owner;
+                } else if owner.kind() == "call_expression"
+                    && parent.named_child_count() == 1
+                    && is_svelte_typed_rune_call(owner, source)
+                {
+                    current = owner;
+                    // Peel outer parentheses around `$state<T>(...)`.
+                    for _ in 0..4 {
+                        if let Some(p) = bounded_parent(current)
+                            .filter(|p| p.kind() == "parenthesized_expression")
+                        {
+                            current = p;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
                     return None;
                 }
-                current = generic;
             }
             "variable_declarator"
             | "required_parameter"
@@ -3105,16 +3198,23 @@ fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a
 
 /// The local variable a TypeScript `variable_declarator` type annotation types:
 /// `const x: Service = ...`, `let x: Service | null = null`,
-/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`.
+/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`,
+/// or a Svelte 5 rune call generic type argument when no explicit `: Type`
+/// annotation is present (`let x = $state<Service>(...)`,
+/// `let x = $state.raw<Service>(...)`, `const x = $derived<Service>(...)`).
 pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
     let (parent, type_child) = ts_climb_type_annotation(node, source)?;
     if parent.kind() != "variable_declarator" || js_node_in_anonymous_callable(parent, source) {
         return None;
     }
-    if !parent
+    let from_explicit_type = parent
         .child_by_field_name("type")
-        .is_some_and(|ty| ty.id() == type_child.id())
-    {
+        .is_some_and(|ty| ty.id() == type_child.id());
+    let from_rune_value = parent.child_by_field_name("type").is_none()
+        && parent
+            .child_by_field_name("value")
+            .is_some_and(|val| val.id() == type_child.id());
+    if !from_explicit_type && !from_rune_value {
         return None;
     }
     let name_node = parent
@@ -3122,6 +3222,453 @@ pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String>
         .filter(|n| n.kind() == "identifier")?;
     let name = get_node_text(name_node, source);
     is_user_ident(&name).then_some(name)
+}
+
+/// Whether `node` is a Svelte 5 typed rune call (`$state<T>(...)`,
+/// `$state.raw<T>(...)`, `$derived<T>(...)`).
+fn is_svelte_typed_rune_call(node: Node, source: &str) -> bool {
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    match func.kind() {
+        "identifier" => matches!(get_node_text(func, source).as_str(), "$state" | "$derived"),
+        "member_expression" => {
+            let obj = func
+                .child_by_field_name("object")
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| get_node_text(n, source));
+            let prop = func
+                .child_by_field_name("property")
+                .map(|n| get_node_text(n, source));
+            obj.as_deref() == Some("$state") && prop.as_deref() == Some("raw")
+        }
+        _ => false,
+    }
+}
+
+/// Whether `node` is a transparent Svelte 5 rune wrapper call (`$state(...)`,
+/// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) whose runtime value is
+/// its inner argument rather than the wrapper itself.
+pub(super) fn is_transparent_svelte_rune_call(node: Node, source: &str) -> bool {
+    if is_svelte_typed_rune_call(node, source) {
+        return true;
+    }
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    node.child_by_field_name("function")
+        .filter(|f| f.kind() == "identifier")
+        .is_some_and(|f| get_node_text(f, source) == "untrack")
+}
+
+/// Whether an initializer shape names a transparent Svelte 5 rune wrapper.
+fn is_transparent_svelte_rune_shape(shape: &str) -> bool {
+    matches!(shape, "$state" | "$state.raw" | "$derived" | "untrack")
+}
+
+/// The single generic type argument of `$state<T>(...)`, `$state.raw<T>(...)`,
+/// or `$derived<T>(...)`, peeling outer parentheses.
+pub(super) fn ts_svelte_rune_type_arg<'a>(mut node: Node<'a>, source: &str) -> Option<Node<'a>> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    if !is_svelte_typed_rune_call(node, source) {
+        return None;
+    }
+    let type_args = node.child_by_field_name("type_arguments")?;
+    if type_args.named_child_count() != 1 {
+        return None;
+    }
+    type_args.named_child(0)
+}
+
+/// Peel transparent Svelte 5 rune calls (`$state(...)`, `$state.raw(...)`,
+/// `$derived(...)`, `untrack(...)`) and parentheses to reach the inner value
+/// expression.
+pub(super) fn ts_unwrap_transparent_svelte_rune_value<'a>(
+    mut node: Node<'a>,
+    source: &str,
+) -> Node<'a> {
+    for _ in 0..6 {
+        if node.kind() == "parenthesized_expression" {
+            if let Some(inner) = node.named_child(0) {
+                node = inner;
+                continue;
+            }
+            break;
+        }
+        if is_transparent_svelte_rune_call(node, source) {
+            if let Some(arg) = node
+                .child_by_field_name("arguments")
+                .filter(|args| args.named_child_count() == 1)
+                .and_then(|args| args.named_child(0))
+            {
+                node = arg;
+                continue;
+            }
+        }
+        break;
+    }
+    node
+}
+
+/// Extract a single nominal or generic-head type name from a TypeScript type
+/// node (`TabState`, `TabState | null`, `Readonly<TabState>`, `Map<K, V>`),
+/// matching `ts_climb_type_annotation`'s admissibility rules.
+fn ts_admissible_binding_type_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                let head_name = get_node_text(head, source);
+                if head_name == "Readonly" {
+                    let args = node.child_by_field_name("type_arguments")?;
+                    if args.named_child_count() != 1 {
+                        return None;
+                    }
+                    node = args.named_child(0)?;
+                    continue;
+                }
+                return (head.kind() == "type_identifier" && is_user_ident(&head_name))
+                    .then_some(head_name);
+            }
+            "type_identifier" => {
+                let name = get_node_text(node, source);
+                return is_user_ident(&name).then_some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Collect property signature type nodes from a TypeScript type expression
+/// (`object_type`, same-file `interface_declaration` / `type_alias_declaration`,
+/// `intersection_type`, `Readonly<...>`), with cycle and depth guards.
+fn collect_ts_object_property_types<'a>(
+    mut node: Node<'a>,
+    source: &str,
+    same_file_interfaces: &HashMap<String, Node<'a>>,
+    same_file_type_aliases: &HashMap<String, Node<'a>>,
+    visited: &mut HashSet<String>,
+    depth: usize,
+    out: &mut HashMap<String, Node<'a>>,
+) {
+    if depth >= 6 || walk_deadline_passed() {
+        return;
+    }
+    for _ in 0..6 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                let Some(inner) = node.named_child(0) else {
+                    return;
+                };
+                node = inner;
+            }
+            "generic_type" => {
+                let Some(head) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))
+                else {
+                    return;
+                };
+                if get_node_text(head, source) == "Readonly" {
+                    let Some(inner) = node
+                        .child_by_field_name("type_arguments")
+                        .filter(|a| a.named_child_count() == 1)
+                        .and_then(|a| a.named_child(0))
+                    else {
+                        return;
+                    };
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    match node.kind() {
+        "object_type" | "interface_body" => {
+            let mut cursor = node.walk();
+            for member in node.named_children(&mut cursor) {
+                if member.kind() != "property_signature" {
+                    continue;
+                }
+                let Some(prop_name_node) = member.child_by_field_name("name") else {
+                    continue;
+                };
+                let Some(prop_ty_node) = member.child_by_field_name("type") else {
+                    continue;
+                };
+                let raw_name = get_node_text(prop_name_node, source);
+                let prop_name = raw_name.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !prop_name.is_empty() {
+                    out.entry(prop_name.to_string()).or_insert(prop_ty_node);
+                }
+            }
+        }
+        "intersection_type" => {
+            let mut cursor = node.walk();
+            for member in node.named_children(&mut cursor) {
+                collect_ts_object_property_types(
+                    member,
+                    source,
+                    same_file_interfaces,
+                    same_file_type_aliases,
+                    visited,
+                    depth + 1,
+                    out,
+                );
+            }
+        }
+        "type_identifier" => {
+            let name = get_node_text(node, source);
+            if name.is_empty() || !visited.insert(name.clone()) {
+                return;
+            }
+            if let Some(&iface) = same_file_interfaces.get(&name) {
+                if let Some(body) = iface.child_by_field_name("body") {
+                    collect_ts_object_property_types(
+                        body,
+                        source,
+                        same_file_interfaces,
+                        same_file_type_aliases,
+                        visited,
+                        depth + 1,
+                        out,
+                    );
+                }
+                let mut cursor = iface.walk();
+                for child in iface.named_children(&mut cursor) {
+                    if child.kind() == "extends_type_clause" {
+                        let mut ext_cur = child.walk();
+                        for base in child.named_children(&mut ext_cur) {
+                            let base_ident = if base.kind() == "generic_type" {
+                                base.child_by_field_name("name")
+                                    .or_else(|| base.named_child(0))
+                            } else {
+                                Some(base)
+                            };
+                            if let Some(base_ident) = base_ident {
+                                collect_ts_object_property_types(
+                                    base_ident,
+                                    source,
+                                    same_file_interfaces,
+                                    same_file_type_aliases,
+                                    visited,
+                                    depth + 1,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if let Some(&alias) = same_file_type_aliases.get(&name) {
+                if let Some(val) = alias.child_by_field_name("value") {
+                    collect_ts_object_property_types(
+                        val,
+                        source,
+                        same_file_interfaces,
+                        same_file_type_aliases,
+                        visited,
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+            visited.remove(&name);
+        }
+        _ => {}
+    }
+}
+
+/// Extract general property types from typed Svelte 5 `$props()` object
+/// destructuring (`let { a, b }: Props = $props()` and
+/// `let { a, b }: { a: A; b: B } = $props()`), emitting `ReferenceKind::Type`
+/// references with `assigned_to`, `JS_BUILTIN_SLOT`, and `JS_ELEMENT_SLOT`.
+pub(super) fn collect_svelte_props_type_refs(
+    root: Node,
+    source: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) {
+    if !source.contains("$props") {
+        return;
+    }
+    let mut same_file_interfaces: HashMap<String, Node> = HashMap::new();
+    let mut same_file_type_aliases: HashMap<String, Node> = HashMap::new();
+    let mut props_decls: Vec<(Node, Node, Node)> = Vec::new();
+
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut steps = 0usize;
+    while let Some(node) = stack.pop() {
+        steps += 1;
+        if steps.is_multiple_of(4096) && walk_deadline_passed() {
+            return;
+        }
+        match node.kind() {
+            "interface_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = get_node_text(name_node, source);
+                    if !name.is_empty() {
+                        same_file_interfaces.entry(name).or_insert(node);
+                    }
+                }
+            }
+            "type_alias_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = get_node_text(name_node, source);
+                    if !name.is_empty() {
+                        same_file_type_aliases.entry(name).or_insert(node);
+                    }
+                }
+            }
+            "variable_declarator" if !js_node_in_anonymous_callable(node, source) => {
+                if let (Some(pat), Some(ty), Some(mut val)) = (
+                    node.child_by_field_name("name")
+                        .filter(|n| n.kind() == "object_pattern"),
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("value"),
+                ) {
+                    for _ in 0..4 {
+                        if val.kind() == "parenthesized_expression" {
+                            if let Some(inner) = val.named_child(0) {
+                                val = inner;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let is_props_call = val.kind() == "call_expression"
+                        && val
+                            .child_by_field_name("function")
+                            .filter(|f| f.kind() == "identifier")
+                            .is_some_and(|f| get_node_text(f, source) == "$props");
+                    if is_props_call {
+                        props_decls.push((node, pat, ty));
+                    }
+                }
+            }
+            _ => {}
+        }
+        push_named_children(node, &mut cursor, &mut stack);
+    }
+
+    for (decl_node, pattern, type_ann) in props_decls {
+        if walk_deadline_passed() {
+            return;
+        }
+        let mut prop_types: HashMap<String, Node> = HashMap::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        collect_ts_object_property_types(
+            type_ann,
+            source,
+            &same_file_interfaces,
+            &same_file_type_aliases,
+            &mut visited,
+            0,
+            &mut prop_types,
+        );
+        if prop_types.is_empty() {
+            continue;
+        }
+        let mut pcursor = pattern.walk();
+        for child in pattern.named_children(&mut pcursor) {
+            let (prop_key, local_name) = match child.kind() {
+                "shorthand_property_identifier_pattern" => {
+                    let name = get_node_text(child, source).trim().to_string();
+                    (name.clone(), name)
+                }
+                "object_assignment_pattern" => {
+                    let Some(left) = child
+                        .child_by_field_name("left")
+                        .filter(|n| n.kind() == "shorthand_property_identifier_pattern")
+                    else {
+                        continue;
+                    };
+                    let name = get_node_text(left, source).trim().to_string();
+                    (name.clone(), name)
+                }
+                "pair_pattern" => {
+                    let (Some(key), Some(val)) = (
+                        child.child_by_field_name("key"),
+                        child.child_by_field_name("value"),
+                    ) else {
+                        continue;
+                    };
+                    let key_name = get_node_text(key, source)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_string();
+                    let local = if val.kind() == "identifier" {
+                        get_node_text(val, source).trim().to_string()
+                    } else if val.kind() == "assignment_pattern" {
+                        val.child_by_field_name("left")
+                            .filter(|n| n.kind() == "identifier")
+                            .map(|n| get_node_text(n, source).trim().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    (key_name, local)
+                }
+                _ => continue,
+            };
+            if local_name.is_empty() || !is_user_ident(&local_name) {
+                continue;
+            }
+            let Some(&prop_ty_node) = prop_types.get(&prop_key) else {
+                continue;
+            };
+            if let Some(builtin) = ts_type_annotation_builtin_name(prop_ty_node, source) {
+                references.push(extracted_reference(
+                    decl_node,
+                    source,
+                    file_symbol_name,
+                    builtin.to_string(),
+                    ReferenceKind::Type,
+                    Some(format!("{local_name}{}", crate::model::JS_BUILTIN_SLOT)),
+                ));
+            }
+            if let Some(elem_type) = ts_type_annotation_collection_element(prop_ty_node, source) {
+                references.push(extracted_reference(
+                    decl_node,
+                    source,
+                    file_symbol_name,
+                    elem_type,
+                    ReferenceKind::Type,
+                    Some(format!("{local_name}{}", crate::model::JS_ELEMENT_SLOT)),
+                ));
+            }
+            if let Some(type_name) = ts_admissible_binding_type_name(prop_ty_node, source) {
+                references.push(extracted_reference(
+                    decl_node,
+                    source,
+                    file_symbol_name,
+                    type_name,
+                    ReferenceKind::Type,
+                    Some(local_name),
+                ));
+            }
+        }
+    }
 }
 
 /// Whether `node` sits directly inside an anonymous JS/TS callable
@@ -3329,6 +3876,55 @@ fn ts_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool 
                         if get_node_text(param_name, source).trim() == name {
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        current = bounded_parent(cur);
+    }
+    false
+}
+
+/// Whether `name` is declared as a generic type parameter (`<T>`) on any
+/// enclosing Rust item (`function_item`, `function_signature_item`, `impl_item`,
+/// `struct_item`, `enum_item`, `union_item`, `trait_item`, or `type_item`).
+pub(crate) fn rust_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool {
+    let mut current = Some(node);
+    for _ in 0..64 {
+        let Some(cur) = current else {
+            break;
+        };
+        if matches!(
+            cur.kind(),
+            "function_item"
+                | "function_signature_item"
+                | "impl_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "trait_item"
+                | "type_item"
+        ) {
+            let params = cur.child_by_field_name("type_parameters").or_else(|| {
+                let mut cursor = cur.walk();
+                let found = cur
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "type_parameters");
+                found
+            });
+            if let Some(params) = params {
+                let mut cursor = params.walk();
+                for param in params.named_children(&mut cursor) {
+                    let param_name = match param.kind() {
+                        "type_identifier" => Some(get_node_text(param, source)),
+                        "constrained_type_parameter" => get_child_text(param, "left", source),
+                        "type_parameter" | "optional_type_parameter" => {
+                            get_child_text(param, "name", source)
+                        }
+                        _ => None,
+                    };
+                    if param_name.as_deref().map(str::trim) == Some(name) {
+                        return true;
                     }
                 }
             }

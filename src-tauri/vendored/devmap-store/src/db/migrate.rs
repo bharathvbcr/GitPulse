@@ -14,9 +14,10 @@ use crate::schema::{
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
-    MIGRATION_V41_TO_V42, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
-    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
-    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -549,6 +550,192 @@ impl Store {
         Ok(())
     }
 
+    /// The v43 rung: create `generation_scoped_attribution_buckets`
+    /// ([`MIGRATION_V42_TO_V43`]).
+    fn migrate_to_v43(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V42_TO_V43)?;
+        Ok(())
+    }
+
+    /// The v44 rung: create precomputed graph-intelligence summary tables
+    /// ([`MIGRATION_V43_TO_V44`]).
+    fn migrate_to_v44(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        Ok(())
+    }
+
+    /// The v45 rung: create `ask_body_fts` ([`MIGRATION_V44_TO_V45`]), refresh
+    /// `ask_fts` with whole-plus-split tokens, and backfill bounded per-symbol
+    /// body tokens into `ask_body_fts` one payload at a time.
+    fn migrate_to_v45(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V44_TO_V45)?;
+        Self::backfill_ask_fts(conn)?;
+        Self::backfill_ask_body_fts(conn)?;
+        Ok(())
+    }
+
+    /// Populate `ask_body_fts` for every stored payload, reading one file at a
+    /// time so migration and `repair_fts` keep memory bounded.
+    ///
+    /// When the repository's source file is readable on disk under the latest
+    /// `repo_root`, body tokens are extracted from each symbol's byte span
+    /// (`span_start..span_end`) and capped at `MAX_ASK_FTS_BODY_TOKENS`. When
+    /// the source file is unavailable (for example, an in-memory or moved
+    /// store), falls back to tokenizing `payload_literals` inside each symbol's
+    /// byte span.
+    ///
+    /// Secret-path files (`devmap_extract::secret::is_secret_path`) are skipped
+    /// unconditionally so body tokens from credential files are never read from
+    /// disk or stored in `ask_body_fts`.
+    pub(super) fn backfill_ask_body_fts(conn: &Connection) -> Result<()> {
+        use crate::ask_fts::{
+            extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_BODY_TOKENS,
+        };
+
+        conn.execute("DELETE FROM ask_body_fts", [])?;
+
+        let repo_root: Option<String> = {
+            let rebound: Option<String> = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seed_rebind'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .and_then(|_| {
+                    conn.query_row(
+                        "SELECT seeded_repo_root FROM seed_rebind WHERE singleton = 1",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            if rebound.is_some() {
+                rebound
+            } else if Self::has_column(conn, "generations", "repo_root")? {
+                conn.query_row(
+                    "SELECT repo_root FROM generations
+                      WHERE repo_root IS NOT NULL AND length(repo_root) > 0
+                      ORDER BY id DESC
+                      LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            } else {
+                None
+            }
+        };
+
+        let payloads: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, p.path
+                   FROM file_payloads fp
+                   JOIN paths p ON p.id = fp.file_id
+                  ORDER BY fp.payload_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+
+        let mut nodes_stmt = conn.prepare(
+            "SELECT ord_in_file, span_start, span_end, kind
+               FROM payload_nodes
+              WHERE payload_id = ?1
+              ORDER BY ord_in_file",
+        )?;
+        let mut literals_stmt = conn.prepare(
+            "SELECT span_start, value
+               FROM payload_literals
+              WHERE payload_id = ?1
+              ORDER BY span_start, line",
+        )?;
+        let mut insert_stmt = conn.prepare(
+            "INSERT INTO ask_body_fts (rowid, body)
+             VALUES (?1, ?2)",
+        )?;
+
+        for (payload_id, rel_path) in payloads {
+            // Secret-path files keep structure (symbols/calls/edges) but must
+            // never contribute body tokens to `ask_body_fts`.
+            if devmap_extract::secret::is_secret_path(&rel_path) {
+                continue;
+            }
+            let nodes: Vec<(usize, usize, usize, String)> = {
+                let rows = nodes_stmt.query_map(params![payload_id], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)? as usize,
+                        usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
+                        usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>>>()?
+            };
+            if nodes.is_empty() {
+                continue;
+            }
+            let has_non_file_symbols = nodes.iter().any(|(_, _, _, kind)| kind != "File");
+            let secret_file = devmap_extract::secret::is_secret_path(&rel_path);
+
+            let disk_source: Option<String> = {
+                let candidate = match repo_root.as_deref() {
+                    Some(root) if !Path::new(&rel_path).is_absolute() => {
+                        Path::new(root).join(&rel_path)
+                    }
+                    _ => Path::new(&rel_path).to_path_buf(),
+                };
+                if candidate.is_file() {
+                    std::fs::read_to_string(&candidate).ok()
+                } else {
+                    None
+                }
+            };
+
+            let fallback_literals: Vec<(usize, String)> = if disk_source.is_none() {
+                let rows = literals_stmt.query_map(params![payload_id], |row| {
+                    Ok((
+                        usize::try_from(row.get::<_, i64>(0)?.max(0)).unwrap_or(0),
+                        row.get::<_, String>(1)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+
+            for (ord, span_start, span_end, kind) in nodes {
+                let rowid = Self::fts_rowid(payload_id, ord)?;
+                let body_tok = if secret_file || (kind == "File" && has_non_file_symbols) {
+                    String::new()
+                } else if let Some(ref src) = disk_source {
+                    extract_symbol_body_tokens(src, span_start, span_end)
+                } else if !fallback_literals.is_empty() && span_start < span_end {
+                    let mut combined = String::new();
+                    for (lit_pos, val) in &fallback_literals {
+                        if *lit_pos >= span_start && *lit_pos <= span_end {
+                            if !combined.is_empty() {
+                                combined.push(' ');
+                            }
+                            combined.push_str(val);
+                        }
+                    }
+                    if combined.is_empty() {
+                        String::new()
+                    } else {
+                        tokenize_for_fts(&combined, Some(MAX_ASK_FTS_BODY_TOKENS))
+                    }
+                } else {
+                    String::new()
+                };
+                insert_stmt.execute(params![rowid, body_tok])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -815,7 +1002,7 @@ impl Store {
     /// and so fails on a damaged index. Everything else is checked as usual;
     /// this is how an open decides that the index is the only thing wrong.
     pub(super) fn validate_schema_without_full_text(conn: &Connection) -> Result<()> {
-        Self::validate_schema_skipping(conn, &["nodes_fts", "ask_fts"])
+        Self::validate_schema_skipping(conn, &["nodes_fts", "ask_fts", "ask_body_fts"])
     }
 
     fn validate_schema_skipping(conn: &Connection, skip: &[&str]) -> Result<()> {
@@ -1100,6 +1287,9 @@ impl Store {
             Self::migrate_to_v40(tx)?;
             Self::migrate_to_v41(tx)?;
             Self::migrate_to_v42(tx)?;
+            Self::migrate_to_v43(tx)?;
+            Self::migrate_to_v44(tx)?;
+            Self::migrate_to_v45(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1587,6 +1777,21 @@ impl Store {
             Self::migrate_to_v42(conn)?;
             conn.execute("PRAGMA user_version = 42", [])?;
             version = 42;
+        }
+        if version == 42 {
+            Self::migrate_to_v43(conn)?;
+            conn.execute("PRAGMA user_version = 43", [])?;
+            version = 43;
+        }
+        if version == 43 {
+            Self::migrate_to_v44(conn)?;
+            conn.execute("PRAGMA user_version = 44", [])?;
+            version = 44;
+        }
+        if version == 44 {
+            Self::migrate_to_v45(conn)?;
+            conn.execute("PRAGMA user_version = 45", [])?;
+            version = 45;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

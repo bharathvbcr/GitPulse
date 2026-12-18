@@ -787,7 +787,15 @@ impl Resolver {
         //
         // Only *bare* callees: `x.handler()` is a method on some `x`, and the
         // fact that this scope also binds a `handler` says nothing about it.
-        if receiver.is_none() && self.scope_declares_local(file_path, enclosing_symbol, callee_name)
+        //
+        // In Rust, value and type namespaces are separate, so a value local
+        // (e.g. `let str = ...` or `fn f(str: &str)`) must never shadow or
+        // classify a Rust `UsePosition::Type` reference as `LocalBinding`.
+        let skip_local_for_rust_type =
+            family == LangFamily::Rust && matches!(position, UsePosition::Type { .. });
+        if receiver.is_none()
+            && !skip_local_for_rust_type
+            && self.scope_declares_local(file_path, enclosing_symbol, callee_name)
         {
             return UnresolvedClass::LocalBinding;
         }
@@ -994,13 +1002,25 @@ impl Resolver {
         }
 
         // Rust direct value receivers whose declared `@mod` qualifier is rooted
-        // at a reserved stdlib crate (`std::`, `core::`, `alloc::`), even when
-        // the file has no external `use` imports. Strictly gated on
-        // `receiver == root` and repo-local extension-trait abstention.
+        // at a reserved stdlib crate (`std::`, `core::`, `alloc::`) or a
+        // file-visible external module root (including declared Cargo
+        // dependencies), even when the file has no external `use` imports.
+        // Strictly gated on `receiver == root` and repo-local extension-trait
+        // abstention.
         if family == LangFamily::Rust && receiver == root && !rust_direct_extension_guard {
             if let Some(q) = rust_direct_mod {
                 let mod_root = Self::path_root(q);
-                if crate::builtins::is_reserved_module_root(LangFamily::Rust, mod_root) {
+                let is_local_root = self
+                    .local_module_roots
+                    .get(file_path)
+                    .is_some_and(|roots| roots.contains(mod_root));
+                if !is_local_root
+                    && (crate::builtins::is_reserved_module_root(LangFamily::Rust, mod_root)
+                        || self
+                            .external_module_roots
+                            .get(file_path)
+                            .is_some_and(|roots| roots.contains(mod_root)))
+                {
                     return UnresolvedClass::External {
                         module: mod_root.to_string(),
                     };
@@ -1186,6 +1206,26 @@ impl Resolver {
             {
                 return UnresolvedClass::Builtin;
             }
+        } else if family == LangFamily::Rust
+            && receiver != root
+            && !Self::receiver_is_module_path(receiver)
+            && !root_is_a_value_here
+            && !crate::builtins::is_reserved_module_root(LangFamily::Rust, root)
+            && !self
+                .local_module_roots
+                .get(file_path)
+                .is_some_and(|roots| roots.contains(root))
+            && self
+                .rust_cargo_external_roots
+                .get(file_path)
+                .is_some_and(|roots| roots.contains(root))
+            && !rust_direct_extension_guard
+            && !self.rust_declared_method_names.contains(callee_name)
+            && self.rust_chain_is_clean_external(receiver)
+        {
+            return UnresolvedClass::External {
+                module: root.to_string(),
+            };
         }
 
         // X48. The receiver is rooted at a **host global object**.
@@ -1282,6 +1322,59 @@ impl Resolver {
                         .chars()
                         .all(|character| character.is_ascii_alphanumeric() || character == '_')
             })
+    }
+
+    /// Whether a Rust chained receiver expression is a clean chain rooted at a
+    /// crate/module/type path (e.g. `tempfile.tempdir`,
+    /// `rusqlite::Connection.open?`, `tempfile.tempdir.unwrap.path`), without
+    /// unreduced syntax (closures, blocks, parentheses) or callback combinators
+    /// that can introduce an arbitrary repo-local type mid-chain.
+    fn rust_chain_is_clean_external(&self, receiver: &str) -> bool {
+        let mut segments = receiver.split('.');
+        let Some(first) = segments.next() else {
+            return false;
+        };
+        let first_base = first.strip_suffix('?').unwrap_or(first);
+        let first_clean = Self::receiver_is_module_path(first_base)
+            || Self::receiver_is_module_path(&format!("{first_base}::x"));
+        if !first_clean {
+            return false;
+        }
+        let mut saw_chain_step = false;
+        for seg in segments {
+            saw_chain_step = true;
+            let step = seg.strip_suffix('?').unwrap_or(seg);
+            if step.is_empty()
+                || !step
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            {
+                return false;
+            }
+            if matches!(
+                step,
+                "map"
+                    | "and_then"
+                    | "flat_map"
+                    | "filter_map"
+                    | "map_or"
+                    | "map_or_else"
+                    | "fold"
+                    | "try_fold"
+                    | "try_for_each"
+                    | "unwrap_or_else"
+                    | "or_else"
+                    | "ok_or_else"
+            ) {
+                return false;
+            }
+            if step.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && self.rust_corpus_declares_type(step)
+            {
+                return false;
+            }
+        }
+        saw_chain_step
     }
 
     /// Whether a receiver expression is a module **path** rather than a value.

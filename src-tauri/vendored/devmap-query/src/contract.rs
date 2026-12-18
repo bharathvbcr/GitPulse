@@ -19,7 +19,11 @@ pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
 /// boolean to the 4-field [`SourceFreshness`] object (`fresh`, `generation_id`,
 /// `reason`, `verified_age_ms`). Legacy boolean readers can read
 /// `source_freshness_verified` during the deprecation window.
-pub const HOST_CONTRACT_VERSION: u32 = 2;
+///
+/// Bumped from `2` to `3` when `access_result` and `writers_result` retyped
+/// `walk_incomplete` from a boolean to a nullable string (`["string", "null"]`)
+/// and removed `items` and `walk_incomplete_reason` (see `protocols/devmap/stdio.v3.json`).
+pub const HOST_CONTRACT_VERSION: u32 = 3;
 
 /// Canonical required fields on a budgeted query envelope (`devmap-serve`).
 pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
@@ -91,19 +95,19 @@ pub const CANONICAL_PREVIEW_DELTA_FIELDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryAttribution {
     pub root: String,
-    pub store: String,
+    pub store: Option<String>,
     pub resolved_from: String,
 }
 
 impl RepositoryAttribution {
     pub fn new(
         root: impl Into<String>,
-        store: impl Into<String>,
+        store: Option<String>,
         resolved_from: impl Into<String>,
     ) -> Self {
         Self {
             root: root.into(),
-            store: store.into(),
+            store,
             resolved_from: resolved_from.into(),
         }
     }
@@ -193,10 +197,10 @@ pub fn source_freshness_schema() -> Value {
 pub fn repository_output_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Which repository this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs.",
+        "description": "Which repository or workspace root this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs. `store` is null when a workspace tool answers from an unindexed workspace root holding `.devmap/workspace.json` without a root SQLite database.",
         "properties": {
             "root": {"type": "string"},
-            "store": {"type": "string"},
+            "store": {"type": ["string", "null"]},
             "resolved_from": {"type": "string"}
         },
         "required": ["root", "store", "resolved_from"]

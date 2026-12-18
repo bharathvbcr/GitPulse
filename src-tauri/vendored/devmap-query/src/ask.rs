@@ -55,6 +55,17 @@ pub const ASK_NEIGHBORHOOD_MAX_DEPTH: usize = 3;
 /// personalized PageRank so dense graphs remain bounded.
 pub const ASK_NEIGHBORHOOD_MAX_NODES: usize = 4_096;
 
+/// Maximum number of non-seed call-graph neighbors promoted by personalized
+/// PageRank into the ranked candidate set.
+pub const ASK_MAX_PROMOTED_NEIGHBORS: usize = 64;
+
+/// Relative transition weight for reverse (inbound caller) edges in
+/// bidirectional personalized PageRank compared to outbound callee edges (1.0).
+///
+/// Keeps forward call-flow centrality strictly stronger than reverse flow while
+/// still propagating positive PPR mass to deterministic inbound callers.
+pub const ASK_INBOUND_EDGE_WEIGHT: f32 = 0.5;
+
 /// The words a plain-language question is phrased in, which name nothing in a
 /// code base. Dropped from an `ask` query before scoring, so "where does the
 /// Go backend decode …" seeds on what it asks about rather than on every
@@ -165,12 +176,14 @@ pub fn call_adjacency(
     (outbound, any_call_touched_seed, admitted_call_touched_seed)
 }
 
-/// Build call-edge adjacency only over the directed call-graph neighborhood
-/// reachable from `seed_names` (up to [`ASK_NEIGHBORHOOD_MAX_DEPTH`] hops and
+/// Build bidirectional call-edge adjacency over the local call-graph
+/// neighborhood reachable from `seed_names` (traversing both outbound
+/// `from_source_symbol` and inbound `into_target_symbol` admitted
+/// `EdgeKind::Calls` edges, up to [`ASK_NEIGHBORHOOD_MAX_DEPTH`] hops and
 /// [`ASK_NEIGHBORHOOD_MAX_NODES`] nodes), rather than scanning every edge in
 /// the repository.
 ///
-/// Returns `(nodes, outbound, any_call_touched_seed, admitted_call_touched_seed)`.
+/// Returns `(nodes, adjacency, any_call_touched_seed, admitted_call_touched_seed)`.
 #[allow(clippy::type_complexity)]
 pub fn call_neighborhood_adjacency(
     index: &GenerationEdges,
@@ -201,8 +214,8 @@ pub fn call_neighborhood_adjacency(
             queue.push_back((idx, 0));
         }
         // Check both outgoing and incoming Calls edges touching this seed so
-        // `any_call_touched_seed` / `admitted_call_touched_seed` match the
-        // whole-graph withholding contract.
+        // `any_call_touched_seed` / `admitted_call_touched_seed` reflect
+        // deterministic edge availability.
         for &id in index
             .from_source_symbol(seed)
             .iter()
@@ -222,16 +235,18 @@ pub fn call_neighborhood_adjacency(
         return Ok((Vec::new(), Vec::new(), true, false));
     }
 
-    let mut outbound: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut steps = 0usize;
-    while let Some((from_idx, depth)) = queue.pop_front() {
+    while let Some((cur_idx, depth)) = queue.pop_front() {
         steps += 1;
         cancel.check_every(steps)?;
         if depth >= ASK_NEIGHBORHOOD_MAX_DEPTH {
             continue;
         }
-        let from_name = nodes[from_idx].clone();
-        for &id in index.from_source_symbol(&from_name) {
+        let cur_name = nodes[cur_idx].clone();
+
+        // Outbound deterministic Calls edges (`cur_name -> target`).
+        for &id in index.from_source_symbol(&cur_name) {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
                 || !edge_in_scope(id)
@@ -245,29 +260,244 @@ pub fn call_neighborhood_adjacency(
                 let idx = nodes.len();
                 nodes.push(target.to_string());
                 node_rank.insert(target.to_string(), idx);
-                outbound.push(Vec::new());
+                adjacency.push(Vec::new());
                 queue.push_back((idx, depth + 1));
                 idx
             } else {
                 continue;
             };
-            if from_idx != to_idx {
-                outbound[from_idx].push(to_idx);
+            if cur_idx != to_idx {
+                adjacency[cur_idx].push(to_idx);
+                adjacency[to_idx].push(cur_idx);
+            }
+        }
+
+        // Inbound deterministic Calls edges (`source -> cur_name`).
+        for &id in index.into_target_symbol(&cur_name) {
+            if index.kind(id) != EdgeKind::Calls
+                || !index.admits(id, min_confidence)
+                || !edge_in_scope(id)
+            {
+                continue;
+            }
+            let source = index.source_symbol(id);
+            let from_idx = if let Some(&existing) = node_rank.get(source) {
+                existing
+            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                let idx = nodes.len();
+                nodes.push(source.to_string());
+                node_rank.insert(source.to_string(), idx);
+                adjacency.push(Vec::new());
+                queue.push_back((idx, depth + 1));
+                idx
+            } else {
+                continue;
+            };
+            if cur_idx != from_idx {
+                adjacency[cur_idx].push(from_idx);
+                adjacency[from_idx].push(cur_idx);
             }
         }
     }
 
-    for neighbours in &mut outbound {
+    for neighbours in &mut adjacency {
         neighbours.sort_unstable();
         neighbours.dedup();
     }
 
     Ok((
         nodes,
-        outbound,
+        adjacency,
         any_call_touched_seed,
         admitted_call_touched_seed,
     ))
+}
+
+/// Build weighted bidirectional call-edge adjacency over the local call-graph
+/// neighborhood reachable from `seed_names` (outbound `from_source_symbol`
+/// with weight `1.0`, inbound `into_target_symbol` with weight
+/// [`ASK_INBOUND_EDGE_WEIGHT`]), bounded by [`ASK_NEIGHBORHOOD_MAX_DEPTH`] and
+/// [`ASK_NEIGHBORHOOD_MAX_NODES`].
+///
+/// Returns `(nodes, weighted_adj, any_call_touched_seed, admitted_call_touched_seed)`.
+#[allow(clippy::type_complexity)]
+pub fn call_neighborhood_weighted_adjacency(
+    index: &GenerationEdges,
+    seed_names: &[String],
+    scope: Option<&crate::scope::ResolvedScope>,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> Result<(Vec<String>, Vec<Vec<(usize, f32)>>, bool, bool), QueryCancelled> {
+    use std::collections::VecDeque;
+
+    let mut nodes: Vec<String> = Vec::with_capacity(seed_names.len());
+    let mut node_rank: HashMap<String, usize> = HashMap::with_capacity(seed_names.len());
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(seed_names.len());
+
+    let mut any_call_touched_seed = false;
+    let mut admitted_call_touched_seed = false;
+
+    let edge_in_scope = |id: u32| -> bool {
+        scope.is_none_or(|s| s.contains(index.source_file(id)) && s.contains(index.target_file(id)))
+    };
+
+    for (i, seed) in seed_names.iter().enumerate() {
+        cancel.check_every(i)?;
+        if !node_rank.contains_key(seed) {
+            let idx = nodes.len();
+            nodes.push(seed.clone());
+            node_rank.insert(seed.clone(), idx);
+            queue.push_back((idx, 0));
+        }
+        for &id in index
+            .from_source_symbol(seed)
+            .iter()
+            .chain(index.into_target_symbol(seed).iter())
+        {
+            if index.kind(id) != EdgeKind::Calls {
+                continue;
+            }
+            any_call_touched_seed = true;
+            if index.admits(id, min_confidence) {
+                admitted_call_touched_seed = true;
+            }
+        }
+    }
+
+    if any_call_touched_seed && !admitted_call_touched_seed {
+        return Ok((Vec::new(), Vec::new(), true, false));
+    }
+
+    let mut weighted: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nodes.len()];
+    let mut steps = 0usize;
+    while let Some((cur_idx, depth)) = queue.pop_front() {
+        steps += 1;
+        cancel.check_every(steps)?;
+        if depth >= ASK_NEIGHBORHOOD_MAX_DEPTH {
+            continue;
+        }
+        let cur_name = nodes[cur_idx].clone();
+
+        // Outbound deterministic Calls edges (`cur_name -> target`): weight 1.0 forward,
+        // `ASK_INBOUND_EDGE_WEIGHT` reverse.
+        for &id in index.from_source_symbol(&cur_name) {
+            if index.kind(id) != EdgeKind::Calls
+                || !index.admits(id, min_confidence)
+                || !edge_in_scope(id)
+            {
+                continue;
+            }
+            let target = index.target_symbol(id);
+            let to_idx = if let Some(&existing) = node_rank.get(target) {
+                existing
+            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                let idx = nodes.len();
+                nodes.push(target.to_string());
+                node_rank.insert(target.to_string(), idx);
+                weighted.push(Vec::new());
+                queue.push_back((idx, depth + 1));
+                idx
+            } else {
+                continue;
+            };
+            if cur_idx != to_idx {
+                weighted[cur_idx].push((to_idx, 1.0));
+                weighted[to_idx].push((cur_idx, ASK_INBOUND_EDGE_WEIGHT));
+            }
+        }
+
+        // Inbound deterministic Calls edges (`source -> cur_name`): weight 1.0 forward,
+        // `ASK_INBOUND_EDGE_WEIGHT` reverse.
+        for &id in index.into_target_symbol(&cur_name) {
+            if index.kind(id) != EdgeKind::Calls
+                || !index.admits(id, min_confidence)
+                || !edge_in_scope(id)
+            {
+                continue;
+            }
+            let source = index.source_symbol(id);
+            let from_idx = if let Some(&existing) = node_rank.get(source) {
+                existing
+            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                let idx = nodes.len();
+                nodes.push(source.to_string());
+                node_rank.insert(source.to_string(), idx);
+                weighted.push(Vec::new());
+                queue.push_back((idx, depth + 1));
+                idx
+            } else {
+                continue;
+            };
+            if cur_idx != from_idx {
+                weighted[from_idx].push((cur_idx, 1.0));
+                weighted[cur_idx].push((from_idx, ASK_INBOUND_EDGE_WEIGHT));
+            }
+        }
+    }
+
+    // Deduplicate per node, keeping the maximum weight for any parallel edge.
+    for neighbours in &mut weighted {
+        neighbours.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        neighbours.dedup_by_key(|(dst, _)| *dst);
+    }
+
+    Ok((
+        nodes,
+        weighted,
+        any_call_touched_seed,
+        admitted_call_touched_seed,
+    ))
+}
+
+/// Personalized PageRank over weighted adjacency lists with restart probability
+/// [`ASK_RESTART`].
+pub fn personalized_pagerank_weighted(
+    adjacency: &[Vec<(usize, f32)>],
+    personalization: &[f32],
+    cancel: &Cancel,
+) -> Result<Vec<f32>, QueryCancelled> {
+    let n = adjacency.len();
+    debug_assert_eq!(n, personalization.len());
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let teleport_sum: f32 = personalization.iter().sum();
+    if teleport_sum <= 0.0 || teleport_sum.is_nan() {
+        return Ok(vec![0.0; n]);
+    }
+    let teleport: Vec<f32> = personalization
+        .iter()
+        .map(|weight| weight / teleport_sum)
+        .collect();
+
+    let out_weight_sums: Vec<f32> = adjacency
+        .iter()
+        .map(|outs| outs.iter().map(|(_, w)| *w).sum())
+        .collect();
+
+    let mut rank = teleport.clone();
+    for step in 0..ASK_MAX_ITERS {
+        cancel.check_every(step)?;
+        let mut next = vec![0.0; n];
+        let mut dangling = 0.0f32;
+        for (i, outs) in adjacency.iter().enumerate() {
+            let w_sum = out_weight_sums[i];
+            if outs.is_empty() || w_sum <= 0.0 {
+                dangling += rank[i];
+            } else {
+                let scale = rank[i] / w_sum;
+                for &(j, w) in outs {
+                    next[j] += scale * w;
+                }
+            }
+        }
+        for j in 0..n {
+            next[j] += dangling * teleport[j];
+            next[j] = ASK_RESTART * teleport[j] + (1.0 - ASK_RESTART) * next[j];
+        }
+        rank = next;
+    }
+    Ok(rank)
 }
 
 /// Personalized PageRank with restart probability [`ASK_RESTART`].
@@ -386,11 +616,22 @@ pub(crate) fn implementation_first(
 /// strong match ranked 400th is still a weak answer.
 pub const ASK_COVERAGE_HEAD: usize = 10;
 
-/// Line carried when seeds matched but every call edge among them sat below
-/// the confidence floor.
+/// Line carried when seeds matched lexically but every call edge touching
+/// them sat below the confidence floor, so call-graph re-ranking was skipped
+/// and lexical BM25 matches are returned instead.
 pub fn confidence_withheld_reason() -> String {
-    "matches were withheld for confidence rather than absent: every call edge \
-     among the seeds sits below the confidence floor"
+    "call-graph re-ranking was skipped for confidence: every call edge \
+     among the seeds sits below the confidence floor; returning lexical \
+     BM25 matches"
+        .to_string()
+}
+
+/// Honesty caveat carried when seeds matched lexically, call edges touched
+/// them, and every touching call edge sat below `min_confidence`: sub-floor
+/// edges stay excluded from PPR while lexical seed hits are returned.
+pub fn confidence_fallback_reason() -> String {
+    "call-graph re-ranking was skipped for confidence: every call edge touching \
+     the seeds sits below the confidence floor; returning lexical seed ranking"
         .to_string()
 }
 

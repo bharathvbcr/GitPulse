@@ -389,6 +389,25 @@ where
     }
 }
 
+/// Like [`budget_take`], when `items` is already a bounded prefix of a larger
+/// pre-sorted population whose exact size is `total`.
+pub fn budget_take_with_total<T, F>(
+    items: Vec<T>,
+    total: u32,
+    token_budget: u32,
+    cost_of: F,
+) -> Response<T>
+where
+    F: Fn(&T) -> u32,
+{
+    let mut resp = budget_take(items, token_budget, cost_of);
+    let effective_total = total.max(resp.total);
+    resp.total = effective_total;
+    resp.hidden = effective_total.saturating_sub(resp.shown);
+    resp.truncated = resp.truncated || effective_total > resp.shown;
+    resp
+}
+
 pub(super) fn atomic_budget_take<T, F>(items: Vec<T>, token_budget: u32, cost_of: F) -> Response<T>
 where
     F: Fn(&T) -> u32,

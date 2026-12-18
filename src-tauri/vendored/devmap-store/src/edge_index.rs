@@ -1018,6 +1018,22 @@ impl GenerationEdges {
         &self.text.kind_labels[self.kind[id as usize] as usize]
     }
 
+    pub(crate) fn source_symbol_rank(&self, id: u32) -> u32 {
+        self.source_symbol[id as usize]
+    }
+
+    pub(crate) fn target_symbol_rank(&self, id: u32) -> u32 {
+        self.target_symbol[id as usize]
+    }
+
+    pub(crate) fn kind_id(&self, id: u32) -> u32 {
+        self.kind[id as usize]
+    }
+
+    pub(crate) fn kind_labels(&self) -> &[Arc<str>] {
+        &self.text.kind_labels
+    }
+
     /// `generation_edges.resolution` as stored, or `None` on a row written
     /// before the column existed.
     pub fn resolution_label(&self, id: u32) -> Option<&str> {

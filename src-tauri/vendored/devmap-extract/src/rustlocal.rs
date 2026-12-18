@@ -246,6 +246,100 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         }
     }
 
+    /// The collection expression chain (`ext.calls`, `self.items`, etc.) that
+    /// `name` iterates over when its binder is a `for` loop or an iterator
+    /// closure whose element type could not be determined locally.
+    ///
+    /// Populates `LocalBinding::element_of` so the resolver can evaluate the
+    /// collection's raw field/chain type and peel its collection wrapper.
+    pub(crate) fn binder_element_of(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> Option<String> {
+        if !is_plain_ident(name) {
+            return None;
+        }
+        let source = self.source;
+        match binder_of(self, use_node, name, scope)? {
+            Binder::Loop(iterable) => loop_element_of(iterable, source),
+            Binder::ClosureParam(closure, index) => closure_element_of(closure, index, source),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` at `use_node` is bound by a local `let`, `for`, `match`,
+    /// `if let`/`while let`, or closure parameter inside `scope` (rather than
+    /// `scope`'s own parameter), shadowing any parameter-level `declared_type`.
+    pub(crate) fn binder_shadows_param(
+        &mut self,
+        use_node: Node<'tree>,
+        name: &str,
+        scope: Node<'tree>,
+    ) -> bool {
+        if !is_plain_ident(name) {
+            return false;
+        }
+        let source = self.source;
+        let mut child = use_node;
+        for _ in 0..MAX_CLIMB {
+            let Some(parent) = bounded_parent(child) else {
+                return false;
+            };
+            if parent.id() == scope.id() {
+                return false;
+            }
+            match parent.kind() {
+                "block" => {
+                    if self.preceding_let(parent, child, name).is_some() {
+                        return true;
+                    }
+                }
+                "for_expression" => {
+                    if parent
+                        .child_by_field_name("body")
+                        .is_some_and(|b| b.id() == child.id())
+                        && parent
+                            .child_by_field_name("pattern")
+                            .is_some_and(|p| pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "closure_expression" => {
+                    if parent
+                        .child_by_field_name("parameters")
+                        .is_some_and(|p| pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "match_arm" => {
+                    if parent
+                        .child_by_field_name("pattern")
+                        .is_some_and(|p| p.id() != child.id() && pattern_mentions(p, name, source))
+                    {
+                        return true;
+                    }
+                }
+                "if_expression" | "while_expression" => {
+                    if let Some(cond) = parent.child_by_field_name("condition") {
+                        if cond.id() != child.id()
+                            && matches!(cond.kind(), "let_condition" | "let_chain")
+                            && pattern_mentions(cond, name, source)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            child = parent;
+        }
+        false
+    }
+
     /// The last `let` in `block` before `child` that binds `name`.
     ///
     /// `Some(None)` is a `let` that binds the name in a shape this pass does
@@ -664,9 +758,7 @@ fn binder_of<'tree>(
                 let body = parent.child_by_field_name("body")?;
                 if body.id() == child.id() && pattern_mentions(pattern, name, source) {
                     let value = parent.child_by_field_name("value")?;
-                    return (pattern.kind() == "identifier"
-                        && get_node_text(pattern, source) == name)
-                        .then_some(Binder::Loop(value));
+                    return simple_pattern_is(pattern, name, source).then_some(Binder::Loop(value));
                 }
             }
             "closure_expression" => {
@@ -1039,6 +1131,114 @@ fn plain_chain(node: Node, source: &str, depth: usize) -> Option<String> {
     }
 }
 
+/// Iterator adapters that preserve the yielded item type without transforming it.
+const ITEM_PRESERVING_ADAPTERS: &[&str] = &[
+    "filter",
+    "take_while",
+    "skip_while",
+    "skip",
+    "take",
+    "rev",
+    "inspect",
+    "peekable",
+    "by_ref",
+    "step_by",
+    "cloned",
+    "copied",
+];
+
+/// Zero-argument iterator constructors (standard library and Rayon parallel iterators).
+const ITER_METHODS: &[&str] = &[
+    "iter",
+    "iter_mut",
+    "into_iter",
+    "par_iter",
+    "par_iter_mut",
+    "into_par_iter",
+];
+
+/// Whether `closure` is the item-receiving argument of an iterator adapter call
+/// and `param` is the item parameter. Returns the call's receiver expression
+/// and the call node itself when true.
+fn closure_adapter_receiver<'tree>(
+    closure: Node<'tree>,
+    param: usize,
+    source: &str,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
+    let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
+    let (receiver, method, _) = method_call(call, source)?;
+    let mut cursor = arguments.walk();
+    let arg = arguments
+        .named_children(&mut cursor)
+        .filter(|child| !child.kind().ends_with("comment"))
+        .position(|child| child.id() == closure.id())?;
+    let receives_item = match method.as_str() {
+        "filter" | "take_while" | "skip_while" | "map" | "for_each" | "any" | "all" | "find"
+        | "position" | "filter_map" | "flat_map" | "inspect" | "find_map" | "max_by_key"
+        | "min_by_key" | "try_for_each" | "find_any" | "find_first" => arg == 0 && param == 0,
+        "fold" => arg == 1 && param == 1,
+        _ => false,
+    };
+    receives_item.then_some((receiver, call))
+}
+
+/// Peel item-preserving iterator adapters from `chain`, stopping at `iter*` /
+/// `par_iter*` (which is left for the caller to unwrap) or a non-call base.
+/// Returns `None` if a type-changing adapter (such as `map` or `flat_map`) or
+/// an unrecognized method appears in the chain.
+fn peel_iter_adapters<'tree>(mut chain: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    for _ in 0..MAX_PEEL {
+        let Some((inner, adapter, args)) = method_call(chain, source) else {
+            return Some(chain);
+        };
+        if ITEM_PRESERVING_ADAPTERS.contains(&adapter.as_str()) {
+            chain = inner;
+            continue;
+        }
+        if args.named_child_count() != 0 || !ITER_METHODS.contains(&adapter.as_str()) {
+            return None;
+        }
+        return Some(chain);
+    }
+    None
+}
+
+/// Strip leading `&`/`&mut`, parentheses, item-preserving iterator adapters,
+/// and zero-arg `iter*`/`par_iter*` from a loop iterable, returning the
+/// underlying `plain_chain` (`ext.calls`, `self.items`, etc.).
+fn loop_element_of(iterable: Node, source: &str) -> Option<String> {
+    let mut collection = peel_iter_adapters(iterable, source)?;
+    for _ in 0..MAX_PEEL {
+        if matches!(
+            collection.kind(),
+            "reference_expression" | "parenthesized_expression"
+        ) {
+            collection = collection
+                .child_by_field_name("value")
+                .or_else(|| collection.named_child(0))?;
+            continue;
+        }
+        if let Some((receiver, method, args)) = method_call(collection, source) {
+            if args.named_child_count() != 0 || !ITER_METHODS.contains(&method.as_str()) {
+                return None;
+            }
+            collection = receiver;
+            continue;
+        }
+        break;
+    }
+    plain_chain(collection, source, 0)
+}
+
+/// Collection `plain_chain` for an iterator closure parameter (e.g.
+/// `self.batches.par_iter().filter(..).for_each(|b| ..)` -> `"self.batches"`).
+fn closure_element_of(closure: Node, param: usize, source: &str) -> Option<String> {
+    let (receiver, _) = closure_adapter_receiver(closure, param, source)?;
+    let chain = peel_iter_adapters(receiver, source)?;
+    loop_element_of(chain, source)
+}
+
 /// The element a `for` loop binds over a local collection.
 fn loop_element<'tree>(
     binders: &mut Binders<'tree, '_>,
@@ -1051,9 +1251,7 @@ fn loop_element<'tree>(
     if collection.kind() == "reference_expression" {
         collection = collection.child_by_field_name("value")?;
     } else if let Some((receiver, method, args)) = method_call(collection, source) {
-        if args.named_child_count() != 0
-            || !matches!(method.as_str(), "iter" | "iter_mut" | "into_iter")
-        {
+        if args.named_child_count() != 0 || !ITER_METHODS.contains(&method.as_str()) {
             return None;
         }
         collection = receiver;
@@ -1071,8 +1269,10 @@ fn loop_element<'tree>(
         type_of_local(binders, collection, &local, scope, hops + 1)?,
         source,
     )?;
-    if ty.kind() == "array_type" {
-        return ty.child_by_field_name("element");
+    if matches!(ty.kind(), "array_type" | "slice_type") {
+        return ty
+            .child_by_field_name("element")
+            .or_else(|| ty.named_child(0));
     }
     single_argument_of(ty, &["Vec", "VecDeque", "HashSet", "BTreeSet"], source)
 }
@@ -1127,59 +1327,12 @@ fn closure_element<'tree>(
     hops: usize,
 ) -> Option<Node<'tree>> {
     let source = binders.source;
-    let arguments = bounded_parent(closure).filter(|node| node.kind() == "arguments")?;
-    let call = bounded_parent(arguments).filter(|node| node.kind() == "call_expression")?;
-    let (receiver, method, _) = method_call(call, source)?;
-    let mut cursor = arguments.walk();
-    let arg = arguments
-        .named_children(&mut cursor)
-        .filter(|child| !child.kind().ends_with("comment"))
-        .position(|child| child.id() == closure.id())?;
-    let receives_item = match method.as_str() {
-        "filter" | "take_while" | "skip_while" | "map" | "for_each" | "any" | "all" | "find"
-        | "position" | "filter_map" | "flat_map" | "inspect" | "find_map" | "max_by_key"
-        | "min_by_key" => arg == 0 && param == 0,
-        "fold" => arg == 1 && param == 1,
-        _ => false,
-    };
-    if !receives_item {
-        return None;
-    }
+    let (receiver, call) = closure_adapter_receiver(closure, param, source)?;
     let mut scope = bounded_parent(call)?;
     while scope.kind() != "function_item" {
         scope = bounded_parent(scope)?;
     }
-    let mut chain = receiver;
-    for _ in 0..MAX_PEEL {
-        let Some((inner, adapter, args)) = method_call(chain, source) else {
-            break;
-        };
-        if matches!(
-            adapter.as_str(),
-            "filter"
-                | "take_while"
-                | "skip_while"
-                | "skip"
-                | "take"
-                | "rev"
-                | "inspect"
-                | "peekable"
-                | "by_ref"
-                | "step_by"
-                | "cloned"
-                | "copied"
-        ) {
-            chain = inner;
-            continue;
-        }
-        // `v.iter()` and friends are `loop_element`'s own subject.
-        if args.named_child_count() != 0
-            || !matches!(adapter.as_str(), "iter" | "iter_mut" | "into_iter")
-        {
-            return None;
-        }
-        break;
-    }
+    let chain = peel_iter_adapters(receiver, source)?;
     loop_element(binders, chain, scope, hops)
 }
 

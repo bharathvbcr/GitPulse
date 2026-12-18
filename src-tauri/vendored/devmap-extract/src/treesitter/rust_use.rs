@@ -1670,6 +1670,19 @@ pub(super) fn param_type_bindings(
                         None,
                     ));
                 }
+                if let (Some(name), Some(ty_node)) = (
+                    name.as_deref().filter(|name| is_rust_binding_ident(name)),
+                    ty_node,
+                ) {
+                    let raw_ty = get_node_text(ty_node, source);
+                    if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
+                        out.push((
+                            format!("{name}{}", crate::model::RUST_ELEMENT_SLOT),
+                            elem.to_string(),
+                            None,
+                        ));
+                    }
+                }
                 name.zip(ty).map(|(name, ty)| (name, ty, qualifier))
             }
             ("go", "parameter_declaration") => {

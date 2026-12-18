@@ -4,6 +4,7 @@
 //! graph and CAS AST storage. Implements `CAS_TOMBSTONE` marking and Roaring Bitmap chunked
 //! bitsets for fast dirty node invalidation fulfilling Milestone 3 (F38).
 
+use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use devmap_extract::model::Extraction;
 use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,12 @@ pub struct SemanticSymbolLink {
 /// `SemanticLaneConflict` symbol diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SemanticConflictsReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    #[serde(default)]
+    pub source_freshness: SourceFreshness,
     pub target_a: String,
     pub target_b: String,
     pub base_head_sha: Option<String>,
@@ -77,6 +84,9 @@ impl SemanticConflictsReport {
         reason: impl Into<String>,
     ) -> Self {
         Self {
+            index_state: IndexState::Ready,
+            recovery_action: None,
+            source_freshness: SourceFreshness::default(),
             target_a: target_a.into(),
             target_b: target_b.into(),
             base_head_sha,
@@ -574,6 +584,9 @@ pub fn compare_dirty_bitmaps_with_csr_and_deltas(
     let caller_callee_links: Vec<SemanticSymbolLink> = link_set.into_iter().take(cap).collect();
 
     SemanticConflictsReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
+        source_freshness: SourceFreshness::default(),
         target_a: target_a.to_string(),
         target_b: target_b.to_string(),
         base_head_sha,

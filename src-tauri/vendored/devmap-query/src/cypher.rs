@@ -843,10 +843,69 @@ where
     Ok(Value::Object(result))
 }
 
+fn relationship_label_to_persisted_edge_kind(label: &str) -> Option<&'static str> {
+    match label {
+        "imports" => Some("Imports"),
+        "calls" => Some("Calls"),
+        "contains" => Some("Contains"),
+        "defines" => Some("Defines"),
+        "instantiates" => Some("Instantiates"),
+        "inherits" => Some("Extends"),
+        "implements" => Some("Implements"),
+        "subscribes" => Some("SubscribesTo"),
+        "routes_to" => Some("HandlesRoute"),
+        "registers" => Some("Registers"),
+        "wired_to" => Some("WiredTo"),
+        "member_of" => Some("MemberOf"),
+        "depends_on" => Some("DependsOn"),
+        "taint_flow" => Some("TaintFlow"),
+        "references" => Some("References"),
+        _ => None,
+    }
+}
+
+fn persisted_edge_kind_to_label(stored: &str) -> &'static str {
+    match stored {
+        "Imports" => "imports",
+        "Calls" => "calls",
+        "Contains" => "contains",
+        "Defines" => "defines",
+        "Instantiates" => "instantiates",
+        "Extends" => "inherits",
+        "Implements" => "implements",
+        "SubscribesTo" => "subscribes",
+        "HandlesRoute" => "routes_to",
+        "Registers" => "registers",
+        "WiredTo" => "wired_to",
+        "MemberOf" => "member_of",
+        "DependsOn" => "depends_on",
+        "TaintFlow" => "taint_flow",
+        "References" => "references",
+        _ => "references",
+    }
+}
+
+fn format_cypher_result(pattern: &Pattern, limit: usize, rows: Vec<Value>, total: usize) -> Value {
+    let mut result = Map::new();
+    result.insert("ok".into(), json!(true));
+    result.insert("shown".into(), json!(rows.len()));
+    result.insert("total".into(), json!(total));
+    result.insert("truncated".into(), json!(rows.len() < total));
+    result.insert("limit_requested".into(), json!(pattern.limit_requested));
+    result.insert("limit_applied".into(), json!(limit));
+    result.insert(
+        "limit_capped".into(),
+        json!(limit != pattern.limit_requested),
+    );
+    result.insert("relationships".into(), json!(pattern.relationships));
+    result.insert("rows".into(), json!(rows));
+    Value::Object(result)
+}
+
 /// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
-/// `payload_routes`, `file_rows`, `paths`) and `Store::generation_edges`
-/// without decoding `file_payloads`, reading source files from disk, or
-/// materializing a `serde_json::Value` graph DOM.
+/// `payload_routes`, `edge_rows`, `file_rows`, `paths`) without decoding
+/// `file_payloads`, reading source files from disk, or materializing a full
+/// node/edge graph in Rust memory.
 pub fn run_from_store(
     store: &devmap_store::Store,
     query: &str,
@@ -862,6 +921,77 @@ pub fn run_from_store(
         Ok(pattern) => pattern,
         Err(error) => return Ok(error),
     };
+
+    let can_pushdown_ascii = pattern
+        .where_clause
+        .name_filter
+        .as_deref()
+        .is_none_or(str::is_ascii);
+    if can_pushdown_ascii {
+        let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
+        let name_filter = pattern
+            .where_clause
+            .name_filter
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        if pattern.relationships.is_empty() {
+            let (raw_rows, total) = store
+                .cypher_query_nodes(name_filter.as_deref(), limit, &mut || {
+                    cancel.check().is_err()
+                })?
+                .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+            cancel.check()?;
+            let rows = raw_rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "a_id": row.id,
+                        "a_name": row.name,
+                        "a_path": row.path,
+                        "a_kind": crate::code_graph::node_kind_label_from_str(&row.kind),
+                    })
+                })
+                .collect();
+            return Ok(format_cypher_result(&pattern, limit, rows, total));
+        }
+
+        let mut edge_kinds: Vec<&'static str> = Vec::with_capacity(pattern.relationships.len());
+        for rel in &pattern.relationships {
+            if let Some(kind) = relationship_label_to_persisted_edge_kind(rel) {
+                if !edge_kinds.contains(&kind) {
+                    edge_kinds.push(kind);
+                }
+            }
+        }
+        let (raw_rows, total) = store
+            .cypher_query_edges(
+                &edge_kinds,
+                persisted_edge_kind_to_label,
+                name_filter.as_deref(),
+                pattern.where_clause.path_prefix.as_deref(),
+                limit,
+                &mut || cancel.check().is_err(),
+            )?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+        cancel.check()?;
+        let rows = raw_rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "a_id": row.a.id,
+                    "a_name": row.a.name,
+                    "a_path": row.a.path,
+                    "a_kind": crate::code_graph::node_kind_label_from_str(&row.a.kind),
+                    "rel": persisted_edge_kind_to_label(&row.rel_edge_kind),
+                    "b_id": row.b.id,
+                    "b_name": row.b.name,
+                    "b_path": row.b.path,
+                    "b_kind": crate::code_graph::node_kind_label_from_str(&row.b.kind),
+                })
+            })
+            .collect();
+        return Ok(format_cypher_result(&pattern, limit, rows, total));
+    }
 
     let raw_nodes = store
         .latest_graph_nodes_until(&mut || cancel.check().is_err())?

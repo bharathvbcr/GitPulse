@@ -1,0 +1,1059 @@
+{
+  "$defs": {
+    "ErrorResponse": {
+      "description": "The error envelope emitted on stdout when a command fails (exit code 2).",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    },
+    "HealthCapabilities": {
+      "description": "Optional request flags supported by this `dcgrep` binary.",
+      "properties": {
+        "exclude_paths": {
+          "type": "boolean"
+        },
+        "fixed_strings": {
+          "type": "boolean"
+        },
+        "ignore_dot_ignore": {
+          "type": "boolean"
+        },
+        "include_devcouncil": {
+          "type": "boolean"
+        },
+        "include_git_tracked": {
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "type": "boolean"
+        },
+        "include_oversized": {
+          "type": "boolean"
+        },
+        "include_symlinks": {
+          "type": "boolean"
+        },
+        "precompose_unicode": {
+          "type": "boolean"
+        },
+        "preserve_whitespace": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fixed_strings",
+        "include_hidden",
+        "preserve_whitespace",
+        "include_oversized",
+        "include_symlinks",
+        "precompose_unicode",
+        "include_devcouncil",
+        "ignore_dot_ignore",
+        "include_git_tracked",
+        "exclude_paths"
+      ],
+      "type": "object"
+    },
+    "HealthLimits": {
+      "description": "Ceilings reported by `dcgrep health` so clients do not hard-code stale copies.",
+      "properties": {
+        "max_list_results": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_results": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_results",
+        "max_list_results"
+      ],
+      "type": "object"
+    },
+    "HealthResponse": {
+      "description": "The answer to `dcgrep health`.",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/HealthCapabilities"
+        },
+        "component": {
+          "type": "string"
+        },
+        "engine": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "index_engine": {
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/$defs/HealthLimits"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "ranked_engines": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ranked_vocabularies": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "searcher": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version",
+        "searcher",
+        "schema_version",
+        "engine",
+        "index_engine",
+        "ranked_engines",
+        "ranked_vocabularies",
+        "limits",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "Hit": {
+      "description": "One matching line.",
+      "properties": {
+        "line": {
+          "description": "The matched line, trimmed of surrounding whitespace and its terminator.",
+          "type": "string"
+        },
+        "line_number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "line_truncated": {
+          "description": "Set when `line` is shorter than the line in the file.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Repository-relative, forward-slashed on every platform.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "line_number",
+        "line",
+        "line_truncated"
+      ],
+      "type": "object"
+    },
+    "IndexRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "max_cache_file_bytes": {
+          "default": 0,
+          "description": "Optional per-segment cache file byte budget. Zero uses the default (64 MiB); hard ceiling is 1 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_duration_secs": {
+          "default": 0,
+          "description": "Optional build duration budget in seconds. Zero uses no global duration cap; hard ceiling is 3,600s.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 0,
+          "description": "Optional per-file byte limit for standard single-window indexing. Zero uses the default (2 MiB); hard ceiling is 64 MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_files": {
+          "default": 0,
+          "description": "Optional file budget. Zero indexes the full repository across bounded segments; hard ceiling is 1,000,000.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_input_bytes": {
+          "default": 0,
+          "description": "Optional total input byte budget. Zero indexes across bounded segments; hard ceiling is 4 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_terms_per_document": {
+          "default": 0,
+          "description": "Optional per-document term limit before windowed tokenization. Zero uses the default (20,000); hard ceiling is 500,000.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sparse": {
+          "default": null,
+          "description": "Output of a learned sparse encoder, run offline against this repository.\nAbsent means the ranked index is built from this crate's own tokeniser\nand BM25.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "IndexResponse": {
+      "properties": {
+        "cache_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "type": "string"
+        },
+        "files_indexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_reused": {
+          "description": "Unchanged files reused directly from existing segments during an\nincremental delta build without re-reading or re-tokenising from disk.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_seen": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_unindexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_limit_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lexical_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lexical_postings": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_unindexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_unindexed_by_class": {
+          "additionalProperties": {
+            "$ref": "#/$defs/LeftOut"
+          },
+          "type": "object"
+        },
+        "lexical_unmatched": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_vocabulary": {
+          "type": "string"
+        },
+        "lexical_windowed_files": {
+          "description": "Files indexed via windowed tokenization (exceeding `DEFAULT_MAX_FILE_BYTES`\nor `MAX_TERMS_PER_DOCUMENT`).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "postings": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "segments": {
+          "description": "Number of live immutable segments referenced by the published manifest.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "traversal_complete": {
+          "type": "boolean"
+        },
+        "walk_errors": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "engine",
+        "files_seen",
+        "files_indexed",
+        "files_unindexed",
+        "walk_errors",
+        "traversal_complete",
+        "input_bytes",
+        "postings",
+        "lexical_files",
+        "lexical_postings",
+        "lexical_unindexed",
+        "lexical_unindexed_by_class",
+        "lexical_vocabulary",
+        "lexical_unmatched"
+      ],
+      "type": "object"
+    },
+    "LeftOut": {
+      "properties": {
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sample": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "count",
+        "sample"
+      ],
+      "type": "object"
+    },
+    "ListRequest": {
+      "description": "One file listing, as the Go execution plane asked for it.",
+      "properties": {
+        "ignore_dot_ignore": {
+          "default": false,
+          "description": "Do not read `.ignore` files (so `.ignore` cannot override `.gitignore`).",
+          "type": "boolean"
+        },
+        "include_devcouncil": {
+          "default": false,
+          "description": "Include un-ignored `.devcouncil/*` project files while keeping `.git` and\n`.devcouncil/dcgrep` index caches excluded.",
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "description": "List non-ignored dotfiles and dot-directories.\n`.git` and `.devcouncil` remain unconditionally excluded.",
+          "type": "boolean"
+        },
+        "include_ignored": {
+          "default": false,
+          "description": "List files the ignore rules would exclude, hidden files included.",
+          "type": "boolean"
+        },
+        "include_oversized": {
+          "default": false,
+          "description": "Include regular files regardless of `max_file_bytes`.",
+          "type": "boolean"
+        },
+        "include_symlinks": {
+          "default": false,
+          "description": "Include symbolic links (without following them).",
+          "type": "boolean"
+        },
+        "max_file_bytes": {
+          "default": 0,
+          "description": "Files at or above this size are left out and counted, exactly as\n`search` leaves them out. Zero means the default — the same default\n`search` uses — so the two agree unless a caller overrides one of\nthem and not the other.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_results": {
+          "default": 0,
+          "description": "How many paths to return before reporting truncation.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "default": "",
+          "description": "Where under `root` to list. Empty or \".\" means the whole repository.",
+          "type": "string"
+        },
+        "precompose_unicode": {
+          "default": false,
+          "description": "Normalize repository-relative paths to Unicode NFC.",
+          "type": "boolean"
+        },
+        "root": {
+          "description": "The repository root. Every path is relative to it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ],
+      "type": "object"
+    },
+    "ListResponse": {
+      "description": "The answer to one `ListRequest`.",
+      "properties": {
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignore_rules_applied": {
+          "type": "boolean"
+        },
+        "limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "$ref": "#/$defs/Skipped"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "count",
+        "paths",
+        "truncated",
+        "skipped",
+        "ignore_rules_applied"
+      ],
+      "type": "object"
+    },
+    "RankedHit": {
+      "description": "One ranked file.",
+      "properties": {
+        "fallback": {
+          "description": "True when this hit was scored on demand by bounded streaming fallback\n(newly created, stale, or unindexed file).",
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "score": {
+          "format": "float",
+          "type": "number"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "terms_present": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "windowed": {
+          "description": "True when this hit was indexed via windowed tokenization (exceeding\n`DEFAULT_MAX_FILE_BYTES` or `MAX_TERMS_PER_DOCUMENT`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "score",
+        "terms_present",
+        "stale"
+      ],
+      "type": "object"
+    },
+    "RankedRequest": {
+      "description": "One ranked search.",
+      "properties": {
+        "fallback_max_duration_ms": {
+          "default": 0,
+          "description": "Optional time budget in milliseconds for live fallback scoring. Zero uses the default (2,000ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_max_files": {
+          "default": 0,
+          "description": "Optional cap on files live-scored during fallback. Zero uses the default (5,000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_results": {
+          "default": 0,
+          "description": "How many files to return before reporting truncation.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "default": "",
+          "description": "Where under `root` to rank. Empty or \".\" means the whole repository.",
+          "type": "string"
+        },
+        "query": {
+          "description": "The words to rank by. Not a regular expression: it is tokenised by the\nsame tokeniser that built the index, because a query split differently\nfrom the documents does not find fewer files, it finds wrong ones.",
+          "type": "string"
+        },
+        "root": {
+          "description": "The repository root. Every path is relative to it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "root"
+      ],
+      "type": "object"
+    },
+    "RankedResponse": {
+      "description": "The answer to one `RankedRequest`.",
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_files_scanned": {
+          "description": "Newly created, stale, or unindexed files scanned on demand by streaming fallback.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_files_scored": {
+          "description": "Number of files scored live from disk during this query (including\nstale files rescored and newly created or unindexed files).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_hits": {
+          "description": "Returned hits scored via streaming fallback rather than indexed segments.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_truncated": {
+          "description": "Set when live fallback stopped early because its file, byte, or time budget\nwas reached.",
+          "type": "boolean"
+        },
+        "fallback_used": {
+          "description": "Whether live fallback scoring ran to cover missing, partial, stale, or\nnewly created files (only for `code-v1`, never `wordpiece-30522`).",
+          "type": "boolean"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/RankedHit"
+          },
+          "type": "array"
+        },
+        "files_indexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_seen": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "index_postings": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lexical_limit_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lexical_unindexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "query": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_files_rescored": {
+          "description": "Number of indexed files whose disk version changed and were rescored\nlive from disk during this query.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terms_dropped": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terms_total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terms_unknown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "vocabulary": {
+          "type": "string"
+        },
+        "walk_errors": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "windowed_files": {
+          "description": "Live documents in the index that were indexed via windowed tokenization.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "query",
+        "count",
+        "files",
+        "truncated",
+        "vocabulary",
+        "files_indexed",
+        "files_seen",
+        "complete",
+        "walk_errors",
+        "lexical_unindexed",
+        "index_postings",
+        "terms_unknown",
+        "terms_total",
+        "terms_dropped",
+        "stale_files",
+        "fallback_used",
+        "fallback_files_scored",
+        "stale_files_rescored"
+      ],
+      "type": "object"
+    },
+    "Request": {
+      "description": "One search, as the Go execution plane asked for it.",
+      "properties": {
+        "case_insensitive": {
+          "default": false,
+          "description": "Match without regard to case. Off by default, matching the walker this\nreplaced; `(?i)` in the pattern has always worked and still does.",
+          "type": "boolean"
+        },
+        "exclude_paths": {
+          "default": [],
+          "description": "Exact repository-relative, forward-slashed file paths to skip before\nopening or counting. Excluded paths are omitted from matches,\n`files_searched`, `files_pruned`, and `skipped`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fixed_strings": {
+          "default": false,
+          "description": "Treat `pattern` as a fixed literal string instead of a regular expression.",
+          "type": "boolean"
+        },
+        "ignore_dot_ignore": {
+          "default": false,
+          "description": "Do not read `.ignore` files (so `.ignore` cannot override `.gitignore`).",
+          "type": "boolean"
+        },
+        "include_devcouncil": {
+          "default": false,
+          "description": "Include un-ignored `.devcouncil/*` project files while keeping `.git` and\n`.devcouncil/dcgrep` index caches excluded.",
+          "type": "boolean"
+        },
+        "include_git_tracked": {
+          "default": false,
+          "description": "Also search regular files tracked in `.git/index` even when `.gitignore`\nmatches them (ignored if `include_ignored` is already true).",
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "description": "Include non-ignored dotfiles and dot-directories in the search.\n`.git` and `.devcouncil` remain unconditionally excluded.",
+          "type": "boolean"
+        },
+        "include_ignored": {
+          "default": false,
+          "description": "Search files the ignore rules would exclude, hidden files included.",
+          "type": "boolean"
+        },
+        "max_file_bytes": {
+          "default": 0,
+          "description": "Files at or above this size are skipped and counted. Zero means the\ndefault.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_line_bytes": {
+          "default": 0,
+          "description": "Longest rendered line. Zero means the default.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_results": {
+          "default": 0,
+          "description": "How many matches to return before reporting truncation.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "default": "",
+          "description": "Where under `root` to search. Empty or \".\" means the whole repository.",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "The regular expression (or literal string when `fixed_strings` is true)\nto find. Required, and never empty.",
+          "type": "string"
+        },
+        "precompose_unicode": {
+          "default": false,
+          "description": "Normalize repository-relative paths to Unicode NFC.",
+          "type": "boolean"
+        },
+        "preserve_whitespace": {
+          "default": false,
+          "description": "Preserve leading and interior line whitespace, trimming only the trailing\nline terminator (`\\n` or `\\r\\n`).",
+          "type": "boolean"
+        },
+        "root": {
+          "description": "The repository root. Every result path is relative to it, and nothing\noutside it is read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "root"
+      ],
+      "type": "object"
+    },
+    "Response": {
+      "description": "The answer to one `Request`.",
+      "properties": {
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_pruned": {
+          "description": "Files not opened because no possible content in them could change any\nfield of this answer.\n\nOnly ever non-zero alongside `truncated`, and it is carried rather\nthan folded into `files_searched` because the two are different facts:\none is work done, the other is work that was proved unnecessary. A\ncaller reading `files_searched` alone against a repository's file\ncount would otherwise conclude the search had gone blind.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_searched": {
+          "description": "Files actually opened and searched.\n\nWhen `truncated` is set this is not the size of the tree and is not\nmeant to be read as coverage: see `files_pruned`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignore_rules_applied": {
+          "description": "Whether ignore rules were applied, echoed back so a caller reporting\nthe result can say which repository it searched.",
+          "type": "boolean"
+        },
+        "index": {
+          "$ref": "#/$defs/SearchIndex",
+          "description": "Candidate-index use, including exact filtering and stale-file counts."
+        },
+        "limit": {
+          "description": "The limit that did the stopping, present whenever `truncated` is.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "matches": {
+          "items": {
+            "$ref": "#/$defs/Hit"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "description": "Always true on this type. A failure is a different shape entirely —\n`{\"ok\":false,\"error\":...}` — so no caller can read a zero count out of\na search that never ran.",
+          "type": "boolean"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "$ref": "#/$defs/Skipped"
+        },
+        "truncated": {
+          "description": "Set when the match limit stopped the walk early.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "pattern",
+        "count",
+        "matches",
+        "truncated",
+        "files_searched",
+        "files_pruned",
+        "index",
+        "skipped",
+        "ignore_rules_applied"
+      ],
+      "type": "object"
+    },
+    "SearchIndex": {
+      "properties": {
+        "files_filtered": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_indexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_stale": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "files_indexed",
+        "files_filtered",
+        "files_stale"
+      ],
+      "type": "object"
+    },
+    "Skipped": {
+      "description": "What the walk could not look inside, counted rather than dropped.\n\nEvery field here is a hole in the answer's coverage. They are reported\nunconditionally — a search that skipped nothing says so with zeros — so a\ncaller never has to infer completeness from the absence of a complaint.\n\n**Scope.** When `truncated` is false these counts are exact and cover the\nwhole tree, because nothing was left unopened. When `truncated` is true the\nsearch stopped short on purpose, and `too_large` and `unrepresentable_name`\nstill cover the whole tree — both are decided from the walk's own stat —\nwhile `binary` and `unreadable` cover only the files actually opened. They\nhave to: both are learned by opening a file, and `files_pruned` counts the\nfiles the search proved it never needed to open. Which files those are\ndepends on worker scheduling, so on a truncated answer those two counts\nvary run to run. This is written down rather than tidied away because a\ncaller deciding whether to warn about coverage needs to know which of these\nnumbers is a fact about the repository and which is a fact about the run.",
+      "properties": {
+        "binary": {
+          "description": "Files abandoned because they contain binary data.\n\nA NUL anywhere in the first 64 KiB is found before any match out of\nthat file is emitted, which covers every real binary format. A NUL\nafter that is found when the searcher reaches it, and the matches\nalready collected from the file are then dropped.\n\nOne shape escapes both: a file whose only NUL sits past the point where\nthe match limit stopped the walk. Reaching it takes a file that is pure\ntext for `max_results` worth of matching lines and binary only at the\nvery end, and closing it would mean reading every large file to its end\nbefore returning any of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "too_large": {
+          "description": "Files at or over `max_file_bytes`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unreadable": {
+          "description": "Files the process could not open or read, and directories the walk\ncould not descend into.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unrepresentable_name": {
+          "description": "Files whose names are not valid UTF-8.\n\nUnix filenames are bytes, and ext4 accepts bytes that are not UTF-8\n(APFS does not, which is why this is invisible on macOS and reachable\nin production). Rendering such a name lossily produces a path with\nU+FFFD in it — a path that names no file, cannot be reopened, and would\nhand a model a match it can never act on. The match is dropped and the\nfile counted instead.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "too_large",
+        "binary",
+        "unreadable",
+        "unrepresentable_name"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Top-level schema bundle covering every `dcgrep` command's request and response shapes.",
+  "properties": {
+    "error_response": {
+      "$ref": "#/$defs/ErrorResponse",
+      "description": "Stdout output of any command on failure (exit code 2)."
+    },
+    "files_request": {
+      "$ref": "#/$defs/ListRequest",
+      "description": "Stdin input to `dcgrep files`."
+    },
+    "files_response": {
+      "$ref": "#/$defs/ListResponse",
+      "description": "Stdout output of `dcgrep files` on success."
+    },
+    "health_response": {
+      "$ref": "#/$defs/HealthResponse",
+      "description": "Output of `dcgrep health`."
+    },
+    "index_request": {
+      "$ref": "#/$defs/IndexRequest",
+      "description": "Stdin input to `dcgrep index`."
+    },
+    "index_response": {
+      "$ref": "#/$defs/IndexResponse",
+      "description": "Stdout output of `dcgrep index` on success."
+    },
+    "rank_request": {
+      "$ref": "#/$defs/RankedRequest",
+      "description": "Stdin input to `dcgrep rank`."
+    },
+    "rank_response": {
+      "$ref": "#/$defs/RankedResponse",
+      "description": "Stdout output of `dcgrep rank` on success."
+    },
+    "search_request": {
+      "$ref": "#/$defs/Request",
+      "description": "Stdin input to `dcgrep search`."
+    },
+    "search_response": {
+      "$ref": "#/$defs/Response",
+      "description": "Stdout output of `dcgrep search` on success."
+    }
+  },
+  "required": [
+    "health_response",
+    "search_request",
+    "search_response",
+    "files_request",
+    "files_response",
+    "index_request",
+    "index_response",
+    "rank_request",
+    "rank_response",
+    "error_response"
+  ],
+  "title": "dcgrep Wire Protocol",
+  "type": "object",
+  "x-dcgrep-schema-version": 1
+}

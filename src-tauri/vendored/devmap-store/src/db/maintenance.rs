@@ -608,11 +608,19 @@ impl Store {
             NeedsCleanClone(rusqlite::Error),
         }
 
-        // `ask_fts` (schema v32) is rebuilt alongside `nodes_fts` when the
-        // schema has it, in place and in the clean clone alike.
+        // `ask_fts` (schema v32) and `ask_body_fts` (schema v45) are rebuilt
+        // alongside `nodes_fts` when the schema has them, in place and in the
+        // clean clone alike.
         let ask_definition: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let ask_body_definition: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_body_fts'",
                 [],
                 |row| row.get(0),
             )
@@ -657,6 +665,19 @@ impl Store {
                     };
                 }
             }
+            if let Some(ask_body_def) = ask_body_definition.as_deref() {
+                let rebuilt = tx
+                    .execute_batch("DROP TABLE ask_body_fts")
+                    .and_then(|()| tx.execute_batch(ask_body_def))
+                    .and_then(|()| Self::backfill_ask_body_fts(&tx));
+                if let Err(error) = rebuilt {
+                    return if is_corrupt(&error) {
+                        Ok(InPlaceOutcome::NeedsCleanClone(error))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
             if let Err(error) = tx.commit() {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
@@ -681,6 +702,7 @@ impl Store {
                 db_path,
                 &definition,
                 ask_definition.as_deref(),
+                ask_body_definition.as_deref(),
             )?;
         }
 
@@ -711,6 +733,7 @@ impl Store {
         db_path: &std::path::Path,
         fts_definition: &str,
         ask_fts_definition: Option<&str>,
+        ask_body_fts_definition: Option<&str>,
     ) -> Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -748,6 +771,8 @@ impl Store {
                 || Self::FTS_SHADOW_TABLES.contains(&name)
                 || name == "ask_fts"
                 || Self::ASK_FTS_SHADOW_TABLES.contains(&name)
+                || name == "ask_body_fts"
+                || Self::ASK_BODY_FTS_SHADOW_TABLES.contains(&name)
         };
 
         // Read schema definitions from source `sqlite_master`.
@@ -867,6 +892,10 @@ impl Store {
                 tmp_tx.execute_batch(ask_def)?;
                 Self::backfill_ask_fts(&tmp_tx)?;
             }
+            if let Some(ask_body_def) = ask_body_fts_definition {
+                tmp_tx.execute_batch(ask_body_def)?;
+                Self::backfill_ask_body_fts(&tmp_tx)?;
+            }
             tmp_tx.pragma_update(None, "user_version", user_version)?;
             tmp_tx.commit()?;
 
@@ -942,6 +971,8 @@ impl Store {
             .prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM ask_fts WHERE rowid >= ?1 AND rowid < ?2")?
+            .execute(params![low, high])?;
+        tx.prepare_cached("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1116,6 +1147,26 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_intel_meta WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_god_nodes WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_import_cycles WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_file_coupling WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(

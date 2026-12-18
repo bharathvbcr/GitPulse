@@ -191,6 +191,19 @@ impl Resolver {
                     reassigned = true;
                     break;
                 }
+                if reference.kind == ReferenceKind::Call
+                    && family == LangFamily::JsTs
+                    && reference
+                        .initializer_shape(&ext.calls)
+                        .is_some_and(|shape| {
+                            matches!(
+                                shape.as_str(),
+                                "$state" | "$state.raw" | "$derived" | "untrack"
+                            )
+                        })
+                {
+                    continue;
+                }
                 match earliest {
                     Some((start, _)) if reference.span.start_byte > start => {}
                     Some((start, _)) if reference.span.start_byte == start => tied = true,
@@ -338,7 +351,19 @@ impl Resolver {
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));
                 match module {
-                    Some((module_file, _)) => self.lookup_in_package(module_file, function),
+                    Some((module_file, _)) => {
+                        if family == LangFamily::JsTs {
+                            self.lookup_module_member_from(
+                                family,
+                                file,
+                                super::rust_site_scope::Site::of(0),
+                                module_file,
+                                function,
+                            )
+                        } else {
+                            self.lookup_in_package(module_file, function)
+                        }
+                    }
                     // `Svc.create()`: a static factory on a type this corpus
                     // declares once.
                     None if self.unique_indexed_type(family, receiver) => {
@@ -538,6 +563,9 @@ impl Resolver {
         {
             return self.cpp_stdlib_smart_ptr_type(file, cpp_cta?);
         }
+        if family == LangFamily::JsTs && shape.contains("().") {
+            return self.structural_value_nominal_type(file, scope, shape);
+        }
         let Some((callee_file, callee)) = self.resolve_factory_callee(family, file, scope, shape)
         else {
             if family == LangFamily::CStyle && matches!(shape.trim(), "make_unique" | "make_shared")
@@ -555,9 +583,15 @@ impl Resolver {
         {
             return None;
         }
-        let written = self
+        let Some(written) = self
             .return_types
-            .get(&(callee_file.clone(), callee.clone()))?;
+            .get(&(callee_file.clone(), callee.clone()))
+        else {
+            if family == LangFamily::JsTs {
+                return self.structural_value_nominal_type(file, scope, shape);
+            }
+            return None;
+        };
         let mut from_call_site = false;
         let instantiated_cpp: Option<String> = if family == LangFamily::CStyle {
             if let Some(fact) = self

@@ -241,7 +241,8 @@ pub(crate) fn arch_check_report_on_view(
         None
     };
 
-    let passed = analysis.passed();
+    let diff_available = diff.as_ref().is_none_or(|d| d.available);
+    let passed = analysis.passed() && diff_available;
     Ok(ArchCheckReport {
         index_state: IndexState::Ready,
         recovery_action: None,
@@ -525,6 +526,64 @@ mod tests {
         assert_eq!(json["index_state"], serde_json::json!("unbuilt"));
         assert!(json["recovery_action"]["command"].is_string());
         assert_eq!(json["passed"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arch_check_report_with_missing_since_generation_is_failed() {
+        let (dir, store) = temp_store("missing-since");
+        let extractions = vec![
+            extract_file("pkg/api/handler.py", "def handle():\n    return 1\n"),
+            extract_file("pkg/core/service.py", "def run():\n    return 2\n"),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = analyze(&extractions, &resolution);
+        let opts = GenerationWriteOpts {
+            repo_root: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let gen_id = store
+            .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+            .unwrap();
+
+        let baseline = arch_check_report(&store, &ArchCheckOptions::default()).unwrap();
+        assert!(baseline.available);
+        assert!(baseline.passed);
+        assert!(baseline.diff.is_none());
+
+        let missing_gen = gen_id + 99;
+        let report = arch_check_report(
+            &store,
+            &ArchCheckOptions {
+                since_generation: Some(missing_gen),
+                ..ArchCheckOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report.available,
+            "missing --since must keep report.available true to distinguish from unbuilt store"
+        );
+        assert_eq!(report.index_state, IndexState::Ready);
+        assert!(
+            !report.passed,
+            "missing --since baseline must mark report.passed as false"
+        );
+        let diff = report.diff.expect("diff section expected when --since set");
+        assert!(!diff.available);
+        assert_eq!(diff.baseline_generation, missing_gen);
+        assert_eq!(diff.current_generation, gen_id);
+        assert!(diff.retained_generations.contains(&gen_id));
+        let reason = diff
+            .unavailable_reason
+            .as_deref()
+            .expect("unavailable_reason must be preserved");
+        assert!(
+            reason.contains(&missing_gen.to_string()) && reason.contains("not retained"),
+            "unexpected unavailable_reason: {reason}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

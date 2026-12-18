@@ -360,6 +360,11 @@ pub(super) enum TableId {
     SvelteStoreTypesByName = 151,
     SvelteStoreFactories = 152,
     RustSliceImplTypes = 153,
+    RustCargoExternalRoots = 154,
+    RustDeclaredMethodNames = 155,
+    RustLocalBindings = 156,
+    StructuralTypes = 157,
+    StructuralAliasesByName = 158,
 }
 
 #[inline]

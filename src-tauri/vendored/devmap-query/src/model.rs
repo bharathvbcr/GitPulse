@@ -203,6 +203,12 @@ impl PartialEq for SourceFreshness {
 
 impl Eq for SourceFreshness {}
 
+impl Default for SourceFreshness {
+    fn default() -> Self {
+        Self::unverified("source freshness was not checked")
+    }
+}
+
 impl SourceFreshness {
     pub fn unverified(reason: impl Into<String>) -> Self {
         Self {
@@ -566,7 +572,9 @@ pub fn is_content_bearing_path(path: &str) -> bool {
 }
 
 /// Distinct target names an `impact` answer looks up in the ledger.
-pub const MAX_NAMESAKE_NAMES: usize = 8;
+/// Matches `MAX_RADIUS_LEDGER_KEYS` so multi-seed commits are batched without
+/// truncating at 8 seeds.
+pub const MAX_NAMESAKE_NAMES: usize = 512;
 /// Ledger rows read per name. A generic name (`get`, `run`) matches thousands;
 /// the cap keeps the answer bounded and `truncated` says it bit.
 pub const MAX_NAMESAKE_SITES_PER_NAME: usize = 50;
@@ -942,6 +950,31 @@ pub struct BlastLayer {
     pub dispatch: Vec<String>,
 }
 
+/// Deterministic pagination cursor for stepping through [`BlastRadius`] depth
+/// bands without skipping or duplicating symbols.
+///
+/// Binds pagination to a specific store `generation_id` (when known) so a
+/// generation change between page requests fails closed rather than mixing
+/// snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastBandCursor {
+    /// 1-based depth band to resume from.
+    pub depth: usize,
+    /// Exclusive lower bound: resume strictly after this symbol within `depth`.
+    /// `None` starts at the beginning of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_symbol: Option<String>,
+    /// Maximum number of symbols to include per band on this page.
+    /// Defaults to `BLAST_LAYER_NODE_SAMPLE` (50) when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<usize>,
+    /// Store generation ID that produced this cursor. When present on an
+    /// incoming cursor and the current store generation differs, paginated
+    /// queries fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+}
+
 /// What an inbound walk from a set of seeds reaches, banded by distance.
 ///
 /// Distance is the point of the shape: "42 symbols are affected" is far less
@@ -971,6 +1004,16 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Exact count of reached symbols remaining beyond this response across all
+    /// depth bands (due to per-band page limit or token budget). Zero, and
+    /// absent from JSON, when no further symbols remain.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub nodes_omitted: u32,
+    /// Deterministic cursor to fetch the next page of blast-band symbols, or
+    /// `None` when no further symbols remain (or when the budget could not fit
+    /// any symbol on this page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<BlastBandCursor>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.
@@ -1000,6 +1043,48 @@ pub struct LayeredImpact {
     pub edges: Response<ResolvedEdge>,
     /// The same walk, banded by distance from the seeds.
     pub blast_radius: BlastRadius,
+}
+
+/// One unsampled distance band from an inbound blast walk.
+///
+/// Unlike [`BlastLayer`], `members` is never sliced to `BLAST_LAYER_NODE_SAMPLE`
+/// or trimmed to a token budget, so programmatic consumers such as regression
+/// analysis see every symbol reached by the walk.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastBand {
+    pub depth: usize,
+    /// Every `(symbol, file)` pair first reached at `depth`, in deterministic order.
+    pub members: std::collections::BTreeSet<(String, String)>,
+    /// Per-symbol path confidence for every symbol in this band, in `0.0..=1.0`.
+    pub node_confidences: BTreeMap<String, f32>,
+    /// Weakest edge confidence that reached this band, or `None` if empty.
+    pub lowest_confidence: Option<f32>,
+    /// Exact count of distinct symbols first reached at this depth.
+    pub node_count: u32,
+}
+
+/// Complete, unsampled result of a multi-seed inbound blast walk.
+///
+/// Mirrors the internal `BlastWalk` used by `affected_tests_inner`, plus the
+/// unresolved-namesake and failed-parse honesty notes that `impact_layered_many`
+/// attaches.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastWalk {
+    /// Resolved `(symbol, file)` start pairs the walk seeded from.
+    pub seeds: Vec<(String, String)>,
+    /// Targets that matched no indexed traversal start.
+    pub unmatched_targets: Vec<String>,
+    /// Every distance band in ascending depth order, unsampled and unbudgeted.
+    pub bands: Vec<UnsampledBlastBand>,
+    /// Distinct nodes reached across all bands, excluding the seeds themselves.
+    pub total_impacted: u32,
+    /// Availability of the walk (`Unavailable` when no targets were given, no
+    /// persisted generation exists, or no target matched a traversal start).
+    pub resolution: ResolutionAvailability,
+    /// Combined fail-closed incompleteness reason: walk caps (`max_depth`,
+    /// `TRAVERSAL_MAX_NODES`, `starts_dropped`), partial unmatched targets,
+    /// coverage gaps, unresolved namesakes, and failed parses.
+    pub walk_incomplete: Option<String>,
 }
 
 /// One matched definition, with its source and both call-graph directions.

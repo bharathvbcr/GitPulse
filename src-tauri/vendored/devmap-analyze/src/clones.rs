@@ -873,6 +873,586 @@ fn build_group(
     }
 }
 
+/// Maximum pairwise Jaccard comparisons allowed per `(is_block, band)` LSH
+/// shard during streaming near-clone detection. Prevents pathological shards
+/// with thousands of medium-sized buckets from exhausting CPU time while
+/// reporting `lsh_incomplete = true` honestly when reached.
+pub const MAX_LSH_COMPARISONS_PER_SHARD: usize = 500_000;
+
+fn lsh_band_hash(sketch: &[u32; SHINGLE_SKETCH_LEN], band: usize) -> u64 {
+    let start = band * LSH_ROWS;
+    let mut bh = FNV_OFFSET_BASIS;
+    for &val in &sketch[start..start + LSH_ROWS] {
+        for byte in val.to_le_bytes() {
+            bh = (bh ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
+    bh
+}
+
+/// Lightweight cross-repository signature frequency filter.
+///
+/// Tracks which exact signatures, structural signatures, and LSH band hashes
+/// appear at least twice across a multi-repository workspace so
+/// [`StreamingCloneAggregator`] can drop singleton candidates immediately as
+/// each repository streams in without losing cross-repository matches.
+#[derive(Debug, Default)]
+pub struct CloneSignatureFilter {
+    include_near: bool,
+    seen_exact: HashSet<(bool, u64)>,
+    dup_exact: HashSet<(bool, u64)>,
+    seen_structural: HashSet<(bool, u64)>,
+    dup_structural: HashSet<(bool, u64)>,
+    seen_lsh: HashSet<(bool, u8, u64)>,
+    dup_lsh: HashSet<(bool, u8, u64)>,
+}
+
+impl CloneSignatureFilter {
+    pub fn new(include_near: bool) -> Self {
+        Self {
+            include_near,
+            ..Self::default()
+        }
+    }
+
+    /// Observe one candidate's hashes without retaining any strings or sketches.
+    pub fn observe(&mut self, candidate: &CloneCandidate) {
+        let exact_key = (candidate.is_block, candidate.exact);
+        if !self.seen_exact.insert(exact_key) {
+            self.dup_exact.insert(exact_key);
+        }
+        if structurally_comparable(candidate.kind) {
+            let struct_key = (candidate.is_block, candidate.structural);
+            if !self.seen_structural.insert(struct_key) {
+                self.dup_structural.insert(struct_key);
+            }
+            if self.include_near {
+                if let Some(sketch) = candidate.sketch.as_ref() {
+                    for band in 0..LSH_BANDS {
+                        let bh = lsh_band_hash(sketch, band);
+                        let lsh_key = (candidate.is_block, band as u8, bh);
+                        if !self.seen_lsh.insert(lsh_key) {
+                            self.dup_lsh.insert(lsh_key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge another filter's observed and duplicated signature keys into `self`.
+    pub fn merge_from(&mut self, other: CloneSignatureFilter) {
+        self.dup_exact.extend(other.dup_exact);
+        for key in other.seen_exact {
+            if !self.seen_exact.insert(key) {
+                self.dup_exact.insert(key);
+            }
+        }
+        self.dup_structural.extend(other.dup_structural);
+        for key in other.seen_structural {
+            if !self.seen_structural.insert(key) {
+                self.dup_structural.insert(key);
+            }
+        }
+        if self.include_near {
+            self.dup_lsh.extend(other.dup_lsh);
+            for key in other.seen_lsh {
+                if !self.seen_lsh.insert(key) {
+                    self.dup_lsh.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Release the first-seen sets once all repositories have been observed,
+    /// retaining only duplicated (`count >= 2`) signature keys.
+    pub fn finish_counting(mut self) -> Self {
+        self.seen_exact = HashSet::new();
+        self.seen_structural = HashSet::new();
+        self.seen_lsh = HashSet::new();
+        self
+    }
+
+    pub fn is_exact_duplicated(&self, is_block: bool, exact: u64) -> bool {
+        self.dup_exact.contains(&(is_block, exact))
+    }
+
+    pub fn is_structural_duplicated(&self, is_block: bool, structural: u64) -> bool {
+        self.dup_structural.contains(&(is_block, structural))
+    }
+
+    pub fn is_lsh_band_duplicated(&self, is_block: bool, band: usize, band_hash: u64) -> bool {
+        self.dup_lsh.contains(&(is_block, band as u8, band_hash))
+    }
+
+    pub fn has_duplicated_lsh_band(
+        &self,
+        is_block: bool,
+        sketch: &[u32; SHINGLE_SKETCH_LEN],
+    ) -> bool {
+        (0..LSH_BANDS).any(|band| {
+            let bh = lsh_band_hash(sketch, band);
+            self.dup_lsh.contains(&(is_block, band as u8, bh))
+        })
+    }
+}
+
+/// Streaming clone aggregator that buckets candidates per repository, prunes
+/// singleton exact/structural/LSH buckets early, and bounds near-clone LSH
+/// comparisons per shard.
+pub struct StreamingCloneAggregator {
+    include_near: bool,
+    min_similarity: f32,
+    cross_file_only: bool,
+    max_lsh_comparisons_per_shard: usize,
+    filter: Option<CloneSignatureFilter>,
+    retained: Vec<CloneCandidate>,
+    by_exact: HashMap<(bool, u64), Vec<usize>>,
+    by_structural: HashMap<(bool, u64), Vec<usize>>,
+    /// Sharded LSH buckets keyed by `(is_block, band) -> (band_hash -> candidate indices)`.
+    lsh_shards: HashMap<(bool, usize), HashMap<u64, Vec<usize>>>,
+    signed_symbols: usize,
+    unsigned_symbols: usize,
+    pruned_singleton_candidates: usize,
+}
+
+impl StreamingCloneAggregator {
+    pub fn new(options: CloneGroupOptions<'_>, filter: Option<CloneSignatureFilter>) -> Self {
+        Self {
+            include_near: options.include_near,
+            min_similarity: options.min_similarity,
+            cross_file_only: options.cross_file_only,
+            max_lsh_comparisons_per_shard: MAX_LSH_COMPARISONS_PER_SHARD,
+            filter,
+            retained: Vec::new(),
+            by_exact: HashMap::new(),
+            by_structural: HashMap::new(),
+            lsh_shards: HashMap::new(),
+            signed_symbols: 0,
+            unsigned_symbols: 0,
+            pruned_singleton_candidates: 0,
+        }
+    }
+
+    /// Override the per-shard LSH comparison bound (primarily for testing).
+    pub fn with_max_lsh_comparisons_per_shard(mut self, max_comparisons: usize) -> Self {
+        self.max_lsh_comparisons_per_shard = max_comparisons;
+        self
+    }
+
+    /// Number of candidates currently retained in active buckets.
+    pub fn retained_candidates(&self) -> usize {
+        self.retained.len()
+    }
+
+    /// Number of singleton candidates dropped early during repository ingestion.
+    pub fn pruned_singleton_candidates(&self) -> usize {
+        self.pruned_singleton_candidates
+    }
+
+    /// Stream one repository's clone candidates into active signature buckets,
+    /// dropping singleton candidates immediately when a [`CloneSignatureFilter`]
+    /// is present.
+    pub fn ingest_repo<I>(&mut self, repo: &str, candidates: I, unsigned_symbols: usize)
+    where
+        I: IntoIterator<Item = CloneCandidate>,
+    {
+        self.unsigned_symbols += unsigned_symbols;
+        for mut candidate in candidates {
+            if !candidate.is_block {
+                self.signed_symbols += 1;
+            }
+            if candidate.repo.is_none() {
+                candidate.repo = Some(repo.to_string());
+            }
+
+            let is_struct_comp = structurally_comparable(candidate.kind);
+            let (keep_exact, keep_struct, keep_near) = match &self.filter {
+                Some(filter) => {
+                    let ke = filter.is_exact_duplicated(candidate.is_block, candidate.exact);
+                    let ks = is_struct_comp
+                        && filter
+                            .is_structural_duplicated(candidate.is_block, candidate.structural);
+                    let kn = self.include_near
+                        && is_struct_comp
+                        && candidate
+                            .sketch
+                            .as_ref()
+                            .is_some_and(|s| filter.has_duplicated_lsh_band(candidate.is_block, s));
+                    (ke, ks, kn)
+                }
+                None => (
+                    true,
+                    is_struct_comp,
+                    self.include_near && is_struct_comp && candidate.sketch.is_some(),
+                ),
+            };
+
+            if !keep_exact && !keep_struct && !keep_near {
+                self.pruned_singleton_candidates += 1;
+                continue;
+            }
+
+            // Drop the 256-byte MinHash sketch if this candidate will not
+            // participate in any active LSH band bucket.
+            if !keep_near {
+                candidate.sketch = None;
+            }
+
+            let idx = self.retained.len();
+            let is_block = candidate.is_block;
+            let exact = candidate.exact;
+            let structural = candidate.structural;
+            let sketch_opt = if keep_near { candidate.sketch } else { None };
+            self.retained.push(candidate);
+
+            if keep_exact {
+                self.by_exact
+                    .entry((is_block, exact))
+                    .or_default()
+                    .push(idx);
+            }
+            if keep_struct {
+                self.by_structural
+                    .entry((is_block, structural))
+                    .or_default()
+                    .push(idx);
+            }
+            if let Some(sketch) = sketch_opt {
+                for band in 0..LSH_BANDS {
+                    let bh = lsh_band_hash(&sketch, band);
+                    if let Some(filter) = &self.filter {
+                        if !filter.is_lsh_band_duplicated(is_block, band, bh) {
+                            continue;
+                        }
+                    }
+                    self.lsh_shards
+                        .entry((is_block, band))
+                        .or_default()
+                        .entry(bh)
+                        .or_default()
+                        .push(idx);
+                }
+            }
+        }
+    }
+
+    /// Prune singleton buckets (useful in single-pass mode after all repos are
+    /// ingested).
+    pub fn prune_singletons(&mut self) {
+        let before_exact = self.by_exact.len();
+        self.by_exact.retain(|_, v| v.len() >= 2);
+        self.pruned_singleton_candidates += before_exact.saturating_sub(self.by_exact.len());
+
+        let before_struct = self.by_structural.len();
+        self.by_structural.retain(|_, v| v.len() >= 2);
+        self.pruned_singleton_candidates += before_struct.saturating_sub(self.by_structural.len());
+
+        for shard in self.lsh_shards.values_mut() {
+            shard.retain(|_, v| v.len() >= 2);
+        }
+        self.lsh_shards.retain(|_, shard| !shard.is_empty());
+    }
+
+    /// Finalize all active buckets into a [`CloneSummary`] matching
+    /// [`group_clones_with_options`].
+    pub fn finalize(mut self) -> CloneSummary {
+        self.prune_singletons();
+        let candidates = &self.retained;
+        let mut raw_groups: Vec<RawGroup> = Vec::new();
+
+        for ((is_block, signature), members) in self.by_exact {
+            if members.len() < 2 {
+                continue;
+            }
+            let min_nodes = members
+                .iter()
+                .map(|&idx| candidates[idx].nodes)
+                .min()
+                .unwrap_or(0);
+            raw_groups.push(RawGroup {
+                kind: CloneKind::Exact,
+                signature,
+                min_nodes,
+                member_indices: members,
+                similarity: Some(1.0),
+                is_block,
+            });
+        }
+
+        for ((is_block, signature), members) in self.by_structural {
+            if members.len() < 2 {
+                continue;
+            }
+            let distinct_exact = members
+                .iter()
+                .map(|&index| candidates[index].exact)
+                .collect::<HashSet<_>>()
+                .len();
+            if distinct_exact < 2 {
+                continue;
+            }
+            let min_nodes = members
+                .iter()
+                .map(|&idx| candidates[idx].nodes)
+                .min()
+                .unwrap_or(0);
+            raw_groups.push(RawGroup {
+                kind: CloneKind::Structural,
+                signature,
+                min_nodes,
+                member_indices: members,
+                similarity: None,
+                is_block,
+            });
+        }
+
+        let mut lsh_buckets_skipped = 0usize;
+        let mut lsh_candidates_affected = 0usize;
+        let mut lsh_incomplete = false;
+
+        if self.include_near && !self.lsh_shards.is_empty() {
+            let min_sim = self.min_similarity.clamp(0.0, 1.0);
+            let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
+            let mut adj: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+            let mut lsh_affected_set: HashSet<usize> = HashSet::new();
+
+            // Deterministic shard order: `(is_block, band)`.
+            let mut shard_keys: Vec<(bool, usize)> = self.lsh_shards.keys().copied().collect();
+            shard_keys.sort_unstable();
+
+            for shard_key in shard_keys {
+                let Some(shard) = self.lsh_shards.get(&shard_key) else {
+                    continue;
+                };
+                let mut bucket_hashes: Vec<u64> = shard.keys().copied().collect();
+                bucket_hashes.sort_unstable();
+
+                let mut shard_comparisons: usize = 0;
+                for bh in bucket_hashes {
+                    let indices = &shard[&bh];
+                    if indices.len() < 2 {
+                        continue;
+                    }
+                    if indices.len() > MAX_LSH_BUCKET {
+                        lsh_buckets_skipped += 1;
+                        lsh_affected_set.extend(indices.iter().copied());
+                        continue;
+                    }
+                    let bucket_pairs = indices.len() * (indices.len() - 1) / 2;
+                    if shard_comparisons.saturating_add(bucket_pairs)
+                        > self.max_lsh_comparisons_per_shard
+                    {
+                        lsh_buckets_skipped += 1;
+                        lsh_affected_set.extend(indices.iter().copied());
+                        continue;
+                    }
+                    shard_comparisons += bucket_pairs;
+
+                    for a_pos in 0..indices.len() {
+                        for b_pos in (a_pos + 1)..indices.len() {
+                            let i = indices[a_pos];
+                            let j = indices[b_pos];
+                            let pair = if i < j { (i, j) } else { (j, i) };
+                            if !checked_pairs.insert(pair) {
+                                continue;
+                            }
+                            let ca = &candidates[pair.0];
+                            let cb = &candidates[pair.1];
+                            if ca.is_block != cb.is_block || spans_overlap(ca, cb) {
+                                continue;
+                            }
+                            let (Some(sa), Some(sb)) = (ca.sketch.as_ref(), cb.sketch.as_ref())
+                            else {
+                                continue;
+                            };
+                            let sim = sketch_jaccard(sa, sb);
+                            if sim >= min_sim {
+                                adj.entry(pair.0).or_default().push((pair.1, sim));
+                                adj.entry(pair.1).or_default().push((pair.0, sim));
+                            }
+                        }
+                    }
+                }
+            }
+
+            lsh_candidates_affected = lsh_affected_set.len();
+            lsh_incomplete = lsh_buckets_skipped > 0;
+
+            let mut touched_nodes: Vec<usize> = adj.keys().copied().collect();
+            touched_nodes.sort_by(|&a, &b| {
+                adj[&b].len().cmp(&adj[&a].len()).then_with(|| {
+                    candidate_stable_key(&candidates[a]).cmp(&candidate_stable_key(&candidates[b]))
+                })
+            });
+
+            let mut assigned = vec![false; candidates.len()];
+            for seed in touched_nodes {
+                if assigned[seed] {
+                    continue;
+                }
+                let Some(neighbors) = adj.get(&seed) else {
+                    continue;
+                };
+                let mut ranked_neighbors: Vec<(usize, f32)> = neighbors
+                    .iter()
+                    .copied()
+                    .filter(|&(nb, _)| !assigned[nb])
+                    .collect();
+                if ranked_neighbors.is_empty() {
+                    continue;
+                }
+                ranked_neighbors.sort_by(|&(na, sa), &(nb, sb)| {
+                    sb.to_bits().cmp(&sa.to_bits()).then_with(|| {
+                        candidate_stable_key(&candidates[na])
+                            .cmp(&candidate_stable_key(&candidates[nb]))
+                    })
+                });
+
+                let mut members = vec![seed];
+                let mut group_min_sim: f32 = 1.0;
+
+                for (cand_idx, sim_to_seed) in ranked_neighbors {
+                    if assigned[cand_idx] {
+                        continue;
+                    }
+                    let cand = &candidates[cand_idx];
+                    let Some(cand_sketch) = cand.sketch.as_ref() else {
+                        continue;
+                    };
+                    let mut pair_min = sim_to_seed;
+                    let mut fits_all = true;
+                    for &existing_idx in &members[1..] {
+                        let existing = &candidates[existing_idx];
+                        if spans_overlap(cand, existing) {
+                            fits_all = false;
+                            break;
+                        }
+                        let Some(existing_sketch) = existing.sketch.as_ref() else {
+                            fits_all = false;
+                            break;
+                        };
+                        let pair_sim = sketch_jaccard(cand_sketch, existing_sketch);
+                        if pair_sim < min_sim {
+                            fits_all = false;
+                            break;
+                        }
+                        if pair_sim < pair_min {
+                            pair_min = pair_sim;
+                        }
+                    }
+                    if fits_all {
+                        members.push(cand_idx);
+                        if pair_min < group_min_sim {
+                            group_min_sim = pair_min;
+                        }
+                    }
+                }
+
+                if members.len() < 2 {
+                    continue;
+                }
+                for &m in &members {
+                    assigned[m] = true;
+                }
+                members.sort_unstable();
+                members.dedup();
+                let distinct_exact: HashSet<u64> =
+                    members.iter().map(|&idx| candidates[idx].exact).collect();
+                let distinct_structural: HashSet<u64> = members
+                    .iter()
+                    .map(|&idx| candidates[idx].structural)
+                    .collect();
+                if distinct_exact.len() < 2 || distinct_structural.len() < 2 {
+                    continue;
+                }
+                let is_block = candidates[members[0]].is_block;
+                let min_nodes = members
+                    .iter()
+                    .map(|&idx| candidates[idx].nodes)
+                    .min()
+                    .unwrap_or(0);
+                let signature = deterministic_near_signature(&members, candidates);
+                raw_groups.push(RawGroup {
+                    kind: CloneKind::Near,
+                    signature,
+                    min_nodes,
+                    member_indices: members,
+                    similarity: Some(group_min_sim),
+                    is_block,
+                });
+            }
+        }
+
+        // Overlap subsumption on full member lists before display truncation.
+        let mut keep = vec![true; raw_groups.len()];
+        for (ci, child) in raw_groups.iter().enumerate() {
+            if !child.is_block {
+                continue;
+            }
+            for (pi, parent) in raw_groups.iter().enumerate() {
+                if pi == ci {
+                    continue;
+                }
+                if is_subsumed_by(child, parent, candidates) {
+                    keep[ci] = false;
+                    break;
+                }
+            }
+        }
+
+        let mut groups: Vec<CloneGroup> = Vec::new();
+        for (idx, raw) in raw_groups.into_iter().enumerate() {
+            if !keep[idx] {
+                continue;
+            }
+            if self.cross_file_only {
+                let distinct_files: HashSet<(Option<&str>, &str)> = raw
+                    .member_indices
+                    .iter()
+                    .map(|&mi| {
+                        (
+                            candidates[mi].repo.as_deref(),
+                            candidates[mi].file_path.as_str(),
+                        )
+                    })
+                    .collect();
+                if distinct_files.len() < 2 {
+                    continue;
+                }
+            }
+            groups.push(build_group(
+                raw.kind,
+                raw.signature,
+                &raw.member_indices,
+                candidates,
+                raw.similarity,
+                raw.is_block,
+            ));
+        }
+
+        groups.sort_by(|a, b| {
+            b.min_nodes
+                .cmp(&a.min_nodes)
+                .then_with(|| {
+                    (b.members.len() + b.members_omitted)
+                        .cmp(&(a.members.len() + a.members_omitted))
+                })
+                .then_with(|| a.is_block.cmp(&b.is_block))
+                .then(a.signature.cmp(&b.signature))
+        });
+
+        CloneSummary {
+            groups,
+            signed_symbols: self.signed_symbols,
+            unsigned_symbols: self.unsigned_symbols,
+            lsh_buckets_skipped,
+            lsh_candidates_affected,
+            lsh_incomplete,
+        }
+    }
+}
+
 #[cfg(test)]
 mod ranking_regressions {
     use super::{group_clones, CloneCandidate, MAX_GROUP_MEMBERS};

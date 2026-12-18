@@ -3952,6 +3952,16 @@ fn symbol_exemption_index(
             })
             .map(|sym| sym.qualified_name.as_str())
             .collect();
+        let ts_structural_type_owners: HashSet<&str> =
+            if matches!(ext.language.as_str(), "typescript" | "tsx" | "svelte") {
+                ext.symbols
+                    .iter()
+                    .filter(|sym| sym.kind == SymbolKind::Interface)
+                    .map(|sym| sym.qualified_name.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
 
         for sym in &ext.symbols {
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
@@ -4022,7 +4032,7 @@ fn symbol_exemption_index(
                     (sym.kind == SymbolKind::Field
                         && matches!(
                             ext.language.as_str(),
-                            "rust" | "go" | "typescript" | "tsx" | "python"
+                            "rust" | "go" | "typescript" | "tsx" | "svelte" | "python"
                         ))
                     .then(|| {
                         if sym
@@ -4031,6 +4041,16 @@ fn symbol_exemption_index(
                             .is_some_and(|parent| exported_type_owners.contains(parent))
                         {
                             Some("Field of an exported type — public interface".to_string())
+                        } else if matches!(ext.language.as_str(), "typescript" | "tsx" | "svelte")
+                            && sym
+                                .parent_symbol
+                                .as_deref()
+                                .is_some_and(|parent| ts_structural_type_owners.contains(parent))
+                        {
+                            Some(
+                                "TypeScript interface or object type alias property — structural type contract"
+                                    .to_string(),
+                            )
                         } else if ext.language == "rust"
                             && sym.signature.as_deref()
                                 == Some(devmap_extract::model::RUST_DERIVED_FIELD)

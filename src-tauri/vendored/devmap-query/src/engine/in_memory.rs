@@ -2,7 +2,9 @@ use super::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
 use super::gaps::{empty_single_term_search_note, CallBlindStarts};
-use super::traversal::{symbol_not_indexed_reason, MAX_NEAR_MATCH_CANDIDATES};
+use super::traversal::{
+    sort_traversed_edges_by_hop_depth, symbol_not_indexed_reason, MAX_NEAR_MATCH_CANDIDATES,
+};
 use super::{
     attach_component_note, attribution_coverage_gap, budget_take, byte_span_to_line_range,
     cap_source_span, empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
@@ -402,14 +404,7 @@ impl<'a> QueryEngine<'a> {
         let walk = traverse_graph_indexed(&start, &index, opts.limits());
         let mut inbound =
             traversed_resolution_edges(&walk, &self.resolution.edges, req.min_confidence);
-        inbound.sort_by(|a, b| {
-            b.confidence
-                .0
-                .total_cmp(&a.confidence.0)
-                .then_with(|| a.source_file.cmp(&b.source_file))
-                .then_with(|| a.target_file.cmp(&b.target_file))
-                .then_with(|| a.source_symbol.cmp(&b.source_symbol))
-        });
+        sort_traversed_edges_by_hop_depth(&mut inbound, &walk.node_depths, true);
         let radius =
             self.radius_attribution_gap(&reached_by(starts, &inbound), RadiusSide::Callers);
         let mut response = budget_take(inbound, req.token_budget, |_| 25);
@@ -485,14 +480,7 @@ impl<'a> QueryEngine<'a> {
         let walk = traverse_graph_indexed(&start, &index, opts.limits());
         let mut outbound =
             traversed_resolution_edges(&walk, &self.resolution.edges, req.min_confidence);
-        outbound.sort_by(|a, b| {
-            b.confidence
-                .0
-                .total_cmp(&a.confidence.0)
-                .then_with(|| a.source_file.cmp(&b.source_file))
-                .then_with(|| a.target_file.cmp(&b.target_file))
-                .then_with(|| a.source_symbol.cmp(&b.source_symbol))
-        });
+        sort_traversed_edges_by_hop_depth(&mut outbound, &walk.node_depths, false);
         let radius =
             self.radius_attribution_gap(&reached_by(starts, &outbound), RadiusSide::Callees);
         let mut response = budget_take(outbound, req.token_budget, |_| 25);

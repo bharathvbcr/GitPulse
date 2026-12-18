@@ -4537,3 +4537,151 @@ fn handle(opt: Option<Result<Wrap, u32>>, rev: Reverse<u32>, ev: Event, p: Pair)
         "constructor `Some` must not be in local_bindings: {called_locals:?}"
     );
 }
+
+#[test]
+fn rust_in_scope_generic_type_parameters_are_skipped() {
+    let source = r#"
+mod mod_a {
+    pub struct T;
+}
+
+pub trait DeserializeOwned {}
+pub trait MyTrait {}
+pub struct Error;
+pub struct DefaultItem;
+
+pub fn parse<T: DeserializeOwned>(input: T, qualified: mod_a::T) -> Result<T, Error>
+where
+    T: Send,
+{
+    let _local: T = input;
+    let _q: mod_a::T = qualified;
+    Ok(_local)
+}
+
+pub fn multi_char<FBirth, FStep>(birth: FBirth, step: FStep) -> (FBirth, FStep) {
+    (birth, step)
+}
+
+pub struct Boxed<S = DefaultItem> {
+    pub value: S,
+}
+
+impl<S> Boxed<S> {
+    pub fn get(&self, fallback: S) -> S {
+        fallback
+    }
+}
+
+pub enum Choice<E> {
+    One(E),
+}
+
+pub union Raw<U: Copy> {
+    pub val: U,
+}
+
+pub trait Mapper<M> {
+    fn map_item(&self, item: M) -> M;
+    fn map_iter<I: Iterator>(&self, iter: I::Item) -> M {
+        let _ = iter;
+        unimplemented!()
+    }
+}
+
+pub type PairAlias<A> = (A, Error);
+
+pub struct T;
+
+pub fn sibling_concrete(x: T) -> T {
+    x
+}
+"#;
+    let ext = crate::extract_file("generics.rs", source);
+
+    // No bare generic type parameter may be emitted as ReferenceKind::Type inside its declaring scope.
+    for param in ["FBirth", "FStep", "S", "E", "U", "M", "I", "A"] {
+        let leaked: Vec<_> = ext
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Type && r.name == param)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "generic type parameter {param:?} must not emit ReferenceKind::Type: {leaked:?}"
+        );
+    }
+
+    // `T` inside `parse` is a generic parameter, EXCEPT `mod_a::T` (qualified) and
+    // `sibling_concrete` (sibling scope where `T` is a concrete struct).
+    let t_refs_in_parse: Vec<_> = ext
+        .references
+        .iter()
+        .filter(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "T"
+                && r.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("::parse"))
+        })
+        .collect();
+    // Only the qualified `mod_a::T` references (parameter binding + `_q: mod_a::T` + `qualified: mod_a::T`) may remain.
+    assert!(
+        !t_refs_in_parse.is_empty(),
+        "qualified `mod_a::T` inside `parse` must still emit ReferenceKind::Type"
+    );
+    // Ensure bare `input: T` did not emit a `param_type_bindings` reference assigned_to `input`.
+    assert!(
+        !t_refs_in_parse
+            .iter()
+            .any(|r| r.assigned_to.as_deref() == Some("input")),
+        "bare generic parameter `input: T` must not emit a Type reference: {t_refs_in_parse:?}"
+    );
+    // Ensure `qualified: mod_a::T` DID emit its parameter binding.
+    assert!(
+        t_refs_in_parse
+            .iter()
+            .any(|r| r.assigned_to.as_deref() == Some("qualified")),
+        "qualified parameter `qualified: mod_a::T` must still emit a Type reference: {t_refs_in_parse:?}"
+    );
+
+    // Sibling-scope concrete `T` must still emit ReferenceKind::Type.
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "T"
+                && r.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("::sibling_concrete"))
+        }),
+        "sibling concrete `T` must still emit ReferenceKind::Type"
+    );
+
+    // Trait bounds, default types, and associated type names must still emit ReferenceKind::Type.
+    for expected_type in [
+        "DeserializeOwned",
+        "Result",
+        "Error",
+        "Send",
+        "DefaultItem",
+        "Copy",
+        "Iterator",
+        "Item",
+    ] {
+        assert!(
+            ext.references
+                .iter()
+                .any(|r| r.kind == ReferenceKind::Type && r.name == expected_type),
+            "non-parameter type {expected_type:?} must still emit ReferenceKind::Type"
+        );
+    }
+
+    // Rust generic type parameters must not pollute `scope_locals`.
+    for param in ["T", "FBirth", "FStep", "S", "I"] {
+        assert!(
+            !ext.scope_locals.iter().any(|(_, name)| name == param),
+            "Rust generic type parameter {param:?} must not be added to scope_locals: {:?}",
+            ext.scope_locals
+        );
+    }
+}

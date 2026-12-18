@@ -1203,7 +1203,49 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "137";
+/// v138 skips bare in-scope Rust generic type parameters (`function_item`,
+/// `function_signature_item`, `impl_item`, `struct_item`, `enum_item`,
+/// `union_item`, `trait_item`, `type_item`) in `maybe_push_name_reference_inner`
+/// and `function_item` `param_type_bindings`, and stops inserting Rust type
+/// parameter names into value-level `scope_locals`. A v137 Rust payload still
+/// carries those generic `ReferenceKind::Type` entries and type-parameter
+/// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
+/// noise without a bump.
+/// v139 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v138 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+/// v140 extracts Svelte 5 rune generic type arguments (`$state<T>`,
+/// `$state.raw<T>`, `$derived<T>`) when no explicit `: Type` annotation is
+/// present, unwraps transparent Svelte 5 rune calls (`$state(...)`,
+/// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) so `assigned_to` and
+/// `binding_initializers` record the inner initializer call, extracts general
+/// property types from typed `$props()` object destructuring (`Props` and
+/// inline object types), and populates `LocalBinding.element_of` for Svelte
+/// template `{#each}` item bindings (leaving index and destructured bindings
+/// with `element_of: None`). A v139 Svelte payload omits those rune types,
+/// unwrapped initializers, general `$props()` types, and `{#each}` element
+/// links.
+/// v141 records TypeScript `property_signature` members of an `object_type`
+/// directly inside a `type_alias_declaration` (`type Foo = { svc: Service }`)
+/// like interface members: `Field` symbols owned by the alias, `FieldType`
+/// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
+/// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
+/// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
+/// v142 populates `LocalBinding.element_of` for Rust loops and iterator
+/// closures over struct fields or chains when `declared_type` is absent, and
+/// extends Rust iterator/closure extraction to Rayon `par_iter`,
+/// `par_iter_mut`, and `into_par_iter`. A v141 Rust payload omits `element_of`
+/// and Rayon closure element types, leaving iterated field receivers in
+/// `uninferred_receiver`.
+/// (Pull request #672 stamped 138 on its branch; main took 138-141, so the
+/// merged payload takes 142.)
+/// v143 adds `Extraction::structural_shapes` (JS/TS/TSX/Svelte factory return shapes,
+/// local initializers, TypeScript structural object type aliases, `createContext<T>`,
+/// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
+/// for JS/TS destructured call locals (`makeStore().store`).
+pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

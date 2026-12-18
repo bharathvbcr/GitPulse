@@ -909,7 +909,11 @@ pub const NON_REGISTRY_CAPABILITIES: &[(&str, Capabilities, LivenessUnit)] = &[
     // to `Module` would re-create the historical bug in which every `.md`,
     // `.json` and `.yaml` in every repository was a delete-this candidate, for
     // the file type most likely to be referenced from outside the graph.
-    ("html", Capabilities::new(REFERENCES), LivenessUnit::Data),
+    (
+        "html",
+        Capabilities::new(CALLS | IMPORTS | REFERENCES),
+        LivenessUnit::Data,
+    ),
     ("css", Capabilities::new(REFERENCES), LivenessUnit::Data),
     ("config", Capabilities::NONE, LivenessUnit::Data),
     ("generic", Capabilities::NONE, LivenessUnit::Data),
@@ -1762,6 +1766,7 @@ pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("erlang", "tree-sitter-erlang@0.20.0:erlang:abi14"),
     ("go", "tree-sitter-go@0.23.4:go:abi14"),
     ("hcl", "tree-sitter-hcl@1.1.0:hcl:abi15"),
+    ("html", "unavailable:html+embedded[tree-sitter-javascript@0.23.1:javascript:abi14,tree-sitter-typescript@0.23.2:typescript:abi14,tree-sitter-typescript@0.23.2:tsx:abi14]"),
     ("java", "tree-sitter-java@0.23.5:java:abi14"),
     ("javascript", "tree-sitter-javascript@0.23.1:javascript:abi14"),
     ("kotlin", "tree-sitter-kotlin-ng@1.1.0:kotlin:abi14"),

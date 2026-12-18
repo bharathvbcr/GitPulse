@@ -10,6 +10,7 @@ pub const DEFAULT_ACCESS_DEPTH: usize = 2;
 pub const DEFAULT_ACCESS_BUDGET: u32 = 2000;
 pub const DEFAULT_ACCESS_LIMIT: usize = 50;
 pub const MAX_ACCESS_LIMIT: usize = 500;
+pub const MAX_ACCESS_BATCH_TARGETS: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct AccessSite {

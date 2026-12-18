@@ -3249,7 +3249,8 @@ impl StackedStore {
         opts: devmap_store::AskFtsOptions<'_>,
     ) -> Result<Option<devmap_store::AskFtsPage>> {
         use devmap_store::ask_fts::{
-            bm25_score_columns, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS,
+            bm25_score_columns_with_body, extract_symbol_body_tokens, tokenize_for_fts,
+            MAX_ASK_FTS_DOCSTRING_TOKENS,
         };
 
         let allowed_paths = opts.allowed_paths;
@@ -3302,6 +3303,21 @@ impl StackedStore {
             if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
                 continue;
             }
+            let is_secret = devmap_extract::secret::is_secret_path(path);
+            let file_source = if names_only || is_secret {
+                None
+            } else {
+                ext.source_code
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| std::fs::read_to_string(self.worktree_root.join(path)).ok())
+            };
+
+            let has_non_file_symbols = ext
+                .symbols
+                .iter()
+                .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
 
             for sym in &ext.symbols {
                 if allowed_kinds.is_some_and(|kinds| !kinds.contains(sym.kind.as_str())) {
@@ -3319,11 +3335,28 @@ impl StackedStore {
                         .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
                         .unwrap_or_default()
                 };
+                let body_tokens = if names_only
+                    || (sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols)
+                {
+                    String::new()
+                } else {
+                    file_source
+                        .as_deref()
+                        .map(|src| {
+                            extract_symbol_body_tokens(src, sym.span.start_byte, sym.span.end_byte)
+                        })
+                        .unwrap_or_default()
+                };
 
                 // Record any coverage probe terms present in delta symbols.
                 if !coverage_probe_terms.is_empty() {
                     let mut term_set: HashSet<&str> = HashSet::new();
-                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                    for col in [
+                        &name_tokens,
+                        &qualified_name_tokens,
+                        &docstring_tokens,
+                        &body_tokens,
+                    ] {
                         for tok in col.split_whitespace() {
                             term_set.insert(tok);
                         }
@@ -3335,11 +3368,12 @@ impl StackedStore {
                     }
                 }
 
-                let score = bm25_score_columns(
+                let score = bm25_score_columns_with_body(
                     query_terms,
                     &name_tokens,
                     &qualified_name_tokens,
                     &docstring_tokens,
+                    &body_tokens,
                     total_docs,
                     avg_doc_len,
                     &page.doc_freqs,
@@ -3362,6 +3396,7 @@ impl StackedStore {
                         name_tokens,
                         qualified_name_tokens,
                         docstring_tokens,
+                        body_tokens,
                     });
                 }
             }
@@ -3387,6 +3422,53 @@ impl StackedStore {
         page.scoped_symbols = page.scoped_symbols.saturating_add(delta_scoped_symbols);
         page.repo_root = Some(self.worktree_root.to_string_lossy().into_owned());
         Ok(Some(page))
+    }
+
+    pub(crate) fn symbols_by_qualified_names_in_generation(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> Result<Vec<StoredSymbol>> {
+        if qualified_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = qualified_names.iter().map(String::as_str).collect();
+        let mut out = self
+            .base
+            .symbols_by_qualified_names_in_generation(generation, qualified_names)?;
+        out.retain(|sym| {
+            let p = Path::new(&sym.path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&sym.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            let Some(ext) = self.overlay.added_extractions.get(path) else {
+                continue;
+            };
+            for sym in &ext.symbols {
+                if wanted.contains(sym.qualified_name.as_str()) {
+                    out.push(StoredSymbol {
+                        name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind.as_str().to_string(),
+                        path: path.clone(),
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        content_hash: ext.content_hash,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+        });
+        Ok(out)
     }
 
     pub fn latest_test_entry_symbols(&self) -> Result<HashSet<String>> {
@@ -7215,6 +7297,43 @@ pub(crate) fn collect_target_dirty_nodes(
     })
 }
 
+/// Verifies that `store`'s latest indexed generation matches the resolved `base_sha`.
+///
+/// Returns `Ok(())` only when the store records a concrete commit SHA equal to `base_sha`.
+/// Otherwise returns an explanatory degradation reason naming the expected base commit (and
+/// the mismatched indexed commit when present) so callers fail closed instead of intersecting
+/// base diff hunks against shifted symbol byte spans from another commit.
+pub(crate) fn verify_store_matches_base_sha(
+    store: &Store,
+    base_sha: &str,
+) -> std::result::Result<(), String> {
+    let indexed_raw = match store.latest_generation_head_sha() {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(format!(
+                "failed to read indexed commit SHA from DevMap store while verifying base commit '{base_sha}': {err}"
+            ));
+        }
+    };
+    let Some(raw) = indexed_raw else {
+        return Err(format!(
+            "DevMap store has no recorded indexed commit SHA; rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    };
+    let indexed_sha = raw.trim();
+    if indexed_sha.is_empty() || indexed_sha == "unknown" || indexed_sha == "unavailable" {
+        return Err(format!(
+            "DevMap store indexed commit SHA is missing or unavailable ('{indexed_sha}'); rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    }
+    if indexed_sha != base_sha {
+        return Err(format!(
+            "DevMap store is indexed at commit '{indexed_sha}', which does not match base commit '{base_sha}'; rebuild index at '{base_sha}' with `devmap build`"
+        ));
+    }
+    Ok(())
+}
+
 /// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
 ///
 /// Each target (`target_a`, `target_b`) may be either a git branch/revision name or a
@@ -7231,68 +7350,120 @@ pub fn query_semantic_conflicts(
     base_ref: Option<&str>,
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
-    let candidate_base = base_ref
+    crate::engine::StoreQueryEngine::new(store)
+        .semantic_conflicts(repo_root, target_a, target_b, base_ref, limit)
+}
+
+pub(crate) fn query_semantic_conflicts_inner(
+    engine: &crate::engine::StoreQueryEngine<'_>,
+    repo_root: &Path,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    let store = engine.store();
+    let explicit_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .latest_generation_head_sha()
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            run_git_checked(repo_root, &["rev-parse", "HEAD"])
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .map(str::to_owned);
+    let indexed_head = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let current_head = run_git_checked(repo_root, &["rev-parse", "HEAD"])
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let head_drifted = explicit_base.is_none()
+        && matches!(
+            (indexed_head.as_deref(), current_head.as_deref()),
+            (Some(indexed), Some(current)) if indexed != current
+        );
+    let candidate_base = explicit_base.or(indexed_head).or(current_head);
+    let has_built_generation = store.latest_generation_id().ok().flatten().is_some();
+
+    let apply_head_drift = |report: &mut crate::overlay::SemanticConflictsReport| {
+        if head_drifted {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+            report.verified = false;
+        }
+    };
 
     let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             candidate_base,
             "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
-        ));
+        );
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Degraded;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        return Ok(report);
     };
 
     let Some(raw_base) = candidate_base else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             "base revision could not be resolved for semantic conflict comparison",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
 
     let verify_base_spec = format!("{raw_base}^{{commit}}");
     let Ok(resolved_base_bytes) =
         run_git_checked(repo_root, &["rev-parse", "--verify", &verify_base_spec])
     else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             format!(
                 "base revision '{raw_base}' could not be resolved for semantic conflict comparison"
             ),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
     let Some(base_sha) = String::from_utf8(resolved_base_bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             format!("base revision '{raw_base}' resolved to an invalid commit SHA"),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
+
+    if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            Some(base_sha),
+            reason,
+        );
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
+    }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
     let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
@@ -7306,7 +7477,7 @@ pub fn query_semantic_conflicts(
             .to_string(),
     );
 
-    Ok(crate::overlay::compare_dirty_bitmaps_with_csr_and_deltas(
+    let mut report = crate::overlay::compare_dirty_bitmaps_with_csr_and_deltas(
         target_a,
         target_b,
         Some(base_sha),
@@ -7322,7 +7493,9 @@ pub fn query_semantic_conflicts(
         limit,
         col_a.truncated || col_b.truncated,
         diagnostic_note,
-    ))
+    );
+    apply_head_drift(&mut report);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -15360,6 +15533,177 @@ pub fn existing_independent() -> i32 {
         assert!(!bad_base.verified);
         assert_eq!(bad_base.has_conflicts, None);
         assert!(bad_base.degraded_reason.is_some());
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_index_health_unbuilt_degraded_and_head_drift() {
+        use crate::model::IndexState;
+
+        let root = temp_repo_dir("sem-health-states");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+
+        // 1. Unbuilt store -> IndexState::Unbuilt, recovery_action, verified == false.
+        let db = store_path(&anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let unbuilt_store = Store::open(&db).unwrap();
+        let unbuilt =
+            query_semantic_conflicts(&anchor, &unbuilt_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(unbuilt.index_state, IndexState::Unbuilt);
+        assert!(!unbuilt.verified);
+        assert!(
+            unbuilt
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "unbuilt store must attach recovery_action: {unbuilt:?}"
+        );
+        drop(unbuilt_store);
+
+        // Build index at initial commit.
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        // 2. HEAD advances past the indexed commit with base_ref omitted ->
+        //    IndexState::Stale, verified == false, recovery_action.
+        run_git_ok(&anchor, &["commit", "--allow-empty", "-m", "advance head"]);
+        let stale_store = Store::open(&db).unwrap();
+        let stale =
+            query_semantic_conflicts(&anchor, &stale_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(
+            stale.index_state,
+            IndexState::Stale,
+            "HEAD drift with omitted base_ref must stamp IndexState::Stale: {stale:?}"
+        );
+        assert!(!stale.verified);
+        assert!(
+            stale
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "stale HEAD drift must attach recovery_action: {stale:?}"
+        );
+        drop(stale_store);
+
+        // 3. Built store with missing/unreadable CSR sidecar ->
+        //    IndexState::Degraded, verified == false, recovery_action.
+        let degraded_store = Store::open_read_only(&db).unwrap();
+        let _ = fs::remove_file(Store::csr_sidecar_path(&db));
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+        raw.execute("DROP VIEW generation_edges", []).unwrap();
+        drop(raw);
+        let degraded =
+            query_semantic_conflicts(&anchor, &degraded_store, "main", "HEAD", Some("main"), 16)
+                .unwrap();
+        assert_eq!(
+            degraded.index_state,
+            IndexState::Degraded,
+            "built store with missing CSR sidecar must stamp IndexState::Degraded: {degraded:?}"
+        );
+        assert!(!degraded.verified);
+        assert!(
+            degraded
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
+        let root = temp_repo_dir("sem-base-sha-mismatch");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        let base_sha = git_head(&anchor);
+
+        // PR branch A prepends a large block, shifting symbol byte offsets relative to base.
+        run_git_ok(&anchor, &["checkout", "-b", "pr-a"]);
+        let head_src = format!(
+            "pub fn spacer() -> i32 {{\n    let a = 100;\n    let b = 200;\n    a + b\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        fs::write(anchor.join("src/shared.rs"), head_src).unwrap();
+        run_git_ok(
+            &anchor,
+            &["commit", "-am", "pr-a shifts offsets and edits alpha"],
+        );
+        let head_sha = git_head(&anchor);
+
+        // Sibling PR branch B edits alpha() from base.
+        run_git_ok(&anchor, &["checkout", &base_sha]);
+        run_git_ok(&anchor, &["checkout", "-b", "pr-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "pr-b edits alpha"]);
+
+        // Index the store at PR-A's head commit (mismatched vs base_sha).
+        run_git_ok(&anchor, &["checkout", &head_sha]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "pr-a", "pr-b", Some(&base_sha), 16).unwrap();
+
+        assert_eq!(
+            report.status, "degraded",
+            "expected degraded report: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(
+            report.index_state,
+            crate::model::IndexState::Stale,
+            "a built store indexed at another commit must stamp IndexState::Stale: {report:?}"
+        );
+        assert!(
+            report
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "a base-SHA mismatch must attach recovery_action: {report:?}"
+        );
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be set");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed head ({head_sha}) and base ({base_sha}): {reason}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }

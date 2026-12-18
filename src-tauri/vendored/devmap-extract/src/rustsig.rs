@@ -197,6 +197,45 @@ pub fn peel_result_or_option(returns: &str) -> Option<&str> {
     None
 }
 
+/// Peel a single outer Rust collection wrapper (`Vec<T>`, `VecDeque<T>`,
+/// `HashSet<T>`, `BTreeSet<T>`, slice `[T]`, or array `[T; N]`), seeing
+/// through leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers
+/// (`Arc`, `Rc`, `Box`), to its element type `T`.
+///
+/// Never unwraps non-collection generics such as `Option<T>`, `Result<T, E>`,
+/// `HashMap<K, V>`, or `BTreeMap<K, V>`.
+pub fn peel_collection_element(ty: &str) -> Option<&str> {
+    let mut current = strip_ref_prefixes(ty);
+    for _ in 0..8 {
+        if let Some(inner) = current.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let elem = split_top(inner, ';')
+                .into_iter()
+                .next()
+                .unwrap_or("")
+                .trim();
+            return (!elem.is_empty()).then_some(elem);
+        }
+        let (outer, args) = generic_parts(current)?;
+        let type_args: Vec<&str> = split_top(args, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|arg| !arg.is_empty() && !arg.starts_with('\''))
+            .collect();
+        let [only] = type_args.as_slice() else {
+            return None;
+        };
+        if crate::deref::RUST_DEREF_TRANSPARENT.contains(&outer) {
+            current = strip_ref_prefixes(only);
+            continue;
+        }
+        if matches!(outer, "Vec" | "VecDeque" | "HashSet" | "BTreeSet") {
+            return Some(*only);
+        }
+        return None;
+    }
+    None
+}
+
 /// The bare outer type identifier of a written Rust type `ty`, after stripping
 /// leading references/lifetimes and `RUST_DEREF_TRANSPARENT` wrappers.
 ///

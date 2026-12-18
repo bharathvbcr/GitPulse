@@ -148,6 +148,7 @@ fn dump(store: &Store) -> Vec<(String, Vec<String>)> {
                                  'extraction_cache_v4', 'pending_state', 'pending_paths')
                 AND name NOT LIKE 'nodes_fts\\_%' ESCAPE '\\'
                 AND name NOT LIKE 'ask_fts\\_%' ESCAPE '\\'
+                AND name NOT LIKE 'ask_body_fts\\_%' ESCAPE '\\'
               ORDER BY name",
         )
         .unwrap()
@@ -692,11 +693,18 @@ fn pool_blocked_write(blockers_take_mutex: bool) -> std::result::Result<u32, Str
         std::thread::spawn(move || {
             // Raised only once somebody holds the mutex, which can only be the
             // writer: both pool workers are still spinning on the flag.
+            // The probe's own guard is dropped before it sleeps: holding it
+            // across the sleep kept the mutex taken almost all the time, and
+            // the writer's blocking lock could lose every wake-up to it.
             loop {
-                match store.conn.try_lock() {
-                    Err(std::sync::TryLockError::WouldBlock) => break,
-                    _ => std::thread::sleep(Duration::from_millis(1)),
+                let held_by_someone_else = matches!(
+                    store.conn.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                if held_by_someone_else {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
             go.store(true, Ordering::SeqCst);
         });

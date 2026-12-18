@@ -41,16 +41,21 @@ pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
     clone_group_confidence, clone_signatures_under, group_clones, group_clones_with_options,
     path_is_under, CloneCandidate, CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions,
-    CloneKind, CloneMember, CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY, MAX_LSH_BUCKET,
+    CloneKind, CloneMember, CloneSignatureFilter, CloneSummary, StreamingCloneAggregator,
+    DEFAULT_NEAR_MIN_SIMILARITY, MAX_LSH_BUCKET, MAX_LSH_COMPARISONS_PER_SHARD,
 };
 pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{
-    dead_clusters, DeadClusterReport, DeadClusterScan, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
-    DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+    dead_clusters, merge_partitioned_dead_clusters, summarize_repo_scc, DeadClusterReport,
+    DeadClusterScan, FileDeclDep, QuotientNode, RepoFileDeclSummary, RepoSccSummary, SinkSccNode,
+    DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE, DEAD_CLUSTER_MEMBER_CAP,
+    DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    graph_intel, graph_intel_with_options, graph_intel_with_sizes, FileChurn, GodNode, GraphIntel,
-    GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
+    compute_precomputed_intel, god_node_path_and_name, graph_intel, graph_intel_with_options,
+    graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn, FileCouplingRecord, GodNode,
+    GraphIntel, GraphIntelCaps, Hotspot, ImportCycle, PrecomputedGraphIntel, GOD_NODE_CAP,
+    HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
@@ -71,9 +76,10 @@ pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
 pub use unwired::{
-    calibrate_unwired_confidence, unwired_candidates, UnwiredCandidate, UnwiredExcluded,
-    UnwiredReason, UnwiredScan, UNWIRED_DIRECT_CONFIDENCE, UNWIRED_ISOLATED_CYCLE_CONFIDENCE,
-    UNWIRED_LEGACY_CONFIDENCE, UNWIRED_PEELED_CHAIN_CONFIDENCE,
+    calibrate_unwired_confidence, extract_unwired_repo_summary, extract_wiring_file_edges,
+    unwired_candidates, unwired_candidates_from_summaries, UnwiredCandidate, UnwiredExcluded,
+    UnwiredFileSummary, UnwiredReason, UnwiredScan, UNWIRED_DIRECT_CONFIDENCE,
+    UNWIRED_ISOLATED_CYCLE_CONFIDENCE, UNWIRED_LEGACY_CONFIDENCE, UNWIRED_PEELED_CHAIN_CONFIDENCE,
 };
 
 use devmap_extract::model::*;

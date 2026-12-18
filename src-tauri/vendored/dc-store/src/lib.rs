@@ -458,7 +458,13 @@ impl Store {
                 [],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()
+            .map_err(|e| StoreError::SchemaVersion {
+                detail: format!(
+                    "schema_version could not be read ({e}); open the store with a writing handle \
+                     (Store::open) to migrate it to schema version {SCHEMA_VERSION}"
+                ),
+            })?;
         if let Some(found) = known.filter(|found| *found > SCHEMA_VERSION) {
             return Err(StoreError::SchemaTooNew {
                 found,
@@ -467,6 +473,25 @@ impl Store {
         }
         workbench::require_legacy_retired(&conn)
             .map_err(|detail| StoreError::SchemaVersion { detail })?;
+        match known {
+            Some(found) if found == SCHEMA_VERSION => {}
+            Some(found) => {
+                return Err(StoreError::SchemaVersion {
+                    detail: format!(
+                        "store schema version is {found}, expected {SCHEMA_VERSION}; open the \
+                         store with a writing handle (Store::open) to migrate it"
+                    ),
+                });
+            }
+            None => {
+                return Err(StoreError::SchemaVersion {
+                    detail: format!(
+                        "store is missing a schema_version row, expected {SCHEMA_VERSION}; open \
+                         the store with a writing handle (Store::open) to migrate it"
+                    ),
+                });
+            }
+        }
         Ok(Store {
             conn,
             now_fn: None,

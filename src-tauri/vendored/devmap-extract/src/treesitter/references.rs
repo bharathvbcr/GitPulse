@@ -212,6 +212,18 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    // In Rust, bare uses of an in-scope generic type parameter (`T` in
+    // `fn parse<T>(x: T) -> T`, `impl<T> Foo<T>`, etc.) refer to no indexed
+    // symbol. Qualified paths (`mod_a::T`) and associated types (`T::Item`)
+    // appear as the `name` field of a `scoped_type_identifier` and are kept.
+    if lang == "rust" && ref_kind == ReferenceKind::Type {
+        let is_scoped_type_name = bounded_parent(node).is_some_and(|parent| {
+            parent.kind() == "scoped_type_identifier" && field_contains(parent, "name", node)
+        });
+        if !is_scoped_type_name && rust_is_enclosing_type_parameter(node, source, &name) {
+            return;
+        }
+    }
     let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the

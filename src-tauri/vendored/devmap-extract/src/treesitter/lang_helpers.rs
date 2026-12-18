@@ -640,7 +640,20 @@ pub(super) fn js_factory_returned_object<'tree>(
                         .named_child(0)
                         .map(js_unwrap_value)
                         .is_some_and(|expr| {
-                            expr.kind() == "identifier" && get_node_text(expr, source) == local_name
+                            (expr.kind() == "identifier"
+                                && get_node_text(expr, source) == local_name)
+                                || (expr.kind() == "object"
+                                    && expr.named_children(&mut expr.walk()).any(|member| {
+                                        member.kind() == "spread_element"
+                                            && member
+                                                .named_child(0)
+                                                .map(js_unwrap_value)
+                                                .is_some_and(|spread| {
+                                                    spread.kind() == "identifier"
+                                                        && get_node_text(spread, source)
+                                                            == local_name
+                                                })
+                                    }))
                         })
             });
             returned.then_some(factory)

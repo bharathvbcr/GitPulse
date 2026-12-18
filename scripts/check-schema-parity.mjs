@@ -285,21 +285,34 @@ function rustListNames(text, declaration, entry) {
   const open = declaration.exec(code);
   if (open === null) return null;
   const start = open.index + open[0].length;
-  const end = code.indexOf("]", start);
+  // The bracket that closes this list, not the first one after it: a table of
+  // structs carries nested slices (`narrowing_params: &["summary"]`), and
+  // stopping at the first `]` read devmap-serve's `ToolDef` table as one tool.
+  // String literals are skipped so a bracket inside one does not count.
+  let depth = 1;
+  let end = -1;
+  for (let i = start; i < code.length && end === -1; i++) {
+    const ch = code[i];
+    if (ch === '"') {
+      for (i++; i < code.length && code[i] !== '"'; i++) if (code[i] === "\\") i++;
+    } else if (ch === "[") depth++;
+    else if (ch === "]" && --depth === 0) end = i;
+  }
   if (end === -1) return null;
   const names = [...code.slice(start, end).matchAll(entry)].map((m) => m[1]);
   return names.length > 0 ? names : null;
 }
 
 /**
- * The tool names devmap-serve publishes, from its `TOOLS` table of
- * `("devmap_x", "cli_name")` pairs (`TOOL_NAMES` is built from it).
+ * The tool names devmap-serve publishes, from its `TOOLS` table
+ * (`TOOL_NAMES` is built from it): `("devmap_x", "cli_name")` pairs before
+ * DevCouncil a123c9ee's era, `ToolDef { name: "devmap_x", .. }` structs since.
  *
  * @param {string} source
  * @returns {string[] | null}
  */
 export function upstreamToolNames(source) {
-  return rustListNames(source, /\bconst\s+TOOLS\b[^=]*=\s*&\[/, /\(\s*"([^"]+)"/g);
+  return rustListNames(source, /\bconst\s+TOOLS\b[^=]*=\s*&\[/, /(?:\(\s*|\bname:\s*)"([^"]+)"/g);
 }
 
 /**

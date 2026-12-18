@@ -170,6 +170,8 @@ site | src/engine/git_writer.rs | repo_mutation_lock_serializes_across_processes
 site | src/engine/git_writer.rs | stage_retries_while_index_lock_is_held_then_released | 0 | hold
 
 # src/engine/land_queue.rs
+site | src/engine/land_queue.rs | LandQueueRegistry::execute_batch | 0 | bounded-poll   # jittered CAS backoff between publish retries; the loop ends at config.max_rebuilds
+site | src/engine/land_queue.rs | LandQueueRegistry::execute_solo_fallback | 0 | bounded-poll   # jittered CAS backoff between publish retries; the loop ends at config.max_rebuilds
 site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutually_exclusive_both_ways | 0 | linger
 site | src/engine/land_queue.rs | branch_wide_and_file_level_tickets_are_mutually_exclusive_both_ways | 1 | linger
 site | src/engine/land_queue.rs | cas_rebuild_recovers_after_concurrent_move_and_does_not_complete_early_when_cur_moved | 0 | race-widen

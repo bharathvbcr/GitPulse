@@ -216,27 +216,6 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
-      "name": "devmap_architecture",
-      "ipc_cmd": "architecture",
-      "cli": "devmap architecture",
-      "profiles": ["all", "core"],
-      "key_params": ["subsystem", "layer", "depth", "budget"]
-    },
-    {
-      "name": "devmap_semantic_conflicts",
-      "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap semantic-conflicts",
-      "profiles": ["all"],
-      "key_params": ["target_a", "target_b", "base_ref", "limit"]
-    },
-    {
-      "name": "devmap_merge_queue_plan",
-      "ipc_cmd": "merge_queue_plan",
-      "cli": "devmap merge-queue-plan",
-      "profiles": ["all"],
-      "key_params": ["targets", "base_ref", "limit", "max_targets"]
-    },
-    {
       "name": "devmap_workspace_clones",
       "ipc_cmd": "workspace_clones",
       "cli": "devmap federate clones",
@@ -251,18 +230,18 @@
       "key_params": ["source_repo", "limit"]
     },
     {
-      "name": "devmap_access",
-      "ipc_cmd": "access",
-      "cli": "devmap access <target>",
-      "profiles": ["all"],
-      "key_params": ["target", "depth", "budget", "limit"]
+      "name": "devmap_architecture",
+      "ipc_cmd": "architecture",
+      "cli": "devmap architecture",
+      "profiles": ["all", "core"],
+      "key_params": ["subsystem", "layer", "depth", "budget"]
     },
     {
-      "name": "devmap_writers",
-      "ipc_cmd": "writers",
-      "cli": "devmap writers <target>",
+      "name": "devmap_semantic_conflicts",
+      "ipc_cmd": "semantic_conflicts",
+      "cli": "devmap mcp --tools all",
       "profiles": ["all"],
-      "key_params": ["target", "depth", "budget", "limit"]
+      "key_params": ["target_a", "target_b", "base_ref", "limit"]
     }
   ]
 }

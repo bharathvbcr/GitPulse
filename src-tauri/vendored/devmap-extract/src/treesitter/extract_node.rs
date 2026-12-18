@@ -555,32 +555,69 @@ pub(super) fn extract_node(
                                     ));
                                 }
                             } else if let Some(val) = value {
-                                if let Some(builtin) = js_literal_initializer_type(val) {
-                                    references.push(extracted_reference(
-                                        val,
-                                        source,
-                                        file_symbol_name,
-                                        builtin.to_string(),
-                                        ReferenceKind::Type,
-                                        Some(format!(
-                                            "{var_name}{}",
-                                            crate::model::JS_LITERAL_SLOT
-                                        )),
-                                    ));
-                                } else if let Some(elem_type) =
-                                    ts_new_collection_element(val, source)
-                                {
-                                    references.push(extracted_reference(
-                                        val,
-                                        source,
-                                        file_symbol_name,
-                                        elem_type,
-                                        ReferenceKind::Type,
-                                        Some(format!(
-                                            "{var_name}{}",
-                                            crate::model::JS_ELEMENT_SLOT
-                                        )),
-                                    ));
+                                if let Some(rune_type_arg) = ts_svelte_rune_type_arg(val, source) {
+                                    if let Some(builtin) =
+                                        ts_type_annotation_builtin_name(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_BUILTIN_SLOT
+                                            )),
+                                        ));
+                                    }
+                                    if let Some(elem_type) =
+                                        ts_type_annotation_collection_element(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
+                                } else {
+                                    let unwrapped_val =
+                                        ts_unwrap_transparent_svelte_rune_value(val, source);
+                                    if let Some(builtin) =
+                                        js_literal_initializer_type(unwrapped_val)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_LITERAL_SLOT
+                                            )),
+                                        ));
+                                    } else if let Some(elem_type) =
+                                        ts_new_collection_element(unwrapped_val, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -789,6 +826,49 @@ pub(super) fn extract_node(
                                     php_namespace: None,
                                     is_test_scoped: false,
                                 });
+                            }
+                        }
+                    }
+                }
+            }
+            "property_signature" => {
+                if let Some(body) = bounded_parent(node) {
+                    let owner_node = match body.kind() {
+                        "interface_body" => {
+                            bounded_parent(body).filter(|p| p.kind() == "interface_declaration")
+                        }
+                        "object_type" => {
+                            bounded_parent(body).filter(|p| p.kind() == "type_alias_declaration")
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner_node) = owner_node {
+                        if let (Some(owner_name), Some(name_node), Some(type_ann)) = (
+                            get_child_text(owner_node, "name", source),
+                            node.child_by_field_name("name")
+                                .filter(|n| n.kind() == "property_identifier"),
+                            node.child_by_field_name("type"),
+                        ) {
+                            let field_name = get_node_text(name_node, source);
+                            if !owner_name.is_empty() && is_user_ident(&field_name) {
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    references.push(ExtractedReference {
+                                        name: elem_type,
+                                        kind: ReferenceKind::Type,
+                                        span: node_span(type_ann),
+                                        enclosing_symbol: Some(format!(
+                                            "{file_symbol_name}::{owner_name}"
+                                        )),
+                                        assigned_to: Some(format!(
+                                            "{field_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                        receiver_expr: None,
+                                        access_mode: None,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1160,13 +1240,18 @@ pub(super) fn extract_node(
                         // alone; here the whole minified function body was still
                         // being recorded as a callee name.
                         if let Some((callee_name, receiver_expr)) = split_call_target(f, source) {
+                            let assigned_to = if is_transparent_svelte_rune_call(node, source) {
+                                None
+                            } else {
+                                assignment_binding(node, source)
+                            };
                             references.push(extracted_reference(
                                 f,
                                 source,
                                 file_symbol_name,
                                 callee_name.clone(),
                                 ReferenceKind::Call,
-                                assignment_binding(node, source),
+                                assigned_to,
                             ));
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
@@ -1262,6 +1347,11 @@ pub(super) fn extract_node(
                     // to this function so two functions using the same
                     // parameter name cannot collide (the SC9 lesson).
                     for (param, type_name, qualifier) in param_type_bindings(node, source, lang) {
+                        if qualifier.is_none()
+                            && rust_is_enclosing_type_parameter(node, source, &type_name)
+                        {
+                            continue;
+                        }
                         let scope = node.child_by_field_name("body").and_then(|body| {
                             enclosing_callable_qualified(body, source, file_symbol_name)
                         });

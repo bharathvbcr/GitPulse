@@ -19,6 +19,7 @@ impl Resolver {
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
+        self.rust_local_bindings.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
         self.reexport_glob_cutoff.set(None);
@@ -79,6 +80,8 @@ impl Resolver {
         self.external_imports.clear();
         self.unindexed_local_imports.clear();
         self.external_module_roots.clear();
+        self.rust_cargo_external_roots.clear();
+        self.rust_declared_method_names.clear();
         self.local_module_roots.clear();
         self.qualified_names.clear();
         self.shared_identities.clear();
@@ -129,6 +132,8 @@ impl Resolver {
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
+        self.structural_types.clear();
+        self.structural_aliases_by_name.clear();
         self.rust_crate_of_file.replace(
             extractions
                 .iter()
@@ -318,11 +323,11 @@ impl Resolver {
                         } else {
                             &mut self.type_methods
                         };
-                        if family == LangFamily::Rust
-                            && sym.kind == SymbolKind::Method
-                            && Self::is_rust_slice_impl_key(type_name)
-                        {
-                            rust_slice_impl_types.insert(type_name.to_string());
+                        if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
+                            self.rust_declared_method_names.insert(sym.name.clone());
+                            if Self::is_rust_slice_impl_key(type_name) {
+                                rust_slice_impl_types.insert(type_name.to_string());
+                            }
                         }
                         target_map
                             .entry((family, type_name.to_string(), sym.name.clone()))
@@ -1305,13 +1310,19 @@ impl Resolver {
                         // or every lookup through it asks for a name that file
                         // does not have.
                         let mut declared_as = name.clone();
+                        let is_namespace_reexport = via_reexport
+                            .as_ref()
+                            .is_some_and(|(_, symbol)| symbol == "*");
                         // Both branches that answer with a file *declaring* the
-                        // name bind a value; the submodule fallback below binds
-                        // a module. `via_reexport` keeps the terminal's own
-                        // name, because `export { svc as questions }` publishes
-                        // a name the declaring file never wrote.
+                        // name bind a value; a namespace re-export (`export * as
+                        // ns from ...`) and the submodule fallback below bind a
+                        // module. `via_reexport` keeps the terminal's own name,
+                        // because `export { svc as questions }` publishes a name
+                        // the declaring file never wrote.
                         let declared_value = if declares_name {
                             direct.clone().map(|file| (file, name.clone()))
+                        } else if is_namespace_reexport {
+                            None
                         } else {
                             via_reexport.clone()
                         };
@@ -1703,6 +1714,45 @@ impl Resolver {
                 self.rust_import_targets
                     .insert((ext.file_path.clone(), at, local), target);
             }
+            let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
+            if ext.language == "rust" {
+                if let Some(manifest) = devmap_extract::gomod::owning_rust_crate(
+                    &self.rust_manifest_crates,
+                    &ext.file_path,
+                ) {
+                    if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                        let excluded_deps: BTreeSet<&str> = manifest
+                            .dependencies
+                            .iter()
+                            .filter(|dep| {
+                                dep.unresolved_inherited
+                                    || dep.path.as_ref().is_some_and(|dep_path| {
+                                        Self::normalize_rel(&dep_path.base, &dep_path.path)
+                                            .is_some()
+                                    })
+                            })
+                            .map(|dep| dep.name.as_str())
+                            .collect();
+                        for dep in &manifest.dependencies {
+                            let name = dep.name.as_str();
+                            if name.is_empty()
+                                || excluded_deps.contains(name)
+                                || manifest.names.iter().any(|own| own == name)
+                                || file_local_roots.contains(name)
+                            {
+                                continue;
+                            }
+                            if matches!(deps_map.get(name), Some(None)) {
+                                file_external_roots.insert(name.to_string());
+                                if !crate::builtins::is_reserved_module_root(LangFamily::Rust, name)
+                                {
+                                    file_cargo_external_roots.insert(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !file_external.is_empty() {
                 self.external_imports
                     .insert(ext.file_path.clone(), file_external);
@@ -1710,6 +1760,10 @@ impl Resolver {
             if !file_external_roots.is_empty() {
                 self.external_module_roots
                     .insert(ext.file_path.clone(), file_external_roots);
+            }
+            if !file_cargo_external_roots.is_empty() {
+                self.rust_cargo_external_roots
+                    .insert(ext.file_path.clone(), file_cargo_external_roots);
             }
             if !file_local_roots.is_empty() {
                 self.local_module_roots
@@ -2500,7 +2554,64 @@ impl Resolver {
                 }
             }
         }
+        for ext in extractions {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+                continue;
+            }
+            let callables: Vec<(usize, usize, &str)> = ext
+                .symbols
+                .iter()
+                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+                .map(|s| {
+                    (
+                        s.span.start_byte,
+                        s.span.end_byte,
+                        s.qualified_name.as_str(),
+                    )
+                })
+                .collect();
+            let mut per_key: BTreeMap<(String, String), Vec<(usize, RustLocalSummary)>> =
+                BTreeMap::new();
+            for binding in &ext.local_bindings {
+                let scope = binding.scope.as_deref().or_else(|| {
+                    callables
+                        .iter()
+                        .filter(|(start, end, _)| {
+                            *start <= binding.start_byte && binding.start_byte <= *end
+                        })
+                        .min_by_key(|(start, end, _)| end.saturating_sub(*start))
+                        .map(|(_, _, qname)| *qname)
+                });
+                let Some(scope) = scope else {
+                    continue;
+                };
+                let summary = (
+                    binding.declared_type.clone(),
+                    binding.initializer.clone(),
+                    binding.element_of.clone(),
+                );
+                per_key
+                    .entry((scope.to_string(), binding.name.clone()))
+                    .or_default()
+                    .push((binding.start_byte, summary));
+            }
+            for ((scope, name), mut entries) in per_key {
+                entries.sort_by_key(|(start_byte, _)| *start_byte);
+                let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
+                for (start_byte, summary) in entries {
+                    if let Some((_, last)) = compressed.last() {
+                        if *last == summary {
+                            continue;
+                        }
+                    }
+                    compressed.push((start_byte, summary));
+                }
+                self.rust_local_bindings
+                    .insert((ext.file_path.clone(), scope, name), compressed);
+            }
+        }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
+        self.build_structural_types(extractions);
         self.refresh_bucket_fingerprints();
     }
 
@@ -2883,6 +2994,13 @@ impl Resolver {
     /// and is what this answered before default exports were recorded.
     pub(super) fn default_binding(&self, target: &str, local: &str) -> (String, String) {
         if let Some(declared) = self.default_exports.get(target) {
+            if let Some((file, terminal_name)) = self
+                .reexport_chains
+                .get(&format!("{target}::{declared}"))
+                .and_then(|terminal| terminal.rsplit_once("::"))
+            {
+                return (file.to_string(), terminal_name.to_string());
+            }
             return (target.to_string(), declared.clone());
         }
         if let Some((file, declared)) = self
@@ -2948,7 +3066,7 @@ impl Resolver {
                         .find(|(_, bound)| bound.as_str() == local)
                         .map(|(name, _)| name.clone())
                 };
-                let Some(imported) = imported.filter(|name| name != "*") else {
+                let Some(imported) = imported else {
                     continue;
                 };
                 if let Some(target) = self
@@ -3927,6 +4045,15 @@ impl Resolver {
                     name
                 };
                 let next = format!("{file}::{name}");
+                // A namespace re-export (`export * as ns from './m'` or
+                // `import * as ns from './m'; export { ns }`) names the target
+                // module itself rather than a symbol called `*`.
+                if name == "*" {
+                    if self.file_symbols.contains_key(file) {
+                        terminal = Some(next);
+                    }
+                    break;
+                }
                 // The file this hop names declares the symbol itself, so the
                 // walk is over and this is the answer.
                 if self

@@ -968,6 +968,14 @@ pub struct Store {
             std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
         )>,
     >,
+    /// The latest loaded per-generation scoped attribution bucket index, keyed
+    /// by generation id.
+    scoped_attribution_cache: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>,
+        )>,
+    >,
     /// The latest generation's trimmed non-empty docstrings keyed by symbol
     /// qualified name, cached per generation id.
     ///
@@ -2187,6 +2195,31 @@ struct UnresolvedTuple<'a> {
     receiver: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// Row counts recorded in `generation_intel_meta` for a committed v44 generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedIntelMeta {
+    pub god_nodes_total: usize,
+    pub import_cycles_total: usize,
+    pub file_coupling_total: usize,
+}
+
+/// Lightweight node projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherNodeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+/// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherEdgeRow {
+    pub a: CypherNodeRow,
+    pub rel_edge_kind: String,
+    pub b: CypherNodeRow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub path: String,
@@ -2194,6 +2227,19 @@ pub struct StoredFile {
     pub content_hash: u64,
     pub parse_outcome: ParseOutcome,
     pub engine: ExtractionEngine,
+}
+
+impl StoredFile {
+    /// Whether this file was cleanly parsed by a call-capable extractor
+    /// (neither call-blind nor partial/failed/fallback).
+    pub fn is_clean_call_indexed(&self) -> bool {
+        matches!(self.parse_outcome, ParseOutcome::Clean)
+            && !devmap_extract::model::is_call_blind(
+                &self.language,
+                &self.engine,
+                &self.parse_outcome,
+            )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2747,6 +2793,12 @@ pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
 /// The symbol's place in its payload for `ask_fts`, as SQL.
 pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
 
+/// The payload an `ask_body_fts` rowid names, as SQL.
+pub(crate) const ASK_BODY_FTS_PAYLOAD_SQL: &str = "(ask_body_fts.rowid >> 24)";
+
+/// The symbol's place in its payload for `ask_body_fts`, as SQL.
+pub(crate) const ASK_BODY_FTS_ORD_SQL: &str = "(ask_body_fts.rowid & 16777215)";
+
 /// Options controlling `Store::ask_fts_candidates`.
 #[derive(Debug, Clone, Default)]
 pub struct AskFtsOptions<'a> {
@@ -2796,6 +2848,8 @@ pub struct AskFtsCandidate {
     pub qualified_name_tokens: String,
     /// Pre-tokenized `docstring` terms from `ask_fts`.
     pub docstring_tokens: String,
+    /// Pre-tokenized bounded symbol `body` terms from `ask_body_fts`.
+    pub body_tokens: String,
 }
 
 /// Candidate page and corpus-level term presence returned by `ask_fts`.
@@ -3299,6 +3353,55 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         &["generation_id", "format_version", "snapshot_blob"],
     ),
     (
+        "generation_scoped_attribution_buckets",
+        &[
+            "generation_id",
+            "scope_kind",
+            "scope_id",
+            "callee_name",
+            "sites_json",
+            "overflow_count",
+        ],
+    ),
+    (
+        "generation_intel_meta",
+        &[
+            "generation_id",
+            "god_nodes_total",
+            "import_cycles_total",
+            "file_coupling_total",
+        ],
+    ),
+    (
+        "generation_god_nodes",
+        &[
+            "generation_id",
+            "file_id",
+            "id",
+            "degree",
+            "fan_in",
+            "fan_out",
+            "body_nodes",
+            "byte_span",
+        ],
+    ),
+    (
+        "generation_import_cycles",
+        &["generation_id", "ordinal", "length", "nodes_json"],
+    ),
+    (
+        "generation_file_coupling",
+        &[
+            "generation_id",
+            "path",
+            "fan_in",
+            "call_fan_in",
+            "symbol_count",
+            "total_body_nodes",
+            "total_symbol_bytes",
+        ],
+    ),
+    (
         "generation_status_summary",
         &[
             "generation_id",
@@ -3585,6 +3688,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
     ("ask_fts", &["name", "qualified_name", "docstring"]),
+    ("ask_body_fts", &["body"]),
     (
         "build_history",
         &[

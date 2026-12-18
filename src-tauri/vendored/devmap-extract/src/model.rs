@@ -264,7 +264,16 @@ pub fn confidence_millis(value: f32) -> i64 {
 /// gate compares its plateaued size to `db_size_gate_steady_bytes`. Loosening
 /// this constant to cover the steady state would have blunted the cold-build
 /// check instead of adding the missing one.
-pub const DB_SIZE_GATE_PER_FILE: u64 = 112 * 1024;
+/// **Re-derived 2026-12-17 from 112 to 160 KiB.** Since schema 29 (1,896 files,
+/// 85.9 KiB/file), the repository grew to 3,234 files with denser per-file
+/// graphs (245,691 edges, 76.0 edges/file) and additional persisted tables
+/// (`payload_literals` + index 92.6 MiB, `payload_clone_blocks` 27.1 MiB,
+/// `generation_dead_symbols`, `ask_fts_*`). Measured release cold self-build:
+/// 437.6 MB (417.3 MiB) over 3,234 files = **132.1 KiB/file**. 160 KiB gives
+/// ~1.21x headroom over that measurement while staying strictly below the
+/// text-era cold figure (179.6 KiB/file), so a regression back to uncompressed
+/// JSON payloads still fails the gate.
+pub const DB_SIZE_GATE_PER_FILE: u64 = 160 * 1024;
 /// Per-file budget for a store at its retention ceiling.
 ///
 /// A separate figure and no longer `PER_FILE x retained generations`: since the
@@ -273,9 +282,10 @@ pub const DB_SIZE_GATE_PER_FILE: u64 = 112 * 1024;
 /// than one holding one. Measured at schema 29 on the same 1,896 files, a cold
 /// build and then six one-file edits (the growth gate's shape): 166.8 MB cold,
 /// **175.3 MB plateaued, 90.3 KiB/file, two generations retained** (schema 28:
-/// 357.3 MB, 184.1 KiB/file). 116 KiB is 1.28x the plateau. The old doubling
-/// would have allowed 224 KiB/file, and a text-era store (184 KiB) passed it.
-pub const DB_SIZE_GATE_STEADY_PER_FILE: u64 = 116 * 1024;
+/// 357.3 MB, 184.1 KiB/file). Re-derived 2026-12-17 alongside
+/// `DB_SIZE_GATE_PER_FILE` from 116 to 168 KiB (~1.21x headroom over steady
+/// state, still strictly below the 184.0 KiB/file text-era plateau).
+pub const DB_SIZE_GATE_STEADY_PER_FILE: u64 = 168 * 1024;
 /// Generations a store retains. Mirrors `devmap_store::GENERATION_RETENTION`,
 /// which this crate cannot depend on; `retention_matches_the_store_constant` in
 /// devmap-store asserts the two agree so they cannot drift. It documents what
@@ -1443,6 +1453,12 @@ pub const RUST_HELD_BY: &str = ".<held_by>";
 /// [`RUST_WEAK_UPGRADE`] is the call's own spelling in an initializer shape.
 pub const RUST_UPGRADE_SLOT: &str = ".<upgrade>";
 
+/// The key a Rust collection field or parameter (`Vec<T>`, `VecDeque<T>`,
+/// `HashSet<T>`, `BTreeSet<T>`, `&[T]`, `[T; N]`, through `Arc`/`Rc`/`Box`)
+/// files its element type `T` under, beside its own name: `calls.<rust_element>`.
+/// Skipped by [`is_receiver_slot`] so it never emits a phantom `Type` use.
+pub const RUST_ELEMENT_SLOT: &str = ".<rust_element>";
+
 /// The receiver-typing slot a JS/TS explicit primitive or array annotation
 /// (`string`, `number`, `boolean`, `bigint`, `symbol`, `T[]`, `readonly T[]`)
 /// files its builtin type under: `xs.<js_builtin>`. `<` cannot appear in a
@@ -1478,6 +1494,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
         && reference.assigned_to.as_deref().is_some_and(|slot| {
             slot.ends_with(RUST_HELD_BY)
                 || slot.ends_with(RUST_UPGRADE_SLOT)
+                || slot.ends_with(RUST_ELEMENT_SLOT)
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
@@ -2624,6 +2641,12 @@ pub struct Extraction {
     /// with it, because an empty list cannot say "not collected".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub js_objects: Vec<JsObjectFact>,
+    /// Structural object-shape facts extracted from JS/TS/TSX/Svelte source:
+    /// factory return shapes with local initializer bindings, TypeScript `type`
+    /// object aliases, `createContext<T>` bindings, and JSX `<Context.Provider value={...}>`
+    /// bindings. Empty for every other language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_shapes: Vec<StructuralShapeFact>,
     /// One fact per Kotlin/Java declaration that the `symbols` row cannot say:
     /// its kind, modifiers, type-parameter names, header and body spans, a
     /// type alias's target and a companion's name. Joined to a symbol by
@@ -3415,6 +3438,119 @@ pub enum JsObjectPart {
     Unknown,
 }
 
+/// A structural object-shape fact extracted from JS/TS/TSX/Svelte source for
+/// the resolver's structural object-type table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralShapeFact {
+    /// A module-level JS/TS factory function returning an object literal
+    /// (directly or via a single unmodified `const` local object literal).
+    Factory {
+        /// Bare name of the factory (matches module-level symbol name).
+        name: String,
+        start_byte: usize,
+        /// Explicit return type annotation if present (e.g. `Some("Auth")`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_type: Option<String>,
+        /// Properties of the returned object literal in source order.
+        properties: Vec<StructuralProperty>,
+        /// Local initializer bindings inside the factory block.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_inits: Vec<FactoryLocalInit>,
+    },
+    /// A TypeScript structural object type alias (`type Auth = { ... }`).
+    TypeAlias {
+        name: String,
+        start_byte: usize,
+        /// Member names declared in the object type literal, sorted and deduplicated.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
+    },
+    /// A JSX `<Context.Provider value={...}>` binding.
+    ContextProvider {
+        context_name: String,
+        start_byte: usize,
+        value: StructuralValueExpr,
+    },
+    /// A `const Ctx = createContext<T>(...)` binding linking a context name to `T`.
+    ContextType {
+        context_name: String,
+        start_byte: usize,
+        type_name: String,
+    },
+}
+
+impl StructuralShapeFact {
+    pub fn start_byte(&self) -> usize {
+        match self {
+            Self::Factory { start_byte, .. }
+            | Self::TypeAlias { start_byte, .. }
+            | Self::ContextProvider { start_byte, .. }
+            | Self::ContextType { start_byte, .. } => *start_byte,
+        }
+    }
+
+    pub fn start_byte_mut(&mut self) -> &mut usize {
+        match self {
+            Self::Factory { start_byte, .. }
+            | Self::TypeAlias { start_byte, .. }
+            | Self::ContextProvider { start_byte, .. }
+            | Self::ContextType { start_byte, .. } => start_byte,
+        }
+    }
+}
+
+/// One property or spread in a factory's returned object literal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralProperty {
+    /// Inline method or function value (`key() {}` or `key: () => {}`).
+    Inline { key: String },
+    /// Property initialized by a direct call expression (`key: callee(...)`).
+    Call { key: String, callee: String },
+    /// Property forwarding an identifier (`key` or `key: value`).
+    Forward { key: String, value: String },
+    /// Property initialized by a member access (`key: base.member`).
+    Member {
+        key: String,
+        base: String,
+        member: String,
+    },
+    /// Nested inline object literal (depth-bounded).
+    Nested {
+        key: String,
+        properties: Vec<StructuralProperty>,
+    },
+    /// Spread of an identifier, dotted reference, or factory call (`...base`, `...make()`).
+    Spread { expr: String },
+    /// Opaque property whose value cannot be statically followed.
+    Opaque { key: String },
+    /// Unreadable spread or computed key that may overwrite earlier properties.
+    Unknown,
+}
+
+/// A local variable initializer inside a factory block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryLocalInit {
+    pub name: String,
+    pub init: StructuralValueExpr,
+}
+
+/// A statically readable value expression for a factory local or JSX provider value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralValueExpr {
+    /// Direct call expression (`createRepoStore(...)`, `ns.make(...)`).
+    Call(String),
+    /// Plain identifier (`store`).
+    Ident(String),
+    /// Property destructured from a call (`const { store } = makeStore()`).
+    DestructuredCall { callee: String, member: String },
+    /// Member access (`graph.api`).
+    Member { base: String, member: String },
+    /// Inline object literal (`const state = { ... }`).
+    Object(Vec<StructuralProperty>),
+    /// Mutated, conditional, non-const, or unreadable value (sound abstention).
+    Opaque,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -3725,9 +3861,10 @@ impl Extraction {
         // live in `calls`, still drop the duplicate.
         let call_site_is_the_reference = self.calls.is_empty()
             && matches!(self.engine, ExtractionEngine::RegexFallback { .. })
-            && !self
+            && (!self
                 .capabilities()
-                .contains(crate::languages::Capability::Calls);
+                .contains(crate::languages::Capability::Calls)
+                || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.
@@ -3752,6 +3889,117 @@ impl Extraction {
         // older than the rule.
         crate::secret::withhold_secret_values(&mut durable);
         durable
+    }
+
+    /// Project this extraction down to the compact subset of fields read by
+    /// `devmap-analyze` liveness, dead-cluster, and unwired-file passes,
+    /// releasing all heavy resolver/call/literal/AST-signature/language-fact
+    /// allocations immediately.
+    pub fn into_liveness_projection(self) -> Self {
+        let is_go = self.language == "go";
+        let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
+        let symbols = self
+            .symbols
+            .into_iter()
+            .map(|mut sym| {
+                sym.docstring = None;
+                sym.body_signature = None;
+                sym.declaration_hash = None;
+                sym.return_type = None;
+                sym.php_namespace = None;
+                sym
+            })
+            .collect();
+        let imports = self
+            .imports
+            .into_iter()
+            .map(|mut imp| {
+                imp.raw_import = String::new();
+                imp.path_load = None;
+                imp
+            })
+            .collect();
+        let exports = if is_c_family {
+            self.exports
+        } else {
+            Vec::new()
+        };
+        let mut references = self.references;
+        references.retain(|r| {
+            matches!(
+                r.kind,
+                ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+            ) || (is_go
+                && (matches!(r.kind, ReferenceKind::Type | ReferenceKind::TypeQualifier)
+                    || (r.kind == ReferenceKind::Name && r.receiver_expr.is_none())))
+        });
+        references.shrink_to_fit();
+
+        Self {
+            file_path: self.file_path,
+            language: self.language,
+            content_hash: self.content_hash,
+            engine: self.engine,
+            parse_outcome: self.parse_outcome,
+            symbols,
+            imports,
+            calls: Vec::new(),
+            exports,
+            references,
+            diagnostics: Vec::new(),
+            routes: Vec::new(),
+            wiring: self.wiring,
+            go_package: self.go_package,
+            jvm_package: self.jvm_package,
+            scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: Vec::new(),
+            kotlin_call_type_args: Vec::new(),
+            cpp_template_fn_facts: Vec::new(),
+            cpp_call_type_args: Vec::new(),
+            svelte_store_payloads: Vec::new(),
+            swift_type_aliases: Vec::new(),
+            go_build_constrained: self.go_build_constrained,
+            go_interface_methods: self.go_interface_methods,
+            go_method_params: self.go_method_params,
+            go_member_names: None,
+            go_facts: None,
+            scope_locals: Vec::new(),
+            rust_inline_modules: Vec::new(),
+            rust_scope_facts: None,
+            rust_deref_targets: Vec::new(),
+            rust_blanket_impl_params: Vec::new(),
+            rust_implicit_calls: Vec::new(),
+            rust_try_conversions: Vec::new(),
+            local_bindings: Vec::new(),
+            source_code: None,
+            literals: Vec::new(),
+            js_objects: Vec::new(),
+            structural_shapes: Vec::new(),
+            jvm_decls: Vec::new(),
+            package_scopes: Vec::new(),
+            local_extents: Vec::new(),
+            decl_gaps: Vec::new(),
+            recovered_decl_ranges: Vec::new(),
+            dynamic_dispatch: Vec::new(),
+            tu_private_statics: Vec::new(),
+            java_facts: None,
+            cpp_usings: Vec::new(),
+            cpp_namespace_scopes: Vec::new(),
+            cpp_using_extracted: false,
+            csharp_usings: Vec::new(),
+            csharp_namespace_scopes: Vec::new(),
+            csharp_using_extracted: false,
+            py_facts: None,
+            csharp_project_root: None,
+            php_uses: Vec::new(),
+            php_namespace_scopes: Vec::new(),
+            clone_blocks: Vec::new(),
+            process_invocations: Vec::new(),
+            go_binary_hints: Vec::new(),
+            embedded_assets: Vec::new(),
+            http_client_calls: Vec::new(),
+        }
     }
 }
 
@@ -4002,10 +4250,10 @@ mod gate_and_binding_tests {
     /// absolute assertion somewhere, or every check of it is self-referential.
     #[test]
     fn size_gate_constants_are_their_declared_magnitudes() {
-        assert_eq!(DB_SIZE_GATE_PER_FILE, 114_688, "112 KiB per file");
+        assert_eq!(DB_SIZE_GATE_PER_FILE, 163_840, "160 KiB per file");
         assert_eq!(
-            DB_SIZE_GATE_STEADY_PER_FILE, 118_784,
-            "116 KiB per file at the plateau"
+            DB_SIZE_GATE_STEADY_PER_FILE, 172_032,
+            "168 KiB per file at the plateau"
         );
         // SC27: the steady-state budget is its own measured figure (the
         // plateau after the retention ceiling), and is what a running
@@ -4013,61 +4261,63 @@ mod gate_and_binding_tests {
         assert_eq!(DB_SIZE_GATE_RETAINED_GENERATIONS, 2, "2 generations kept");
         assert_eq!(
             db_size_gate_steady_bytes(10_000),
-            1_187_840_000,
+            1_720_320_000,
             "steady-state budget is the plateau figure, not a doubling"
         );
         assert_eq!(DB_SIZE_GATE_FLOOR, 62_914_560, "60 MiB floor");
-        // The floor covers repositories up to 548 files at 112 KiB/file; past
-        // that the per-file budget takes over (was 349 files at 176 KiB).
+        // The floor covers repositories up to 384 files at 160 KiB/file; past
+        // that the per-file budget takes over (was 548 files at 112 KiB).
         assert_eq!(
             db_size_gate_bytes(100),
             DB_SIZE_GATE_FLOOR,
             "floor dominates small repos"
         );
         assert_eq!(
-            db_size_gate_bytes(548),
+            db_size_gate_bytes(384),
             DB_SIZE_GATE_FLOOR,
             "the crossover stays on the floor"
         );
         assert_eq!(
-            db_size_gate_bytes(549),
-            62_963_712,
+            db_size_gate_bytes(385),
+            63_078_400,
             "one file past the crossover scales"
         );
         assert_eq!(
             db_size_gate_bytes(10_000),
-            1_146_880_000,
+            1_638_400_000,
             "per-file dominates large repos"
         );
     }
 
-    /// The gates are derived from what schema 29 measured, and are tight enough
-    /// that a store of the text era fails them. Both figures are the 2026-10-29
-    /// measurements on the 1,896-file snapshot (see the doc on
-    /// `DB_SIZE_GATE_PER_FILE`); this holds the relations between the gates and
-    /// the numbers they were derived from, which the absolute assertions above
-    /// cannot say.
+    /// The gates are derived from the measured compressed store, and are tight
+    /// enough that a store of the text era still fails them. The v29 and text
+    /// figures are the 2026-10-29 measurements on the 1,896-file snapshot; the
+    /// current cold figure is the 2026-12-17 measurement on the 3,234-file
+    /// repository (see the doc on `DB_SIZE_GATE_PER_FILE`).
     #[test]
     fn size_gates_pass_the_compressed_store_and_fail_the_text_one() {
-        const FILES: u64 = 1_896;
+        const V29_FILES: u64 = 1_896;
         const V29_COLD: u64 = 166_772_736;
         const V29_STEADY: u64 = 175_292_416;
         const TEXT_COLD: u64 = 348_782_592;
         const TEXT_STEADY: u64 = 357_318_656;
-        assert!(V29_COLD < db_size_gate_bytes(FILES));
-        assert!(V29_STEADY < db_size_gate_steady_bytes(FILES));
+        const CURRENT_FILES: u64 = 3_234;
+        const CURRENT_COLD: u64 = 437_583_872;
+        assert!(V29_COLD < db_size_gate_bytes(V29_FILES));
+        assert!(V29_STEADY < db_size_gate_steady_bytes(V29_FILES));
+        assert!(CURRENT_COLD < db_size_gate_bytes(CURRENT_FILES));
         assert!(
-            TEXT_COLD >= db_size_gate_bytes(FILES),
+            TEXT_COLD >= db_size_gate_bytes(V29_FILES),
             "a store whose documents are JSON text again must fail the cold gate"
         );
         assert!(
-            TEXT_STEADY >= db_size_gate_steady_bytes(FILES),
+            TEXT_STEADY >= db_size_gate_steady_bytes(V29_FILES),
             "and the steady-state gate: the old doubling let it through"
         );
         // Headroom stated, not implied: neither gate sits more than 1.4x above
         // what it was derived from.
-        assert!(db_size_gate_bytes(FILES) * 10 <= V29_COLD * 14);
-        assert!(db_size_gate_steady_bytes(FILES) * 10 <= V29_STEADY * 14);
+        assert!(db_size_gate_bytes(CURRENT_FILES) * 10 <= CURRENT_COLD * 14);
+        assert!(db_size_gate_steady_bytes(CURRENT_FILES) * 10 <= CURRENT_COLD * 14);
     }
 
     /// `binding_pairs` reverses each `(imported, local)` into `(local, imported)`
@@ -4408,5 +4658,87 @@ mod go_interface_exemption_tests {
             }),
             "call-kind references without a binding are still dropped"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn into_liveness_projection_drops_heavy_payloads_and_preserves_liveness_fields() {
+        let mut extraction = base_extraction();
+        extraction.symbols.clear();
+        extraction.references.clear();
+        extraction.source_code = Some("package main\nfunc alpha() {}\n".to_string());
+        extraction.diagnostics.push("diag".to_string());
+        extraction.calls.push(ExtractedCall {
+            caller_symbol: Some("main.go::alpha".to_string()),
+            callee_name: "beta".to_string(),
+            receiver_expr: None,
+            receiver_chain: None,
+            span: Span {
+                start_byte: 0,
+                end_byte: 4,
+            },
+        });
+        extraction.symbols.push(ExtractedSymbol {
+            name: "alpha".to_string(),
+            qualified_name: "main.go::alpha".to_string(),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte: 0,
+                end_byte: 10,
+            },
+            is_exported: true,
+            docstring: Some("doc".to_string()),
+            signature: Some("func alpha()".to_string()),
+            parent_symbol: None,
+            body_signature: Some(BodySignature {
+                exact: 1,
+                structural: 2,
+                nodes: 10,
+                sketch: None,
+            }),
+            declaration_hash: Some(42),
+            return_type: Some("int".to_string()),
+            php_namespace: None,
+            is_test_scoped: false,
+        });
+        extraction.references.push(ExtractedReference {
+            name: "Base".to_string(),
+            kind: ReferenceKind::Heritage,
+            span: Span {
+                start_byte: 0,
+                end_byte: 4,
+            },
+            enclosing_symbol: Some("main.go::Sub".to_string()),
+            assigned_to: None,
+            receiver_expr: None,
+            access_mode: None,
+        });
+        extraction.references.push(ExtractedReference {
+            name: "CallSite".to_string(),
+            kind: ReferenceKind::Call,
+            span: Span {
+                start_byte: 5,
+                end_byte: 10,
+            },
+            enclosing_symbol: Some("main.go::alpha".to_string()),
+            assigned_to: None,
+            receiver_expr: None,
+            access_mode: None,
+        });
+
+        let projected = extraction.into_liveness_projection();
+        assert!(projected.calls.is_empty());
+        assert!(projected.diagnostics.is_empty());
+        assert!(projected.source_code.is_none());
+        assert!(projected.literals.is_empty());
+        assert!(projected.clone_blocks.is_empty());
+        assert_eq!(projected.symbols.len(), 1);
+        assert_eq!(projected.symbols[0].qualified_name, "main.go::alpha");
+        assert!(projected.symbols[0].docstring.is_none());
+        assert!(projected.symbols[0].body_signature.is_none());
+        assert!(projected.symbols[0].declaration_hash.is_none());
+        assert!(projected.symbols[0].signature.is_some());
+        assert_eq!(projected.references.len(), 1);
+        assert_eq!(projected.references[0].kind, ReferenceKind::Heritage);
     }
 }

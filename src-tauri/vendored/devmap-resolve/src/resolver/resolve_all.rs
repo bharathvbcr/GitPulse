@@ -160,7 +160,35 @@ use super::*;
 /// `HeritageInterface` classified in type position, so stored Rust edges and
 /// unresolved classes are stale.
 /// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "27";
+/// 28: per-package external Cargo dependency crate roots from the owning
+/// `Cargo.toml` now seed `Resolver::external_module_roots` for Rust files
+/// (excluding workspace members, own library names, `file_local_roots`, and
+/// `unresolved_inherited` entries), so direct Rust 2018+ external crate calls
+/// and qualified type references without file-level `use` statements classify
+/// as `External` and stored Rust unresolved classes are stale.
+/// 29: standalone HTML joins `LangFamily::JsTs` and resolves root-relative
+/// `/...` `<script src>` specifiers alongside embedded JS/TS/TSX script calls
+/// and imports (extraction v139), so stored HTML edges and unresolved rows are
+/// stale.
+/// 30: unwraps transparent Svelte 5 rune wrappers (`$state`, `$state.raw`,
+/// `$derived`, `untrack`) when indexing module-scope factory initializers and
+/// extends `jsts_collection_element_type` to resolve dotted member collection
+/// expressions (e.g. `tabState.tabs`, `$repoStore.recentRepos`) against
+/// extraction v141's `property_signature` `JS_ELEMENT_SLOT` facts, so stored
+/// JS/TS and Svelte edges and unresolved classes are stale. (Pull request #667
+/// stamped 28 on its branch; its merge after #663 and #664 takes 30.)
+/// 31: Rust `T::default()` locals type through a visible indexed `#[derive(Default)]`
+/// `Struct`/`Enum`, a literal `Self` binding type substitutes the enclosing
+/// `impl`'s declaring type, and Rust `LocalBinding.element_of` (extraction
+/// v142's loop, iterator-closure and Rayon `par_iter*` element links) resolves
+/// through `rust_collection_element_type`, so stored Rust edges and unresolved
+/// classes are stale. (Pull request #672 did not bump; its merge takes 31.)
+/// 32: JS/TS/TSX/Svelte structural object-type table (`structural_types`,
+/// extraction v143) resolves multi-hop factory return shapes, destructured
+/// factory locals, and single-provider structural `type` aliases (including
+/// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
+/// JS/TS/TSX/Svelte edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "32";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1020,12 +1048,30 @@ impl Resolver {
                             .flatten();
                             // The type is known and declares nothing by that
                             // name: a miss about the member, not the receiver.
+                            let receiver_mod_qualifier = (family == LangFamily::Rust && recv == root)
+                                .then(|| {
+                                    let enclosing =
+                                        call.caller_symbol.as_deref().unwrap_or(&ext.file_path);
+                                    self.declared_receiver_slot(
+                                        &ext.file_path,
+                                        enclosing,
+                                        root,
+                                        site_binding,
+                                        "@mod",
+                                    )
+                                })
+                                .flatten();
                             if family == LangFamily::Rust
                                 && own.is_none()
                                 && inherited.is_none()
                                 && blanket.is_none()
                                 && !self.type_methods.contains_key(&key)
                                 && self.declares_type(family, &class_type)
+                                && !self.rust_type_is_external_in_caller(
+                                    &ext.file_path,
+                                    &class_type,
+                                    receiver_mod_qualifier,
+                                )
                             {
                                 rust_member_miss = true;
                             }
@@ -1137,7 +1183,9 @@ impl Resolver {
                                 && (family != LangFamily::Python || class_is_known)
                                 && self.indexed_type_lacks_member(
                                     family,
+                                    &ext.file_path,
                                     &class_type,
+                                    receiver_mod_qualifier,
                                     &call.callee_name,
                                 )
                             {
@@ -1514,24 +1562,62 @@ impl Resolver {
                                     &call.callee_name,
                                     use_at,
                                 ) {
+                                    jsobjects::ObjectMember::Absent => {
+                                        match self.structural_member_target(
+                                            &ext.file_path,
+                                            call.caller_symbol.as_deref(),
+                                            recv,
+                                            None,
+                                            None,
+                                            chained_call,
+                                            &call.callee_name,
+                                            false,
+                                        ) {
+                                            jsobjects::ObjectMember::Absent => self
+                                                .factory_member_target(
+                                                    &ext.file_path,
+                                                    call.caller_symbol.as_deref(),
+                                                    recv,
+                                                    None,
+                                                    chained_call,
+                                                    &call.callee_name,
+                                                ),
+                                            decided => decided,
+                                        }
+                                    }
+                                    decided => decided,
+                                }
+                            } else if exact_binding.is_some() {
+                                match self.structural_member_target(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    first_binding,
+                                    exact_binding,
+                                    false,
+                                    &call.callee_name,
+                                    false,
+                                ) {
                                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                                         &ext.file_path,
                                         call.caller_symbol.as_deref(),
                                         recv,
-                                        None,
-                                        chained_call,
+                                        exact_binding,
+                                        false,
                                         &call.callee_name,
                                     ),
                                     decided => decided,
                                 }
-                            } else if exact_binding.is_some() {
-                                self.factory_member_target(
+                            } else if first_binding.is_some() {
+                                self.structural_member_target(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     recv,
-                                    exact_binding,
+                                    first_binding,
+                                    None,
                                     false,
                                     &call.callee_name,
+                                    false,
                                 )
                             } else {
                                 jsobjects::ObjectMember::Absent

@@ -93,6 +93,10 @@ mod literals;
 // Walks a parse tree; its one caller is `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
 mod jsobjects;
+// Structural object-shape facts for JS/TS/TSX/Svelte (factory return shapes,
+// local initializers, structural type aliases, and JSX context providers).
+#[cfg(feature = "parse")]
+mod structural;
 // The JVM-family declaration facts (Kotlin, Java, Scala, C#). Walks a parse
 // tree; its one caller is `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]

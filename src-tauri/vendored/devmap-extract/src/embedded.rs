@@ -75,8 +75,8 @@ use tree_sitter::Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};
 use crate::model::{
-    ExtractedCall, ExtractedReference, Extraction, LocalBinding, ParseOutcome, ReferenceKind, Span,
-    SymbolKind, TextRange,
+    ExtractedCall, ExtractedImport, ExtractedReference, Extraction, LocalBinding, ParseOutcome,
+    ReferenceKind, Span, SymbolKind, TextRange,
 };
 
 /// Most embedded regions read from one file.
@@ -159,6 +159,16 @@ pub(crate) fn permitted_embedded_languages(outer_grammar: &str) -> Vec<&'static 
     {
         for name in spec.embedded {
             if !permitted.contains(name) && is_routable(name) {
+                permitted.push(name);
+            }
+        }
+    }
+    // Standalone HTML has no linked tree-sitter grammar in `LANGUAGE_SPECS`,
+    // but its `<script>` elements are routed through the linked JS/TS/TSX
+    // grammars with JavaScript as the default.
+    if outer_grammar == "html" {
+        for name in ["javascript", "typescript", "tsx"] {
+            if !permitted.contains(&name) && is_routable(name) {
                 permitted.push(name);
             }
         }
@@ -247,6 +257,9 @@ struct Region {
     fixed: Option<&'static str>,
     /// `lang` / `type` evidence read off the region's start tag.
     attributes: Vec<(String, String)>,
+    /// `src` attribute value and its byte span in the outer file, when present
+    /// on a `<script>` start tag.
+    src_attr: Option<(String, Span)>,
 }
 
 /// Everything [`collect_regions`] found, including what it refused to keep.
@@ -281,18 +294,45 @@ fn collect_regions(root: Node, source: &str) -> Located {
     while let Some(node) = stack.pop() {
         match node.kind() {
             "script_element" => {
-                let attributes = child_of_kind(node, "start_tag")
-                    .map(|tag| attributes_of_start_tag(&text_of(tag, source)))
+                let (attributes, src_attr) = child_of_kind(node, "start_tag")
+                    .map(|tag| {
+                        let parsed = attributes_with_spans_of_start_tag(
+                            text_slice(tag, source),
+                            tag.start_byte(),
+                        );
+                        let src_attr = parsed
+                            .iter()
+                            .find(|(name, _, _)| name == "src")
+                            .map(|(_, value, span)| (value.clone(), span.clone()));
+                        let attrs = parsed
+                            .into_iter()
+                            .map(|(name, value, _)| (name, value))
+                            .collect();
+                        (attrs, src_attr)
+                    })
                     .unwrap_or_default();
-                // A `<script src="…" />` with no body has no `raw_text` child
-                // and no bytes to read: nothing was skipped, so nothing is
-                // reported.
+                // A `<script src="…"></script>` with no body has no `raw_text`
+                // child; keep it when it carries a `src` attribute so local
+                // script imports are still synthesized.
                 if let Some(body) = child_of_kind(node, "raw_text") {
                     regions.push(Region {
                         content: span_of(body),
                         element: span_of(node),
                         fixed: None,
                         attributes,
+                        src_attr,
+                    });
+                } else if src_attr.is_some() {
+                    let elem = span_of(node);
+                    regions.push(Region {
+                        content: Span {
+                            start_byte: elem.end_byte,
+                            end_byte: elem.end_byte,
+                        },
+                        element: elem,
+                        fixed: None,
+                        attributes,
+                        src_attr,
                     });
                 }
                 continue;
@@ -306,6 +346,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
                         // the fence carries no attribute to say so.
                         fixed: Some("typescript"),
                         attributes: Vec::new(),
+                        src_attr: None,
                     });
                 }
                 continue;
@@ -317,6 +358,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
                         element: span_of(node),
                         fixed: Some("javascript"),
                         attributes: Vec::new(),
+                        src_attr: None,
                     });
                 }
                 continue;
@@ -337,6 +379,17 @@ fn collect_regions(root: Node, source: &str) -> Located {
         stack.extend(children.into_iter().rev());
     }
 
+    finalize_located(regions, unterminated)
+}
+
+fn collect_text_regions(source: &str) -> Located {
+    let mut regions: Vec<Region> = Vec::new();
+    let mut unterminated: Vec<Span> = Vec::new();
+    scan_script_elements(source, 0, &mut regions, &mut unterminated);
+    finalize_located(regions, unterminated)
+}
+
+fn finalize_located(mut regions: Vec<Region>, mut unterminated: Vec<Span>) -> Located {
     // Document order regardless of how the walk reached them, so two builds of
     // the same file emit identical payloads (R4).
     regions.sort_by_key(|region| (region.content.start_byte, region.content.end_byte));
@@ -469,24 +522,47 @@ fn absorb_template_expressions(
                     let EachHeader {
                         collection,
                         parameter,
+                        has_as,
                     } = split_each_header(start, source);
-                    let (names, key) = match parameter {
+                    let collection_shape = has_as
+                        .then(|| {
+                            collection
+                                .as_ref()
+                                .and_then(|(expr, _)| each_collection_shape(&expr.body))
+                        })
+                        .flatten();
+                    let (bound_names, key) = match parameter {
                         Some((raw, offset)) => {
                             let (list, key) = split_each_parameter_str(&raw, offset);
+                            let item_ident = collection_shape
+                                .as_ref()
+                                .and_then(|_| each_plain_item_identifier(&list));
                             let names = walk.bind_list(extraction, &list, offset, at, true);
-                            (names, key)
+                            let bound_names = names
+                                .into_iter()
+                                .map(|name| {
+                                    let bound = match (&collection_shape, item_ident) {
+                                        (Some(coll), Some(item)) if name == item => {
+                                            Bound::EachItem(coll.clone())
+                                        }
+                                        _ => Bound::Local,
+                                    };
+                                    (name, bound)
+                                })
+                                .collect();
+                            (bound_names, key)
                         }
                         None => (Vec::new(), None),
                     };
                     if let Some((expr, span)) = collection {
                         take_expression(expr, span, extraction, &mut walk, at);
                     }
-                    let inside = push_block(
+                    let inside = push_block_bound(
                         &mut walk,
                         extraction,
                         node,
                         at,
-                        names,
+                        bound_names,
                         &mut stack,
                         &["each_start"],
                     );
@@ -624,8 +700,11 @@ fn absorb_template_expressions(
 /// What a template binds a name to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Bound {
-    /// A value the block opened: an `{#each}` item, a `{@const}`, a `let:`.
+    /// A value the block opened: an `{#each}` index/destructured binding, a `{@const}`, a `let:`.
     Local,
+    /// A plain-identifier `{#each}` item binding iterating over a collection
+    /// expression (`element_of` shape, e.g. `"items"`).
+    EachItem(String),
     /// A `{#snippet}` of the block, under the name the file declares it by
     /// (`name`, or `name#2` for the second snippet of one name).
     Snippet(String),
@@ -712,7 +791,7 @@ impl TemplateWalk<'_> {
         extraction: &mut Extraction,
         nodes: &[Node],
         parent: usize,
-        names: Vec<String>,
+        names: Vec<(String, Bound)>,
     ) -> usize {
         let svelte = extraction.language == "svelte";
         let binds = svelte
@@ -723,8 +802,8 @@ impl TemplateWalk<'_> {
             return parent;
         }
         let frame = self.scopes.open(parent);
-        for name in names {
-            self.scopes.bind(frame, name, Bound::Local);
+        for (name, bound) in names {
+            self.scopes.bind(frame, name, bound);
         }
         if svelte {
             for node in nodes
@@ -847,6 +926,19 @@ fn push_block<'t>(
     stack: &mut Vec<(Node<'t>, usize)>,
     skip: &[&str],
 ) -> usize {
+    let bound_names = names.into_iter().map(|name| (name, Bound::Local)).collect();
+    push_block_bound(walk, extraction, node, at, bound_names, stack, skip)
+}
+
+fn push_block_bound<'t>(
+    walk: &mut TemplateWalk,
+    extraction: &mut Extraction,
+    node: Node<'t>,
+    at: usize,
+    names: Vec<(String, Bound)>,
+    stack: &mut Vec<(Node<'t>, usize)>,
+    skip: &[&str],
+) -> usize {
     let children = children_of(node);
     let (mut content, mut after) = (Vec::new(), Vec::new());
     let mut branched = false;
@@ -917,7 +1009,7 @@ fn take_expression(
         if svelte {
             match walk.scopes.lookup(at, &name) {
                 // The block's own value: nothing outside it is named.
-                Some(Bound::Local) => return,
+                Some(Bound::Local | Bound::EachItem(_)) => return,
                 // `{row}` or `prop={row}` naming a snippet hands it over; it is
                 // not called here. It is a reference to the snippet.
                 Some(Bound::Snippet(declared)) => {
@@ -1296,18 +1388,31 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
     if scopes.is_empty() {
         return;
     }
-    let mut local: Vec<(usize, String)> = Vec::new();
+    let mut local: Vec<(usize, String, Option<String>)> = Vec::new();
     for call in &mut inner.calls {
         match call.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &call.callee_name) {
-                Some(Bound::Local) => local.push((call.span.start_byte, call.callee_name.clone())),
+                Some(Bound::Local) => {
+                    local.push((call.span.start_byte, call.callee_name.clone(), None))
+                }
+                Some(Bound::EachItem(coll)) => local.push((
+                    call.span.start_byte,
+                    call.callee_name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => call.callee_name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((call.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((call.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => {
+                        local.push((call.span.start_byte, root.to_string(), Some(coll.clone())))
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1322,31 +1427,48 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
         match reference.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &reference.name) {
                 Some(Bound::Local) => {
-                    local.push((reference.span.start_byte, reference.name.clone()))
+                    local.push((reference.span.start_byte, reference.name.clone(), None))
                 }
+                Some(Bound::EachItem(coll)) => local.push((
+                    reference.span.start_byte,
+                    reference.name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => reference.name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((reference.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((reference.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => local.push((
+                        reference.span.start_byte,
+                        root.to_string(),
+                        Some(coll.clone()),
+                    )),
+                    _ => {}
                 }
             }
         }
     }
     inner
         .local_bindings
-        .extend(local.into_iter().map(|(start_byte, name)| LocalBinding {
-            start_byte,
-            name,
-            scope: None,
-            declared_type: None,
-            initializer: None,
-            held_by: None,
-            element_of: None,
-            lambda_param_of: None,
-        }));
+        .extend(
+            local
+                .into_iter()
+                .map(|(start_byte, name, element_of)| LocalBinding {
+                    start_byte,
+                    name,
+                    scope: None,
+                    declared_type: None,
+                    initializer: None,
+                    held_by: None,
+                    element_of,
+                    lambda_param_of: None,
+                }),
+        );
 }
 
 /// The identifier an expression starts with: `item` for `item.sub[0]`.
@@ -1394,6 +1516,10 @@ fn rebase_parenthesized_expression(inner: &mut Extraction, body_len: usize) {
     }
     for fact in &mut inner.js_objects {
         fact.start_byte = fact.start_byte.saturating_sub(PREFIX).min(body_len);
+    }
+    for fact in &mut inner.structural_shapes {
+        let sb = fact.start_byte_mut();
+        *sb = sb.saturating_sub(PREFIX).min(body_len);
     }
     for literal in &mut inner.literals {
         literal.start_byte = literal.start_byte.saturating_sub(PREFIX).min(body_len);
@@ -1772,6 +1898,91 @@ fn trimmed_expression(text: &str, base: usize) -> Option<(JsExpr, Span)> {
 struct EachHeader {
     collection: Option<(JsExpr, Span)>,
     parameter: Option<(String, usize)>,
+    has_as: bool,
+}
+
+/// If the first parameter in an `{#each expr as PATTERN, index}` binding list
+/// is a plain identifier (not a destructuring pattern), return that identifier.
+fn each_plain_item_identifier(list: &str) -> Option<&str> {
+    let first_end = top_level(list)
+        .into_iter()
+        .find(|&(_, c)| c == ',')
+        .map_or(list.len(), |(at, _)| at);
+    let item = list[..first_end].trim();
+    is_identifier(item).then_some(item)
+}
+
+/// Extract a simple collection receiver shape (`items` or `tabState.tabs`) from
+/// an `{#each}` collection expression without re-parsing, peeling outer
+/// parentheses, non-null assertions, `?? []`/`|| []` fallbacks, `[...xs]`
+/// single-spread copies, and element-preserving array methods (`.filter`,
+/// `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
+fn each_collection_shape(expr: &str) -> Option<String> {
+    let mut s = expr.trim();
+    for _ in 0..6 {
+        let before = s;
+        let top = top_level(s);
+        // Peel matching outer parentheses `(items)`.
+        if top.len() == 2 && top[0] == (0, '(') && top[1] == (s.len().saturating_sub(1), ')') {
+            s = s[1..s.len() - 1].trim();
+            continue;
+        }
+        // Peel trailing non-null assertion `items!`.
+        if let Some(stripped) = s.strip_suffix('!') {
+            s = stripped.trim();
+            continue;
+        }
+        // Peel top-level `?? []` or `|| []` fallback.
+        let fallback_at = top.windows(2).find_map(|w| {
+            let ((a, ca), (b, cb)) = (w[0], w[1]);
+            (b == a + 1 && ((ca == '?' && cb == '?') || (ca == '|' && cb == '|'))).then_some(a)
+        });
+        if let Some(at) = fallback_at {
+            if s[at + 2..].trim() == "[]" {
+                s = s[..at].trim();
+                continue;
+            }
+        }
+        // Peel single-spread copy `[...items]`.
+        if top.len() == 2 && top[0] == (0, '[') && top[1] == (s.len().saturating_sub(1), ']') {
+            let inner = s[1..s.len() - 1].trim();
+            if let Some(rest) = inner.strip_prefix("...") {
+                if !top_level(rest).iter().any(|&(_, c)| c == ',') {
+                    s = rest.trim();
+                    continue;
+                }
+            }
+        }
+        // Peel element-preserving trailing call `.filter(...)`, `.slice(...)`, etc.
+        if top.len() >= 2
+            && top[top.len() - 1] == (s.len().saturating_sub(1), ')')
+            && top[top.len() - 2].1 == '('
+        {
+            let open_at = top[top.len() - 2].0;
+            let prefix = s[..open_at].trim_end();
+            if let Some((recv, method)) = prefix.rsplit_once('.') {
+                let method = method.trim();
+                if matches!(
+                    method,
+                    "filter" | "slice" | "sort" | "reverse" | "toSorted" | "toReversed"
+                ) {
+                    s = recv.trim();
+                    continue;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if is_identifier(s) || s.split('.').all(is_identifier) {
+        Some(s.to_string())
+    } else {
+        None
+    }
 }
 
 /// The collection expression and optional parameter clause of `{#each ...}`.
@@ -1789,9 +2000,11 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         let parameter = start
             .child_by_field_name("parameter")
             .map(|node| (text_of(node, source), node.start_byte()));
+        let has_as = parameter.is_some();
         return EachHeader {
             collection,
             parameter,
+            has_as,
         };
     };
     let base = tag.end_byte();
@@ -1805,6 +2018,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         return EachHeader {
             collection: None,
             parameter: None,
+            has_as: false,
         };
     };
     let top = top_level(header);
@@ -1830,6 +2044,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + at + 2 + trimmed_lead,
             )),
+            has_as: true,
         };
     }
     // Svelte 5 `{#each expression, index}` (no `as`): a top-level comma splits
@@ -1843,11 +2058,13 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + comma_at + 1 + trimmed_lead,
             )),
+            has_as: false,
         };
     }
     EachHeader {
         collection: trimmed_expression(header, base),
         parameter: None,
+        has_as: false,
     }
 }
 
@@ -2161,7 +2378,17 @@ fn text_of(node: Node, source: &str) -> String {
 /// node whose text is exactly this, and the Liquid scan below has only text to
 /// work with. Names are lowercased; values are returned unquoted and untrimmed
 /// of nothing else.
+#[cfg(test)]
 fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
+    attributes_with_spans_of_start_tag(tag, 0)
+        .into_iter()
+        .map(|(name, value, _)| (name, value))
+        .collect()
+}
+
+/// Attributes of a `<script ...>` start tag together with each attribute's
+/// file-coordinate byte span (`base + attr_start..base + attr_end`).
+fn attributes_with_spans_of_start_tag(tag: &str, base: usize) -> Vec<(String, String, Span)> {
     let bytes = tag.as_bytes();
     let mut attributes = Vec::new();
     // Past `<script`; a tag that does not start that way contributes nothing.
@@ -2200,7 +2427,14 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
         }
         if bytes.get(after) != Some(&b'=') {
             // A valueless attribute — `setup`, `defer`, `scoped`.
-            attributes.push((name, String::new()));
+            attributes.push((
+                name,
+                String::new(),
+                Span {
+                    start_byte: base + name_start,
+                    end_byte: base + at,
+                },
+            ));
             continue;
         }
         after += 1;
@@ -2209,6 +2443,7 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
         }
         let value_start;
         let value_end;
+        let attr_end;
         match bytes.get(after) {
             Some(quote @ (b'"' | b'\'')) => {
                 let quote = *quote;
@@ -2218,7 +2453,8 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
                     end += 1;
                 }
                 value_end = end;
-                at = (end + 1).min(bytes.len());
+                attr_end = (end + 1).min(bytes.len());
+                at = attr_end;
             }
             Some(_) => {
                 value_start = after;
@@ -2230,6 +2466,7 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
                     end += 1;
                 }
                 value_end = end;
+                attr_end = end;
                 at = end;
             }
             None => break,
@@ -2239,10 +2476,85 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
             tag.get(value_start..value_end)
                 .unwrap_or_default()
                 .to_string(),
+            Span {
+                start_byte: base + name_start,
+                end_byte: base + attr_end,
+            },
         ));
     }
 
     attributes
+}
+
+/// Normalize a `<script src="...">` attribute value into a static
+/// repository-local module specifier, returning `None` for external URLs,
+/// protocol-relative URLs, data/other URI schemes, template interpolations,
+/// and bundler virtual paths.
+fn normalize_local_script_src(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Protocol-relative URL (`//cdn.example.com/...`).
+    if trimmed.starts_with("//") {
+        return None;
+    }
+    // Reject any URI scheme (`http://`, `https://`, `data:`, `blob:`, `javascript:`, `virtual:`, ...).
+    if has_uri_scheme(trimmed) {
+        return None;
+    }
+    // Reject template-interpolated values (`{{ ... }}`, `${...}`, `<% ... %>`, `{% ... %}`).
+    if trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || trimmed.contains("${")
+        || trimmed.contains("<%")
+        || trimmed.contains("%>")
+        || trimmed.contains("{%")
+        || trimmed.contains("%}")
+    {
+        return None;
+    }
+    // Reject bundler virtual paths (`/@vite/client`, `/@fs/...`, `/@id/...`, NUL-prefixed).
+    if trimmed.starts_with("/@") || trimmed.contains('\0') {
+        return None;
+    }
+    // Strip query string and fragment from local script paths (`./app.js?v=1#top` -> `./app.js`).
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let path_only = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .trim();
+    if path_only.is_empty() {
+        return None;
+    }
+    let normalized = path_only.replace('\\', "/");
+    if normalized.starts_with("./") || normalized.starts_with("../") || normalized.starts_with('/')
+    {
+        Some(normalized)
+    } else {
+        Some(format!("./{normalized}"))
+    }
+}
+
+/// RFC 3986 scheme prefix: ASCII letter followed by `[A-Za-z0-9+.-]*:`.
+fn has_uri_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Locate complete `<script …>…</script>` elements in a run of opaque template
@@ -2270,6 +2582,16 @@ fn scan_script_elements(
     let mut at = 0usize;
 
     while let Some(open) = find_ascii_ci(text, at, OPEN) {
+        // Skip HTML comments (`<!-- ... -->`) appearing before the `<script`
+        // opener so commented-out `<script>` tags are never extracted.
+        if let Some(comment_rel) = text.get(at..open).and_then(|slice| slice.find("<!--")) {
+            let comment_start = at + comment_rel + 4;
+            at = match text.get(comment_start..).and_then(|rest| rest.find("-->")) {
+                Some(end_rel) => comment_start + end_rel + 3,
+                None => break,
+            };
+            continue;
+        }
         let after_name = open + OPEN.len();
         // `<scripting>` is not a script element.
         match bytes.get(after_name) {
@@ -2311,6 +2633,19 @@ fn scan_script_elements(
             break;
         };
 
+        let parsed_attrs = attributes_with_spans_of_start_tag(
+            text.get(open..content_start).unwrap_or_default(),
+            base + open,
+        );
+        let src_attr = parsed_attrs
+            .iter()
+            .find(|(name, _, _)| name == "src")
+            .map(|(_, value, span)| (value.clone(), span.clone()));
+        let attributes = parsed_attrs
+            .into_iter()
+            .map(|(name, value, _)| (name, value))
+            .collect();
+
         regions.push(Region {
             content: Span {
                 start_byte: base + content_start,
@@ -2321,7 +2656,8 @@ fn scan_script_elements(
                 end_byte: base + close_end,
             },
             fixed: None,
-            attributes: attributes_of_start_tag(text.get(open..content_start).unwrap_or_default()),
+            attributes,
+            src_attr,
         });
         at = close_end;
     }
@@ -2424,8 +2760,61 @@ pub(crate) fn merge_embedded_scripts(
     };
 
     let located = collect_regions(root, source);
+    merge_located_regions(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    absorb_template_expressions(extraction, root, source, default, deadline);
+    reorder_after_merge(extraction);
+}
+
+/// Extract embedded `<script>` blocks and static local `<script src="...">`
+/// imports from a text-scanned markup document (standalone HTML) without a
+/// tree-sitter outer tree, sharing the caller's single per-file `deadline`.
+pub(crate) fn merge_embedded_scripts_from_text(
+    extraction: &mut Extraction,
+    source: &str,
+    outer_grammar: &str,
+    deadline: Instant,
+) {
+    let permitted = permitted_embedded_languages(outer_grammar);
+    let Some(default) = permitted.first().copied() else {
+        return;
+    };
+    let Some(_guard) = DepthGuard::enter() else {
+        return;
+    };
+
+    let located = collect_text_regions(source);
+    merge_located_regions(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    reorder_after_merge(extraction);
+}
+
+fn merge_located_regions(
+    extraction: &mut Extraction,
+    located: Located,
+    source: &str,
+    outer_grammar: &str,
+    permitted: &[&'static str],
+    default: &'static str,
+    deadline: Instant,
+) {
     let mut unparsed: Vec<TextRange> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
+    let mut parsed_any_script = false;
 
     if located.dropped > 0 {
         diagnostics.push(format!(
@@ -2454,7 +2843,7 @@ pub(crate) fn merge_embedded_scripts(
     }
 
     for region in &located.regions {
-        let language = match choose_language(region, &permitted, default) {
+        let language = match choose_language(region, permitted, default) {
             Choice::Route(language) => language,
             Choice::Skip => continue,
             Choice::Unparsed(reason) => {
@@ -2466,6 +2855,26 @@ pub(crate) fn merge_embedded_scripts(
                 continue;
             }
         };
+
+        // Synthesize an import for static repository-local `<script src="...">`
+        // attributes on non-skipped script tags before the empty-body check.
+        if let Some((raw_src, attr_span)) = &region.src_attr {
+            if let Some(specifier) = normalize_local_script_src(raw_src) {
+                let raw_import = source
+                    .get(attr_span.start_byte..attr_span.end_byte)
+                    .unwrap_or_default()
+                    .to_string();
+                extraction.imports.push(ExtractedImport {
+                    raw_import,
+                    module_specifier: specifier,
+                    imported_names: Vec::new(),
+                    local_names: Vec::new(),
+                    alias: None,
+                    span: attr_span.clone(),
+                    path_load: None,
+                });
+            }
+        }
 
         let Some(text) = source.get(region.content.start_byte..region.content.end_byte) else {
             diagnostics.push(format!(
@@ -2507,8 +2916,11 @@ pub(crate) fn merge_embedded_scripts(
         );
 
         match &inner.parse_outcome {
-            ParseOutcome::Clean => {}
+            ParseOutcome::Clean => {
+                parsed_any_script = true;
+            }
             ParseOutcome::Partial { error_ranges, .. } => {
+                parsed_any_script = true;
                 for range in error_ranges {
                     unparsed.push(TextRange {
                         start_byte: region.content.start_byte.saturating_add(range.start_byte),
@@ -2575,10 +2987,19 @@ pub(crate) fn merge_embedded_scripts(
         }
     }
 
+    // When standalone HTML had embedded `<script>` blocks parsed by a real
+    // tree-sitter grammar, promote `Fallback` to `Clean` before folding any
+    // unparsed ranges so the fabrication rule (`calls` empty on `Fallback`)
+    // holds and partial/failed script regions surface honestly as `Partial`.
+    if outer_grammar == "html"
+        && parsed_any_script
+        && matches!(extraction.parse_outcome, ParseOutcome::Fallback { .. })
+    {
+        extraction.parse_outcome = ParseOutcome::Clean;
+    }
+
     extraction.diagnostics.extend(diagnostics);
     fold_unparsed_ranges(&mut extraction.parse_outcome, unparsed);
-    absorb_template_expressions(extraction, root, source, default, deadline);
-    reorder_after_merge(extraction);
 }
 
 /// Merge one region's extraction into the outer one, shifting every span by
@@ -2642,6 +3063,13 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
         .js_objects
         .extend(inner.js_objects.into_iter().map(|mut fact| {
             fact.start_byte = fact.start_byte.saturating_add(offset);
+            fact
+        }));
+    extraction
+        .structural_shapes
+        .extend(inner.structural_shapes.into_iter().map(|mut fact| {
+            let sb = fact.start_byte_mut();
+            *sb = sb.saturating_add(offset);
             fact
         }));
     extraction
@@ -2746,6 +3174,9 @@ pub(crate) fn reorder_after_merge(extraction: &mut Extraction) {
     extraction
         .js_objects
         .sort_by_key(|fact| (fact.start_byte, !fact.declaration));
+    extraction
+        .structural_shapes
+        .sort_by_key(|fact| fact.start_byte());
     extraction.svelte_store_payloads.sort();
     extraction.svelte_store_payloads.dedup();
     extraction.local_bindings.sort();

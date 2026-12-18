@@ -2,10 +2,11 @@
 //!
 //! Runs with `cargo test --no-default-features --features research-patch-fusion --test research_patch_fusion`.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::Duration;
 use waylode_lib::engine::best_of_n::{CandidateMetrics, CiVerdictSummary, DiffMetrics};
 use waylode_lib::engine::research_patch_fusion::{
@@ -17,18 +18,13 @@ use waylode_lib::engine::research_patch_fusion::{
 };
 use waylode_lib::procguard::LockedSpawn;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+/// Runs `f` with the Study 007 flag set, through the environment owner so the
+/// change is serialized with every other test's and restored afterwards.
 fn with_env_enabled<F: FnOnce()>(f: F) {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: serialized by ENV_LOCK across tests in this integration test binary.
-    unsafe {
-        std::env::set_var(ENV_FLAG, "1");
-    }
+    common::unmetered_spawns();
+    let serial = common::env::env_serial();
+    let _flag = common::env::bind_env(&serial).set(ENV_FLAG, "1");
     f();
-    unsafe {
-        std::env::remove_var(ENV_FLAG);
-    }
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -47,6 +43,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn init_temp_repo() -> tempfile::TempDir {
+    common::unmetered_spawns();
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "Waylode Test"]);
@@ -89,21 +86,16 @@ fn env_flag_gating_blocks_when_unset_and_allows_when_one() {
     assert!(require_runtime_flag_value(Some("0")).is_err());
     assert!(require_runtime_flag_value(Some("1")).is_ok());
 
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        std::env::remove_var(ENV_FLAG);
+    let serial = common::env::env_serial();
+    {
+        let _unset = common::env::bind_env(&serial).remove(ENV_FLAG);
+        assert!(matches!(
+            require_runtime_flag(),
+            Err(FusionError::RuntimeFlagDisabled { .. })
+        ));
     }
-    assert!(matches!(
-        require_runtime_flag(),
-        Err(FusionError::RuntimeFlagDisabled { .. })
-    ));
-    unsafe {
-        std::env::set_var(ENV_FLAG, "1");
-    }
+    let _set = common::env::bind_env(&serial).set(ENV_FLAG, "1");
     assert!(require_runtime_flag().is_ok());
-    unsafe {
-        std::env::remove_var(ENV_FLAG);
-    }
 }
 
 #[test]

@@ -2145,7 +2145,89 @@ ALTER TABLE generation_dead_symbols ADD COLUMN test_reachability TEXT;
 ALTER TABLE generation_dead_symbols ADD COLUMN test_caller_count INTEGER;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 42;
+/// v43: precomputed visibility- and package-scoped unattributed call-site
+/// buckets per generation (`generation_scoped_attribution_buckets`). Additive
+/// table only, and v30 readers never select it, so `MIN_READER_SCHEMA_VERSION`
+/// stays 30.
+pub const MIGRATION_V42_TO_V43: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_scoped_attribution_buckets (
+    generation_id  INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (generation_id, scope_kind, scope_id, callee_name)
+) WITHOUT ROWID;
+"#;
+
+/// v44: precomputed per-generation graph-intelligence summary tables
+/// (`generation_intel_meta`, `generation_god_nodes`,
+/// `generation_import_cycles`, `generation_file_coupling`) so `diagnostics`
+/// and `intel` read pre-aggregated rows in O(k) without scanning
+/// `file_payloads` or `generation_edge_snapshots`. Additive tables only, so
+/// `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V43_TO_V44: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_intel_meta (
+    generation_id       INTEGER PRIMARY KEY,
+    god_nodes_total     INTEGER NOT NULL,
+    import_cycles_total INTEGER NOT NULL,
+    file_coupling_total INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_god_nodes (
+    generation_id INTEGER NOT NULL,
+    file_id       INTEGER NOT NULL,
+    id            TEXT NOT NULL,
+    degree        INTEGER NOT NULL,
+    fan_in        INTEGER NOT NULL,
+    fan_out       INTEGER NOT NULL,
+    body_nodes    INTEGER,
+    byte_span     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+    ON generation_god_nodes(generation_id, degree DESC);
+
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+    ON generation_god_nodes(generation_id, file_id);
+
+CREATE TABLE IF NOT EXISTS generation_import_cycles (
+    generation_id INTEGER NOT NULL,
+    ordinal       INTEGER NOT NULL CHECK (ordinal >= 0),
+    length        INTEGER NOT NULL,
+    nodes_json    TEXT NOT NULL,
+    PRIMARY KEY (generation_id, ordinal)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_file_coupling (
+    generation_id      INTEGER NOT NULL,
+    path               TEXT NOT NULL,
+    fan_in             INTEGER NOT NULL,
+    call_fan_in        INTEGER NOT NULL,
+    symbol_count       INTEGER,
+    total_body_nodes   INTEGER,
+    total_symbol_bytes INTEGER,
+    PRIMARY KEY (generation_id, path)
+) WITHOUT ROWID;
+"#;
+
+/// v45: add `ask_body_fts`, a bounded pre-tokenized FTS5 virtual table over
+/// symbol body text (`span_start..span_end`, capped at `MAX_ASK_FTS_BODY_TOKENS`
+/// and stored with `detail=column` to bound DB growth).
+///
+/// Rowids reuse the `(payload_id << NODE_ORD_BITS) | ord_in_file` encoding of
+/// `nodes_fts` and `ask_fts`, leaving `ask_fts` untouched so v30..v44 readers
+/// continue opening migrated stores read-only (`MIN_READER_SCHEMA_VERSION = 30`).
+pub const MIGRATION_V44_TO_V45: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
+    body,
+    tokenize='unicode61',
+    detail=column
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 45;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2201,6 +2283,9 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (40, 30),
     (41, 30),
     (42, 30),
+    (43, 30),
+    (44, 30),
+    (45, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2307,6 +2392,12 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V40_TO_V41,
     // v42 adds nullable test-reachability columns on `generation_dead_symbols`.
     MIGRATION_V41_TO_V42,
+    // v43 adds `generation_scoped_attribution_buckets` for precomputed scoped attribution checks.
+    MIGRATION_V42_TO_V43,
+    // v44 adds precomputed graph-intelligence summary tables.
+    MIGRATION_V43_TO_V44,
+    // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
+    MIGRATION_V44_TO_V45,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

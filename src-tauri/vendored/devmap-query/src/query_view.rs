@@ -73,6 +73,10 @@ pub(crate) trait QueryView {
     /// the base store under a stacked overlay. Generation-keyed reads the
     /// overlay does not carry (package manifests, stored architecture) go here.
     fn persisted_store(&self) -> &Store;
+
+    /// Whether the view reflects the persisted store cleanly with no dirty
+    /// worktree overlay deltas.
+    fn is_clean_persisted(&self) -> bool;
 }
 
 impl QueryView for Store {
@@ -133,6 +137,10 @@ impl QueryView for Store {
 
     fn persisted_store(&self) -> &Store {
         self
+    }
+
+    fn is_clean_persisted(&self) -> bool {
+        true
     }
 }
 
@@ -197,5 +205,9 @@ impl QueryView for StackedStore {
 
     fn persisted_store(&self) -> &Store {
         self.base_store()
+    }
+
+    fn is_clean_persisted(&self) -> bool {
+        !self.has_delta_changes()
     }
 }

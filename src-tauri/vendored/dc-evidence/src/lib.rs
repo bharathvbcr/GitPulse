@@ -10,8 +10,10 @@ mod strict_json;
 mod types;
 
 pub use diagnostics::{
-    StructuralDiagnosticsSummary, extract_structural_diagnostics,
-    parse_structural_diagnostics_from_json, structural_diagnostics_facts,
+    CompletenessUnattributed, DevMapCompletenessEnvelope, StructuralDiagnosticsSummary,
+    completeness_envelope_facts, extract_completeness_envelope, extract_structural_diagnostics,
+    parse_completeness_envelope_from_json, parse_structural_diagnostics_from_json,
+    structural_diagnostics_facts,
 };
 
 pub use types::{
@@ -363,6 +365,12 @@ pub fn verify(
         && (summary.incomplete || !summary.degraded_reasons.is_empty())
     {
         report.issue("structural_diagnostics_incomplete", Verdict::Incomplete);
+    }
+    if let Some(obs) = latest
+        && let Some(envelope) = diagnostics::extract_completeness_envelope(obs)
+        && envelope.is_incomplete_or_degraded()
+    {
+        report.issue("devmap_completeness_incomplete", Verdict::Incomplete);
     }
     let journal_valid = report.issues.is_empty();
     for criterion in &contract.criteria {

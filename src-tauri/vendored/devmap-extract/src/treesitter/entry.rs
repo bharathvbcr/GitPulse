@@ -1371,6 +1371,14 @@ pub(super) fn extract_treesitter_before_deadline(
                             calls.iter().chain(&rust_implicit_calls).cloned().collect(),
                         )
                     };
+                if matches!(effective_lang, "typescript" | "tsx" | "javascript") {
+                    collect_svelte_props_type_refs(
+                        root,
+                        source,
+                        &file_symbol_name,
+                        &mut references,
+                    );
+                }
                 let local_bindings = collect_site_bindings(
                     root,
                     source,
@@ -1518,6 +1526,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     literals: Vec::new(),
                     js_objects: if matches!(lang, "javascript" | "typescript" | "tsx") {
                         crate::jsobjects::collect(root, source)
+                    } else {
+                        Vec::new()
+                    },
+                    structural_shapes: if matches!(lang, "javascript" | "typescript" | "tsx") {
+                        crate::structural::collect(root, source)
                     } else {
                         Vec::new()
                     },
@@ -1739,7 +1752,7 @@ pub(super) fn extract_treesitter_before_deadline(
         }
     }
 
-    unavailable_extraction(path, lang, source)
+    unavailable_extraction(path, lang, source, deadline)
 }
 
 /// Grammar false-errors on a lone `&` in JSX text (valid TSX; still open

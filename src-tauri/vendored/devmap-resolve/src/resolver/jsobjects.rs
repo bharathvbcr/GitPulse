@@ -168,6 +168,9 @@ impl Resolver {
             .get(&format!("{module_file}::{name}"))
             .and_then(|terminal| terminal.rsplit_once("::"))
         {
+            if declared == "*" {
+                return ObjectRef::Namespace(file.to_string());
+            }
             if self.declared_object(file, declared) {
                 return ObjectRef::Object(file.to_string(), declared.to_string());
             }
@@ -195,13 +198,16 @@ impl Resolver {
         {
             return self.object_in_module(declaring_file, declared);
         }
-        let Some((module_file, _)) = self
+        let Some((module_file, imported)) = self
             .import_bindings
             .get(file)
             .and_then(|bindings| bindings.get(reference))
         else {
             return ObjectRef::Unknown;
         };
+        if imported == "*" {
+            return ObjectRef::Namespace(module_file.clone());
+        }
         let is_default = self
             .js_objects
             .get(file)

@@ -16,6 +16,7 @@ pub mod block_layout;
 pub mod bounded;
 pub mod cancel;
 pub mod cas;
+pub mod change_risk;
 pub mod code_graph;
 pub use crate::engine::context_pack;
 pub mod contract;
@@ -33,6 +34,7 @@ pub mod freshness;
 pub mod guides;
 pub mod honesty;
 pub mod host;
+pub mod hybrid;
 pub mod hygiene;
 pub mod inventory;
 pub mod lean_tcb;
@@ -94,6 +96,14 @@ pub use bounded::{
     bounded_reason, bounded_text, is_agent_unsafe, is_bidi_control, MAX_REASON_COMPONENT_BYTES,
 };
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
+pub use change_risk::{
+    candidate_sidecar_paths, is_change_risk_enabled, load_change_risk_sidecar,
+    load_change_risk_sidecar_from_path, ChangeRiskError, ChangeRiskEvaluation, ChangeRiskFeatures,
+    ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome, TreeNode,
+    CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
+    DEFAULT_MIN_LABELED_FIXES, EXP_CHANGE_RISK_ENV, MAX_NODES_PER_TREE, MAX_SIDECAR_BYTES,
+    MAX_TREE_COUNT, MAX_TREE_DEPTH,
+};
 pub use code_graph::{
     build_code_graph_value, build_graph_core_value, decode_compact, encode_compact,
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
@@ -126,22 +136,32 @@ pub use engine::{
     MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
-pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
+pub use evidence::{
+    EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit, RankedEvidenceFile,
+    EVIDENCE_MAX_RANKED_FILES,
+};
 pub use federate::{
     federate_clones, federate_clones_in, federate_clones_in_with_options,
     federate_clones_with_options, federate_clones_with_opts, federate_dead, federate_dead_filtered,
     federate_dead_in, federate_dead_in_filtered, federate_dead_with_opts,
     federate_dead_with_opts_filtered, federate_impact, federate_impact_in,
-    federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
-    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneOptions,
-    FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadFilter,
-    FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo, FederatedExportLiveness,
-    FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
-    FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport,
-    FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound,
-    DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
+    federate_impact_in_with_hops, federate_impact_with_opts, federate_status, federate_status_in,
+    federate_status_with_opts, FederateOptions, FederatedCloneGroup, FederatedCloneMember,
+    FederatedCloneOptions, FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer,
+    FederatedDeadFilter, FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo,
+    FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit,
+    FederatedImpactReport, FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus,
+    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
+    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
+    MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
+pub use hybrid::{
+    fuse_calibrated, lexical_stale_caveat, lexical_unavailable_caveat, FusionConfig, ScoredPath,
+    CALIBRATED_FUSION_K, CALIBRATED_MAX_SYMMETRIC_DEPTH, CALIBRATED_MIN_SYMMETRIC_DEPTH,
+    CALIBRATED_OVERLAP_SCALE, CALIBRATED_PRIMARY_WEIGHT, CALIBRATED_SCORE_ALPHA,
+    CALIBRATED_SECONDARY_WEIGHT, HYBRID_CANDIDATE_DEPTH,
+};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,
@@ -158,7 +178,8 @@ pub use map_preview::{
     FileAttribution,
 };
 pub use merge_queue::{
-    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
+    plan_merge_queue, plan_merge_queue_from_targets,
+    plan_merge_queue_from_targets_with_change_risk, CompatibleBatch, ExternalConflictPair,
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,

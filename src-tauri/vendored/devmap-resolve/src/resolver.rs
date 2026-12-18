@@ -12,6 +12,7 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod structural;
 
 /// A protocol method's own declaration, and the conformers' declarations of it:
 /// `(file, symbol)` pairs.
@@ -365,6 +366,8 @@ impl Fingerprint for rust_site_scope::RustImplRecord {
     }
 }
 
+type RustLocalSummary = (Option<String>, Option<String>, Option<String>);
+
 pub struct Resolver {
     symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
     file_symbols: TrackedMap<String, Vec<String>>, // file_path -> symbol_names
@@ -697,6 +700,12 @@ pub struct Resolver {
     /// `file` → how each of its module-scope JS/TS const objects is built, in
     /// source order. Read only through [`Self::object_member_target`].
     js_objects: TrackedMap<String, jsobjects::FileObjects>,
+    /// Structural object shapes inferred for JS/TS/TSX/Svelte factory functions
+    /// and structural `type` aliases via bounded fixed-point propagation.
+    structural_types: TrackedMap<structural::StructuralKey, structural::StructuralShape>,
+    /// Structural `type` alias name → defining file paths (sorted, deduplicated),
+    /// for cross-file lookup when a file refers to a structural type alias.
+    structural_aliases_by_name: TrackedMap<String, Vec<String>>,
     /// `(file, scope, name)` → unwrapped nominal payload type `T` for a Svelte
     /// store binding (`Readable<T>`/`Writable<T>`/`writable<T>`/`readable<T>`/
     /// `derived`), or `None` when poisoned by conflicting payload types.
@@ -766,6 +775,15 @@ pub struct Resolver {
     /// `::`), which is what keeps a local variable sharing a crate's name out
     /// of reach — a binding cannot contain `::`.
     external_module_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Per-file external crate roots seeded from the owning Cargo manifest's
+    /// declared external dependencies (excluding reserved stdlib roots `std`,
+    /// `core`, and `alloc`, workspace members, own library names, and
+    /// `unresolved_inherited` entries).
+    rust_cargo_external_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Every Rust method name declared in `type_methods` across the corpus,
+    /// used to guard chained external-crate classification against masking
+    /// repo-local extension traits or impl methods.
+    rust_declared_method_names: TrackedSet<String>,
     /// The repo-relative half of the above. A path rooted here is an index gap,
     /// never `External`.
     local_module_roots: TrackedMap<String, BTreeSet<String>>,
@@ -1043,6 +1061,14 @@ pub struct Resolver {
     /// `[u8; 4]`) recorded in `type_methods` or `supertypes`, so extension
     /// guards on canonical `[T]` / `Vec` receivers find concrete slice impls.
     rust_slice_impl_types: TrackedValue<BTreeSet<String>>,
+    /// Per-(file, scope, name) byte-ordered, run-length-compressed timeline of
+    /// Rust `LocalBinding` facts `(start_byte, (declared_type, initializer,
+    /// element_of))` used to evaluate the base identifier of a Rust `element_of`
+    /// chain (e.g. `ext` in `for call in &ext.calls`) at the site's byte offset.
+    /// Keeping byte positions avoids poisoning an earlier typed binding when a
+    /// later loop or block in the same function rebinds the same name (such as
+    /// `for (ext, per) in extractions.iter().zip(...)` in `Resolver::resolve_pass`).
+    rust_local_bindings: TrackedMap<(String, String, String), Vec<(usize, RustLocalSummary)>>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -1239,6 +1265,8 @@ impl Resolver {
             external_imports: TrackedMap::new(TableId::ExternalImports),
             unindexed_local_imports: TrackedMap::new(TableId::UnindexedLocalImports),
             external_module_roots: TrackedMap::new(TableId::ExternalModuleRoots),
+            rust_cargo_external_roots: TrackedMap::new(TableId::RustCargoExternalRoots),
+            rust_declared_method_names: TrackedSet::new(TableId::RustDeclaredMethodNames),
             local_module_roots: TrackedMap::new(TableId::LocalModuleRoots),
             qualified_names: TrackedMap::new(TableId::QualifiedNames),
             shared_identities: TrackedSet::new(TableId::SharedIdentities),
@@ -1308,7 +1336,10 @@ impl Resolver {
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
             rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
+            rust_local_bindings: TrackedMap::new(TableId::RustLocalBindings),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
+            structural_types: TrackedMap::new(TableId::StructuralTypes),
+            structural_aliases_by_name: TrackedMap::new(TableId::StructuralAliasesByName),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
             php_index: php_namespace::PhpNamespaceIndex::default(),
@@ -1418,6 +1449,8 @@ impl Resolver {
         self.external_imports.write_fingerprints(&mut out);
         self.unindexed_local_imports.write_fingerprints(&mut out);
         self.external_module_roots.write_fingerprints(&mut out);
+        self.rust_cargo_external_roots.write_fingerprints(&mut out);
+        self.rust_declared_method_names.write_fingerprints(&mut out);
         self.local_module_roots.write_fingerprints(&mut out);
         self.qualified_names.write_fingerprints(&mut out);
         self.shared_identities.write_fingerprints(&mut out);
@@ -1469,7 +1502,10 @@ impl Resolver {
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
+        self.rust_local_bindings.write_fingerprints(&mut out);
         self.unique_basename.write_fingerprints(&mut out);
+        self.structural_types.write_fingerprints(&mut out);
+        self.structural_aliases_by_name.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
         self.php_index.write_fingerprints(&mut out);
