@@ -1515,7 +1515,8 @@ mod tests {
     #[test]
     fn path_guidance_triggers_when_cargo_or_go_bin_missing_from_process_path() {
         let home = OsString::from("/Users/alice");
-        let path_without_cargo = OsString::from("/usr/bin:/bin");
+        let path_without_cargo =
+            std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
 
         let cargo_note = path_guidance_for_resolved(
             RuntimeDepId::Cargo,
@@ -1539,7 +1540,9 @@ mod tests {
             .expect("expected PATH guidance for ~/go/bin")
             .contains("~/go/bin"));
 
-        let path_with_cargo = OsString::from("/Users/alice/.cargo/bin:/usr/bin");
+        let path_with_cargo =
+            std::env::join_paths([Path::new("/Users/alice/.cargo/bin"), Path::new("/usr/bin")])
+                .unwrap();
         let none = path_guidance_for_resolved(
             RuntimeDepId::Cargo,
             Some("/Users/alice/.cargo/bin/cargo"),

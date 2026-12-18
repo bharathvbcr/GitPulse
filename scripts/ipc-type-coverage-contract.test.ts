@@ -114,6 +114,7 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["ToolConfigView", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["ToolsStatus", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["VerifyReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
+  ["WorkbenchError", { reason: "the workbench command error payload; TypeScript reads it as the WorkbenchError class in src/lib/workbench/client.ts (merged interface removed in 43179c2e2 so constructor can normalize E_* codes via errorCodes.ts), pinned by errorCodes.test.ts and workbench client tests" }],
   ["WorkspaceLinksResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
