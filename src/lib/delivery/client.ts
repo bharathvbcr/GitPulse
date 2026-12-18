@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../ipc/invoke";
 import type { LocalDeliveryReport } from "./types";
 
 export async function fetchLocalDeliveryReport(

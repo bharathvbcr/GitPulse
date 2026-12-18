@@ -249,9 +249,9 @@ fn read_workbench_projection(db_path: &Path, cutoff_ms: u64) -> WorkbenchProject
         let mut first_seen: HashMap<String, u64> = HashMap::new();
         let mut done_at: HashMap<String, u64> = HashMap::new();
         let mut last_status: HashMap<String, String> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT entity_id, kind, at, payload FROM work_events ORDER BY sequence ASC",
-        ) {
+        if let Ok(mut stmt) = conn
+            .prepare("SELECT entity_id, kind, at, payload FROM work_events ORDER BY sequence ASC")
+        {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -531,8 +531,8 @@ pub fn local_delivery_report(
     }
 
     let total_spend_usd = round4(total_spend_nano_usd as f64 / NANO_USD_PER_USD);
-    let cost_per_completed_task_usd = (wb.tasks_completed > 0)
-        .then(|| round4(total_spend_usd / wb.tasks_completed as f64));
+    let cost_per_completed_task_usd =
+        (wb.tasks_completed > 0).then(|| round4(total_spend_usd / wb.tasks_completed as f64));
     let cost_per_merged_pr_usd =
         (pr_merged_count > 0).then(|| round4(total_spend_usd / pr_merged_count as f64));
 
@@ -567,7 +567,10 @@ pub fn local_delivery_report(
     let verification_pass_rate = (verification_total > 0)
         .then(|| round4(verification_passed as f64 / verification_total as f64));
     let rework_task_count = rework_tasks.len() as u64;
-    let rework_denom = wb.tasks_total.max(wb.tasks_completed).max(rework_task_count);
+    let rework_denom = wb
+        .tasks_total
+        .max(wb.tasks_completed)
+        .max(rework_task_count);
     let rework_rate =
         (rework_denom > 0).then(|| round4(rework_task_count as f64 / rework_denom as f64));
 

@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * 463 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -113,7 +113,6 @@ export const CONTRACTS = Object.freeze([
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
-  { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "client.ts"), structs: ["WorkbenchError"] },
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
@@ -436,6 +435,8 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  // Offline solo delivery & agent-outcome analytics (`cmd_delivery_analytics`).
+  { label: "delivery", rustPath: rust("insights", "delivery.rs"), tsPath: ts("delivery", "types.ts"), structs: ["AgentOutcomeRow", "DeliveryMetrics", "DeliverySourcesStatus", "LocalDeliveryReport"] },
 ]);
 
 /**

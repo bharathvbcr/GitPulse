@@ -9,6 +9,7 @@
 mod app_facets;
 pub mod claims;
 mod collision_memo;
+pub mod delivery;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
@@ -20,7 +21,6 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
-pub mod delivery;
 pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;

@@ -10,7 +10,7 @@ export interface AgentOutcomeRow {
   verification_total: number;
   spend_usd: number;
   spend_nano_usd: number;
-  cost_per_outcome_usd?: number | null;
+  cost_per_outcome_usd?: number;
 }
 
 export interface DeliveryMetrics {
@@ -18,22 +18,22 @@ export interface DeliveryMetrics {
   tasks_total: number;
   tasks_completed: number;
   tasks_in_progress: number;
-  cycle_time_median_hours?: number | null;
-  cycle_time_p90_hours?: number | null;
+  cycle_time_median_hours?: number;
+  cycle_time_p90_hours?: number;
   cycle_time_sample_count: number;
   pr_merged_count: number;
-  pr_review_latency_median_hours?: number | null;
-  pr_merge_latency_median_hours?: number | null;
+  pr_review_latency_median_hours?: number;
+  pr_merge_latency_median_hours?: number;
   pr_sample_count: number;
   verification_total: number;
   verification_passed: number;
-  verification_pass_rate?: number | null;
+  verification_pass_rate?: number;
   rework_task_count: number;
-  rework_rate?: number | null;
+  rework_rate?: number;
   total_spend_usd: number;
   total_spend_nano_usd: number;
-  cost_per_completed_task_usd?: number | null;
-  cost_per_merged_pr_usd?: number | null;
+  cost_per_completed_task_usd?: number;
+  cost_per_merged_pr_usd?: number;
   agent_outcomes: AgentOutcomeRow[];
 }
 
