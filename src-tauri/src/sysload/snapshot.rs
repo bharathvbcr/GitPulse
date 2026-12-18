@@ -2069,7 +2069,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(
             Platform::current(),
-            if super::probe::native_sensor_available() {
+            if crate::sysload::probe::native_sensor_available() {
                 Platform::Governed
             } else {
                 Platform::Unavailable

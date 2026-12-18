@@ -89,10 +89,21 @@ fn no_shipped_binary_but_the_app_reaches_the_sampler() {
             bin == "src/main.rs",
             "{bin}: only the app binary may call waylode_lib::run(), which starts the sampler"
         );
-        assert!(
-            !source.contains("sysload::start"),
-            "{bin} starts a host-load sampler of its own"
+        let headless_allowed = matches!(
+            bin.as_str(),
+            "src/bin/wayloded.rs" | "src/bin/waylode-mcp.rs"
         );
+        if headless_allowed {
+            assert!(
+                !source.contains("sysload::start_app(") && !source.contains("sysload::start("),
+                "{bin} must use sysload::start_headless, not the app or raw sampler entrypoint"
+            );
+        } else {
+            assert!(
+                !source.contains("sysload::start"),
+                "{bin} starts a host-load sampler of its own"
+            );
+        }
     }
 }
 
