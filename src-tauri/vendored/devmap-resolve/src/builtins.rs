@@ -583,6 +583,9 @@ pub fn is_builtin(family: LangFamily, name: &str) -> bool {
         | LangFamily::Pascal
         | LangFamily::Solidity
         | LangFamily::Sql
+        | LangFamily::Hcl
+        | LangFamily::Protobuf
+        | LangFamily::Powershell
         | LangFamily::Generic => return false,
     };
     table.binary_search(&name).is_ok()

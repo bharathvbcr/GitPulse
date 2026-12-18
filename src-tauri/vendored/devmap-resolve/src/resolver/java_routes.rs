@@ -46,6 +46,7 @@ impl Resolver {
         ext: &Extraction,
         call: &ExtractedCall,
     ) -> Resolution {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
         let file = ext.file_path.as_str();
         let name = call.callee_name.as_str();
         let site = NameSite {

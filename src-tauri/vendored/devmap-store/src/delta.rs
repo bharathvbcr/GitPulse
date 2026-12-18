@@ -5,7 +5,9 @@
 //! immutable `base.sqlite` snapshot or poisoning any shared CAS (`F4`, `OQ1`,
 //! `OQ2`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -57,6 +59,52 @@ CREATE TABLE IF NOT EXISTS delta_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_file_subsystems (
+    path           TEXT PRIMARY KEY,
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
+    symbol_count   INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS delta_subsystem_edges (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    path             TEXT NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    source_file      TEXT NOT NULL,
+    target_file      TEXT NOT NULL,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_subsystem_edges_path
+    ON delta_subsystem_edges(path);
+"#;
+
+const DELTA_ARCH_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_file_subsystems (
+    path           TEXT PRIMARY KEY,
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
+    symbol_count   INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS delta_subsystem_edges (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    path             TEXT NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    source_file      TEXT NOT NULL,
+    target_file      TEXT NOT NULL,
+    FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_delta_subsystem_edges_path
+    ON delta_subsystem_edges(path);
 "#;
 
 /// The core tables [`DELTA_SCHEMA_DDL`] creates; a read-only open counts them
@@ -94,12 +142,58 @@ pub struct DeltaEdgeRecord {
     pub confidence: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaFileSubsystemRecord {
+    pub path: String,
+    pub subsystem_id: String,
+    pub layer_name: String,
+    pub is_entry_point: bool,
+    pub symbol_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaSubsystemEdgeRecord {
+    pub path: String,
+    pub source_subsystem: String,
+    pub target_subsystem: String,
+    pub source_file: String,
+    pub target_file: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DeltaArchitectureOverrides {
+    pub file_subsystems: Vec<DeltaFileSubsystemRecord>,
+    pub subsystem_edges: Vec<DeltaSubsystemEdgeRecord>,
+    pub tombstoned_paths: Vec<String>,
+    pub dirty_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DeltaSnapshot {
     pub files: Vec<DeltaFileRecord>,
     pub symbols: Vec<DeltaSymbolRecord>,
     pub edges: Vec<DeltaEdgeRecord>,
     pub extraction_schema_version: Option<String>,
+}
+
+/// One file-level mutation in a batched [`DeltaStore::apply_batch`] transaction.
+#[derive(Debug, Clone)]
+pub enum DeltaBatchOp {
+    Upsert {
+        rel_path: String,
+        content_hash: String,
+        extraction: Box<Extraction>,
+        edges: Vec<DeltaEdgeRecord>,
+        updated_at_ms: u64,
+    },
+    Tombstone {
+        rel_path: String,
+        tombstone_marker: String,
+        updated_at_ms: u64,
+    },
+    Remove {
+        rel_path: String,
+    },
 }
 
 /// A read or write of the stacked delta store failed with `SQLITE_CORRUPT`.
@@ -191,6 +285,8 @@ fn tag_damage<T>(path: &Path, result: Result<T>) -> Result<T> {
 pub struct DeltaStore {
     conn: Mutex<Connection>,
     path: PathBuf,
+    write_tx_count: AtomicU64,
+    load_snapshot_count: AtomicU64,
 }
 
 impl std::fmt::Debug for DeltaStore {
@@ -262,6 +358,8 @@ impl DeltaStore {
         Ok(Self {
             conn: Mutex::new(conn),
             path,
+            write_tx_count: AtomicU64::new(0),
+            load_snapshot_count: AtomicU64::new(0),
         })
     }
 
@@ -372,6 +470,8 @@ impl DeltaStore {
             DELTA_TABLE_COUNT => Ok(Some(Self {
                 conn: Mutex::new(conn),
                 path,
+                write_tx_count: AtomicU64::new(0),
+                load_snapshot_count: AtomicU64::new(0),
             })),
             // The schema is created in one transaction, so only damage or a
             // build older than that leaves part of it.
@@ -417,6 +517,237 @@ impl DeltaStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Number of committed write transactions executed through this handle.
+    pub fn write_tx_count(&self) -> u64 {
+        self.write_tx_count.load(Ordering::Relaxed)
+    }
+
+    /// Number of full [`Self::load_snapshot`] calls executed through this handle.
+    pub fn load_snapshot_count(&self) -> u64 {
+        self.load_snapshot_count.load(Ordering::Relaxed)
+    }
+
+    /// SQLite's `PRAGMA data_version` for this connection.
+    ///
+    /// Changes whenever another connection commits a write to `delta.sqlite`,
+    /// even when file size and mtime remain unchanged.
+    pub fn data_version(&self) -> Result<i64> {
+        tag_damage(&self.path, self.data_version_untagged())
+    }
+
+    fn data_version_untagged(&self) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(Into::into)
+    }
+
+    /// All file paths currently tracked in `delta_files`, without decoding
+    /// `extraction_json`, symbols, or edges.
+    pub fn list_paths(&self) -> Result<BTreeSet<String>> {
+        tag_damage(&self.path, self.list_paths_untagged())
+    }
+
+    fn list_paths_untagged(&self) -> Result<BTreeSet<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut stmt = conn.prepare("SELECT path FROM delta_files ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Apply a batch of upserts, tombstones, and removals in a single SQLite
+    /// `IMMEDIATE` write transaction.
+    ///
+    /// An empty `ops` slice is a no-op and starts no transaction.
+    pub fn apply_batch(&self, ops: &[DeltaBatchOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        tag_damage(&self.path, self.apply_batch_untagged(ops))
+    }
+
+    fn apply_batch_untagged(&self, ops: &[DeltaBatchOp]) -> Result<()> {
+        enum PreparedOp<'a> {
+            Upsert {
+                rel_path: &'a str,
+                content_hash: &'a str,
+                extraction_json: String,
+                extraction: &'a Extraction,
+                edges: &'a [DeltaEdgeRecord],
+                updated_at_ms: u64,
+            },
+            Tombstone {
+                rel_path: &'a str,
+                tombstone_marker: &'a str,
+                updated_at_ms: u64,
+            },
+            Remove {
+                rel_path: &'a str,
+            },
+        }
+
+        // Validate and serialize outside the SQLite write lock.
+        let mut prepared = Vec::with_capacity(ops.len());
+        let mut wrote_extraction = false;
+        for op in ops {
+            match op {
+                DeltaBatchOp::Upsert {
+                    rel_path,
+                    content_hash,
+                    extraction,
+                    edges,
+                    updated_at_ms,
+                } => {
+                    if rel_path.is_empty() {
+                        bail!("delta file path must not be empty");
+                    }
+                    let extraction_json = serde_json::to_string(extraction.as_ref())
+                        .context("serialize delta Extraction")?;
+                    wrote_extraction = true;
+                    prepared.push(PreparedOp::Upsert {
+                        rel_path: rel_path.as_str(),
+                        content_hash: content_hash.as_str(),
+                        extraction_json,
+                        extraction: extraction.as_ref(),
+                        edges: edges.as_slice(),
+                        updated_at_ms: *updated_at_ms,
+                    });
+                }
+                DeltaBatchOp::Tombstone {
+                    rel_path,
+                    tombstone_marker,
+                    updated_at_ms,
+                } => {
+                    if rel_path.is_empty() {
+                        bail!("delta file path must not be empty");
+                    }
+                    prepared.push(PreparedOp::Tombstone {
+                        rel_path: rel_path.as_str(),
+                        tombstone_marker: tombstone_marker.as_str(),
+                        updated_at_ms: *updated_at_ms,
+                    });
+                }
+                DeltaBatchOp::Remove { rel_path } => {
+                    prepared.push(PreparedOp::Remove {
+                        rel_path: rel_path.as_str(),
+                    });
+                }
+            }
+        }
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if wrote_extraction {
+            tx.execute_batch(DELTA_ARCH_DDL)?;
+        }
+        {
+            let mut del_file = tx.prepare("DELETE FROM delta_files WHERE path = ?1")?;
+            let mut ins_upsert = tx.prepare(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+            )?;
+            let mut ins_tombstone = tx.prepare(
+                "INSERT INTO delta_files (path, content_hash, tombstoned, extraction_json, updated_at_ms)
+                 VALUES (?1, ?2, 1, NULL, ?3)",
+            )?;
+            let mut ins_symbol = tx.prepare(
+                "INSERT OR REPLACE INTO delta_symbols
+                    (path, qualified_name, name, kind, span_start, span_end, is_exported, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut ins_edge = tx.prepare(
+                "INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+
+            for op in prepared {
+                match op {
+                    PreparedOp::Upsert {
+                        rel_path,
+                        content_hash,
+                        extraction_json,
+                        extraction,
+                        edges,
+                        updated_at_ms,
+                    } => {
+                        del_file.execute(params![rel_path])?;
+                        ins_upsert.execute(params![
+                            rel_path,
+                            content_hash,
+                            extraction_json,
+                            updated_at_ms as i64
+                        ])?;
+                        for sym in &extraction.symbols {
+                            ins_symbol.execute(params![
+                                rel_path,
+                                sym.qualified_name,
+                                sym.name,
+                                sym.kind.as_str(),
+                                sym.span.start_byte as i64,
+                                sym.span.end_byte as i64,
+                                sym.is_exported as i32,
+                                extraction.content_hash as i64,
+                            ])?;
+                        }
+                        for edge in edges {
+                            ins_edge.execute(params![
+                                rel_path,
+                                edge.source_symbol,
+                                edge.target_symbol,
+                                edge.edge_kind,
+                                i64::from(edge.confidence.min(100)),
+                            ])?;
+                        }
+                        insert_file_architecture(&tx, rel_path, extraction, edges)?;
+                    }
+                    PreparedOp::Tombstone {
+                        rel_path,
+                        tombstone_marker,
+                        updated_at_ms,
+                    } => {
+                        del_file.execute(params![rel_path])?;
+                        ins_tombstone.execute(params![
+                            rel_path,
+                            tombstone_marker,
+                            updated_at_ms as i64
+                        ])?;
+                    }
+                    PreparedOp::Remove { rel_path } => {
+                        del_file.execute(params![rel_path])?;
+                    }
+                }
+            }
+        }
+        if wrote_extraction {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO delta_meta (key, value) VALUES (?1, ?2)",
+                params![
+                    EXTRACTION_SCHEMA_VERSION_KEY,
+                    devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+                ],
+            )?;
+        }
+        tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Total bytes on disk of `delta.sqlite` plus any active `-wal` sidecar.
@@ -547,6 +878,8 @@ impl DeltaStore {
                 ],
             )?;
         }
+        tx.execute_batch(DELTA_ARCH_DDL)?;
+        insert_file_architecture(&tx, rel_path, extraction, edges)?;
         tx.execute(
             "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             [],
@@ -559,6 +892,7 @@ impl DeltaStore {
             ],
         )?;
         tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -595,6 +929,7 @@ impl DeltaStore {
             params![rel_path, tombstone_marker, updated_at_ms as i64],
         )?;
         tx.commit()?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -608,6 +943,7 @@ impl DeltaStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
         conn.execute("DELETE FROM delta_files WHERE path = ?1", params![rel_path])?;
+        self.write_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -616,6 +952,7 @@ impl DeltaStore {
     }
 
     fn load_snapshot_untagged(&self) -> Result<DeltaSnapshot> {
+        self.load_snapshot_count.fetch_add(1, Ordering::Relaxed);
         let conn = self
             .conn
             .lock()
@@ -701,6 +1038,183 @@ impl DeltaStore {
             extraction_schema_version,
         })
     }
+
+    /// Load incremental architecture overrides from `delta.sqlite`.
+    ///
+    /// Compatible with older read-only `delta.sqlite` files that predate
+    /// `delta_file_subsystems` / `delta_subsystem_edges`: returns empty
+    /// architecture vectors when those tables do not exist.
+    pub fn load_architecture_overrides(&self) -> Result<DeltaArchitectureOverrides> {
+        tag_damage(&self.path, self.load_architecture_overrides_untagged())
+    }
+
+    fn load_architecture_overrides_untagged(&self) -> Result<DeltaArchitectureOverrides> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut tombstoned_paths = Vec::new();
+        let mut dirty_paths = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT path, tombstoned FROM delta_files ORDER BY path")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (path, tombstoned) = row?;
+                dirty_paths.push(path.clone());
+                if tombstoned {
+                    tombstoned_paths.push(path);
+                }
+            }
+        }
+
+        let has_file_subsystems: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_file_subsystems'",
+            [],
+            |row| row.get(0),
+        )?;
+        let file_subsystems = if has_file_subsystems > 0 {
+            let mut stmt = conn.prepare(
+                "SELECT path, subsystem_id, layer_name, is_entry_point, symbol_count
+                 FROM delta_file_subsystems ORDER BY path",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaFileSubsystemRecord {
+                    path: row.get(0)?,
+                    subsystem_id: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                    symbol_count: u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        let has_sub_edges: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'delta_subsystem_edges'",
+            [],
+            |row| row.get(0),
+        )?;
+        let subsystem_edges = if has_sub_edges > 0 {
+            let mut stmt = conn.prepare(
+                "SELECT path, source_subsystem, target_subsystem, source_file, target_file
+                 FROM delta_subsystem_edges ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaSubsystemEdgeRecord {
+                    path: row.get(0)?,
+                    source_subsystem: row.get(1)?,
+                    target_subsystem: row.get(2)?,
+                    source_file: row.get(3)?,
+                    target_file: row.get(4)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(DeltaArchitectureOverrides {
+            file_subsystems,
+            subsystem_edges,
+            tombstoned_paths,
+            dirty_paths,
+        })
+    }
+
+    /// Read all `References` edges recorded in `delta_edges`.
+    pub fn reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        tag_damage(&self.path, self.reference_edges_untagged())
+    }
+
+    fn reference_edges_untagged(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT path, source_symbol, target_symbol, edge_kind, confidence
+             FROM delta_edges
+             WHERE edge_kind = 'References'
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DeltaEdgeRecord {
+                path: row.get(0)?,
+                source_symbol: row.get(1)?,
+                target_symbol: row.get(2)?,
+                edge_kind: row.get(3)?,
+                confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+}
+
+/// Record one live file's subsystem row and the subsystem edges its imports
+/// imply, so a stacked architecture query sees the lane's edits. Every delta
+/// writer that upserts an extraction calls this; the rows cascade away with
+/// the file's `delta_files` row. The caller has run [`DELTA_ARCH_DDL`].
+fn insert_file_architecture(
+    conn: &Connection,
+    rel_path: &str,
+    extraction: &Extraction,
+    edges: &[DeltaEdgeRecord],
+) -> Result<()> {
+    let subsystem_id = crate::architecture::subsystem_id_for_path(rel_path);
+    let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &[rel_path]);
+    let is_entry_point = crate::architecture::is_entry_point_extraction(extraction);
+    conn.execute(
+        "INSERT OR REPLACE INTO delta_file_subsystems
+                (path, subsystem_id, layer_name, is_entry_point, symbol_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rel_path,
+            subsystem_id,
+            layer_name,
+            is_entry_point as i32,
+            extraction.symbols.len() as i64,
+        ],
+    )?;
+    let mut seen_sub_edges = std::collections::BTreeSet::new();
+    for edge in edges {
+        if edge.edge_kind == "Imports" {
+            let target_file =
+                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol)
+                    .or_else(|| {
+                        let cleaned = edge
+                            .target_symbol
+                            .replace('\\', "/")
+                            .trim_start_matches('/')
+                            .to_string();
+                        cleaned.contains('/').then_some(cleaned)
+                    });
+            if let Some(target_file) = target_file {
+                let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
+                if target_subsystem != subsystem_id
+                    && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
+                {
+                    conn.execute(
+                        "INSERT INTO delta_subsystem_edges
+                                (path, source_subsystem, target_subsystem, source_file, target_file)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            rel_path,
+                            subsystem_id,
+                            target_subsystem,
+                            rel_path,
+                            target_file,
+                        ],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_extraction_schema_version(conn: &Connection) -> Result<Option<String>> {
@@ -1287,5 +1801,135 @@ mod tests {
         assert_eq!(snap_ver, None);
         assert_eq!(file_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn apply_batch_and_list_paths_commit_once_and_advance_data_version() {
+        let dir = temp_dir("apply-batch");
+        let path = dir.join("delta.sqlite");
+        let writer = DeltaStore::open(&path).unwrap();
+        let reader = DeltaStore::open_read_only(&path)
+            .unwrap()
+            .expect("delta exists");
+        let dv0 = reader.data_version().unwrap();
+
+        // Empty batch must be a no-op with 0 write transactions.
+        writer.apply_batch(&[]).unwrap();
+        assert_eq!(writer.write_tx_count(), 0);
+        assert_eq!(reader.data_version().unwrap(), dv0);
+
+        let ext_a = devmap_extract::extract_file("src/a.rs", "pub fn f() { g(); }\n");
+        let ext_b = devmap_extract::extract_file("src/b.rs", "pub fn g() {}\n");
+        writer
+            .apply_batch(&[
+                DeltaBatchOp::Upsert {
+                    rel_path: "src/a.rs".into(),
+                    content_hash: "h_a".into(),
+                    extraction: Box::new(ext_a),
+                    edges: vec![DeltaEdgeRecord {
+                        path: "src/a.rs".into(),
+                        source_symbol: "src/a.rs::f".into(),
+                        target_symbol: "g".into(),
+                        edge_kind: "Calls".into(),
+                        confidence: 80,
+                    }],
+                    updated_at_ms: 100,
+                },
+                DeltaBatchOp::Upsert {
+                    rel_path: "src/b.rs".into(),
+                    content_hash: "h_b".into(),
+                    extraction: Box::new(ext_b),
+                    edges: vec![],
+                    updated_at_ms: 100,
+                },
+                DeltaBatchOp::Tombstone {
+                    rel_path: "src/c.rs".into(),
+                    tombstone_marker: "CAS_TOMBSTONE".into(),
+                    updated_at_ms: 100,
+                },
+            ])
+            .unwrap();
+        assert_eq!(writer.write_tx_count(), 1);
+        assert_ne!(
+            reader.data_version().unwrap(),
+            dv0,
+            "PRAGMA data_version must advance after external batch commit"
+        );
+
+        let paths = reader.list_paths().unwrap();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+                "src/c.rs".to_string(),
+            ])
+        );
+        assert_eq!(reader.load_snapshot_count(), 0);
+
+        // Remove src/b.rs and tombstone src/a.rs in a second single transaction.
+        writer
+            .apply_batch(&[
+                DeltaBatchOp::Remove {
+                    rel_path: "src/b.rs".into(),
+                },
+                DeltaBatchOp::Tombstone {
+                    rel_path: "src/a.rs".into(),
+                    tombstone_marker: "CAS_TOMBSTONE".into(),
+                    updated_at_ms: 200,
+                },
+            ])
+            .unwrap();
+        assert_eq!(writer.write_tx_count(), 2);
+        assert_eq!(
+            reader.list_paths().unwrap(),
+            BTreeSet::from(["src/a.rs".to_string(), "src/c.rs".to_string()])
+        );
+        let snap = reader.load_snapshot().unwrap();
+        assert_eq!(snap.files.len(), 2);
+        assert!(snap.files.iter().all(|f| f.tombstoned));
+        assert!(snap.edges.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn latest_qualified_names_for_paths_matches_extractions_without_decoding() {
+        let store = crate::Store::open_in_memory().unwrap();
+        let ext_a = devmap_extract::extract_file("src/a.rs", "pub fn alpha() -> usize { 1 }\n");
+        let ext_b = devmap_extract::extract_file("src/b.rs", "pub fn beta() -> usize { 2 }\n");
+        let expected_a: BTreeSet<String> = ext_a
+            .symbols
+            .iter()
+            .map(|s| s.qualified_name.clone())
+            .collect();
+        let expected_b: BTreeSet<String> = ext_b
+            .symbols
+            .iter()
+            .map(|s| s.qualified_name.clone())
+            .collect();
+        let exts = vec![ext_a, ext_b];
+        let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store.save_generation(&exts, &res, &analysis).unwrap();
+
+        let names = store
+            .latest_qualified_names_for_paths(&[
+                "src/a.rs".into(),
+                "src/missing.rs".into(),
+                "src/b.rs".into(),
+                "src/a.rs".into(),
+            ])
+            .unwrap();
+        assert_eq!(store.latest_extraction_for_path_calls(), 0);
+        assert_eq!(names.get("src/a.rs"), Some(&expected_a));
+        assert_eq!(names.get("src/b.rs"), Some(&expected_b));
+        assert!(!names.contains_key("src/missing.rs"));
+        assert!(store
+            .latest_qualified_names_for_paths(&[])
+            .unwrap()
+            .is_empty());
     }
 }

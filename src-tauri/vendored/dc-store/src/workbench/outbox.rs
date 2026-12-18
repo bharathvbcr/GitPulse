@@ -34,6 +34,7 @@ fn refuse(code: &'static str, message: impl Into<String>) -> Error {
     Error {
         code,
         message: message.into(),
+        cap: None,
     }
 }
 
@@ -388,6 +389,7 @@ pub(super) fn mutate(
         _ => Err(Error {
             code: "unknown_method",
             message: format!("unknown sync/outbox method {method}"),
+            cap: None,
         }),
     }
 }
