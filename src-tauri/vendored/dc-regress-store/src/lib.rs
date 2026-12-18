@@ -36,12 +36,15 @@
 //! *not* what was indexed. That is exactly the case the basis check exists to
 //! catch, and it surfaces as a `BlobMismatch` rather than as a wrong answer.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
-use dc_regress::{AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol};
-use devmap_query::model::Request;
+use dc_regress::{
+    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol,
+    WalkCompleteness, WalkReasonCollector,
+};
+use devmap_query::model::{Request, ResolutionAvailability};
 use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
@@ -65,10 +68,15 @@ pub struct StoreGraph<'a> {
     /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
     stacked: Option<&'a StackedStore>,
     repo: PathBuf,
-    /// The commit the generation was built at. `None` when the store never
-    /// recorded one, which makes every basis `Unknown` and every file refuse —
-    /// loudly, which is the intent.
+    /// The commit the generation (or stacked worktree) is evaluated at. `None`
+    /// when none was recorded or resolved, which makes every basis `Unknown`
+    /// and every file refuse — loudly, which is the intent.
     head_sha: Option<String>,
+    /// The commit the base store's generation was built at. For untouched base
+    /// files in a stacked lane, spans describe this commit rather than a newer
+    /// worktree `HEAD`, so unsynced commits on the stacked branch surface as a
+    /// `BlobMismatch` instead of matching stale base byte offsets.
+    base_head_sha: Option<String>,
     /// Symbols by file, read once. The alternative is a full table scan per
     /// file in the cone, and the cone is chosen precisely because it spans
     /// several files.
@@ -114,7 +122,16 @@ impl<'a> StoreGraph<'a> {
         stacked: Option<&'a StackedStore>,
         repo: &Path,
     ) -> anyhow::Result<Self> {
-        let head_sha = store.latest_generation_head_sha()?;
+        let base_head_sha = store.latest_generation_head_sha()?;
+        let head_sha = match stacked {
+            Some(stacked) => dc_regress::history::commit_oid(
+                std::ffi::OsStr::new("git"),
+                stacked.worktree_root(),
+                "HEAD",
+            )
+            .ok(),
+            None => base_head_sha.clone(),
+        };
         let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
         let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let symbols = match stacked {
@@ -163,6 +180,7 @@ impl<'a> StoreGraph<'a> {
             stacked,
             repo: repo.to_path_buf(),
             head_sha,
+            base_head_sha,
             by_file,
             file_nodes,
             blobs: BlobReader::new(std::ffi::OsStr::new("git"), repo),
@@ -174,6 +192,10 @@ impl<'a> StoreGraph<'a> {
     /// be given the same program to share this graph's reader.
     pub fn with_program(mut self, program: &std::ffi::OsStr) -> Self {
         self.blobs = BlobReader::new(program, &self.repo);
+        if let Some(stacked) = self.stacked {
+            self.head_sha =
+                dc_regress::history::commit_oid(program, stacked.worktree_root(), "HEAD").ok();
+        }
         self
     }
 
@@ -228,11 +250,24 @@ impl<'a> StoreGraph<'a> {
             if stacked.overlay().is_file_tombstoned(path) {
                 return BlobIdentity::Unknown;
             }
-            // Delta-overlay spans were extracted from the worktree's edited
-            // file on disk rather than the base snapshot's `head_sha` blob.
-            // Reporting a `Worktree` identity prevents matching edited byte
-            // offsets against the stale base commit's lines.
+            // Delta-overlay spans were extracted from the worktree's file on
+            // disk. When those exact bytes match the committed blob at the
+            // worktree's `HEAD`, report that `Blob` identity so commits made on
+            // the stacked branch after the donor base snapshot attribute
+            // cleanly. Otherwise (uncommitted edits or a file missing from
+            // `HEAD`), report `Worktree` so mismatched byte offsets are refused
+            // by name rather than matched against stale commit lines.
             if let Some(ext) = stacked.overlay().added_extractions.get(file) {
+                if let (Some(head), Some(cas_hash)) = (
+                    self.head_sha.as_deref(),
+                    stacked.overlay().modified_files.get(path),
+                ) {
+                    if let Ok(blob) = self.blobs.read(head, file) {
+                        if devmap_query::blake3_hash(blob.content.as_bytes()) == *cas_hash {
+                            return blob.identity;
+                        }
+                    }
+                }
                 return BlobIdentity::Worktree {
                     digest: format!("delta:{:016x}", ext.content_hash),
                 };
@@ -241,7 +276,12 @@ impl<'a> StoreGraph<'a> {
                 return BlobIdentity::Unknown;
             }
         }
-        let Some(head) = &self.head_sha else {
+        // For untouched base files in a stacked lane, spans come from the base
+        // generation (`base_head_sha`). If the file is unchanged between the
+        // donor base and worktree `HEAD`, git returns the same blob OID; if a
+        // stacked commit edited the file without syncing `delta.sqlite`, the
+        // blob OIDs disagree and the join refuses it by name.
+        let Some(head) = &self.base_head_sha else {
             return BlobIdentity::Unknown;
         };
         match self.blobs.identity(head, file) {
@@ -285,19 +325,64 @@ fn file_of(node_id: &str) -> Option<&str> {
 /// A file node has no span, so reporting one as an impacted *symbol* puts a
 /// thing that cannot be looked at into a list of things to look at, and
 /// `roll_up_files` counts it among its own file's symbols.
-fn fold_band(nodes: &[String], distance: u32, nearest: &mut HashMap<String, (String, u32)>) {
+fn fold_band(
+    nodes: &[String],
+    distance: u32,
+    node_confidences: &BTreeMap<String, f32>,
+    fallback_confidence: f32,
+    nearest: &mut HashMap<String, (String, u32, f32)>,
+) {
     for node in nodes {
         let Some(file) = file_of(node) else {
             continue;
+        };
+        let conf = node_confidences
+            .get(node)
+            .copied()
+            .unwrap_or(fallback_confidence);
+        let conf = if conf.is_finite() {
+            conf.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
         nearest
             .entry(node.clone())
             .and_modify(|held| {
                 if distance < held.1 {
                     held.1 = distance;
+                    held.2 = conf;
+                } else if distance == held.1 && conf > held.2 {
+                    held.2 = conf;
                 }
             })
-            .or_insert((file.to_string(), distance));
+            .or_insert((file.to_string(), distance, conf));
+    }
+}
+
+/// Format a deterministic, bounded summary of unmatched targets for a walk.
+fn format_unmatched_targets(scope: &str, unmatched: &BTreeSet<String>) -> Option<String> {
+    if unmatched.is_empty() {
+        return None;
+    }
+    const SAMPLE_CAP: usize = 3;
+    let sample: Vec<&str> = unmatched
+        .iter()
+        .take(SAMPLE_CAP)
+        .map(String::as_str)
+        .collect();
+    let label = if unmatched.len() == 1 {
+        "unmatched target"
+    } else {
+        "unmatched targets"
+    };
+    let overflow = unmatched.len().saturating_sub(SAMPLE_CAP);
+    if overflow > 0 {
+        Some(format!(
+            "{label} in {scope}: {} (+{overflow} more)",
+            sample.join(", ")
+        ))
+    } else {
+        Some(format!("{label} in {scope}: {}", sample.join(", ")))
     }
 }
 
@@ -311,7 +396,7 @@ impl CodeGraph for StoreGraph<'_> {
         (symbols, self.basis_for(file))
     }
 
-    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn cone(&self, symbol: &str, depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Forward**, not inbound. This walked `impact_layered` first, which
         // is the wrong direction and produced a cone holding nothing but the
         // seed: impact answers "what breaks if I change this", and the
@@ -328,33 +413,55 @@ impl CodeGraph for StoreGraph<'_> {
             min_confidence: 0.0,
             max_depth: depth as usize,
         };
-        let Ok(traced) = engine.trace(request) else {
-            return (Vec::new(), true);
+        let traced = match engine.trace(request) {
+            Ok(traced) => traced,
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    WalkCompleteness::incomplete(format!("cone trace query failed: {err}")),
+                );
+            }
         };
+
+        let mut collector = WalkReasonCollector::default();
+        if let ResolutionAvailability::Unavailable { reason } = &traced.resolution {
+            collector.push_reason(reason);
+        }
+        if let Some(reason) = &traced.walk_incomplete {
+            collector.push_reason(reason);
+        }
+        if traced.truncated {
+            collector.push_reason(format!(
+                "cone edge list truncated by token budget ({} of {} edges shown)",
+                traced.shown, traced.total
+            ));
+        }
 
         // `trace` hands back an edge set, not bands, so the distances are
         // assigned here by breadth-first search from the seed. BFS rather than
         // any cheaper pass because the first time a symbol is reached is its
         // shortest route, and the ranking reads that distance directly.
-        let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut adjacency: HashMap<&str, Vec<(&str, f32)>> = HashMap::new();
         for edge in &traced.items {
             adjacency
                 .entry(edge.source_symbol.as_str())
                 .or_default()
-                .push(edge.target_symbol.as_str());
+                .push((edge.target_symbol.as_str(), edge.confidence.0));
         }
 
         let mut entries = Vec::new();
         let mut seen: HashMap<&str, u32> = HashMap::new();
-        let mut queue: std::collections::VecDeque<(&str, u32)> = std::collections::VecDeque::new();
+        let mut queue: std::collections::VecDeque<(&str, u32, f32)> =
+            std::collections::VecDeque::new();
         seen.insert(symbol, 0);
-        queue.push_back((symbol, 0));
-        while let Some((node, distance)) = queue.pop_front() {
+        queue.push_back((symbol, 0, 1.0));
+        while let Some((node, distance, conf)) = queue.pop_front() {
             if let Some(file) = file_of(node) {
                 entries.push(ConeEntry {
                     qualified_name: node.to_string(),
                     file_path: file.to_string(),
                     distance,
+                    confidence: conf,
                 });
             }
             // A node id with no `::` names a file rather than a symbol in one.
@@ -363,21 +470,19 @@ impl CodeGraph for StoreGraph<'_> {
             if distance >= depth {
                 continue;
             }
-            for next in adjacency.get(node).into_iter().flatten() {
+            for (next, edge_conf) in adjacency.get(node).into_iter().flatten() {
                 if seen.contains_key(*next) {
                     continue;
                 }
                 seen.insert(next, distance + 1);
-                queue.push_back((next, distance + 1));
+                queue.push_back((next, distance + 1, conf.min(*edge_conf)));
             }
         }
 
-        // A truncated edge set means the walk is a lower bound, and so is every
-        // suspect list built on it.
-        (entries, traced.truncated)
+        (entries, collector.finish())
     }
 
-    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool) {
+    fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Inbound**, the opposite of `cone` above. A change breaks what
         // calls it; what it calls is unaffected by it. `impact_layered` is the
         // inbound walk and — unlike `trace` — it already bands by distance, so
@@ -385,53 +490,79 @@ impl CodeGraph for StoreGraph<'_> {
         // for the banding to drift from the one `explore` and `affected`
         // publish.
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), WalkCompleteness::Complete);
         }
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
-        let mut nearest: HashMap<String, (String, u32)> = HashMap::new();
-        let mut incomplete = false;
+        let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
+        let mut collector = WalkReasonCollector::default();
+        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut omitted_nodes: usize = 0;
 
-        // One request per seed. `impact_layered` takes a single query, and a
-        // seed set of hundreds is the normal case for a change — so the bands
-        // are unioned by shortest distance here rather than asking the kernel
-        // for a multi-seed walk it does not offer.
-        for seed in seeds {
-            let request = Request {
-                query: seed.clone(),
-                token_budget: CONE_BUDGET,
-                min_confidence: 0.0,
-                max_depth: depth as usize,
-            };
-            let Ok(layered) = engine.impact_layered(request) else {
-                incomplete = true;
-                continue;
-            };
-            // A target the walk could not resolve contributes nothing, and a
-            // silent nothing is the failure this whole crate is built around.
-            if !layered.blast_radius.unmatched_targets.is_empty() {
-                incomplete = true;
+        // One multi-seed walk. A seed set of hundreds is the normal case for a
+        // change, so `impact_layered_many` walks every seed at once and bands
+        // each symbol by its shortest distance from any seed, rather than one
+        // request per seed unioned here. Note the budget is shared across the
+        // whole seed set, so a large change reports a truncated walk sooner.
+        match engine.impact_layered_many(seeds, CONE_BUDGET, 0.0, depth as usize) {
+            Err(err) => {
+                collector.push_reason(format!("inbound impact query failed: {err}"));
             }
-            if layered.blast_radius.layers.truncated || layered.edges.truncated {
-                incomplete = true;
-            }
-            for layer in &layered.blast_radius.layers.items {
-                // A band that was trimmed by the per-layer cap is a band
-                // missing symbols, and nothing downstream could tell. The
-                // count is right there, so read it rather than trusting the
-                // list's length.
-                if layer.nodes_omitted > 0 {
-                    incomplete = true;
+            Ok(layered) => {
+                if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
+                    collector.push_reason(reason);
                 }
-                fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
+                if let ResolutionAvailability::Unavailable { reason } =
+                    &layered.blast_radius.layers.resolution
+                {
+                    collector.push_reason(reason);
+                }
+                if let Some(reason) = &layered.edges.walk_incomplete {
+                    collector.push_reason(reason);
+                }
+                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
+                    collector.push_reason(reason);
+                }
+                // A target the walk could not resolve contributes nothing, and a
+                // silent nothing is the failure this whole crate is built around.
+                unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
+                if layered.blast_radius.layers.truncated {
+                    collector.push_reason("inbound impact layers truncated by token budget");
+                }
+                if layered.edges.truncated {
+                    collector.push_reason("inbound impact edges truncated by token budget");
+                }
+                for layer in &layered.blast_radius.layers.items {
+                    // A band that was trimmed by the per-layer cap is a band
+                    // missing symbols, and nothing downstream could tell. The
+                    // count is right there, so read it rather than trusting the
+                    // list's length.
+                    omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
+                    fold_band(
+                        &layer.nodes,
+                        layer.depth as u32,
+                        &layer.node_confidences,
+                        layer.lowest_confidence.unwrap_or(1.0),
+                        &mut nearest,
+                    );
+                }
             }
+        }
+        if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
+            collector.push_reason(note);
+        }
+        if omitted_nodes > 0 {
+            collector.push_reason(format!(
+                "{omitted_nodes} impacted symbol(s) omitted by per-layer sample cap"
+            ));
         }
 
         let mut entries: Vec<ConeEntry> = nearest
             .into_iter()
-            .map(|(qualified_name, (file_path, distance))| ConeEntry {
+            .map(|(qualified_name, (file_path, distance, confidence))| ConeEntry {
                 qualified_name,
                 file_path,
                 distance,
+                confidence,
             })
             .collect();
         // A total order, so two runs over one index produce one report.
@@ -441,12 +572,16 @@ impl CodeGraph for StoreGraph<'_> {
                 .then(a.file_path.cmp(&b.file_path))
                 .then(a.qualified_name.cmp(&b.qualified_name))
         });
-        (entries, incomplete)
+        (entries, collector.finish())
     }
 
-    fn affected_tests(&self, seeds: &[String], depth: u32) -> (Vec<AffectedTestFile>, bool) {
+    fn affected_tests(
+        &self,
+        seeds: &[String],
+        depth: u32,
+    ) -> (Vec<AffectedTestFile>, WalkCompleteness) {
         if seeds.is_empty() {
-            return (Vec::new(), false);
+            return (Vec::new(), WalkCompleteness::Complete);
         }
         // `affected_tests` refuses more than `MAX_NEIGHBOR_TARGETS` targets
         // outright rather than trimming, so a change touching more symbols
@@ -457,15 +592,55 @@ impl CodeGraph for StoreGraph<'_> {
         // seeds that did not fit, with nothing in the report to say so.
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
-        let mut incomplete = false;
+        let mut collector = WalkReasonCollector::default();
+        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+
+        let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
+            Ok(symbols) => Some(symbols),
+            Err(err) => {
+                collector.push_reason(format!("test entry symbol lookup failed: {err}"));
+                None
+            }
+        };
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-            let Ok(report) = engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize) else {
-                incomplete = true;
-                continue;
+            let report = match preloaded_test_symbols.as_ref() {
+                Some(symbols) => engine.affected_tests_with_symbols(
+                    chunk,
+                    TESTS_BUDGET,
+                    0.0,
+                    depth as usize,
+                    symbols,
+                ),
+                None => engine.affected_tests(chunk, TESTS_BUDGET, 0.0, depth as usize),
             };
-            if report.tests.truncated || report.blast_radius.layers.truncated {
-                incomplete = true;
+            let report = match report {
+                Ok(report) => report,
+                Err(err) => {
+                    collector.push_reason(format!("affected-tests query failed: {err}"));
+                    continue;
+                }
+            };
+            if let ResolutionAvailability::Unavailable { reason } = &report.tests.resolution {
+                collector.push_reason(reason);
+            }
+            if let ResolutionAvailability::Unavailable { reason } =
+                &report.blast_radius.layers.resolution
+            {
+                collector.push_reason(reason);
+            }
+            if let Some(reason) = &report.tests.walk_incomplete {
+                collector.push_reason(reason);
+            }
+            if let Some(reason) = &report.blast_radius.layers.walk_incomplete {
+                collector.push_reason(reason);
+            }
+            unmatched.extend(report.blast_radius.unmatched_targets.iter().cloned());
+            if report.tests.truncated {
+                collector.push_reason("affected-tests list truncated by token budget");
+            }
+            if report.blast_radius.layers.truncated {
+                collector.push_reason("affected-tests blast layers truncated by token budget");
             }
             for test in &report.tests.items {
                 let distance = test.depth as u32;
@@ -475,13 +650,16 @@ impl CodeGraph for StoreGraph<'_> {
                     .or_insert(distance);
             }
         }
+        if let Some(note) = format_unmatched_targets("affected-tests walk", &unmatched) {
+            collector.push_reason(note);
+        }
 
         let mut tests: Vec<AffectedTestFile> = nearest
             .into_iter()
             .map(|(path, distance)| AffectedTestFile { path, distance })
             .collect();
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));
-        (tests, incomplete)
+        (tests, collector.finish())
     }
 
     fn resolve_symptom(&self, symptom: &str) -> Vec<String> {
@@ -531,10 +709,10 @@ mod tests {
     use super::{file_of, fold_band};
     use std::collections::HashMap;
 
-    fn band(nodes: &[&str], distance: u32) -> HashMap<String, (String, u32)> {
+    fn band(nodes: &[&str], distance: u32) -> HashMap<String, (String, u32, f32)> {
         let mut nearest = HashMap::new();
         let owned: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
-        fold_band(&owned, distance, &mut nearest);
+        fold_band(&owned, distance, &std::collections::BTreeMap::new(), 1.0, &mut nearest);
         nearest
     }
 
@@ -565,11 +743,12 @@ mod tests {
     #[test]
     fn a_symbol_reached_twice_keeps_its_shortest_distance() {
         let mut nearest = HashMap::new();
-        fold_band(&["a.rs::x".to_string()], 3, &mut nearest);
-        fold_band(&["a.rs::x".to_string()], 1, &mut nearest);
+        let confs = std::collections::BTreeMap::new();
+        fold_band(&["a.rs::x".to_string()], 3, &confs, 1.0, &mut nearest);
+        fold_band(&["a.rs::x".to_string()], 1, &confs, 1.0, &mut nearest);
         assert_eq!(nearest["a.rs::x"].1, 1);
         // And a later, longer route must not push it back out.
-        fold_band(&["a.rs::x".to_string()], 5, &mut nearest);
+        fold_band(&["a.rs::x".to_string()], 5, &confs, 1.0, &mut nearest);
         assert_eq!(nearest["a.rs::x"].1, 1);
     }
 
@@ -812,8 +991,11 @@ mod tests {
             assert!(matches!(delta_basis, BlobIdentity::Worktree { .. }));
 
             // Cone from delta symptom reaches committed target_fn.
-            let (cone, incomplete) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
-            assert!(!incomplete);
+            let (cone, completeness) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
+            assert!(
+                completeness.is_complete(),
+                "expected complete cone, got {completeness:?}"
+            );
             assert!(
                 cone.iter()
                     .any(|e| e.qualified_name == "src/lib.rs::target_fn"),
@@ -905,6 +1087,473 @@ mod tests {
                     .any(|t| t.path == "tests/base_test.rs"),
                 "rewritten base_test.rs without target_fn call should not appear in tests: {:?}",
                 blast_report.tests
+            );
+
+            drop(graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn depth_limited_suspects_and_blast_propagate_devmap_query_reason() {
+            let root = temp_dir("depth-limit");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("src/leaf.rs"),
+                "pub fn leaf(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/mid.rs"),
+                "use crate::leaf::leaf;\npub fn mid(x: i32) -> i32 {\n    leaf(x)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/entry.rs"),
+                "use crate::mid::mid;\npub fn entry(x: i32) -> i32 {\n    mid(x)\n}\n",
+            )
+            .unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(
+                root.join("src/leaf.rs"),
+                "pub fn leaf(x: i32) -> i32 {\n    x + 2\n}\n",
+            )
+            .unwrap();
+            git(&root, &["add", "src/leaf.rs"]);
+            git(&root, &["commit", "-m", "edit leaf"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(&root, &["src/leaf.rs", "src/mid.rs", "src/entry.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            // Depth 1 from entry stops before leaf: suspects must report complete=false with the
+            // depth-limit reason from devmap-query inside ConeIncomplete.
+            let suspect_report = dc_regress::suspects(&root, &graph, "entry", &c1, &c2, 1);
+            assert!(
+                !suspect_report.complete,
+                "depth-1 cone over 2-hop chain must be incomplete: {suspect_report:#?}"
+            );
+            let cone_gap = suspect_report
+                .unavailable
+                .iter()
+                .find_map(|u| match u {
+                    Unavailable::ConeIncomplete { reason, .. } => {
+                        Some((reason.clone(), u.describe()))
+                    }
+                    _ => None,
+                })
+                .expect("expected ConeIncomplete in suspects report");
+            assert!(
+                cone_gap.0.as_deref().is_some_and(|r| r.contains("depth")),
+                "ConeIncomplete should carry depth-limit reason from devmap-query: {cone_gap:?}"
+            );
+
+            // Depth 1 inbound blast from leaf stops before entry: blast must report complete=false
+            // with the depth-limit reason from devmap-query inside ImpactIncomplete.
+            let blast_report = dc_regress::blast(&root, &graph, &c1, &c2, 1);
+            assert!(
+                !blast_report.complete,
+                "depth-1 blast over 2-hop chain must be incomplete: {blast_report:#?}"
+            );
+            let impact_gap = blast_report
+                .unavailable
+                .iter()
+                .find_map(|u| match u {
+                    Unavailable::ImpactIncomplete { reason, .. } => {
+                        Some((reason.clone(), u.describe()))
+                    }
+                    _ => None,
+                })
+                .expect("expected ImpactIncomplete in blast report");
+            assert!(
+                impact_gap
+                    .0
+                    .as_deref()
+                    .is_some_and(|r| r.contains("depth")),
+                "ImpactIncomplete should carry depth-limit reason from devmap-query: {impact_gap:?}"
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn parse_gap_and_multi_seed_blast_deduplicate_reason_without_claiming_depth_cap() {
+            let root = temp_dir("parse-gap");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n\npub fn beta(x: i32) -> i32 {\n    x + 2\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/broken.rs"),
+                "pub fn broken( {\n    let = ;\n",
+            )
+            .unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            // Modify both alpha and beta so blast seeds two symbols and runs impact_layered twice.
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn alpha(x: i32) -> i32 {\n    x + 10\n}\n\npub fn beta(x: i32) -> i32 {\n    x + 20\n}\n",
+            )
+            .unwrap();
+            git(&root, &["add", "src/lib.rs"]);
+            git(&root, &["commit", "-m", "edit both symbols"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(&root, &["src/lib.rs", "src/broken.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            let report1 = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            let report2 = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            assert_eq!(
+                report1, report2,
+                "repeated blast runs over the same index must produce identical reports"
+            );
+            assert_eq!(report1.seeds.len(), 2);
+            assert!(!report1.complete);
+
+            let (reason, described) = report1
+                .unavailable
+                .iter()
+                .find_map(|u| match u {
+                    Unavailable::ImpactIncomplete { reason, .. } => {
+                        Some((reason.clone(), u.describe()))
+                    }
+                    _ => None,
+                })
+                .expect("expected ImpactIncomplete for parse gap");
+            let reason = reason.expect("expected parse-gap reason");
+            assert!(
+                reason.to_ascii_lowercase().contains("parse"),
+                "expected parse failure reason, got: {reason}"
+            );
+            assert_eq!(
+                reason.matches("partial_parse").count(),
+                1,
+                "repeated per-seed parse-gap reasons must be deduplicated: {reason}"
+            );
+            assert!(
+                !described.contains("stopped at depth"),
+                "parse-gap refusal must not claim the walk stopped at a depth cap: {described}"
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn unmatched_target_in_affected_tests_and_impacted_reports_structured_reason() {
+            let (root, anchor, _lane, _c1, _c2, store) = setup_stacked_fixture("unmatched");
+            let graph = StoreGraph::new(&store, &anchor).unwrap();
+
+            let (_, impact_completeness) =
+                graph.impacted(&["src/lib.rs::does_not_exist".to_string()], 3);
+            assert!(impact_completeness.is_incomplete());
+            let impact_reason = impact_completeness
+                .reason()
+                .expect("unmatched impact target should carry a reason");
+            assert!(
+                impact_reason.contains("unmatched target")
+                    && impact_reason.contains("src/lib.rs::does_not_exist"),
+                "unexpected impact reason: {impact_reason}"
+            );
+
+            let (_, tests_completeness) =
+                graph.affected_tests(&["src/lib.rs::does_not_exist".to_string()], 3);
+            assert!(tests_completeness.is_incomplete());
+            let tests_reason = tests_completeness
+                .reason()
+                .expect("unmatched affected_tests target should carry a reason");
+            assert!(
+                tests_reason.contains("unmatched target")
+                    && tests_reason.contains("src/lib.rs::does_not_exist"),
+                "unexpected affected_tests reason: {tests_reason}"
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn multi_seed_impacted_and_hoisted_affected_tests_preserve_parity() {
+            let root = temp_dir("multi-seed-parity");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("tests")).unwrap();
+
+            // Create > MAX_NEIGHBOR_TARGETS seeds so affected_tests spans
+            // multiple chunks while reusing one hoisted latest_test_entry_symbols.
+            let seed_count = devmap_query::MAX_NEIGHBOR_TARGETS + 4;
+            let mut lib_src = String::new();
+            let mut caller_src = String::new();
+            let mut test_src = String::new();
+            let mut seeds = Vec::with_capacity(seed_count);
+            for i in 0..seed_count {
+                lib_src.push_str(&format!("pub fn leaf_{i}() -> i32 {{ {i} }}\n"));
+                caller_src.push_str(&format!(
+                    "pub fn caller_{i}() -> i32 {{ crate::leaf_{i}() }}\n"
+                ));
+                test_src.push_str(&format!(
+                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(caller_{i}(), {i}); }}\n"
+                ));
+                seeds.push(format!("src/lib.rs::leaf_{i}"));
+            }
+            fs::write(root.join("src/lib.rs"), lib_src).unwrap();
+            fs::write(root.join("src/callers.rs"), caller_src).unwrap();
+            fs::write(root.join("tests/all_test.rs"), test_src).unwrap();
+
+            let db_path = root.join("index.sqlite");
+            let store = Store::open(&db_path).unwrap();
+            let extractions = vec![
+                devmap_extract::extract_file(
+                    "src/lib.rs",
+                    &fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                ),
+                devmap_extract::extract_file(
+                    "src/callers.rs",
+                    &fs::read_to_string(root.join("src/callers.rs")).unwrap(),
+                ),
+                devmap_extract::extract_file(
+                    "tests/all_test.rs",
+                    &fs::read_to_string(root.join("tests/all_test.rs")).unwrap(),
+                ),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+            store
+                .save_generation(&extractions, &resolution, &analysis)
+                .unwrap();
+
+            // Depth 3, not 2: the inbound walk follows containment, so the
+            // test functions at depth 2 still have one inbound edge (their
+            // file node, `tests/all_test.rs`) and a depth-2 walk is honestly
+            // reported as "stopped at depth 2" since #103 carries
+            // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
+            // runs out of graph, so a depth-cap reason here would be a defect.
+            //
+            // What remains is the namesake cap: more than
+            // `MAX_NEIGHBOR_TARGETS` seeds is necessarily more than
+            // `MAX_NAMESAKE_NAMES` names, and devmap-query reports the names it
+            // did not look up rather than letting a capped ledger check read
+            // as a clean one. That reason is expected; any other (unmatched
+            // target, truncation, omitted band members, depth cap, a failed
+            // query) would mean the multi-seed walk lost something.
+            // `affected_tests` reads no namesake ledger, so it must be fully
+            // complete.
+            let depth = 3;
+            let only_namesake_cap = |completeness: &dc_regress::WalkCompleteness, what: &str| {
+                let reason = completeness.reason().unwrap_or_else(|| {
+                    panic!("{what}: expected the namesake-cap reason, got {completeness:?}")
+                });
+                assert!(
+                    reason.contains("unresolved_namesakes.names_not_checked"),
+                    "{what}: expected the namesake-cap reason: {reason}"
+                );
+                for clause in reason.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+                    assert!(
+                        clause.starts_with("the unresolved ledger was checked for")
+                            || clause.contains("unresolved_namesakes.names_not_checked"),
+                        "{what}: unexpected incompleteness clause {clause:?} in {reason}"
+                    );
+                }
+            };
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let (impacted, impact_completeness) = graph.impacted(&seeds, depth);
+            only_namesake_cap(&impact_completeness, "multi-seed impacted");
+            for i in 0..seed_count {
+                let expected = format!("src/callers.rs::caller_{i}");
+                assert!(
+                    impacted.iter().any(|e| e.qualified_name == expected),
+                    "missing {expected} from multi-seed impacted: {impacted:?}"
+                );
+            }
+
+            // An unmatched seed must still be reported, by name.
+            let mut with_missing = seeds.clone();
+            with_missing.push("src/lib.rs::does_not_exist".to_string());
+            let (_, missing_completeness) = graph.impacted(&with_missing, depth);
+            let missing_reason = missing_completeness
+                .reason()
+                .expect("unmatched seed must mark impacted as incomplete with a reason");
+            assert!(
+                missing_reason.contains("unmatched target")
+                    && missing_reason.contains("src/lib.rs::does_not_exist"),
+                "unmatched seed must be named in the impacted reason: {missing_reason}"
+            );
+
+            // Multi-chunk affected_tests with hoisted test symbols.
+            let (tests, tests_completeness) = graph.affected_tests(&seeds, depth);
+            // affected_tests reads no namesake ledger, so at a depth the
+            // walk exhausts it must come back complete across both chunks.
+            assert!(
+                !tests_completeness.is_incomplete(),
+                "expected complete affected_tests: {tests_completeness:?}"
+            );
+            assert!(
+                tests.iter().any(|t| t.path == "tests/all_test.rs"),
+                "expected tests/all_test.rs in hoisted affected_tests: {tests:?}"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn stacked_store_resolves_worktree_head_and_attributes_stacked_branch_commits() {
+            let (root, _anchor, lane, _c1, c2, _base_store) = setup_stacked_fixture("branch-head");
+
+            // Make a new commit `c3` on the stacked branch modifying `src/lib.rs`.
+            fs::write(
+                lane.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 100\n}\n",
+            )
+            .unwrap();
+            git(&lane, &["add", "src/lib.rs"]);
+            git(&lane, &["commit", "-m", "stacked branch edit"]);
+            let c3 = git(&lane, &["rev-parse", "HEAD"]);
+            assert_ne!(c3, c2);
+
+            // Also add an uncommitted delta caller in the stacked worktree.
+            fs::write(
+                lane.join("src/branch_caller.rs"),
+                "use crate::lib::target_fn;\npub fn branch_caller() -> i32 {\n    target_fn(9)\n}\n",
+            )
+            .unwrap();
+
+            // Before syncing delta.sqlite: indexed_head() already reflects the
+            // worktree HEAD (c3), and `src/lib.rs` (whose spans are still from c2)
+            // refuses by BlobMismatch rather than matching stale base spans.
+            let unsynced = StackedStore::open(&lane).unwrap();
+            let unsynced_graph = StoreGraph::from_stacked(&unsynced).unwrap();
+            assert_eq!(unsynced_graph.indexed_head(), Some(c3.as_str()));
+            let unsynced_blast = dc_regress::blast(&lane, &unsynced_graph, &c2, &c3, 3);
+            assert!(
+                !unsynced_blast.complete,
+                "unsynced stacked commit must refuse stale base spans: {unsynced_blast:?}"
+            );
+            drop(unsynced_graph);
+            drop(unsynced);
+
+            // After syncing delta.sqlite: `src/lib.rs` matches c3's blob, so
+            // blast and suspects cleanly attribute commit `c3`.
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(graph.indexed_head(), Some(c3.as_str()));
+            let (_, lib_basis) = graph.symbols_in("src/lib.rs");
+            assert!(
+                matches!(lib_basis, BlobIdentity::Blob(_)),
+                "committed + synced delta file should match HEAD blob: {lib_basis:?}"
+            );
+
+            let suspect_report = dc_regress::suspects(&lane, &graph, "base_caller", &c2, &c3, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c3),
+                "suspects should blame stacked branch commit c3: {suspect_report:?}"
+            );
+
+            let blast_report = dc_regress::blast(&lane, &graph, &c2, &c3, 3);
+            assert!(
+                blast_report
+                    .seeds
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lib.rs::target_fn"),
+                "blast should attribute c3 edit to target_fn: {blast_report:?}"
+            );
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/base_caller.rs::base_caller")
+                    && blast_report
+                        .impacted
+                        .iter()
+                        .any(|s| s.qualified_name == "src/branch_caller.rs::branch_caller"),
+                "blast should include both base and branch callers: {:?}",
+                blast_report.impacted
+            );
+            drop(graph);
+
+            // An uncommitted edit on top of c3 (synced into delta) must report
+            // BlobIdentity::Worktree rather than Blob so edited spans are never
+            // matched against c3's stale commit lines.
+            fs::write(
+                lane.join("src/lib.rs"),
+                "// extra line\npub fn target_fn(x: i32) -> i32 {\n    x + 200\n}\n",
+            )
+            .unwrap();
+            stacked.sync_worktree().unwrap();
+            let dirty_graph = StoreGraph::from_stacked(&stacked).unwrap();
+            let (_, dirty_basis) = dirty_graph.symbols_in("src/lib.rs");
+            assert!(
+                matches!(dirty_basis, BlobIdentity::Worktree { .. }),
+                "uncommitted delta edit must keep Worktree basis: {dirty_basis:?}"
+            );
+
+            drop(dirty_graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn stacked_store_resolves_worktree_head_not_donor_base_head() {
+            let (root, _anchor, lane, c1, c2, _base_store) = setup_stacked_fixture("worktree-head");
+
+            // Advance the stacked worktree's HEAD with a new commit beyond the donor base c2.
+            fs::write(
+                lane.join("src/lane_caller.rs"),
+                "use crate::lib::target_fn;\npub fn lane_caller() -> i32 {\n    target_fn(9)\n}\n",
+            )
+            .unwrap();
+            git(&lane, &["add", "src/lane_caller.rs"]);
+            git(&lane, &["commit", "-m", "add lane caller"]);
+            let c3 = git(&lane, &["rev-parse", "HEAD"]);
+            assert_ne!(c3, c2, "worktree HEAD must advance past donor base head");
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(
+                graph.indexed_head(),
+                Some(c3.as_str()),
+                "StoreGraph::from_stacked must resolve worktree HEAD, not donor base head"
+            );
+
+            let until = graph.indexed_head().unwrap().to_string();
+            let suspect_report = dc_regress::suspects(&lane, &graph, "lane_caller", &c1, &until, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c2),
+                "suspects at worktree HEAD should find c2 via delta edge: {:?}",
+                suspect_report
+            );
+
+            // `lane_caller` is added by c3, inside `c1..c3`, and its synced delta
+            // bytes match the blob at the worktree HEAD, so blast places it as a
+            // seed. Seeds are reported in `seeds` and left out of `impacted`.
+            let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            assert!(
+                blast_report
+                    .seeds
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
+                "blast at worktree HEAD should seed lane_caller: {blast_report:?}"
             );
 
             drop(graph);

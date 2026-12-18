@@ -211,8 +211,6 @@
     "allow-cmd-inbox-read",
     "allow-cmd-inbox-withdraw",
     "allow-cmd-insights-snapshot",
-    "allow-cmd-lappi-settings",
-    "allow-cmd-lappi-settings-save",
     "allow-cmd-last-fetch-at",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-tail",

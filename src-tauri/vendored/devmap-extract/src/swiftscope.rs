@@ -40,6 +40,10 @@ pub(crate) struct Bound {
     /// generic), and nothing has bound the name a second time. Only then does
     /// `name.method()` name `Type.method`.
     pub plain: bool,
+    /// The collection initializer shape (`loadItems`) whose element this
+    /// closure binding iterates over when the collection's type is not known
+    /// in-file (`sw.O1c`).
+    pub element_of: Option<String>,
 }
 
 /// A scope's bound names.
@@ -190,7 +194,7 @@ pub(crate) fn use_is_in_own_initializer(node: Node, source: &str, name: &str) ->
                 }
                 let mut bound = Vec::new();
                 for index in 0..parent.child_count() {
-                    let Some(child) = parent.child(index) else {
+                    let Some(child) = parent.child(index as u32) else {
                         continue;
                     };
                     if parent.field_name_for_child(index as u32) == Some("name")
@@ -221,7 +225,7 @@ pub(crate) fn use_is_in_own_initializer(node: Node, source: &str, name: &str) ->
                 let mut introduced: Option<String> = None;
                 let mut assigned = false;
                 for index in 0..parent.child_count() {
-                    let Some(child) = parent.child(index) else {
+                    let Some(child) = parent.child(index as u32) else {
                         continue;
                     };
                     match (parent.field_name_for_child(index as u32), child.kind()) {
@@ -467,7 +471,7 @@ fn index_function(node: Node, source: &str, built: &mut FileIndex) {
     let bounds = generic_bounds(node, source);
     let mut returned = None;
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         if node.field_name_for_child(index as u32) == Some("name")
@@ -729,7 +733,7 @@ fn declared_properties(
         *typed = None;
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match (node.field_name_for_child(index as u32), child.kind()) {
@@ -1144,6 +1148,7 @@ fn bind(out: &mut Bindings, name: String, ty: Option<String>) {
             if existing.ty != ty {
                 existing.ty = None;
                 existing.init = None;
+                existing.element_of = None;
             }
             // A second binding of the name: which one a use means is not known,
             // so what was typed through the first (`open.transform`) is not either.
@@ -1156,6 +1161,7 @@ fn bind(out: &mut Bindings, name: String, ty: Option<String>) {
                     ty,
                     init: None,
                     plain: false,
+                    element_of: None,
                 },
             );
         }
@@ -1195,7 +1201,7 @@ fn parameter(node: Node, source: &str, bounds: &BTreeMap<String, String>, out: &
     let mut tuple: Option<Node> = None;
     let mut plain = false;
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         if node.field_name_for_child(index as u32) != Some("name") {
@@ -1318,6 +1324,11 @@ fn lambda_parameters(
         }
     }
     let element = element_type(scope, source);
+    let element_src = if element.is_none() {
+        element_source(scope, source)
+    } else {
+        None
+    };
     // The function type the closure is written against types its parameters
     // when no collection does; the two are exclusive, because a closure handed
     // to `xs.map` is an argument, not an element of an annotated literal.
@@ -1333,18 +1344,30 @@ fn lambda_parameters(
     let annotated_at = |index: usize| annotated.get(index).cloned().flatten();
     match explicit.as_slice() {
         [] => {
-            bind(out, "$0".to_string(), element.or_else(|| annotated_at(0)));
+            let resolved_ty = element.or_else(|| annotated_at(0));
+            let needs_src = resolved_ty.is_none();
+            bind(out, "$0".to_string(), resolved_ty);
+            if needs_src {
+                if let Some(entry) = out.get_mut("$0") {
+                    entry.element_of = element_src;
+                }
+            }
             // `$1` and up exist only when the annotation says the closure takes
             // that many; an untyped `$1` elsewhere stays as it was.
             for index in 1..annotated.len() {
                 bind(out, format!("${index}"), annotated_at(index));
             }
         }
-        [(name, ty)] => bind(
-            out,
-            name.clone(),
-            ty.clone().or(element).or_else(|| annotated_at(0)),
-        ),
+        [(name, ty)] => {
+            let resolved_ty = ty.clone().or(element).or_else(|| annotated_at(0));
+            let needs_src = resolved_ty.is_none();
+            bind(out, name.clone(), resolved_ty);
+            if needs_src {
+                if let Some(entry) = out.get_mut(name) {
+                    entry.element_of = element_src;
+                }
+            }
+        }
         many => {
             let arity_agrees = annotated.len() == many.len();
             for (index, (name, ty)) in many.iter().enumerate() {
@@ -1387,7 +1410,7 @@ fn property(node: Node, source: &str, bounds: &BTreeMap<String, String>, out: &m
         *init = None;
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match (node.field_name_for_child(index as u32), child.kind()) {
@@ -1670,7 +1693,7 @@ fn conditions(node: Node, source: &str, out: &mut Bindings) {
         }
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match node.field_name_for_child(index as u32) {
@@ -1810,14 +1833,27 @@ fn names_alias(from: Node, source: &str, ty: &str) -> bool {
     alias_index(from, source).is_some_and(|index| index.defs.contains_key(bare))
 }
 
-/// Every name the file declares with `typealias` outside a function or closure
-/// body (a local alias cannot be another file's member alias), sorted.
-pub(crate) fn declared_aliases(root: Node, source: &str) -> Vec<String> {
-    let mut names: Vec<String> = alias_index(root, source)
-        .map(|index| index.defs.keys().cloned().collect())
+/// Every `typealias` the file declares outside a function or closure body,
+/// carrying its optional owning type and target type, sorted and deduplicated.
+pub(crate) fn declared_aliases(root: Node, source: &str) -> Vec<crate::model::SwiftTypeAlias> {
+    let mut aliases: Vec<crate::model::SwiftTypeAlias> = alias_index(root, source)
+        .map(|index| {
+            index
+                .defs
+                .iter()
+                .flat_map(|(name, defs)| {
+                    defs.iter().map(|def| crate::model::SwiftTypeAlias {
+                        name: name.clone(),
+                        owner: def.holder.clone(),
+                        target: def.target.clone(),
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    names.sort();
-    names
+    aliases.sort();
+    aliases.dedup();
+    aliases
 }
 
 fn enclosing_type(from: Node) -> Option<Node> {
@@ -2310,6 +2346,39 @@ fn element_type(lambda: Node, source: &str) -> Option<String> {
     }
 }
 
+/// When `element_type` cannot type the collection in-file (e.g. `let xs = loadItems();
+/// xs.map { $0.weight() }` where `loadItems()` returns `[Parcel]` in this or another
+/// file), return the collection's initializer shape so the resolver can read `[T]`
+/// from the callee's return type (`sw.O1c`).
+fn element_source(lambda: Node, source: &str) -> Option<String> {
+    let suffix = bounded_parent(lambda).filter(|n| n.kind() == "call_suffix")?;
+    let call = bounded_parent(suffix).filter(|n| n.kind() == "call_expression")?;
+    let mut cursor = call.walk();
+    let callee = call
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "call_suffix")?;
+    if callee.kind() != "navigation_expression" {
+        return None;
+    }
+    let method = callee
+        .child_by_field_name("suffix")?
+        .child_by_field_name("suffix")
+        .map(|node| get_node_text(node, source))?;
+    if !ELEMENT_METHODS.contains(&method.as_str()) {
+        return None;
+    }
+    let target = callee.child_by_field_name("target")?;
+    let current = Bindings::new();
+    match target.kind() {
+        "simple_identifier" => {
+            let name = get_node_text(target, source);
+            lookup_bound(lambda, source, &name, &current, false).and_then(|bound| bound.init)
+        }
+        "call_expression" => initializer_shape(target, source, lambda, &current),
+        _ => None,
+    }
+}
+
 /// Whether the postfix chain `node` ends with has an optional link (`?.`) in
 /// it: what follows such a link is applied to the unwrapped value. A
 /// parenthesis ends the chain.
@@ -2368,7 +2437,7 @@ fn annotated_closure_parameters(
         let mut position = None;
         let mut count = 0usize;
         for index in 0..holder.child_count() {
-            let Some(item) = holder.child(index) else {
+            let Some(item) = holder.child(index as u32) else {
                 continue;
             };
             if holder.field_name_for_child(index as u32) != Some("value") {
@@ -2399,7 +2468,7 @@ fn annotated_closure_parameters(
     let mut annotations = Vec::new();
     let mut patterns = 0usize;
     for index in 0..declaration.child_count() {
-        let Some(item) = declaration.child(index) else {
+        let Some(item) = declaration.child(index as u32) else {
             continue;
         };
         match (declaration.field_name_for_child(index as u32), item.kind()) {
@@ -3369,7 +3438,23 @@ mod tests {
         let tree = parser.parse(source, None).expect("parse");
         assert_eq!(
             declared_aliases(tree.root_node(), source),
-            vec!["Entry".to_string(), "Row".to_string(), "Step".to_string()]
+            vec![
+                crate::model::SwiftTypeAlias {
+                    name: "Entry".to_string(),
+                    owner: Some("Host".to_string()),
+                    target: Some("Item".to_string()),
+                },
+                crate::model::SwiftTypeAlias {
+                    name: "Row".to_string(),
+                    owner: Some("Host".to_string()),
+                    target: Some("Item".to_string()),
+                },
+                crate::model::SwiftTypeAlias {
+                    name: "Step".to_string(),
+                    owner: None,
+                    target: Some("Parcel".to_string()),
+                },
+            ]
         );
     }
 
