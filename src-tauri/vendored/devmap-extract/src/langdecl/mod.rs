@@ -52,12 +52,15 @@ use tree_sitter::Node;
 use crate::model::{SymbolKind, WiringKind};
 
 pub(crate) mod access;
+pub(crate) mod csharp;
 pub(crate) mod dart;
 pub(crate) mod erlang;
 pub(crate) mod java;
 pub(crate) mod kotlin;
 pub(crate) mod nix;
 pub(crate) mod pascal;
+pub(crate) mod powershell;
+pub(crate) mod protobuf;
 pub(crate) mod r;
 pub(crate) mod ruby;
 pub(crate) mod solidity;
@@ -155,11 +158,14 @@ pub(crate) fn declaration_of(lang: &str, node: Node, source: &str) -> Option<Dec
         "swift" => swift::declaration(node, source),
         "kotlin" => kotlin::declaration(node, source),
         "java" => java::declaration(node, source),
+        "csharp" => csharp::declaration(node, source),
         "dart" => dart::declaration(node, source),
         "r" => r::declaration(node, source),
         "erlang" => erlang::declaration(node, source),
         "nix" => nix::declaration(node, source),
         "pascal" => pascal::declaration(node, source),
+        "powershell" => powershell::declaration(node, source),
+        "protobuf" => protobuf::declaration(node, source),
         "solidity" => solidity::declaration(node, source),
         _ if crate::treesitter::is_c_family_grammar(lang) => {
             crate::treesitter::c_family_declaration(node, source)

@@ -2704,6 +2704,9 @@ pub fn scan_storage(repo_path: &str) -> Result<StorageReport, CommandError> {
         is_truncated,
     );
 
+    #[cfg(not(test))]
+    crate::engine::maintenance::trigger_background_maintenance(repo.clone());
+
     Ok(StorageReport {
         repo_path: repo_path.to_string(),
         generated_at_epoch_secs: SystemTime::now()

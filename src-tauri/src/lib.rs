@@ -1050,8 +1050,6 @@ pub fn run() {
             cmd_session_alerts_visible,
             cmd_session_attention_standing,
             cmd_session_attention_answered,
-            cmd_lappi_settings,
-            cmd_lappi_settings_save,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,

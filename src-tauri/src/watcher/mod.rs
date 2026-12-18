@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -1272,6 +1273,25 @@ impl LoopEnv for RealLoopEnv {
     }
 }
 
+fn event_writes_own_head(event: &Event, git_dir: &Path) -> bool {
+    // Reading HEAD emits Access(Open/Close) on Linux inotify; reacting to
+    // access events would self-trigger refresh_tracked_branch in a tight loop.
+    if matches!(event.kind, notify::EventKind::Access(_)) {
+        return false;
+    }
+    if event.need_rescan() || event.paths.is_empty() {
+        return true;
+    }
+    let own_head = git_dir.join("HEAD");
+    event.paths.iter().any(|path| {
+        path == &own_head
+            || path
+                .strip_prefix(git_dir)
+                .ok()
+                .is_some_and(|rel| rel == Path::new("HEAD"))
+    })
+}
+
 fn run_watch_loop<F>(
     watcher: &RepoFileWatcher,
     ctx: WatchLoopContext,
@@ -1421,6 +1441,9 @@ where
                 let worktree = Path::new(&path);
                 // One canonicalize per batch — never per drained leftover.
                 let worktree_canonical = worktree.canonicalize().ok();
+                if event_writes_own_head(&event, &git_dir) {
+                    filter.refresh_tracked_branch(&git_dir);
+                }
                 reload_wanted |=
                     event_may_change_ignore_rules(&event, &internal_roots, filter.recursive());
                 revalidate_wanted |= event_writes_own_index(&event, &internal_roots)
@@ -1436,6 +1459,9 @@ where
                 while let Some(leftover) = env.try_next(watcher) {
                     significant |= match leftover {
                         Ok(event) => {
+                            if event_writes_own_head(&event, &git_dir) {
+                                filter.refresh_tracked_branch(&git_dir);
+                            }
                             reload_wanted |= event_may_change_ignore_rules(
                                 &event,
                                 &internal_roots,
@@ -4090,15 +4116,16 @@ mod tests {
         // prime_watcher).
         prime_watcher(&rx, &work_path, PRIME_DEADLINE);
 
-        // Retry-bounded assertion: write fresh uniquely-named refs until one
-        // triggers repo-changed, instead of betting delivery on exactly one
-        // write.
+        // Retry-bounded assertion: update the linked worktree's own tracked
+        // branch (`gitpulse-link`) until one triggers repo-changed, instead of
+        // betting delivery on exactly one write. (Unrelated sibling branches
+        // are intentionally filtered by CommonDirHub.)
         let ref_deadline = Instant::now() + PRIME_DEADLINE;
         let mut n = 0u32;
         loop {
             std::fs::write(
-                common_refs.join(format!("pulse_new_branch_{n}")),
-                "0".repeat(40),
+                common_refs.join("gitpulse-link"),
+                format!("{:040x}\n", n + 1),
             )
             .unwrap();
             n += 1;
