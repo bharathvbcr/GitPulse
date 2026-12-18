@@ -30,9 +30,14 @@
   // window event so App.svelte never statically imports `productTour` or
   // `ProductTour.svelte` into the entry chunk.
   onMount(() => {
-    const openWalkthrough = () => tour.open();
+    const openWalkthrough = () => tour.open("full");
+    const openQuickTour = () => tour.open("quick");
     window.addEventListener("waylode:open-walkthrough", openWalkthrough);
-    return () => window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+    window.addEventListener("waylode:open-quick-tour", openQuickTour);
+    return () => {
+      window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
+      window.removeEventListener("waylode:open-quick-tour", openQuickTour);
+    };
   });
 </script>
 

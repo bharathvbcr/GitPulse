@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 179 contracts over
+ * 468 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -109,6 +109,21 @@ const rust = (...parts) => path.join(REPO_ROOT, "src-tauri", "src", ...parts);
 const ts = (...parts) => path.join(REPO_ROOT, "src", "lib", ...parts);
 
 export const CONTRACTS = Object.freeze([
+  {
+    label: "doctor-summary",
+    rustPath: rust("doctor_summary.rs"),
+    tsPath: ts("tools", "doctorSummary.ts"),
+    structs: [
+      "BinaryCheck",
+      "StaleProcessCheck",
+      "McpDuplicateCheck",
+      "WaylodeDoctorSummary",
+      "DoctorStaleProcessTarget",
+      "DoctorMcpConfigTarget",
+      "DoctorFixPlan",
+      "DoctorFixApplyResult",
+    ],
+  },
   { label: "global-hygiene", rustPath: rust("storage", "hygiene", "global.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["ReclaimScopes", "CloneBudget", "CleanerConfig", "CleanerCandidate", "CleanerInventory", "CleanerItem", "CleanerRun", "CleanerState"] },
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },

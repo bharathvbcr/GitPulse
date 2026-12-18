@@ -18,7 +18,12 @@
     Search,
   } from "@lucide/svelte";
   import { isTauri } from "../../platform";
-  import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
+  import {
+    productTour,
+    TOUR_STEPS,
+    tourStepsForProfile,
+    type ProductTourStore,
+  } from "../../tools/productTour";
   import {
     cancelInstall,
     onboardingStore,
@@ -150,7 +155,10 @@
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
   );
 
-  const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
+  const activeSteps = $derived(tourStepsForProfile($tour.profile));
+  const isQuickTour = $derived($tour.profile === "quick");
+  const isLastStep = $derived($tour.step >= activeSteps.length - 1);
+  const step = $derived(activeSteps[$tour.step] ?? activeSteps[0]);
   const chapter = $derived(TOUR_CHAPTERS[step]);
   const live = $derived(step !== "welcome" && step !== "ready");
   const selector = $derived.by(() => {
@@ -433,7 +441,7 @@
       <header class="flex items-center justify-between gap-3 shrink-0">
         <span class="text-xs text-textMuted flex items-center gap-2">
           <Compass size={16} class="text-accent shrink-0" />
-          <span>Walkthrough · {$tour.step + 1} of {TOUR_STEPS.length}</span>
+          <span>{isQuickTour ? "Quick tour" : "Walkthrough"} · {$tour.step + 1} of {activeSteps.length}</span>
           <span class="text-faint hidden sm:inline">· {chapter.shortLabel}</span>
         </span>
         <button
@@ -447,7 +455,7 @@
       </header>
 
       <nav class="flex items-center gap-1.5 shrink-0" aria-label="Walkthrough steps">
-        {#each TOUR_STEPS as stepId, index (stepId)}
+        {#each activeSteps as stepId, index (stepId)}
           {@const meta = TOUR_CHAPTERS[stepId]}
           <button
             type="button"
@@ -456,7 +464,7 @@
               : index < $tour.step
                 ? 'bg-accent/60 hover:bg-accent/80'
                 : 'bg-border hover:bg-textMuted/40'}"
-            aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}
+            aria-label={`Step ${index + 1} of ${activeSteps.length}: ${meta.title}`}
             aria-current={index === $tour.step ? "step" : undefined}
             title={`${index + 1}. ${meta.shortLabel}`}
             onclick={() => void jumpTo(index)}
@@ -883,10 +891,22 @@
       {/if}
 
       <footer class="flex items-center justify-between gap-3 pt-3 shrink-0">
-        <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
+        <div class="flex items-center gap-2">
+          <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
+          {#if isQuickTour}
+            <button
+              type="button"
+              class="text-xs text-textMuted hover:text-textPrimary"
+              onclick={() => tour.switchToFull()}
+              data-testid="tour-switch-full"
+            >
+              Full walkthrough ({TOUR_STEPS.length} steps)
+            </button>
+          {/if}
+        </div>
         <div class="flex gap-2">
           <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
-          {#if step === "ready"}
+          {#if isLastStep}
             <button type="button" class="gp-btn-primary" onclick={() => tour.finish()}>Finish</button>
           {:else}
             <button type="button" class="gp-btn-primary" onclick={() => move(true)}>

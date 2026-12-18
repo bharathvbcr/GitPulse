@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor_summary;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -789,6 +790,9 @@ pub fn run() {
             cmd_cleaner_scan,
             cmd_cleaner_run,
             cmd_cleaner_cancel,
+            cmd_waylode_doctor_summary,
+            cmd_waylode_doctor_fix_plan,
+            cmd_waylode_doctor_apply_plan,
             cmd_hygiene_prepare,
             cmd_hygiene_cancel,
             cmd_hygiene_execute,

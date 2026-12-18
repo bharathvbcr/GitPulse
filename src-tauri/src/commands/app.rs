@@ -809,3 +809,38 @@ pub async fn cmd_cleaner_cancel() -> Result<crate::storage::hygiene::global::Cle
 {
     off_thread(|| crate::storage::hygiene::global::service()?.cancel()).await
 }
+
+/// Read-only environment health summary for the Welcome Launchpad and Setup
+/// rail. Never kills processes or edits files.
+#[tauri::command(async)]
+pub async fn cmd_waylode_doctor_summary(
+) -> Result<crate::doctor_summary::WaylodeDoctorSummary, IpcError> {
+    off_thread(|| Ok(crate::doctor_summary::build_doctor_summary())).await
+}
+
+/// Read-only remediation preview returning the exact stale MCP processes and
+/// MCP host config files eligible for repair along with a binding SHA-256 plan
+/// digest.
+#[tauri::command(async)]
+pub async fn cmd_waylode_doctor_fix_plan() -> Result<crate::doctor_summary::DoctorFixPlan, IpcError>
+{
+    off_thread(|| Ok(crate::doctor_summary::build_doctor_fix_plan())).await
+}
+
+/// Applies a previewed doctor remediation plan after recomputing the live plan
+/// on the backend, verifying the exact target list and digest match, and
+/// obtaining explicit approval in a native OS dialog (`desktop::confirm::native`)
+/// that webview script cannot click. Never accepts a webview `confirmed` flag.
+#[tauri::command(async)]
+pub async fn cmd_waylode_doctor_apply_plan(
+    plan: crate::doctor_summary::DoctorFixPlan,
+) -> Result<crate::doctor_summary::DoctorFixApplyResult, IpcError> {
+    off_thread(move || {
+        crate::doctor_summary::apply_doctor_fix_plan_confirmed(
+            &plan,
+            &crate::desktop::confirm::native,
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}

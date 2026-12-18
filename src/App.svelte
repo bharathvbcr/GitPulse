@@ -110,7 +110,14 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import {
+    loadCrashReportDialog,
+    loadDoctorSummaryCard,
+    loadInterruptedAgentsNotice,
+    loadSlotHost,
+    loadWorkspacePresetPicker,
+    warmLazyChunks,
+  } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -1877,54 +1884,145 @@
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
-      <!-- Ambient brand glow behind the hero card. -->
+    <div
+      class="gp-welcome flex-1 flex flex-col items-center justify-center p-6 lg:p-10 bg-background select-none relative overflow-y-auto"
+      data-testid="welcome-launchpad"
+    >
+      <!-- Ambient brand glow behind the launchpad. -->
       <div
         aria-hidden="true"
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
+      <div class="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-start relative">
+        <section
+          class="gp-welcome-card gp-glass gp-view lg:col-span-7 w-full flex flex-col items-center text-center space-y-6 relative"
+          aria-label="Repositories"
+        >
+          <Logo size={68} variant="badge" animated />
 
-        <div>
-          <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
-          <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
-        </div>
+          <div>
+            <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
+            <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust &amp; Svelte</p>
+          </div>
 
-        <div class="w-full flex gap-3">
-          <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
-          >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
-          </button>
-        </div>
+          <div class="w-full flex flex-wrap gap-3">
+            <button
+              type="button"
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button type="button" onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
 
-        {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
-            <div class="flex items-center gap-1.5 gp-label mb-2">
-              <Clock size={12} />
-              <span>Recent repositories</span>
+          {#if $repoStore.recentRepos.length > 0}
+            <div class="w-full text-left pt-4">
+              <div class="flex items-center gap-1.5 gp-label mb-2">
+                <Clock size={12} />
+                <span>Recent repositories</span>
+              </div>
+              <div class="space-y-1.5">
+                {#each $repoStore.recentRepos as repo (repo)}
+                  <button
+                    type="button"
+                    onclick={() => repoStore.openRepo(repo)}
+                    class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
+                  >
+                    <span class="font-medium truncate">{displayName(repo)}</span>
+                    <span class="text-micro text-textMuted font-mono truncate max-w-xs">{repo}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
-            <div class="space-y-1.5">
-              {#each $repoStore.recentRepos as repo}
+          {/if}
+        </section>
+
+        <aside
+          class="gp-glass gp-view lg:col-span-5 w-full rounded-2xl p-5 border border-edge space-y-4 text-left relative"
+          aria-label="Setup and diagnostics"
+          data-testid="welcome-setup-rail"
+        >
+          <div>
+            <h2 class="text-sm font-semibold text-textPrimary">Setup &amp; Diagnostics</h2>
+            <p class="text-xs text-textMuted mt-0.5">
+              Check companion tools, fix MCP issues in-app, or launch a quick walkthrough.
+            </p>
+          </div>
+
+          <LazyMount
+            load={loadDoctorSummaryCard}
+            name="Environment diagnostics"
+            props={{ onOpenSetup: () => openSetupWizard("devmap", "explain") }}
+          />
+
+          <div class="rounded-xl bg-surface p-3.5 border border-edge space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-textPrimary">DevCouncil &amp; Manvi setup</div>
+              {#if $showFirstRunCard}
                 <button
-                  onclick={() => repoStore.openRepo(repo)}
-                  class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
+                  type="button"
+                  class="text-micro text-textMuted hover:text-textPrimary"
+                  onclick={() => void dismissFirstRun()}
+                  data-testid="welcome-dismiss-setup"
                 >
-                  <span class="font-medium truncate">{displayName(repo)}</span>
-                  <span class="text-micro text-textMuted font-mono truncate max-w-xs">{repo}</span>
+                  Dismiss
                 </button>
-              {/each}
+              {/if}
+            </div>
+            <p class="text-micro text-textMuted leading-relaxed">
+              Install DevCouncil (DevMap + Analysis suite) and Manvi, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — no open repository required.
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => openSetupWizard("devmap", "explain")}
+                data-testid="welcome-install-stack"
+              >
+                Install DevCouncil &amp; Manvi
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => openSetupWizard("devmap", "connect")}
+                data-testid="welcome-connect-agent"
+              >
+                Connect agent
+              </button>
             </div>
           </div>
-        {/if}
+
+          <div class="rounded-xl bg-surface p-3.5 border border-edge space-y-2">
+            <div class="text-xs font-semibold text-textPrimary">Guided walkthrough</div>
+            <p class="text-micro text-textMuted leading-relaxed">
+              Learn repositories, core views, agent setup, and keyboard shortcuts on demand.
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn text-meta px-2.5 py-1"
+                onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-quick-tour"))}
+                data-testid="welcome-quick-tour"
+              >
+                Quick tour (4 steps)
+              </button>
+              <button
+                type="button"
+                class="text-micro text-textMuted hover:text-textPrimary"
+                onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+                data-testid="welcome-full-tour"
+              >
+                Full walkthrough
+              </button>
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   {:else}
