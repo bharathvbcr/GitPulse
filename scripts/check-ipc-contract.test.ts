@@ -414,11 +414,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
-    // 477 with the four unified runtime dependency catalog commands:
+    // 471 after Stage 3 native GPUI view migration deleted cmd_lappi_settings
+    // and cmd_lappi_settings_save (replaced by crates/waylode-gpui-views).
+    // 475 with the four unified runtime dependency catalog commands:
     // cmd_runtime_deps_preflight, cmd_runtime_dep_install_plan,
     // cmd_runtime_dep_install_run, and cmd_runtime_dep_install_cancel.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(477);
+    expect(found.size).toBe(475);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

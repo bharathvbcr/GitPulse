@@ -1,0 +1,124 @@
+{
+  "view": "LappiSettingsView",
+  "gpui_version": "0.3.0",
+  "platform": "linux-x86_64",
+  "harness": "headless TestAppContext + VisualTestContext + InMemoryLappiBackend",
+  "runs": 7,
+  "updates_per_run": 25,
+  "idle_window_ms": 80,
+  "initial_render_ms": {
+    "min": 0.3945,
+    "p25": 0.4375,
+    "median": 0.5088,
+    "p50": 0.5088,
+    "p75": 0.6106,
+    "iqr": 0.173,
+    "p95": 0.6653,
+    "max": 0.6837
+  },
+  "state_update_frame_ms": {
+    "min": 0.0853,
+    "p25": 0.0899,
+    "median": 0.0936,
+    "p50": 0.0936,
+    "p75": 0.1059,
+    "iqr": 0.016,
+    "p95": 0.1628,
+    "max": 0.484
+  },
+  "rss_mib": {
+    "min": 5.5195,
+    "p25": 5.6836,
+    "median": 5.707,
+    "p50": 5.707,
+    "p75": 5.7207,
+    "iqr": 0.0371,
+    "p95": 5.732,
+    "max": 5.7344
+  },
+  "peak_rss_mib": {
+    "min": 74.4648,
+    "p25": 74.4648,
+    "median": 74.4648,
+    "p50": 74.4648,
+    "p75": 74.4648,
+    "iqr": 0.0,
+    "p95": 74.4648,
+    "max": 74.4648
+  },
+  "idle_cpu_pct": {
+    "min": 0.0785,
+    "p25": 0.0903,
+    "median": 0.0972,
+    "p50": 0.0972,
+    "p75": 0.1065,
+    "iqr": 0.0162,
+    "p95": 0.1374,
+    "max": 0.1482
+  },
+  "samples": [
+    {
+      "run": 1,
+      "initial_render_ms": 0.5988,
+      "state_update_frame_p50_ms": 0.0935,
+      "state_update_frame_p95_ms": 0.1518,
+      "rss_mib": 5.5195,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.0785
+    },
+    {
+      "run": 2,
+      "initial_render_ms": 0.6837,
+      "state_update_frame_p50_ms": 0.094,
+      "state_update_frame_p95_ms": 0.1497,
+      "rss_mib": 5.6719,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.0972
+    },
+    {
+      "run": 3,
+      "initial_render_ms": 0.6223,
+      "state_update_frame_p50_ms": 0.0915,
+      "state_update_frame_p95_ms": 0.166,
+      "rss_mib": 5.6953,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.0885
+    },
+    {
+      "run": 4,
+      "initial_render_ms": 0.3945,
+      "state_update_frame_p50_ms": 0.0962,
+      "state_update_frame_p95_ms": 0.15,
+      "rss_mib": 5.707,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.1482
+    },
+    {
+      "run": 5,
+      "initial_render_ms": 0.4105,
+      "state_update_frame_p50_ms": 0.0941,
+      "state_update_frame_p95_ms": 0.1546,
+      "rss_mib": 5.7148,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.1009
+    },
+    {
+      "run": 6,
+      "initial_render_ms": 0.5088,
+      "state_update_frame_p50_ms": 0.0955,
+      "state_update_frame_p95_ms": 0.157,
+      "rss_mib": 5.7266,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.1121
+    },
+    {
+      "run": 7,
+      "initial_render_ms": 0.4645,
+      "state_update_frame_p50_ms": 0.0935,
+      "state_update_frame_p95_ms": 0.1586,
+      "rss_mib": 5.7344,
+      "peak_rss_mib": 74.4648,
+      "idle_cpu_pct": 0.0922
+    }
+  ]
+}

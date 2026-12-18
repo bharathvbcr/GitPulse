@@ -21,6 +21,7 @@ use tree_sitter::Node;
 pub(crate) mod csharp;
 pub(crate) mod dart;
 pub mod erlang;
+pub mod hcl;
 pub(crate) mod java;
 pub(crate) mod jvm_dotnet;
 pub(crate) mod kotlin;
@@ -28,6 +29,8 @@ pub mod lua;
 pub mod nix;
 pub mod pascal;
 pub(crate) mod php;
+pub mod powershell;
+pub mod protobuf;
 pub mod r;
 pub(crate) mod ruby;
 pub mod scala;
@@ -64,6 +67,7 @@ pub(crate) fn extract_calls(
         "csharp" => csharp::extract_csharp_call(node, source, file_symbol_name, calls, references),
         "dart" => dart::extract_dart_call(node, source, file_symbol_name, calls, references),
         "erlang" => erlang::extract_erlang_call(node, source, file_symbol_name, calls, references),
+        "hcl" => hcl::extract_hcl_call(node, source, file_symbol_name, calls, references),
         "java" => java::extract_java_call(node, source, file_symbol_name, calls, references),
         "kotlin" => kotlin::extract_kotlin_call(node, source, file_symbol_name, calls, references),
         // Luau is a Lua superset and shares its node kinds; verified identical
@@ -72,6 +76,12 @@ pub(crate) fn extract_calls(
         "nix" => nix::extract_nix_call(node, source, file_symbol_name, calls, references),
         "pascal" => pascal::extract_pascal_call(node, source, file_symbol_name, calls, references),
         "php" => php::extract_php_calls(node, source, file_symbol_name, calls, references),
+        "powershell" => {
+            powershell::extract_powershell_call(node, source, file_symbol_name, calls, references)
+        }
+        "protobuf" => {
+            protobuf::extract_protobuf_call(node, source, file_symbol_name, calls, references)
+        }
         "r" => r::extract_r_call(node, source, file_symbol_name, calls, references),
         "ruby" => ruby::extract_ruby_calls(node, source, file_symbol_name, calls, references),
         "scala" => scala::extract_scala_call(node, source, file_symbol_name, calls, references),

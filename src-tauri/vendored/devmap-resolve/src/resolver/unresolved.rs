@@ -320,6 +320,12 @@ impl Resolver {
             .split('.')
             .next()
             .unwrap_or(trimmed)
+            .split("?->")
+            .next()
+            .unwrap_or(trimmed)
+            .split("->")
+            .next()
+            .unwrap_or(trimmed)
             .split('/')
             .next()
             .unwrap_or(trimmed)
@@ -480,10 +486,11 @@ impl Resolver {
             // scope wrote may not speak for a same-named binding in another.
             let qualifier = self.qualifier_declared_in(file_path, scope, typed);
             if let Some(qualifier) = qualifier {
+                let root = qualifier.split("::").next().unwrap_or(qualifier);
                 if let Some(module) = self
                     .external_imports
                     .get(file_path)
-                    .and_then(|imports| imports.get(qualifier))
+                    .and_then(|imports| imports.get(qualifier).or_else(|| imports.get(root)))
                 {
                     return UnresolvedClass::External {
                         module: module.clone(),
@@ -494,7 +501,9 @@ impl Resolver {
                 if self
                     .unindexed_local_imports
                     .get(file_path)
-                    .is_some_and(|imports| imports.contains_key(qualifier))
+                    .is_some_and(|imports| {
+                        imports.contains_key(qualifier) || imports.contains_key(root)
+                    })
                 {
                     return UnresolvedClass::Unresolved;
                 }

@@ -264,27 +264,6 @@ pub async fn cmd_session_alerts_save(
     .await
 }
 
-/// The two Lappi switches, with what recording has done this process.
-///
-/// Both default to off. The view travels with the switches for the same
-/// reason session alerts do: "recording on, nothing written" and "recording
-/// on, stopped at the store cap" look the same from a switch alone.
-#[tauri::command(async)]
-pub async fn cmd_lappi_settings() -> Result<crate::lappi::LappiView, IpcError> {
-    off_thread(|| Ok(crate::lappi::view())).await
-}
-
-#[tauri::command(async)]
-pub async fn cmd_lappi_settings_save(
-    settings: crate::tool_config::LappiSettings,
-) -> Result<crate::lappi::LappiView, IpcError> {
-    off_thread(move || {
-        crate::tool_config::set_lappi_settings(settings)?;
-        Ok(crate::lappi::view())
-    })
-    .await
-}
-
 /// Host load as this app sees it: the sensor state with the last-known
 /// pressure and its age, the readings, and — when this process writes the
 /// snapshot — its sessions, launched trees, memguard and orphans

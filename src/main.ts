@@ -14,7 +14,8 @@ import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
 import { interfaceStore } from "./lib/stores/interfaceStore";
 import { repoStore } from "./lib/stores/repoStore";
-import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
+import { configureReadCancellation, configureSharedReads, configureTransportInvoke } from "./lib/ipc/invoke";
+import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
 
@@ -25,6 +26,9 @@ applyPlatformClass();
 configureSharedReads(SHARED_READ_COMMANDS);
 // Likewise the reads the backend can stop once their last caller has gone.
 configureReadCancellation(CANCELLABLE_READ_COMMANDS, cancelRead);
+// Route bridged commands to the Stage 2 GPUI shell when present; injected here
+// so the status popover's import closure never pulls in `gpuiBridge.ts`.
+configureTransportInvoke(createTransportInvoke);
 
 // Ask the backend which host this is before anything platform-gated renders.
 // Fire-and-forget on purpose: the store starts at a conservative fallback that
