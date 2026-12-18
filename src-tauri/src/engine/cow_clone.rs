@@ -737,13 +737,24 @@ thread_local! {
 /// Whether a test has ruled out every clone primitive on this thread, so the
 /// byte-copy path runs on a filesystem that could clone.
 #[cfg(test)]
-fn byte_copy_forced() -> bool {
+pub(crate) fn is_byte_copy_forced() -> bool {
     FORCE_BYTE_COPY.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn byte_copy_forced() -> bool {
+    is_byte_copy_forced()
 }
 
 #[cfg(not(test))]
 fn byte_copy_forced() -> bool {
     false
+}
+
+/// Whether a test has enabled emulated per-file cloning on this thread.
+#[cfg(test)]
+pub(crate) fn is_clone_emulated() -> bool {
+    EMULATE_CLONE.with(std::cell::Cell::get)
 }
 
 /// Runs `body` as if this filesystem could not clone (Windows, ext4, a
@@ -928,48 +939,64 @@ fn estimate_allocated(
 
 /// One file cloned rather than copied, where this platform can.
 fn try_clone_file(src: &Path, dst: &Path) -> bool {
+    clone_primitive(src, dst)
+}
+
+/// This platform's per-file CoW clone primitive: `clonefile(2)` on macOS,
+/// `ioctl(FICLONE)` on Linux, and `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS.
+pub(crate) fn clone_primitive(src: &Path, dst: &Path) -> bool {
     if byte_copy_forced() {
         return false;
     }
-    if clone_primitive(src, dst) {
-        return true;
-    }
-    #[cfg(test)]
-    if EMULATE_CLONE.with(std::cell::Cell::get) {
-        return fs::copy(src, dst).is_ok();
-    }
-    false
-}
-
-/// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
-/// none elsewhere.
-fn clone_primitive(src: &Path, dst: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
-            if let (Ok(src_c), Ok(dst_c)) = (CString::new(src_s), CString::new(dst_s)) {
-                // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-                if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-                    return true;
+    let cloned = {
+        #[cfg(target_os = "macos")]
+        {
+            if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
+                if let (Ok(src_c), Ok(dst_c)) = (CString::new(src_s), CString::new(dst_s)) {
+                    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
+                    if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
+                        true
+                    } else {
+                        let _ = fs::remove_file(dst);
+                        false
+                    }
+                } else {
+                    false
                 }
-                let _ = fs::remove_file(dst);
+            } else {
+                false
             }
         }
-        false
+        #[cfg(target_os = "linux")]
+        {
+            try_linux_ficlone(src, dst).unwrap_or(false)
+        }
+        #[cfg(windows)]
+        {
+            try_windows_refs_duplicate_extents(src, dst).unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = (src, dst);
+            false
+        }
+    };
+    #[cfg(test)]
+    if !cloned && EMULATE_CLONE.with(std::cell::Cell::get) {
+        if fs::copy(src, dst).is_ok() {
+            if let Ok(meta) = fs::metadata(src) {
+                let _ = fs::set_permissions(dst, meta.permissions());
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(file) = fs::OpenOptions::new().write(true).open(dst) {
+                        let _ = file.set_modified(modified);
+                    }
+                }
+            }
+            return true;
+        }
+        let _ = fs::remove_file(dst);
     }
-    #[cfg(target_os = "linux")]
-    {
-        try_linux_ficlone(src, dst).unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        try_windows_refs_duplicate_extents(src, dst).unwrap_or(false)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = (src, dst);
-        false
-    }
+    cloned
 }
 
 /// Copy-on-Write backend detected for a filesystem path.
@@ -1294,7 +1321,8 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
     }
 
     let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
-    let src_len = src_file.metadata().map_err(|_| ())?.len();
+    let src_meta = src_file.metadata().map_err(|_| ())?;
+    let src_len = src_meta.len();
     let dst_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1303,6 +1331,9 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
         .map_err(|_| ())?;
 
     if src_len == 0 {
+        if let Ok(modified) = src_meta.modified() {
+            let _ = dst_file.set_modified(modified);
+        }
         return Ok(true);
     }
 
@@ -1338,6 +1369,9 @@ fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()
         )
     };
     if ok != 0 && dst_file.set_len(src_len).is_ok() {
+        if let Ok(modified) = src_meta.modified() {
+            let _ = dst_file.set_modified(modified);
+        }
         Ok(true)
     } else {
         drop(dst_file);
@@ -1503,8 +1537,19 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        if let Ok(meta) = src_file.metadata() {
+            if dst_file.set_permissions(meta.permissions()).is_err() {
+                drop(dst_file);
+                let _ = fs::remove_file(dst);
+                return Ok(false);
+            }
+            if let Ok(modified) = meta.modified() {
+                let _ = dst_file.set_modified(modified);
+            }
+        }
         Ok(true)
     } else {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }
