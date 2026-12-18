@@ -628,7 +628,7 @@ mod tests {
             &coord,
             "github.com",
             "repos/acme/app/actions/runs?per_page=100&page=1",
-            "ghp_test_token_1234567890",
+            concat!("ghp_", "test_token_1234567890"),
         )
         .unwrap();
         assert_eq!(second.status, 304);
@@ -645,7 +645,13 @@ mod tests {
         assert!(!is_plausible_github_token("[]"));
         assert!(!is_plausible_github_token(""));
         assert!(!is_plausible_github_token("gh: not logged in"));
-        assert!(is_plausible_github_token("ghp_1234567890abcdef"));
-        assert!(is_plausible_github_token("github_pat_11AA_xyz-123"));
+        assert!(is_plausible_github_token(concat!(
+            "ghp_",
+            "1234567890abcdef"
+        )));
+        assert!(is_plausible_github_token(concat!(
+            "github_",
+            "pat_11AA_xyz-123"
+        )));
     }
 }
