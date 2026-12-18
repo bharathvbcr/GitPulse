@@ -41,7 +41,7 @@ export interface RepoDirEntry {
 
 export interface RepoDirListing {
   readonly prefix: string;
-  readonly entries: readonly RepoDirEntry[];
+  readonly entries: RepoDirEntry[];
   readonly total_entries: number;
   readonly next_cursor: number | null;
   readonly total_files: number;
@@ -49,7 +49,7 @@ export interface RepoDirListing {
 }
 
 export interface RepoFileSearchResult {
-  readonly files: readonly string[];
+  readonly files: string[];
   readonly total_matches: number;
   readonly truncated: boolean;
   readonly catalog_truncated: boolean;

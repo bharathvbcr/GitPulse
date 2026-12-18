@@ -3,6 +3,8 @@
 //! bounded directory slices, server-side ranked search, truncation metadata,
 //! and repeated-run latency / RSS bounds.
 
+mod common;
+
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,6 +12,7 @@ use std::time::Instant;
 use waylode_lib::engine::file_catalog::{
     evict_repo, list_repo_dir, search_repo_files, trim_idle, MAX_DIR_LIMIT, MAX_SEARCH_LIMIT,
 };
+use waylode_lib::procguard::LockedSpawn;
 
 fn git_in(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -19,7 +22,7 @@ fn git_in(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
+        .output_locked()
         .expect("run git");
     assert!(
         out.status.success(),
@@ -38,7 +41,7 @@ fn seed_monorepo_index(dir: &Path, file_count: usize) {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .expect("spawn update-index");
     {
         let stdin = child.stdin.as_mut().expect("stdin pipe");
@@ -103,7 +106,10 @@ fn monorepo_250k_catalog_dir_listing_search_and_repeated_runs() {
             rss_deltas_kib.push(a.saturating_sub(b));
         }
 
-        assert!(!root.truncated, "run {run}: 250k is below 1M safety ceiling");
+        assert!(
+            !root.truncated,
+            "run {run}: 250k is below 1M safety ceiling"
+        );
         assert_eq!(root.total_files, 250_002);
         assert!(root.entries.len() <= MAX_DIR_LIMIT);
         assert_eq!(root.entries.len(), 2);

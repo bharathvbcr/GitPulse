@@ -595,9 +595,7 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
 }
 
 fn normalize_prefix(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .trim_matches('/')
-        .to_string()
+    raw.replace('\\', "/").trim_matches('/').to_string()
 }
 
 fn is_safe_repo_entry(entry: &str) -> bool {
@@ -747,10 +745,7 @@ fn read_catalog_stamp(repo: &Path) -> Option<CatalogStamp> {
     })
 }
 
-fn build_catalog_for_repo(
-    repo: &Path,
-    max_files: usize,
-) -> Result<RepoFileCatalog, CommandError> {
+fn build_catalog_for_repo(repo: &Path, max_files: usize) -> Result<RepoFileCatalog, CommandError> {
     let mut observer = LsFilesObserver::new(max_files);
     let run = git_cli::git_observed(
         repo,
@@ -815,7 +810,12 @@ impl CatalogLru {
         }
     }
 
-    fn get(&mut self, repo: &Path, stamp: &CatalogStamp, now: Instant) -> Option<Arc<RepoFileCatalog>> {
+    fn get(
+        &mut self,
+        repo: &Path,
+        stamp: &CatalogStamp,
+        now: Instant,
+    ) -> Option<Arc<RepoFileCatalog>> {
         let pos = self.entries.iter().position(|entry| entry.repo == repo)?;
         let fresh = self.entries[pos].stamp == *stamp
             && now.saturating_duration_since(self.entries[pos].built_at) < CATALOG_TTL;
@@ -829,7 +829,13 @@ impl CatalogLru {
         Some(catalog)
     }
 
-    fn put(&mut self, repo: PathBuf, stamp: CatalogStamp, catalog: Arc<RepoFileCatalog>, now: Instant) {
+    fn put(
+        &mut self,
+        repo: PathBuf,
+        stamp: CatalogStamp,
+        catalog: Arc<RepoFileCatalog>,
+        now: Instant,
+    ) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.repo == repo) {
             self.entries.remove(pos);
         }
@@ -951,7 +957,7 @@ pub fn evict_repo(repo_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procguard::CommandExt;
+    use crate::procguard::LockedSpawn;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -963,7 +969,7 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
+            .output_locked()
             .expect("run git");
         assert!(
             out.status.success(),
@@ -1095,8 +1101,8 @@ mod tests {
     fn rejects_non_repository_directory_loudly() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().to_string_lossy().to_string();
-        let err = list_repo_dir(&path, "", None, None, false)
-            .expect_err("non-git dir must fail loudly");
+        let err =
+            list_repo_dir(&path, "", None, None, false).expect_err("non-git dir must fail loudly");
         assert!(!err.message().is_empty());
     }
 }
