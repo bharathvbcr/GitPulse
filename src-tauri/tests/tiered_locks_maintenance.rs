@@ -126,7 +126,7 @@ fn linked_worktrees_stage_and_commit_concurrently_while_common_lock_is_held() {
     // All worktree-local operations finished while `_common_guard` was still held!
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < common::env::coverage_relaxed(Duration::from_secs(30)),
         "worktree-local ops took too long ({elapsed:?})"
     );
     drop(_common_guard);
