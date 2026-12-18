@@ -102,21 +102,72 @@ fn kotlin_return(callable: Node) -> Option<Node> {
     None
 }
 
+/// A Kotlin expression-body function with no written return type whose body is
+/// a direct constructor call: `private fun zqBuild() = ZqService()`.
+fn kotlin_expr_body_return(callable: Node, source: &str) -> Option<String> {
+    if callable.kind() != "function_declaration" {
+        return None;
+    }
+    let mut cursor = callable.walk();
+    let body = callable
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "function_body")?;
+    let mut raw_cur = body.walk();
+    if !body.children(&mut raw_cur).any(|child| child.kind() == "=") {
+        return None;
+    }
+    if body.named_child_count() != 1 {
+        return None;
+    }
+    let expr = body.named_child(0)?;
+    if expr.kind() != "call_expression" {
+        return None;
+    }
+    let callee = expr.named_child(0)?;
+    let name_node = match callee.kind() {
+        "identifier" => callee,
+        "navigation_expression" => {
+            let count = callee.named_child_count();
+            callee.named_child(u32::try_from(count.checked_sub(1)?).ok()?)?
+        }
+        _ => return None,
+    };
+    if name_node.kind() != "identifier" {
+        return None;
+    }
+    let text = name_node.utf8_text(source.as_bytes()).ok()?.trim();
+    (!text.is_empty()
+        && text.len() <= MAX_RETURN_TYPE_BYTES
+        && text.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+    .then(|| text.to_string())
+}
+
 /// The written return type of `callable`, trimmed, or `None`.
 ///
 /// Grammar fields, as declared by each grammar's `node-types.json`: Go
-/// `result`, Java `type`, and `return_type` for TypeScript, Python and Rust.
+/// `result`, Java and C/C++ `type`, and `return_type` for TypeScript, Python
+/// and Rust.
 fn written_return(callable: Node, source: &str) -> Option<String> {
-    let node = callable
+    let Some(node) = callable
         .child_by_field_name("return_type")
         .or_else(|| callable.child_by_field_name("result"))
         .or_else(|| {
-            (callable.kind() == "method_declaration")
-                .then(|| callable.child_by_field_name("type"))
-                .flatten()
+            matches!(
+                callable.kind(),
+                "method_declaration" | "function_definition"
+            )
+            .then(|| {
+                callable
+                    .child_by_field_name("type")
+                    .or_else(|| callable.child_by_field_name("returns"))
+            })
+            .flatten()
         })
         .or_else(|| swift_return(callable))
-        .or_else(|| kotlin_return(callable))?;
+        .or_else(|| kotlin_return(callable))
+    else {
+        return kotlin_expr_body_return(callable, source);
+    };
     let node = if node.kind() == "parameter_list" {
         // Go's parenthesised result list. One unnamed result is a type in
         // parentheses; anything more — `(T, error)` — is a tuple the caller
@@ -238,5 +289,76 @@ mod tests {
         assert_eq!(return_of("f.rs", source, "new").as_deref(), Some("Self"));
         assert_eq!(return_of("f.rs", source, "make").as_deref(), Some("Svc"));
         assert_eq!(return_of("f.rs", source, "unit"), None);
+    }
+
+    #[test]
+    fn c_reads_value_pointer_struct_and_void_returns() {
+        let source = "struct Lease { int id; };\n\
+                      typedef struct Lease Lease;\n\
+                      Lease make_val(void) { Lease l = {0}; return l; }\n\
+                      Lease *make_ptr(void) { return 0; }\n\
+                      struct Lease *make_struct_ptr(void) { return 0; }\n\
+                      const struct Lease *make_const_ptr(void) { return 0; }\n\
+                      void noop(void) {}\n";
+        assert_eq!(
+            return_of("f.c", source, "make_val").as_deref(),
+            Some("Lease")
+        );
+        assert_eq!(
+            return_of("f.c", source, "make_ptr").as_deref(),
+            Some("Lease")
+        );
+        assert_eq!(
+            return_of("f.c", source, "make_struct_ptr").as_deref(),
+            Some("struct Lease")
+        );
+        assert_eq!(
+            return_of("f.c", source, "make_const_ptr").as_deref(),
+            Some("struct Lease")
+        );
+        assert_eq!(return_of("f.c", source, "noop").as_deref(), Some("void"));
+    }
+
+    #[test]
+    fn cpp_reads_smart_pointer_returns_and_skips_ctor_dtor() {
+        let source = "class Lease {\n\
+                      public:\n\
+                          Lease() {}\n\
+                          ~Lease() {}\n\
+                          Lease clone() { return *this; }\n\
+                      };\n\
+                      std::unique_ptr<Lease> make_unique_lease() { return nullptr; }\n\
+                      std::shared_ptr<Lease> make_shared_lease() { return nullptr; }\n\
+                      void reset() {}\n";
+        assert_eq!(
+            return_of("f.cpp", source, "clone").as_deref(),
+            Some("Lease")
+        );
+        assert_eq!(
+            return_of("f.cpp", source, "make_unique_lease").as_deref(),
+            Some("std::unique_ptr<Lease>")
+        );
+        assert_eq!(
+            return_of("f.cpp", source, "make_shared_lease").as_deref(),
+            Some("std::shared_ptr<Lease>")
+        );
+        assert_eq!(return_of("f.cpp", source, "reset").as_deref(), Some("void"));
+        // Constructors and destructors have no return type.
+        let extracted = extract_file("f.cpp", source);
+        let ctor_dtor_returns: Vec<_> = extracted
+            .symbols
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    crate::model::SymbolKind::Function | crate::model::SymbolKind::Method
+                ) && (s.name == "Lease" || s.name == "~Lease")
+            })
+            .filter_map(|s| s.return_type.as_deref())
+            .collect();
+        assert!(
+            ctor_dtor_returns.is_empty(),
+            "constructors and destructors must have no return_type, got {ctor_dtor_returns:?}"
+        );
     }
 }
