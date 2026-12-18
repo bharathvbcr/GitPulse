@@ -9,7 +9,7 @@ import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
-import type { DiffPayload, RepoSession } from "./storeTypes";
+import type { DiffPayload, RangeDiffMode, RepoSession } from "./storeTypes";
 
 export type ViewSessionPatch =
   | Partial<RepoSession>
@@ -144,17 +144,48 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
-  function selectRangeDiff(from: string, to: string): Promise<void> {
+  function selectRange(
+    from: string,
+    to: string,
+    mode: RangeDiffMode = "three_dot",
+    filePath: string | null = null,
+  ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
-      filePath: `${from}...${to}`,
+        invoke<DiffPayload>("cmd_get_range_diff", {
+          repoPath,
+          from,
+          to,
+          mode,
+          filePath,
+        }),
+      filePath,
       commitId: null,
+      rangeFrom: from,
+      rangeTo: to,
+      rangeMode: mode,
       isStaged: false,
       kind: "range",
       history: "always",
     });
+  }
+
+  function selectRangeDiff(
+    from: string,
+    to: string,
+    mode: RangeDiffMode = "three_dot",
+  ): Promise<void> {
+    return selectRange(from, to, mode, null);
+  }
+
+  function selectRangeFileDiff(
+    from: string,
+    to: string,
+    filePath: string,
+    mode: RangeDiffMode = "three_dot",
+  ): Promise<void> {
+    return selectRange(from, to, mode, filePath);
   }
 
   function selectComparison(
@@ -219,6 +250,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedFilePath: file?.path ?? null,
       selectedCommitId: null,
       selectedCompareBase: null,
+      selectedRangeFrom: null,
+      selectedRangeTo: null,
+      selectedRangeMode: "three_dot",
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
@@ -247,6 +281,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedFilePath: filePath,
         selectedCommitId: null,
         selectedCompareBase: null,
+        selectedRangeFrom: null,
+        selectedRangeTo: null,
+        selectedRangeMode: "three_dot",
         selectionKind: "file",
         selectedDiffPending: false,
       });
@@ -278,6 +315,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     selectCommitDiff,
     selectCommitFileDiff,
     selectRangeDiff,
+    selectRangeFileDiff,
     selectCompareDiff: (base: string, target: string) =>
       selectComparison(base, target, null),
     selectCompareFileDiff: (base: string, target: string, filePath: string) =>
@@ -356,6 +394,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedDiffPending: false,
         selectedCommitId: commitId,
         selectedCompareBase: null,
+        selectedRangeFrom: null,
+        selectedRangeTo: null,
+        selectedRangeMode: "three_dot",
         selectedFilePath: null,
         selectedDiff: null,
         selectedDiffTruncated: false,

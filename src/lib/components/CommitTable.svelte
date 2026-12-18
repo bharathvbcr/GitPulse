@@ -42,6 +42,7 @@
   import { INITIAL_GRAPH_PAINT, stepGraphPaint, type GraphPaintState } from "../motion/graphPaint";
   import { nextLoadLimit } from "../stores/graphLimits";
   import { resolveCurrentCommitId, scrollTopForNewFilter } from "../graph/currentCommit";
+  import { indexOfCommit, resolveRowAction } from "../diff/historyRail";
   import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
   import {
     clampGraphScrollLeft,
@@ -171,6 +172,34 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   let filteredRows = $derived($graphStore.rows);
+  const rowIds = $derived(filteredRows.map((row) => row.id));
+  /** First commit armed for Shift+click comparison in the main graph. */
+  let armedPick = $state<string | null>(null);
+  const armedBase = $derived(
+    armedPick !== null && indexOfCommit(rowIds, armedPick) >= 0 ? armedPick : null,
+  );
+  const isDetachedHead = $derived($repoStore.currentBranch === null);
+
+  function handleRowSelect(commitId: string, shiftKey: boolean): void {
+    const action = resolveRowAction(commitId, armedBase, shiftKey, (id) =>
+      indexOfCommit(rowIds, id),
+    );
+    if (action.kind === "arm") {
+      armedPick = action.commitId;
+      return;
+    }
+    if (action.kind === "disarm") {
+      armedPick = null;
+      return;
+    }
+    if (action.kind === "compare") {
+      armedPick = null;
+      void repoStore.selectCompareDiff(action.base, action.target);
+      return;
+    }
+    armedPick = null;
+    repoStore.selectHistoryCommit(action.commitId);
+  }
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -601,7 +630,7 @@
     // Connector hits attribute to the commit that owns the descent, so
     // clicking anywhere along a branch's closing line selects that commit.
     const hit = hitAt(e.clientX, e.clientY);
-    if (hit) repoStore.selectHistoryCommit(hit.row.id);
+    if (hit) handleRowSelect(hit.row.id, e.shiftKey);
   }
 
   /**
@@ -1029,11 +1058,14 @@
             timestampStyle={$interfaceStore.timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}
+            isCompareBase={armedBase === row.id}
+            headId={$graphStore.headId}
+            {isDetachedHead}
             mergeTarget={closeTargetById.get(row.id) ?? null}
             onFocusRow={(element, keyboardVisible) =>
               handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
-            onSelect={() => repoStore.selectHistoryCommit(row.id)}
+            onSelect={(e) => handleRowSelect(row.id, Boolean(e?.shiftKey))}
             suspect={suspectByCommit.get(row.id) ?? null}
           />
         {/each}

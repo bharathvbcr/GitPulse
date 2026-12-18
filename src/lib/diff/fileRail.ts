@@ -20,7 +20,7 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+export type RailSource = "commit" | "compare" | "range" | "worktree" | "none";
 
 export interface RailEntry {
   path: string;
@@ -49,6 +49,8 @@ export interface FileRail {
   truncated: boolean;
   /** The real file count when known and larger than `entries`; else 0. */
   totalCount: number;
+  /** Why the backing list was cut short, when reported by the backend. */
+  truncationReason?: string | null;
 }
 
 /** Shape of `CommitFileChange`, structurally so this module imports no store. */
@@ -86,6 +88,8 @@ export interface RailInput {
   commitFilesTruncated: boolean;
   /** The true file count, when the list was cut short and the count is known. */
   commitFilesTotal: number;
+  /** Why the file list was cut short, when reported by the backend. */
+  commitFilesTruncationReason?: string | null;
   /** The working tree's changed files. */
   statuses: readonly WorktreeFileLike[];
 }
@@ -100,18 +104,22 @@ export const EMPTY_RAIL: FileRail = {
 /**
  * Builds the rail for the current selection.
  *
- * A range diff (`from...to`) gets no rail: the backend returns one combined
- * patch, not a per-file list, and inventing entries by parsing the diff text
- * would produce a list that silently disagrees with what is on screen. A
- * comparison (`base..target`) does: its file list is a read of its own.
+ * Commits, commit comparisons (`base..target`), and branch ranges
+ * (`from...to` / `from..to`) each carry their own backend file list read.
+ * Until that list lands (or when it is empty), `EMPTY_RAIL` is returned.
  */
 export function buildFileRail(input: RailInput): FileRail {
-  if (input.selectionKind === "commit" || input.selectionKind === "compare") {
+  if (
+    input.selectionKind === "commit" ||
+    input.selectionKind === "compare" ||
+    input.selectionKind === "range"
+  ) {
     const files = input.commitFiles;
     // Null means the details have not landed yet — distinct from a commit
     // that genuinely changed nothing, which is why the rail renders nothing
     // rather than an empty list claiming the commit is empty.
     if (!files || files.length === 0) return EMPTY_RAIL;
+    const reason = input.commitFilesTruncated ? (input.commitFilesTruncationReason ?? null) : null;
     return {
       source: input.selectionKind,
       entries: files.map((file) => ({
@@ -126,6 +134,7 @@ export function buildFileRail(input: RailInput): FileRail {
         input.commitFilesTruncated && input.commitFilesTotal > files.length
           ? input.commitFilesTotal
           : 0,
+      ...(reason ? { truncationReason: reason } : {}),
     };
   }
 
@@ -218,9 +227,11 @@ export function railPosition(
  */
 export function truncationNote(rail: FileRail): string {
   if (!rail.truncated) return "";
-  return rail.totalCount > 0
-    ? `showing ${rail.entries.length} of ${rail.totalCount} files`
-    : `showing the first ${rail.entries.length} files`;
+  const base =
+    rail.totalCount > 0
+      ? `showing ${rail.entries.length} of ${rail.totalCount} files`
+      : `showing the first ${rail.entries.length} files`;
+  return rail.truncationReason ? `${base} (${rail.truncationReason})` : base;
 }
 
 /** `+12 −3`, or empty when a file records no line counts. */

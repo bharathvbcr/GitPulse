@@ -233,3 +233,14 @@ describe("CommitTable single current commit", () => {
     expect(effect).not.toContain("$repoStore");
   });
 });
+
+describe("CommitTable Shift+click commit compare", () => {
+  it("routes row and canvas clicks through resolveRowAction into selectCompareDiff", () => {
+    expect(source).toContain("resolveRowAction(commitId, armedBase, shiftKey");
+    expect(source).toContain("repoStore.selectCompareDiff(action.base, action.target)");
+    expect(source).toContain("isCompareBase={armedBase === row.id}");
+    expect(source).toContain("headId={$graphStore.headId}");
+    expect(source).toContain("onSelect={(e) => handleRowSelect(row.id, Boolean(e?.shiftKey))}");
+    expect(source).toContain("if (hit) handleRowSelect(hit.row.id, e.shiftKey);");
+  });
+});

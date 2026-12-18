@@ -705,3 +705,33 @@ describe("BranchList keyboard reveal", () => {
     expect(body).not.toContain("viewportHeight");
   });
 });
+
+describe("BranchList remote branch compare", () => {
+  it("passes checkoutNameFor(branch) instead of localNameFor(branch) so remote refs stay qualified", async () => {
+    const body = functionBody(source, "runCompare");
+    expect(body).toContain("repoStore.selectRangeDiff(from, checkoutNameFor(branch))");
+    expect(body).not.toContain("localNameFor(branch)");
+    const { checkoutNameFor } = await import("../branches/groupBranches");
+    const remoteBranch: BranchInfo = {
+      name: "origin/feat",
+      is_current: false,
+      is_remote: true,
+      remote_name: "origin",
+      tip_commit_id: "abc1234",
+      ahead_count: 0,
+      behind_count: 0,
+      upstream: null,
+      is_default: false,
+      is_gone: false,
+      last_commit_timestamp: 0,
+      last_author: "",
+      last_summary: "",
+      commits_ahead_of_base: 0,
+      commits_behind_base: 0,
+      additions: 0,
+      deletions: 0,
+      files_changed: 0,
+    };
+    expect(checkoutNameFor(remoteBranch)).toBe("origin/feat");
+  });
+});

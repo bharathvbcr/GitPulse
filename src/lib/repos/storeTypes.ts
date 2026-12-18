@@ -65,6 +65,9 @@ export type IndexAction = "stage" | "unstage";
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 
+/** Git range diff syntax: three-dot (merge-base) or two-dot (direct tree diff). */
+export type RangeDiffMode = "three_dot" | "two_dot";
+
 export interface FileStatus {
   path: string;
   old_path?: string | null;
@@ -216,6 +219,14 @@ export interface RepoSession {
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
   selectedCompareBase: string | null;
+  /**
+   * The endpoints and syntax of a branch range diff, stored explicitly so
+   * remote ref names with slashes (`origin/feature/login`) never need parsing
+   * back out of `selectedFilePath`.
+   */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
+  selectedRangeMode: RangeDiffMode;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -376,6 +387,10 @@ export interface RepoState {
   selectedCommitId: string | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
+  /** See the session fields: range endpoints and mode while selectionKind is "range". */
+  selectedRangeFrom: string | null;
+  selectedRangeTo: string | null;
+  selectedRangeMode: RangeDiffMode;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;

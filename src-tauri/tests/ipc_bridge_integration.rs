@@ -62,6 +62,8 @@ fn webview_labeled(label: &str) -> tauri::WebviewWindow<tauri::test::MockRuntime
             waylode_lib::commands::cmd_get_commit_files,
             waylode_lib::commands::cmd_get_compare_diff,
             waylode_lib::commands::cmd_get_compare_files,
+            waylode_lib::commands::cmd_get_range_diff,
+            waylode_lib::commands::cmd_get_range_files,
             waylode_lib::commands::cmd_get_commit_notes,
             waylode_lib::commands::cmd_get_commit_bodies,
             waylode_lib::commands::cmd_get_reflog,

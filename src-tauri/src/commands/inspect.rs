@@ -133,14 +133,34 @@ pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    mode: Option<String>,
+    file_path: Option<String>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff(&repo_path, &from, &to)
+        GitReader::get_range_diff_with_options(
+            &repo_path,
+            &from,
+            &to,
+            mode.as_deref(),
+            file_path.as_deref(),
+        )
     })
     .await
+}
+
+/// The files changed across a branch range (`from...to` by default, or
+/// `from..to` when `mode` is `"two_dot"`).
+#[tauri::command(async)]
+pub async fn cmd_get_range_files(
+    repo_path: String,
+    from: String,
+    to: String,
+    mode: Option<String>,
+) -> Result<CompareFiles, IpcError> {
+    off_thread(move || GitReader::get_range_files(&repo_path, &from, &to, mode.as_deref())).await
 }
 
 /// The direct change between two commits, `from..to` (see

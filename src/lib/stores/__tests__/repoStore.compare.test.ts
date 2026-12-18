@@ -146,4 +146,50 @@ describe("compare selection", () => {
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCompareBase).toBe("base1");
   });
+
+  it("stores explicit range endpoints and mode for slashed remote refs and per-file range diffs", async () => {
+    const { store, calls } = makeStore((cmd) => patch(`${cmd} range`));
+    await store.openRepo("/r/range");
+    await store.selectRangeDiff("main", "origin/feature/login");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: {
+        repoPath: "/r/range",
+        from: "main",
+        to: "origin/feature/login",
+        mode: "three_dot",
+        filePath: null,
+      },
+    });
+    let state = get(store);
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("origin/feature/login");
+    expect(state.selectedRangeMode).toBe("three_dot");
+    expect(state.selectedFilePath).toBeNull();
+
+    await store.selectRangeFileDiff("main", "origin/feature/login", "src/login.ts", "two_dot");
+    expect(calls.at(-1)).toEqual({
+      cmd: "cmd_get_range_diff",
+      args: {
+        repoPath: "/r/range",
+        from: "main",
+        to: "origin/feature/login",
+        mode: "two_dot",
+        filePath: "src/login.ts",
+      },
+    });
+    state = get(store);
+    expect(state.selectionKind).toBe("range");
+    expect(state.selectedRangeFrom).toBe("main");
+    expect(state.selectedRangeTo).toBe("origin/feature/login");
+    expect(state.selectedRangeMode).toBe("two_dot");
+    expect(state.selectedFilePath).toBe("src/login.ts");
+
+    await store.selectCommitDiff("c1");
+    state = get(store);
+    expect(state.selectedRangeFrom).toBeNull();
+    expect(state.selectedRangeTo).toBeNull();
+    expect(state.selectedRangeMode).toBe("three_dot");
+  });
 });

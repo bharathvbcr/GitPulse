@@ -278,6 +278,7 @@ pub const MAX_NOTES_BATCH: usize = 200;
 enum PatchSource<'a> {
     Commit(&'a str),
     Between { from: &'a str, to: &'a str },
+    Range(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1698,6 +1699,11 @@ impl GitReader {
                 args.extend(diff_filter);
                 args.extend([from, to]);
             }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--unified=3"]);
+                args.extend(diff_filter);
+                args.push(spec);
+            }
         }
         if !pathspecs.is_empty() {
             args.push("--");
@@ -1731,6 +1737,9 @@ impl GitReader {
             }
             PatchSource::Between { from, to } => {
                 args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", from, to]);
+            }
+            PatchSource::Range(spec) => {
+                args.extend(["diff", "--name-status", "--diff-filter=RC", "-z", spec]);
             }
         }
         let (stdout, cut) = git_text_capped(repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
@@ -1959,6 +1968,7 @@ impl GitReader {
             let whose = match source {
                 PatchSource::Commit(_) => "the commit's",
                 PatchSource::Between { .. } => "the comparison's",
+                PatchSource::Range(_) => "the range's",
             };
             payload.truncated = true;
             payload.truncation_reason.get_or_insert(format!(
@@ -1968,19 +1978,64 @@ impl GitReader {
         payload
     }
 
+    fn format_range_spec(from: &str, to: &str, mode: Option<&str>) -> Result<String, CommandError> {
+        validate_ref_name(from)?;
+        validate_ref_name(to)?;
+        match mode {
+            None | Some("three_dot") => Ok(format!("{from}...{to}")),
+            Some("two_dot") => Ok(format!("{from}..{to}")),
+            Some(other) => Err(format!("unsupported range diff mode '{other}'").into()),
+        }
+    }
+
     pub fn get_range_diff(
         repo_path: &str,
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_range_diff_with_options(repo_path, from, to, None, None)
+    }
+
+    /// Range diff between two refs (`from...to` by default, or `from..to` when
+    /// `mode` is `"two_dot"`). When `file_path` is provided, narrows the patch
+    /// to that file with rename/copy pairing so the rail stays consistent with
+    /// the rendered diff.
+    pub fn get_range_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        mode: Option<&str>,
+        file_path: Option<&str>,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        validate_ref_name(from)?;
-        validate_ref_name(to)?;
-        let spec = format!("{}...{}", from, to);
-        Self::capped_diff(
-            &repo,
-            &["-c", "core.quotepath=off", "diff", "--unified=3", &spec],
-        )
+        let spec = Self::format_range_spec(from, to, mode)?;
+        match file_path {
+            Some(path) => Self::file_diff_paired(&repo, PatchSource::Range(&spec), path),
+            None => Self::capped_diff(
+                &repo,
+                &Self::patch_args(PatchSource::Range(&spec), &[], None),
+            ),
+        }
+    }
+
+    /// The files changed across a branch range (`from...to` by default, or
+    /// `from..to` when `mode` is `"two_dot"`), capped at
+    /// [`budget::MAX_COMMIT_NUMSTAT_BYTES`] to match [`Self::get_compare_files`].
+    pub fn get_range_files(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        mode: Option<&str>,
+    ) -> Result<CompareFiles, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let spec = Self::format_range_spec(from, to, mode)?;
+        let args = ["diff", "--numstat", "-z", &spec];
+        let (stdout, cut) = git_text_capped(&repo, &args, budget::MAX_COMMIT_NUMSTAT_BYTES)?;
+        Ok(CompareFiles {
+            files: parse_numstat_files(&stdout),
+            truncated: cut.is_some(),
+            truncation_reason: cut.map(|reason| reason.describe()),
+        })
     }
 
     pub fn get_commit_files(
@@ -12914,6 +12969,219 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(
             one.contains("+main edit") && !one.contains("side.txt"),
             "{one}"
+        );
+    }
+
+    /// Remote-only refs (`origin/remote-only`), diverged remote-vs-local
+    /// namesakes (`origin/shared` vs `shared`), slashed remote refs
+    /// (`origin/feature/login`), per-file range diffs, and `two_dot` vs
+    /// `three_dot` modes all resolve accurately.
+    #[test]
+    fn range_diff_and_files_resolve_remote_refs_and_modes() {
+        let dir = init_repo_with_remotes(&[], "main");
+        let path = dir.path().to_str().unwrap();
+
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "base"]);
+        let base_oid = rev_parse_at(dir.path(), "HEAD");
+
+        // Remote-only ref: refs/remotes/origin/remote-only (no local branch).
+        git_in(
+            dir.path(),
+            &["checkout", "-q", "-b", "tmp-remote-only", &base_oid],
+        );
+        std::fs::write(dir.path().join("remote_only.txt"), "from remote only\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "remote only commit"]);
+        let remote_only_oid = rev_parse_at(dir.path(), "HEAD");
+        git_in(
+            dir.path(),
+            &[
+                "update-ref",
+                "refs/remotes/origin/remote-only",
+                &remote_only_oid,
+            ],
+        );
+
+        // Slashed remote ref: refs/remotes/origin/feature/login.
+        git_in(
+            dir.path(),
+            &["checkout", "-q", "-b", "tmp-login", &base_oid],
+        );
+        std::fs::write(dir.path().join("login.txt"), "oauth flow\n").unwrap();
+        std::fs::write(dir.path().join("extra.txt"), "extra file\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "login work"]);
+        let login_oid = rev_parse_at(dir.path(), "HEAD");
+        git_in(
+            dir.path(),
+            &[
+                "update-ref",
+                "refs/remotes/origin/feature/login",
+                &login_oid,
+            ],
+        );
+
+        // Diverged remote vs local namesake: origin/shared vs local shared.
+        git_in(dir.path(), &["checkout", "-q", "-b", "shared", &base_oid]);
+        std::fs::write(dir.path().join("local_shared.txt"), "local version\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "local shared"]);
+
+        git_in(
+            dir.path(),
+            &["checkout", "-q", "-b", "tmp-origin-shared", &base_oid],
+        );
+        std::fs::write(dir.path().join("remote_shared.txt"), "remote version\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "remote shared"]);
+        let origin_shared_oid = rev_parse_at(dir.path(), "HEAD");
+        git_in(
+            dir.path(),
+            &[
+                "update-ref",
+                "refs/remotes/origin/shared",
+                &origin_shared_oid,
+            ],
+        );
+
+        // Advance main so main and origin/shared diverge.
+        git_in(dir.path(), &["checkout", "-q", "main"]);
+        git_in(
+            dir.path(),
+            &[
+                "branch",
+                "-D",
+                "tmp-remote-only",
+                "tmp-login",
+                "tmp-origin-shared",
+            ],
+        );
+        std::fs::write(dir.path().join("main_only.txt"), "main divergence\n").unwrap();
+        git_in(dir.path(), &["add", "."]);
+        git_in(dir.path(), &["commit", "-m", "main work"]);
+
+        // 1. Remote-only ref resolves directly.
+        let ro_diff =
+            GitReader::get_range_diff_with_options(path, "main", "origin/remote-only", None, None)
+                .expect("remote-only range diff");
+        assert!(
+            ro_diff.text.contains("+from remote only"),
+            "{}",
+            ro_diff.text
+        );
+        let ro_files = GitReader::get_range_files(path, "main", "origin/remote-only", None)
+            .expect("remote-only range files");
+        assert_eq!(
+            ro_files
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["remote_only.txt"]
+        );
+
+        // 2. Remote with local namesake resolves to origin/shared, not local shared.
+        let three_dot = GitReader::get_range_diff_with_options(
+            path,
+            "main",
+            "origin/shared",
+            Some("three_dot"),
+            None,
+        )
+        .expect("origin/shared three_dot diff");
+        assert!(
+            three_dot.text.contains("+remote version"),
+            "{}",
+            three_dot.text
+        );
+        assert!(
+            !three_dot.text.contains("local_shared.txt"),
+            "{}",
+            three_dot.text
+        );
+        assert!(
+            !three_dot.text.contains("main_only.txt"),
+            "{}",
+            three_dot.text
+        );
+
+        // 3. two_dot includes divergence on both sides, while three_dot only shows to-side.
+        let two_dot = GitReader::get_range_diff_with_options(
+            path,
+            "main",
+            "origin/shared",
+            Some("two_dot"),
+            None,
+        )
+        .expect("origin/shared two_dot diff");
+        assert!(two_dot.text.contains("+remote version"), "{}", two_dot.text);
+        assert!(two_dot.text.contains("main_only.txt"), "{}", two_dot.text);
+
+        let three_files =
+            GitReader::get_range_files(path, "main", "origin/shared", Some("three_dot"))
+                .expect("three_dot files");
+        assert_eq!(
+            three_files
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["remote_shared.txt"]
+        );
+        let two_files = GitReader::get_range_files(path, "main", "origin/shared", Some("two_dot"))
+            .expect("two_dot files");
+        let mut two_names: Vec<&str> = two_files.files.iter().map(|f| f.path.as_str()).collect();
+        two_names.sort_unstable();
+        assert_eq!(two_names, vec!["main_only.txt", "remote_shared.txt"]);
+
+        // 4. Slashed remote ref + per-file narrowed range diff.
+        let login_file = GitReader::get_range_diff_with_options(
+            path,
+            "main",
+            "origin/feature/login",
+            Some("three_dot"),
+            Some("login.txt"),
+        )
+        .expect("per-file range diff");
+        assert!(
+            login_file.text.contains("+oauth flow"),
+            "{}",
+            login_file.text
+        );
+        assert!(
+            !login_file.text.contains("extra.txt"),
+            "{}",
+            login_file.text
+        );
+
+        // 5. Invalid mode is rejected.
+        assert!(GitReader::get_range_files(path, "main", "origin/shared", Some("bogus")).is_err());
+
+        // 6. 5 timed runs of get_range_files + get_range_diff_with_options on diverged branch.
+        let mut samples_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let f = GitReader::get_range_files(path, "main", "origin/shared", Some("three_dot"))
+                .expect("timed files");
+            let d = GitReader::get_range_diff_with_options(
+                path,
+                "main",
+                "origin/shared",
+                Some("three_dot"),
+                None,
+            )
+            .expect("timed diff");
+            assert!(!f.files.is_empty() && !d.text.is_empty());
+            samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let median = samples_ms[samples_ms.len() / 2];
+        let min = samples_ms[0];
+        let max = *samples_ms.last().unwrap();
+        eprintln!(
+            "[range-timing] 5 runs get_range_files+get_range_diff: median={median:.2}ms min={min:.2}ms max={max:.2}ms samples={samples_ms:?}"
         );
     }
 

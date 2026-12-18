@@ -1,7 +1,7 @@
 import { beginGeneration } from "../async/guard";
 import { formatError } from "../ui/formatError";
 import type { InvokeFn } from "../stores/graphStore";
-import type { DiffPayload, RepoSession, SelectionKind } from "./storeTypes";
+import type { DiffPayload, RangeDiffMode, RepoSession, SelectionKind } from "./storeTypes";
 
 type SessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
@@ -39,6 +39,10 @@ export interface DiffSelectionSpec {
    * is how every other kind of selection clears a comparison it replaces.
    */
   compareBase?: string | null;
+  /** Range endpoints and mode, set only for a "range" selection. */
+  rangeFrom?: string | null;
+  rangeTo?: string | null;
+  rangeMode?: RangeDiffMode;
   isStaged: boolean;
   kind: SelectionKind;
   /**
@@ -86,6 +90,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       filePath: string | null;
       commitId: string | null;
       compareBase: string | null;
+      rangeFrom: string | null;
+      rangeTo: string | null;
+      rangeMode: RangeDiffMode;
       isStaged: boolean;
       ignoreWhitespace: boolean;
     },
@@ -94,6 +101,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedFilePath === target.filePath &&
       session.selectedCommitId === target.commitId &&
       session.selectedCompareBase === target.compareBase &&
+      session.selectedRangeFrom === target.rangeFrom &&
+      session.selectedRangeTo === target.rangeTo &&
+      session.selectedRangeMode === target.rangeMode &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
       session.selectedDiff !== null;
@@ -136,10 +146,16 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const ignoreWhitespace = session.selectedIgnoreWhitespace;
       const token = selectionGeneration.next();
       const compareBase = spec.compareBase ?? null;
+      const rangeFrom = spec.rangeFrom ?? null;
+      const rangeTo = spec.rangeTo ?? null;
+      const rangeMode: RangeDiffMode = spec.rangeMode ?? "three_dot";
       beginFetch(session, {
         filePath: spec.filePath,
         commitId: spec.commitId,
         compareBase,
+        rangeFrom,
+        rangeTo,
+        rangeMode,
         isStaged: spec.isStaged,
         ignoreWhitespace,
       });
@@ -147,6 +163,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         selectedFilePath: spec.filePath,
         selectedCommitId: spec.commitId,
         selectedCompareBase: compareBase,
+        selectedRangeFrom: rangeFrom,
+        selectedRangeTo: rangeTo,
+        selectedRangeMode: rangeMode,
         selectedIsStaged: spec.isStaged,
         selectionKind: spec.kind,
       };

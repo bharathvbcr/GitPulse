@@ -259,6 +259,7 @@
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
   import { shortHash } from "../format";
   import type { CompareFiles } from "../diff/compareTypes";
+  import type { RangeDiffMode } from "../repos/storeTypes";
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
@@ -589,6 +590,23 @@
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
   );
+  /** Active branch range endpoints and syntax while a range diff is on screen. */
+  const rangeFrom = $derived(
+    $repoStore.selectionKind === "range" ? $repoStore.selectedRangeFrom : null,
+  );
+  const rangeTo = $derived(
+    $repoStore.selectionKind === "range" ? $repoStore.selectedRangeTo : null,
+  );
+  const rangeMode = $derived<RangeDiffMode>(
+    $repoStore.selectionKind === "range" ? $repoStore.selectedRangeMode : "three_dot",
+  );
+  const rangeLabel = $derived(
+    rangeFrom && rangeTo
+      ? rangeMode === "two_dot"
+        ? `${rangeFrom}..${rangeTo}`
+        : `${rangeFrom}...${rangeTo}`
+      : null,
+  );
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -745,11 +763,13 @@
     outlineTitle(
       outline,
       $repoStore.selectedFilePath ||
-        (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
-            : "Diff"),
+        (rangeLabel
+          ? rangeLabel
+          : compareBase && $repoStore.selectedCommitId
+            ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
+            : $repoStore.selectedCommitId
+              ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
+              : "Diff"),
     ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
@@ -1417,8 +1437,61 @@
     compareKey !== null && fetchedCompare?.key === compareKey ? fetchedCompare : null,
   );
 
+  /**
+   * The range's file list, while a branch range diff is on screen. Read once
+   * per `(repo, from, to, mode)` tuple (and again on Retry); a failed read is
+   * recorded as one, never as "these branches differ by nothing".
+   */
+  let fetchedRange = $state<
+    | { key: string; files: CompareFiles; error: null }
+    | { key: string; files: null; error: string }
+    | null
+  >(null);
+  let rangeFetchedFor: string | null = null;
+  let rangeGuard: AsyncGuard | null = null;
+  const rangeKey = $derived(
+    $currentRepoPath && rangeFrom && rangeTo
+      ? `${$currentRepoPath}\u0000${rangeFrom}\u0000${rangeTo}\u0000${rangeMode}`
+      : null,
+  );
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const key = rangeKey;
+    const from = rangeFrom;
+    const to = rangeTo;
+    const mode = rangeMode;
+    void filesRetry;
+    if (!repo || !key || !from || !to || rangeFetchedFor === key) return;
+    rangeFetchedFor = key;
+    rangeGuard?.cancel();
+    const guard = createAsyncGuard();
+    rangeGuard = guard;
+    void (async () => {
+      try {
+        const files = await invoke<CompareFiles>("cmd_get_range_files", {
+          repoPath: repo,
+          from,
+          to,
+          mode,
+        });
+        if (guard.isLive()) fetchedRange = { key, files, error: null };
+      } catch (error) {
+        if (guard.isLive()) fetchedRange = { key, files: null, error: formatError(error) };
+      }
+    })();
+  });
+
+  $effect(() => () => rangeGuard?.cancel());
+
+  /** The current range's read, when it has landed for this endpoint pair and mode. */
+  const rangeRead = $derived(
+    rangeKey !== null && fetchedRange?.key === rangeKey ? fetchedRange : null,
+  );
+
   /** The files of the change on screen, from whichever source has them. */
   const commitFiles = $derived.by<CommitFileChange[] | null>(() => {
+    if (rangeKey !== null) return rangeRead?.files?.files ?? null;
     if (compareKey !== null) return compareRead?.files?.files ?? null;
     const commitId = $repoStore.selectedCommitId;
     if (!commitId) return null;
@@ -1429,17 +1502,27 @@
 
   /** Why the file list of the change on screen is missing, when its read failed. */
   const filesError = $derived(
-    compareKey !== null
-      ? (compareRead?.error ?? null)
-      : fetchedFiles?.commitId === $repoStore.selectedCommitId
-        ? (fetchedFiles?.error ?? null)
-        : null,
+    rangeKey !== null
+      ? (rangeRead?.error ?? null)
+      : compareKey !== null
+        ? (compareRead?.error ?? null)
+        : fetchedFiles?.commitId === $repoStore.selectedCommitId
+          ? (fetchedFiles?.error ?? null)
+          : null,
   );
 
   const filesFailure = $derived(
     filesError
       ? describeFailure(
-          { verb: "list", object: compareBase !== null ? "the files of the compared commits" : "the files of this commit" },
+          {
+            verb: "list",
+            object:
+              rangeKey !== null
+                ? "the files of this branch range"
+                : compareBase !== null
+                  ? "the files of the compared commits"
+                  : "the files of this commit",
+          },
           filesError,
         )
       : null,
@@ -1448,6 +1531,7 @@
   function retryCommitFiles(): void {
     fetchedFor = null;
     compareFetchedFor = null;
+    rangeFetchedFor = null;
     filesRetry += 1;
   }
 
@@ -1463,10 +1547,19 @@
       // on screen.
       commitFiles,
       commitFilesTruncated:
-        compareKey !== null
-          ? compareRead?.files?.truncated === true
-          : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+        rangeKey !== null
+          ? rangeRead?.files?.truncated === true
+          : compareKey !== null
+            ? compareRead?.files?.truncated === true
+            : details?.files_list_truncated === true,
+      commitFilesTotal:
+        rangeKey !== null || compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+      commitFilesTruncationReason:
+        rangeKey !== null
+          ? (rangeRead?.files?.truncation_reason ?? null)
+          : compareKey !== null
+            ? (compareRead?.files?.truncation_reason ?? null)
+            : (details?.numstat_truncation_reason ?? null),
       statuses: $repoStore.statuses,
     }),
   );
@@ -1489,6 +1582,9 @@
   const changeLabel = $derived.by(() => {
     const commitId = currentCommitId;
     if (!commitId) {
+      if ($repoStore.selectionKind === "range" && rangeLabel) {
+        return `Range ${rangeLabel}`;
+      }
       return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
         ? `Range ${$repoStore.selectedFilePath}`
         : "Uncommitted changes";
@@ -1974,6 +2070,10 @@
 
   /** Opens a rail entry through whichever command its source requires. */
   function openRailEntry(entry: RailEntry): void {
+    if (rail.source === "range" && rangeFrom && rangeTo) {
+      void repoStore.selectRangeFileDiff(rangeFrom, rangeTo, entry.path, rangeMode);
+      return;
+    }
     const commitId = $repoStore.selectedCommitId;
     if (rail.source === "compare" && commitId && compareBase) {
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
@@ -1984,6 +2084,17 @@
       return;
     }
     void repoStore.selectFileDiff(entry.path, entry.isStaged);
+  }
+
+  /** Switches a branch range diff between merge-base (`A...B`) and direct (`A..B`). */
+  function setRangeMode(nextMode: RangeDiffMode): void {
+    if (!rangeFrom || !rangeTo || rangeMode === nextMode) return;
+    const path = $repoStore.selectedFilePath;
+    if (path) {
+      void repoStore.selectRangeFileDiff(rangeFrom, rangeTo, path, nextMode);
+    } else {
+      void repoStore.selectRangeDiff(rangeFrom, rangeTo, nextMode);
+    }
   }
 
   function lineSelectable(index: number): boolean {
@@ -2360,13 +2471,16 @@
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
+      selectedRangeFrom: from,
+      selectedRangeTo: to,
+      selectedRangeMode: mode,
       selectedFilePath: path,
       selectedIsStaged: staged,
       selectionKind,
     } = $repoStore;
-    if (selectionKind === "range" && path) {
-      const [from, to] = path.split("...");
-      if (from && to) void repoStore.selectRangeDiff(from, to);
+    if (selectionKind === "range" && from && to) {
+      if (path) void repoStore.selectRangeFileDiff(from, to, path, mode);
+      else void repoStore.selectRangeDiff(from, to, mode);
     } else if (selectionKind === "compare" && base && commitId) {
       if (path) void repoStore.selectCompareFileDiff(base, commitId, path);
       else void repoStore.selectCompareDiff(base, commitId);
@@ -2429,6 +2543,35 @@
       <span class="gp-chip shrink-0" data-kind="label" data-tone={isStaged ? "ok" : "neutral"}>
         {isStaged ? "Staged" : "Unstaged"}
       </span>
+    {/if}
+    {#if rangeFrom && rangeTo}
+      <div
+        class="gp-segmented shrink-0 p-0.5!"
+        role="group"
+        aria-label="Range diff mode"
+        data-testid="range-mode-toggle"
+      >
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! font-mono text-micro"
+          aria-pressed={rangeMode === "three_dot"}
+          data-active={rangeMode === "three_dot" ? "true" : "false"}
+          title="Three-dot (merge-base): changes on {rangeTo} since diverging from {rangeFrom}"
+          onclick={() => setRangeMode("three_dot")}
+        >
+          A...B
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! font-mono text-micro"
+          aria-pressed={rangeMode === "two_dot"}
+          data-active={rangeMode === "two_dot" ? "true" : "false"}
+          title="Two-dot (direct): tree difference between {rangeFrom} and {rangeTo}"
+          onclick={() => setRangeMode("two_dot")}
+        >
+          A..B
+        </button>
+      </div>
     {/if}
     {#if !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>

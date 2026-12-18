@@ -86,6 +86,22 @@ describe("buildFileRail", () => {
     expect(buildFileRail(input({ selectionKind: "range" }))).toEqual(EMPTY_RAIL);
   });
 
+  it("populates a range rail when range files have landed and surfaces truncation_reason", () => {
+    const rail = buildFileRail(
+      input({
+        selectionKind: "range",
+        commitFiles: [commitFile("src/login.ts", 12, 3), commitFile("src/auth.ts", 4, 1)],
+        commitFilesTruncated: true,
+        commitFilesTruncationReason: "output exceeded 4 MB",
+      }),
+    );
+    expect(rail.source).toBe("range");
+    expect(rail.entries.map((e) => e.path)).toEqual(["src/login.ts", "src/auth.ts"]);
+    expect(rail.truncated).toBe(true);
+    expect(truncationNote(rail)).toBe("showing the first 2 files (output exceeded 4 MB)");
+    expect(isCurrent(rail.entries[0], "src/login.ts", true, rail.source)).toBe(true);
+  });
+
   it("tells a commit whose details have not landed from one that changed nothing", () => {
     // Null is "not loaded"; an empty array is "loaded, and empty". Rendering
     // an empty rail for the first would claim the commit touched no files.

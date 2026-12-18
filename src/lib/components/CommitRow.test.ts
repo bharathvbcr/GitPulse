@@ -289,3 +289,21 @@ describe("CommitRow GitHub profile picture", () => {
     }
   });
 });
+
+describe("CommitRow commit compare affordances", () => {
+  it("marks an armed compare base row with data-compare-base and a base chip", () => {
+    const { body } = render(CommitRow, {
+      props: { row, isCompareBase: true },
+    });
+    expect(body).toContain('data-compare-base="true"');
+    expect(body).toContain(">base<");
+  });
+
+  it("wires Compare with HEAD in the context menu using compareWithHeadState and selectCompareDiff", () => {
+    expect(source).toContain("Compare with HEAD");
+    expect(source).toContain("compareWithHeadState(row.id, headId, isDetachedHead)");
+    expect(functionBody(source, "compareWithHead")).toContain(
+      "repoStore.selectCompareDiff(row.id, headId)",
+    );
+  });
+});

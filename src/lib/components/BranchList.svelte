@@ -21,7 +21,6 @@
     groupBranches,
     highlightMatches,
     isStaleBranch,
-    localNameFor,
     checkoutNameFor,
   } from "../branches/groupBranches";
   import {
@@ -760,7 +759,7 @@
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    await repoStore.selectRangeDiff(from, checkoutNameFor(branch));
   }
 
   // Which items the open menu renders. A background refresh can flip

@@ -19,6 +19,7 @@
     Plus,
     Filter,
     GitCommit,
+    GitCompareArrows,
     Undo2,
     Hash,
     RotateCcw,
@@ -36,12 +37,16 @@
 
   import { themeStore } from "../stores/themeStore";
   import type { RefItem } from "../graph/graphDecorations";
+  import { compareWithHeadState } from "../graph/commitCompare";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
 
   let {
     row,
     isSelected = false,
+    isCompareBase = false,
+    headId = null,
+    isDetachedHead = false,
     density = "spacious",
     timestampStyle = "relative",
     refs = [],
@@ -53,6 +58,12 @@
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
+    /** True while this commit is armed as the base of a Shift+click comparison. */
+    isCompareBase?: boolean;
+    /** Current HEAD commit SHA for "Compare with HEAD"; null when unavailable. */
+    headId?: string | null;
+    /** True when HEAD is detached, disabling "Compare with HEAD" with a clear reason. */
+    isDetachedHead?: boolean;
     density?: "spacious" | "compact";
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
@@ -62,7 +73,7 @@
      */
     timestampStyle?: TimestampStyle;
     refs?: RefItem[];
-    onSelect?: () => void;
+    onSelect?: (event?: { shiftKey?: boolean }) => void;
     /**
      * The merge point this commit's closing line lands on, when it closes
      * into another branch. Rendered as screen-reader-only text so the
@@ -112,6 +123,7 @@
 
   const isCompact = $derived(density === "compact");
   const isAbsoluteTime = $derived(timestampStyle === "absolute");
+  const compareHead = $derived(compareWithHeadState(row.id, headId, isDetachedHead));
 
   type ChipTone = "neutral" | "accent" | "ok" | "warn" | "danger" | "info" | "unknown";
 
@@ -181,6 +193,12 @@
     reportFailure(outcome, "Couldn't check out the commit");
   }
 
+  function compareWithHead() {
+    if (compareHead.disabled || !headId) return;
+    closeMenu();
+    void repoStore.selectCompareDiff(row.id, headId);
+  }
+
   function filterByAuthor() {
     closeMenu();
     if (row.author_name) {
@@ -212,7 +230,7 @@
     }
     if (e.key !== "Enter" && e.key !== " ") return;
     e.preventDefault();
-    onSelect?.();
+    onSelect?.({ shiftKey: e.shiftKey });
   }
 
   function handleFocus(e: FocusEvent) {
@@ -252,7 +270,7 @@
 <div
   role="button"
   tabindex="0"
-  onclick={onSelect}
+  onclick={(e) => onSelect?.({ shiftKey: e.shiftKey })}
   onkeydown={handleKeydown}
   onfocus={handleFocus}
   onblur={() => onBlurRow?.()}
@@ -260,7 +278,8 @@
   aria-pressed={isSelected}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  data-compare-base={isCompareBase ? "true" : undefined}
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isCompareBase ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/65' : isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button
@@ -286,6 +305,11 @@
        quarter): a long ref name ellipsizes (see refChipFit), and a chip that
        still does not fit leaves the row whole (see data-row-refs). -->
   <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+    {#if isCompareBase}
+      <span class="gp-chip shrink-0 font-mono" data-tone="accent" title="Armed compare base — click another commit to compare">
+        base
+      </span>
+    {/if}
     {#if conventional}
       <span class="gp-chip shrink-0 font-semibold" data-tone={conventional.tone}>
         {conventional.type}
@@ -465,6 +489,16 @@
       <span>Copy message</span>
     </button>
     <div class="gp-menu-sep" role="separator"></div>
+    <button
+      role="menuitem"
+      class="gp-menu-item disabled:opacity-40"
+      disabled={compareHead.disabled}
+      title={compareHead.reason ?? "Compare this commit with HEAD"}
+      onclick={compareWithHead}
+    >
+      <GitCompareArrows size={12} class="text-textMuted" />
+      <span>Compare with HEAD</span>
+    </button>
     <button
       role="menuitem"
       class="gp-menu-item"
