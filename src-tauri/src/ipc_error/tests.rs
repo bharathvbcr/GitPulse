@@ -112,6 +112,12 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        // The real producer, so the committed case is what a rejected plan sends.
+        IpcErrorKind::MutationPlanInvalid => {
+            let refused = crate::mutation_plan::MutationPlanError::Expired.into_command_error();
+            assert_eq!(refused.message(), message, "the committed message");
+            run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +154,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::MutationPlanInvalid => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

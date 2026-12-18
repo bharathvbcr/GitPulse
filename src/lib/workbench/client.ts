@@ -406,6 +406,10 @@ export class WorkbenchError extends Error {
     this.code = canonicalWorkbenchCode(code);
   }
 }
+export interface WorkbenchError {
+  readonly code: string;
+  message: string;
+}
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid();

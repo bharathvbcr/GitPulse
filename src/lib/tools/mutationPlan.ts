@@ -21,8 +21,8 @@ export type MutationActionKind = "append_line" | "install_binary" | "write_confi
 export interface MutationTarget {
   path: string;
   action: MutationActionKind;
-  command?: string | null;
-  detail?: string | null;
+  command?: string;
+  detail?: string;
 }
 
 export interface MutationPlan {
