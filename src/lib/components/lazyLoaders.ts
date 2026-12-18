@@ -29,6 +29,8 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+export const loadEnvironmentReadinessStrip: MountLoader = () =>
+  import("./onboarding/EnvironmentReadinessStrip.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

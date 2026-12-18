@@ -314,6 +314,35 @@ describe("onboardingStore", () => {
       }),
     );
   });
+
+  it("hides showFirstRunCard once dismissed or completed before opening a repository", async () => {
+    onboardingStore.status.set({
+      devmap: { tool: "devmap", installed: false },
+      manvi: { tool: "manvi", installed: false },
+    } as never);
+    const initialConfig = {
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: { skipped_tools: [] as string[], dismissed: false },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+    onboardingStore.config.set(initialConfig as never);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(true);
+
+    vi.mocked(invoke).mockResolvedValue({
+      ...initialConfig,
+      config: {
+        ...initialConfig.config,
+        onboarding: { skipped_tools: [], dismissed: true },
+      },
+    });
+    await dismissFirstRun();
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
 });
 
 describe("ensureToolsStatus", () => {

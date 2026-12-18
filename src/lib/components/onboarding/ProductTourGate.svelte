@@ -19,9 +19,9 @@
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
-  // The saved progress decides whether the tour opens at launch (first run, or
-  // left mid-way). ProductTour used to read it on its own mount, but it now
-  // mounts only once the tour is open, so the gate reads it, at launch. It is
+  // The saved progress decides whether an in-progress tour resumes at launch
+  // (fresh installs stay closed until explicitly opened). ProductTour mounts
+  // only once the tour is open, so the gate reads it at launch. It is
   // idempotent, so ProductTour's own call stays harmless. Reading it here also
   // means Settings' replay resumes from the saved step rather than from step 0.
   onMount(() => tour.initialize());

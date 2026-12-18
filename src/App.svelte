@@ -110,7 +110,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadEnvironmentReadinessStrip, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -1905,6 +1905,12 @@
             <span>Clone repository</span>
           </button>
         </div>
+
+        <LazyMount
+          load={loadEnvironmentReadinessStrip}
+          name="Environment readiness"
+          props={{ onTakeTour: () => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough")) }}
+        />
 
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
