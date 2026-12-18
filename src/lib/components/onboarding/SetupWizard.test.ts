@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { prereqRemediationFor } from "../../tools/devcouncilInstall";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SetupWizard.svelte"), "utf8");
 
@@ -9,7 +10,9 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
   it("offers DevMap-only, analysis, and full presets plus Manvi CLI command generation", () => {
     expect(source).toContain("DEVCOUNCIL_PRESETS");
     expect(source).toContain("buildManviInstallCommand");
-    expect(source).toContain("PREREQ_REMEDIATION");
+    expect(source).toContain("prereqRemediationFor($hostPlatform.os)");
+    expect(source).toContain("prereqRemediation[req.name]");
+    expect(source).not.toContain("PREREQ_REMEDIATION[req.name]");
     expect(source).toContain("MANVI_NEXT_STEPS");
     expect(source).toContain("DEVCOUNCIL_NEXT_STEPS");
     expect(source).toContain("Copy command");
@@ -17,6 +20,26 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
     expect(source).toContain("!installSpec.runnable");
     expect(source).not.toContain("uv run");
     expect(source).not.toContain("uv tool");
+  });
+
+  it("resolves OS-specific prerequisite remediation for Windows, Linux, and macOS", () => {
+    const win = prereqRemediationFor("windows");
+    expect(win.c_compiler?.installHint).toContain("Visual Studio Build Tools");
+    expect(win.c_compiler?.command).toContain("winget install");
+    expect(win.go?.command).toContain("winget install");
+    expect(win.curl?.command).toBeUndefined();
+
+    const linux = prereqRemediationFor("linux");
+    expect(linux.c_compiler?.command).toContain("build-essential");
+    expect(linux.go?.command).toContain("golang-go");
+    expect(linux.curl?.command).toContain("apt-get install -y curl");
+
+    const mac = prereqRemediationFor("macos");
+    expect(mac.c_compiler?.command).toBe("xcode-select --install");
+    expect(mac.go?.command).toBe("brew install go");
+    expect(mac.curl?.command).toBeUndefined();
+
+    expect(prereqRemediationFor("unknown")).toBe(mac);
   });
 
   it("shows structured verify metadata (store schema, graph schema, Manvi protocol/posture)", () => {
