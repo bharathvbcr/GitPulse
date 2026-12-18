@@ -478,6 +478,9 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 /** The contract Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
+/** The sidecar manifest golden fixture DevCouncil owns and Waylode copies, relative to either checkout. */
+export const SIDECAR_MANIFEST_GOLDEN = path.join("protocols", "sidecar-manifest", "golden.v1.json");
+
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
  * number, there is nothing to compare but the text, so any difference is
@@ -486,16 +489,17 @@ export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
  * @param {string} reader
  * @param {string} copy GitPulse's file
  * @param {string | null} ownerCheckout the owning app's checkout, or null when not found
+ * @param {string} [relativeContract] contract path relative to ownerCheckout (defaults to SERVE_CONTRACT)
  * @returns {Row}
  */
-export function contractRow(reader, copy, ownerCheckout) {
+export function contractRow(reader, copy, ownerCheckout, relativeContract = SERVE_CONTRACT) {
   if (ownerCheckout === null) return { reader, verdict: "absent", detail: "no owner checkout found" };
-  const owned = path.join(ownerCheckout, SERVE_CONTRACT);
+  const owned = path.join(ownerCheckout, relativeContract);
   if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+    : { reader, verdict: "stale", detail: `differs from ${owned}; copy the owner's file over Waylode's and update the Rust side to it` };
 }
 
 /**
@@ -718,6 +722,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(contractRow("Waylode copy of DevCouncil's sidecar manifest golden fixture", path.join(REPO_ROOT, SIDECAR_MANIFEST_GOLDEN), devcouncil, SIDECAR_MANIFEST_GOLDEN));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }
