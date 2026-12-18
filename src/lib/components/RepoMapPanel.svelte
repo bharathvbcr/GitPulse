@@ -69,6 +69,8 @@
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { liveIndex } from "../codeintel/liveIndex";
+  import { autoInit } from "../codeintel/autoInit";
+  import { confirmAndApplyExclude } from "../codeintel/confirmExclude";
   import { buildBlockReason } from "../codeintel/buildBlock";
   import { deferredStripText, isStatusDeferred } from "../codeintel/indexDeferral";
   import { bindHorizontalWheel, scrollChildIntoHorizontalView } from "../dom/overflowHint";
@@ -259,7 +261,14 @@
   let focusNodeId = $state<string | null>(null);
   let loading = $state(false);
   let building = $state(false);
+  let applyingExclude = $state(false);
   let errorMsg = $state<string | null>(null);
+  const initSnapshots = autoInit.snapshots;
+  const needsExclude = $derived.by(() => {
+    if (!currentRepo) return null;
+    const outcome = $initSnapshots[currentRepo]?.report?.exclude;
+    return outcome?.status === "needs_exclude" ? outcome : null;
+  });
   let actionNote = $state<string | null>(null);
   let actionNoteKind = $state<"ok" | "error" | null>(null);
   let buildKind = $state<"build" | "refresh" | null>(null);
@@ -689,6 +698,29 @@
     if (kind === "ok") noteTimer = window.setTimeout(clearNote, SUCCESS_NOTE_MS);
   }
 
+  async function applyExcludeRule() {
+    const repoPath = currentRepo;
+    const target = needsExclude;
+    if (!repoPath || !target || applyingExclude) return;
+    const openRepos = $repoStore.openTabs.map((tab) => tab.path).filter(Boolean);
+    const scopeRepos = openRepos.length > 0 ? openRepos : [repoPath];
+    applyingExclude = true;
+    try {
+      const report = await confirmAndApplyExclude(repoPath, scopeRepos, target);
+      if (!report) return;
+      autoInit.recordReport(repoPath, scopeRepos, report);
+      if (report.exclude.status === "added" || report.exclude.status === "already_ignored") {
+        setNote(`Excluded ${target.pattern} in local git exclude.`, "ok");
+      } else if (report.exclude.status === "refused") {
+        setNote(report.exclude.reason, "error");
+      }
+    } catch (err) {
+      setNote(reportMapFailure("exclude state directory", repoPath, err), "error");
+    } finally {
+      applyingExclude = false;
+    }
+  }
+
   async function runBuild(kind: "build" | "refresh") {
     const repoPath = $repoStore.currentPath;
     if (!repoPath) return;
@@ -1113,6 +1145,23 @@
   {:else if indexPaused}
     <div class="gp-notice gp-notice-warn shrink-0">
       <p class="text-xs text-textPrimary" data-testid="map-index-paused">{indexPaused}</p>
+    </div>
+  {/if}
+
+  {#if needsExclude && !cliKnownAbsent}
+    <div class="gp-notice shrink-0 space-y-1.5" data-testid="map-needs-exclude">
+      <p class="text-xs text-textPrimary">
+        Code map state (<code class="font-mono">{needsExclude.pattern}</code>) is not excluded yet.
+        Add it to <code class="font-mono break-all">{needsExclude.file}</code> without modifying <code class="font-mono">.gitignore</code>.
+      </p>
+      <button
+        type="button"
+        class="gp-btn text-meta px-2 py-0.5"
+        disabled={applyingExclude}
+        onclick={() => void applyExcludeRule()}
+      >
+        {applyingExclude ? "Adding…" : "Hide from git status"}
+      </button>
     </div>
   {/if}
 

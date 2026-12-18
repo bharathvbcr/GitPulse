@@ -47,8 +47,12 @@ pub enum ExcludeOutcome {
     /// A pattern was appended to `$GIT_COMMON_DIR/info/exclude`, and git was
     /// asked again afterwards to confirm it took effect.
     Added { file: String, pattern: String },
+    /// The state directory is not ignored yet and automatic initialization ran
+    /// read-only. `file` is `$GIT_COMMON_DIR/info/exclude` and `pattern` is the
+    /// root-anchored rule the user can approve adding.
+    NeedsExclude { file: String, pattern: String },
     /// There is nothing to ignore — `DEVMAP_HOME` puts this repository's state
-    /// outside the work tree.
+    /// outside the work tree, or `devmap` is absent with no existing state dir.
     NotNeeded { reason: String },
     /// Nothing was written. `reason` says which: git confirmed the directory
     /// is still not ignored, or the check that would have said so did not run.
@@ -187,6 +191,37 @@ fn append_exclude(exclude: &Path, pattern: &str, marker: &str) -> Result<(), Str
         .map_err(|e| format!("cannot write {}: {e}", exclude.display()))?;
     file.flush()
         .map_err(|e| format!("cannot flush {}: {e}", exclude.display()))
+}
+
+/// Check whether this repository's DevMap state directory is already ignored
+/// without creating or modifying `$GIT_COMMON_DIR/info/exclude`.
+pub fn check_state_dir_excluded(repo: &Path) -> ExcludeOutcome {
+    let Some(paths) = state_dir_paths(repo) else {
+        return ExcludeOutcome::NotNeeded {
+            reason: "this repository's DevMap state directory is outside its work tree".into(),
+        };
+    };
+    match ignore_source(repo, &paths.query) {
+        Ok(Some(source)) => ExcludeOutcome::AlreadyIgnored { source },
+        Err(reason) => ExcludeOutcome::Refused {
+            reason: reason.into_message(),
+        },
+        Ok(None) => {
+            let common = match resolve_git_common_dir(repo) {
+                Ok(dir) => dir,
+                Err(reason) => {
+                    return ExcludeOutcome::Refused {
+                        reason: reason.into_message(),
+                    }
+                }
+            };
+            let exclude = common.join("info").join("exclude");
+            ExcludeOutcome::NeedsExclude {
+                file: exclude.to_string_lossy().into_owned(),
+                pattern: paths.pattern,
+            }
+        }
+    }
 }
 
 /// Keep this repository's DevMap state directory out of `git status`.
@@ -350,6 +385,9 @@ fn registry_withheld_reason(exclude: &ExcludeOutcome) -> String {
         ExcludeOutcome::Refused { reason } if is_deferred_under_load(reason) => format!(
             "the ignore check did not run ({reason}); not creating untracked state until it does"
         ),
+        ExcludeOutcome::NeedsExclude { file, pattern } => format!(
+            "the DevMap state directory is not ignored yet; approve adding `{pattern}` to {file} before writing workspace state"
+        ),
         _ => "the DevMap state directory is not ignored; not creating untracked state in it".into(),
     }
 }
@@ -387,17 +425,40 @@ pub struct InitReport {
     pub devmap_available: bool,
 }
 
-/// Initialize one opened repository.
+/// Initialize one opened repository in read-only exclude mode.
+///
+/// Never appends to `$GIT_COMMON_DIR/info/exclude`; when `devmap` is available
+/// (or a state directory already exists) and the directory is not ignored yet,
+/// reports [`ExcludeOutcome::NeedsExclude`] so the UI can ask the user before
+/// calling [`initialize_with_options`] with `apply_exclude = true`.
+pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+    initialize_with_options(repo_path, open_repos, false)
+}
+
+/// Initialize one opened repository, optionally appending the ignore rule to
+/// `$GIT_COMMON_DIR/info/exclude` when `apply_exclude` is true.
 ///
 /// `open_repos` is the full set of repositories currently open in the app; the
 /// registry this repository hosts is made to match it, which is what gives
 /// cross-repository search and import links anything to read. Passing an empty
 /// set skips the registry without touching it.
-pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, CommandError> {
+pub fn initialize_with_options(
+    repo_path: &str,
+    open_repos: &[String],
+    apply_exclude: bool,
+) -> Result<InitReport, CommandError> {
     let repo = validate_repo(repo_path)?;
     let state_dir = devmap_extract::paths::state_dir(&repo);
-    let exclude = ensure_state_dir_excluded(&repo);
     let devmap_available = super::cli::resolve_binary().is_ok();
+    let exclude = if !devmap_available && !state_dir.is_dir() && !apply_exclude {
+        ExcludeOutcome::NotNeeded {
+            reason: "devmap is not installed and this repository has no DevMap state yet".into(),
+        }
+    } else if apply_exclude {
+        ensure_state_dir_excluded(&repo)
+    } else {
+        check_state_dir_excluded(&repo)
+    };
 
     let mut workspace_registry = None;
     let mut workspace_reason = None;
@@ -697,6 +758,76 @@ mod tests {
     }
 
     #[test]
+    fn initialize_is_read_only_without_devmap() {
+        let _stub = super::super::cli::bind_test_binary("");
+        let repo = init_repo();
+        let exclude_path = repo.path().join(".git/info/exclude");
+        let before = std::fs::read_to_string(&exclude_path).ok();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+
+        let report = initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("initialize");
+        assert!(!report.devmap_available);
+        assert!(
+            matches!(report.exclude, ExcludeOutcome::NotNeeded { .. }),
+            "{:?}",
+            report.exclude
+        );
+        assert!(report.workspace_registry.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&exclude_path).ok(),
+            before,
+            "opening a repo without devmap must leave info/exclude untouched"
+        );
+    }
+
+    #[test]
+    fn initialize_reports_needs_exclude_without_editing_exclude_file() {
+        let _stub = super::super::cli::bind_test_binary("devmap");
+        let repo = init_repo();
+        let exclude_path = repo.path().join(".git/info/exclude");
+        let before = std::fs::read_to_string(&exclude_path).ok();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+
+        let report = initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("initialize");
+        assert!(report.devmap_available);
+        match &report.exclude {
+            ExcludeOutcome::NeedsExclude { file, pattern } => {
+                assert!(
+                    file.ends_with("info/exclude") || file.ends_with("info\\exclude"),
+                    "{file}"
+                );
+                assert_eq!(pattern, "/.devmap/");
+            }
+            other => panic!("expected NeedsExclude, got {other:?}"),
+        }
+        assert!(report.workspace_registry.is_none());
+        assert!(!Path::new(&report.state_dir).exists(), "no state written");
+        assert_eq!(
+            std::fs::read_to_string(&exclude_path).ok(),
+            before,
+            "read-only initialize must not edit info/exclude"
+        );
+    }
+
+    #[test]
+    fn initialize_read_only_syncs_registry_when_already_ignored() {
+        let _stub = super::super::cli::bind_test_binary("devmap");
+        let repo = init_repo();
+        std::fs::write(repo.path().join(".gitignore"), ".devmap/\n").expect("gitignore");
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-m", "ignore devmap"]);
+
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let report = initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("initialize");
+        assert!(
+            matches!(report.exclude, ExcludeOutcome::AlreadyIgnored { .. }),
+            "{:?}",
+            report.exclude
+        );
+        assert!(report.workspace_registry.is_some());
+    }
+
+    #[test]
     fn initialize_registers_the_open_tab_set() {
         let _stub = super::super::cli::bind_test_binary("devmap");
         let repo = init_repo();
@@ -705,7 +836,8 @@ mod tests {
         let other_path = other.path().to_string_lossy().into_owned();
 
         let report =
-            initialize(&repo_path, &[repo_path.clone(), other_path.clone()]).expect("initialize");
+            initialize_with_options(&repo_path, &[repo_path.clone(), other_path.clone()], true)
+                .expect("initialize");
         assert!(report.exclude.is_clean(), "{:?}", report.exclude);
         let registry = report
             .workspace_registry
@@ -734,9 +866,10 @@ mod tests {
         let repo_path = repo.path().to_string_lossy().into_owned();
         let other_path = other.path().to_string_lossy().into_owned();
         let untrusted_path = untrusted.path().to_string_lossy().into_owned();
-        let report = initialize(
+        let report = initialize_with_options(
             &repo_path,
             &[repo_path.clone(), other_path, untrusted_path.clone()],
+            true,
         )
         .expect("initialize");
 
@@ -760,7 +893,8 @@ mod tests {
         std::fs::write(&exclude, "/.devmap/\n!/.devmap/\n").expect("exclude");
 
         let repo_path = repo.path().to_string_lossy().into_owned();
-        let report = initialize(&repo_path, std::slice::from_ref(&repo_path)).expect("initialize");
+        let report = initialize_with_options(&repo_path, std::slice::from_ref(&repo_path), true)
+            .expect("initialize");
         assert!(matches!(report.exclude, ExcludeOutcome::Refused { .. }));
         assert!(report.workspace_registry.is_none());
         let reason = report.workspace_reason.expect("registry withheld");

@@ -7,6 +7,7 @@ import {
   bestInstallRung,
   cancelExternalToolInstall,
   cloneToolSource,
+  getExternalToolInstallPlan,
   getExternalToolsStatus,
   getToolConfig,
   getToolLadder,
@@ -18,6 +19,7 @@ import {
   type DevcouncilInAppPreset,
   type ExternalTool,
   type InstallOutcome,
+  type InstallPlan,
   type InstallRung,
   type LadderAssessment,
   type PreflightReport,
@@ -26,6 +28,8 @@ import {
   type ToolInstallProgress,
   type VerifyReport,
 } from "./externalTools";
+import { confirmAndInstall, confirmInstallPlans } from "./confirmInstall";
+import { askConfirm } from "../stores/modalStore";
 
 import { getDevcouncilSuite } from "../codeintel/client";
 import type { SuiteReport } from "../codeintel/types";
@@ -248,12 +252,34 @@ function ensureProgressListener(): Promise<UnlistenFn> {
   return progressListener;
 }
 
-export async function runInstall(
+function makeFailedOutcome(
+  tool: ExternalTool,
+  reason: string,
+  rung?: InstallRung | null,
+): InstallOutcome {
+  return {
+    tool,
+    ok: false,
+    binary: null,
+    lookup: null,
+    version: null,
+    source_used: null,
+    command: "",
+    exit_code: null,
+    stdout: "",
+    stderr: reason,
+    timed_out: false,
+    cancelled: false,
+    reason,
+    ...(rung !== undefined ? { rung } : {}),
+  };
+}
+
+async function executeInstall(
   tool: ExternalTool,
   rung?: InstallRung | null,
   preset?: DevcouncilInAppPreset | null,
-): Promise<InstallOutcome | null> {
-  if (get(installing)) return null;
+): Promise<InstallOutcome> {
   installing.set(tool);
   lastOutcome.set(null);
   progressLine.set(null);
@@ -272,25 +298,36 @@ export async function runInstall(
     }
     return outcome;
   } catch (e) {
-    const failedOutcome: InstallOutcome = {
-      tool,
-      ok: false,
-      binary: null,
-      lookup: null,
-      version: null,
-      source_used: null,
-      command: "",
-      exit_code: null,
-      stdout: "",
-      stderr: describeError(e, "setup"),
-      timed_out: false,
-      cancelled: false,
-      reason: describeError(e, "setup"),
-    };
+    const failedOutcome = makeFailedOutcome(tool, describeError(e, "setup"), rung);
     lastOutcome.set(failedOutcome);
     return failedOutcome;
   } finally {
     installing.set(null);
+  }
+}
+
+export async function runInstall(
+  tool: ExternalTool,
+  rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
+): Promise<InstallOutcome | null> {
+  if (get(installing)) return null;
+  lastOutcome.set(null);
+  try {
+    const outcome = await confirmAndInstall(tool, rung, preset, {
+      askConfirm,
+      getExternalToolInstallPlan,
+      installExternalTool: (confirmedTool, confirmedRung, confirmedPreset) =>
+        executeInstall(confirmedTool, confirmedRung, confirmedPreset),
+    });
+    if (outcome && !outcome.ok && get(lastOutcome) === null) {
+      lastOutcome.set(outcome);
+    }
+    return outcome;
+  } catch (e) {
+    const failedOutcome = makeFailedOutcome(tool, describeError(e, "setup"), rung);
+    lastOutcome.set(failedOutcome);
+    return failedOutcome;
   }
 }
 
@@ -342,30 +379,35 @@ export async function runInstallStack(
       return true;
     }
 
-    const completed: ExternalTool[] = [];
-    const installOne = async (
+    interface PlannedStep {
+      tool: ExternalTool;
+      label: string;
+      preset?: DevcouncilInAppPreset;
+      rung: InstallRung | null;
+      plan: InstallPlan;
+    }
+
+    const steps: PlannedStep[] = [];
+    const resolveStep = async (
       tool: ExternalTool,
       label: string,
       toolPreset?: DevcouncilInAppPreset,
-    ): Promise<boolean> => {
-      stackInstall.update((s) => ({ ...s, currentLabel: label }));
+    ): Promise<PlannedStep | null> => {
       let rung: InstallRung | null = null;
       try {
         rung = bestInstallRung(await getToolLadder(tool));
       } catch {
         rung = null;
       }
-      const outcome = await runInstall(tool, rung, toolPreset);
-      if (!outcome?.ok) {
-        const reason = outcome?.cancelled
-          ? "Cancelled."
-          : (outcome?.reason ?? (outcome?.stderr || `Couldn't install ${tool}.`));
-        stackInstall.update((s) => ({ ...s, failed: { tool, reason } }));
-        return false;
+      const plan = await getExternalToolInstallPlan(tool, rung, toolPreset);
+      if (!plan.ready) {
+        stackInstall.update((s) => ({
+          ...s,
+          failed: { tool, reason: plan.block ?? `No install option is available for ${tool}.` },
+        }));
+        return null;
       }
-      completed.push(tool);
-      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
-      return true;
+      return { tool, label, preset: toolPreset, rung: rung ?? plan.selected_rung, plan };
     };
 
     if (needDevcouncil) {
@@ -373,15 +415,34 @@ export async function runInstallStack(
         preset === "analysis"
           ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
           : "Installing DevMap…";
-      if (!(await installOne("devmap", label, preset))) {
-        return false;
-      }
+      const step = await resolveStep("devmap", label, preset);
+      if (!step) return false;
+      steps.push(step);
     }
 
     if (needManvi) {
-      if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
+      const step = await resolveStep("manvi", "Installing Manvi (manvi)…");
+      if (!step) return false;
+      steps.push(step);
+    }
+
+    // One consolidated preview dialog for all tools in the stack.
+    const confirmed = await confirmInstallPlans(steps.map((s) => s.plan));
+    if (!confirmed) return false;
+
+    const completed: ExternalTool[] = [];
+    for (const step of steps) {
+      stackInstall.update((s) => ({ ...s, currentLabel: step.label }));
+      const outcome = await executeInstall(step.tool, step.rung, step.preset);
+      if (!outcome.ok) {
+        const reason = outcome.cancelled
+          ? "Cancelled."
+          : (outcome.reason ?? (outcome.stderr || `Couldn't install ${step.tool}.`));
+        stackInstall.update((s) => ({ ...s, failed: { tool: step.tool, reason } }));
         return false;
       }
+      completed.push(step.tool);
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
     await refreshToolsStatus();

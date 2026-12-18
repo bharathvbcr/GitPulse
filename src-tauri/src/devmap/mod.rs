@@ -25,7 +25,8 @@ pub use cli::{
 pub use diagnostics::set_app_handle as set_build_progress_handle;
 pub use diagnostics::DevmapBuildProgress;
 pub use init::{
-    ensure_state_dir_excluded, initialize as initialize_repository, ExcludeOutcome, InitReport,
+    check_state_dir_excluded, ensure_state_dir_excluded, initialize as initialize_repository,
+    initialize_with_options as initialize_repository_with_options, ExcludeOutcome, InitReport,
 };
 pub use integrate::{
     apply as apply_integration, host_cli_program, preview as preview_integration,

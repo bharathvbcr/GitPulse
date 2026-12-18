@@ -69,6 +69,24 @@ pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsSta
     off_thread(|| Ok(crate::tool_install::status_all())).await
 }
 
+/// Preview what installing `devmap` or `manvi` would write to disk without
+/// creating directories, running a toolchain, or modifying `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_external_tool_install_plan(
+    tool: crate::tool_install::ExternalTool,
+    rung: Option<crate::tool_install::InstallRung>,
+    preset: Option<crate::tool_install::DevcouncilInstallPreset>,
+) -> Result<crate::tool_install::InstallPlan, IpcError> {
+    off_thread(move || {
+        Ok(crate::tool_install::plan_install(
+            tool,
+            rung,
+            preset.unwrap_or_default(),
+        ))
+    })
+    .await
+}
+
 /// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.
 #[tauri::command(async)]
 pub async fn cmd_external_tool_install(

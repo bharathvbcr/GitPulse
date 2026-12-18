@@ -932,6 +932,7 @@ export interface IntegrationPlan {
 export type ExcludeOutcome =
   | { status: "already_ignored"; source: string }
   | { status: "added"; file: string; pattern: string }
+  | { status: "needs_exclude"; file: string; pattern: string }
   | { status: "not_needed"; reason: string }
   | { status: "refused"; reason: string };
 

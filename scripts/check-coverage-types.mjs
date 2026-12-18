@@ -323,6 +323,7 @@ export const CONTRACTS = Object.freeze([
   // `workspace_registry` read as undefined would silently turn "we hid the
   // index from git status" into a claim nothing backs.
   { label: "devcouncil-init", rustPath: rust("devmap", "init.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["InitReport"] },
+  { label: "external-tool-install-plan", rustPath: rust("tool_install", "mod.rs"), tsPath: ts("tools", "externalTools.ts"), structs: ["InstallPlan"] },
   { label: "devcouncil-components", rustPath: rust("tool_install", "components.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["ComponentStatus", "PresetStatus", "SuiteStatus", "SuiteReport"] },
   { label: "devmap-doctor", rustPath: rust("devmap", "cli.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["DoctorReport"] },
   { label: "devmap-integrate", rustPath: rust("devmap", "integrate.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["IntegrationEntry", "IntegrationPlan"] },

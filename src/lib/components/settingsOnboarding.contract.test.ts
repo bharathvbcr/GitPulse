@@ -103,9 +103,11 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
     });
   }
 
-  it("uninstall goes through confirmAndUninstall and apply through askConfirm", () => {
+  it("uninstall goes through confirmAndUninstall, installs go through confirmAndInstall, and apply through askConfirm", () => {
     expect(read("ExternalToolsPanel.svelte")).toContain("confirmAndUninstall(tool)");
+    expect(read("ExternalToolsPanel.svelte")).toContain("confirmAndInstall(");
     expect(read("AgentIntegrationPanel.svelte")).toContain("await askConfirm(");
+    expect(read("RepoMapPanel.svelte")).toContain("confirmAndApplyExclude(");
   });
 
   it("the Agents plugin copy names the integrations, uses <code> not backticks, and has a pending state", () => {

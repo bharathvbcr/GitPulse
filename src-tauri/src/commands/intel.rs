@@ -281,15 +281,22 @@ pub async fn cmd_workspace_list(
 /// Initialize one opened repository for DevCouncil: ignore hygiene for the
 /// DevMap state directory, then the workspace registry.
 ///
-/// Writes only inside `.git/info/exclude` and the resolved state directory, so
-/// nothing it does can appear in a diff or a commit. Agent guides, editor rules
-/// and MCP files are not touched here — those are `cmd_devmap_integrate`.
+/// Read-only by default (`apply_exclude` omitted or `false`): automatic calls
+/// on repository open never append to `$GIT_COMMON_DIR/info/exclude`. Pass
+/// `apply_exclude: Some(true)` only after the user confirms the exclude preview.
+/// Agent guides, editor rules and MCP files are not touched here — those are
+/// `cmd_devmap_integrate`.
 #[tauri::command(async)]
 pub async fn cmd_devcouncil_init(
     repo_path: String,
     open_repos: Vec<String>,
+    apply_exclude: Option<bool>,
 ) -> Result<crate::devmap::InitReport, IpcError> {
-    off_thread(move || crate::devmap::initialize_repository(&repo_path, &open_repos)).await
+    let apply = apply_exclude.unwrap_or(false);
+    off_thread(move || {
+        crate::devmap::initialize_repository_with_options(&repo_path, &open_repos, apply)
+    })
+    .await
 }
 
 /// What of DevCouncil is installed, plus the installation warnings `devmap

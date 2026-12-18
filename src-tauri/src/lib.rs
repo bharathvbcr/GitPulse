@@ -1033,6 +1033,7 @@ pub fn run() {
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
             cmd_external_tools_status,
+            cmd_external_tool_install_plan,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,
             cmd_external_tool_uninstall,

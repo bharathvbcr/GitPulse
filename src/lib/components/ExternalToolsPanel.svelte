@@ -11,6 +11,7 @@
   import { formatError } from "../ui/formatError";
   import {
     cancelExternalToolInstall,
+    getExternalToolInstallPlan,
     getExternalToolsStatus,
     installButtonLabel,
     installExternalTool,
@@ -22,7 +23,9 @@
     type ToolsStatus,
   } from "../tools/externalTools";
   import { openSetupWizard } from "../tools/onboardingStore";
+  import { confirmAndInstall } from "../tools/confirmInstall";
   import { confirmAndUninstall } from "../tools/confirmUninstall";
+  import { askConfirm } from "../stores/modalStore";
   import BrandMark from "./BrandMark.svelte";
 
   let {
@@ -60,10 +63,17 @@
 
   async function runInstall(tool: ExternalTool) {
     if (installing) return;
-    installing = tool;
     lastOutcome = null;
     try {
-      const outcome = await installExternalTool(tool);
+      const outcome = await confirmAndInstall(tool, null, null, {
+        askConfirm,
+        getExternalToolInstallPlan,
+        installExternalTool: async (confirmedTool, confirmedRung, confirmedPreset) => {
+          installing = confirmedTool;
+          return installExternalTool(confirmedTool, confirmedRung, confirmedPreset);
+        },
+      });
+      if (!outcome) return;
       lastOutcome = outcome;
       await refresh();
       if (outcome.ok) onInstalled?.(tool);

@@ -243,6 +243,24 @@ pub struct ToolsStatus {
     pub manvi: ToolStatus,
 }
 
+/// Read-only preview of what installing an external tool would write to disk.
+///
+/// Never creates directories, downloads artifacts, spawns a toolchain, or
+/// edits `tools.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallPlan {
+    pub tool: ExternalTool,
+    pub preset: DevcouncilInstallPreset,
+    pub selected_rung: Option<InstallRung>,
+    pub command: String,
+    pub binary_path: Option<String>,
+    pub binary_paths: Vec<String>,
+    pub config_path: String,
+    pub source_checkout: Option<String>,
+    pub ready: bool,
+    pub block: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallOutcome {
     pub tool: ExternalTool,
@@ -1175,6 +1193,243 @@ pub fn install(tool: ExternalTool) -> InstallOutcome {
 fn reason_kind_of(error: &CommandError) -> Option<IpcErrorKind> {
     (error.origin() == Some(IpcErrorKind::RepositoryTrustRequired))
         .then_some(IpcErrorKind::RepositoryTrustRequired)
+}
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn cargo_bin_dir() -> PathBuf {
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cargo_home).join("bin");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join(".cargo").join("bin");
+    }
+    PathBuf::from("~/.cargo/bin")
+}
+
+fn go_bin_dir() -> PathBuf {
+    if let Some(gobin) = std::env::var_os("GOBIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(gobin);
+    }
+    if let Some(gopath) = std::env::var_os("GOPATH").filter(|v| !v.is_empty()) {
+        if let Some(first) = std::env::split_paths(&gopath).next() {
+            if !first.as_os_str().is_empty() {
+                return first.join("bin");
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(home).join("go").join("bin");
+    }
+    PathBuf::from("~/go/bin")
+}
+
+fn target_binary_for_rung(tool: ExternalTool, rung: InstallRung) -> Option<PathBuf> {
+    match rung {
+        InstallRung::PrebuiltRelease => release::app_bin_dir_path()
+            .ok()
+            .map(|dir| dir.join(exe_name(tool.as_str()))),
+        InstallRung::ToolchainRemote | InstallRung::LocalCheckout => Some(match tool {
+            ExternalTool::Devmap => cargo_bin_dir().join(exe_name(tool.as_str())),
+            ExternalTool::Manvi => go_bin_dir().join(exe_name(tool.as_str())),
+        }),
+        InstallRung::AlreadyOnPath => match tool {
+            ExternalTool::Devmap => crate::devmap::cli::resolve_binary()
+                .ok()
+                .map(|r| PathBuf::from(r.path)),
+            ExternalTool::Manvi => crate::harness::sidecar::resolve_binary().map(PathBuf::from),
+        },
+    }
+}
+
+/// Build a read-only [`InstallPlan`] for `tool` without modifying disk.
+pub fn plan_install(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+) -> InstallPlan {
+    let assessment = assess_ladder(tool);
+    plan_install_with_assessment(tool, preferred, preset, &assessment)
+}
+
+fn plan_install_with_assessment(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+    assessment: &LadderAssessment,
+) -> InstallPlan {
+    let effective_preset = if tool == ExternalTool::Devmap {
+        preset
+    } else {
+        DevcouncilInstallPreset::Devmap
+    };
+    let config_path = tool_config::config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "tools.json".into());
+
+    let selected_rung = preferred
+        .filter(|r| !matches!(r, InstallRung::AlreadyOnPath))
+        .or_else(|| first_installable_rung(assessment))
+        .or(preferred);
+
+    let Some(rung) = selected_rung else {
+        let blocks: Vec<_> = assessment
+            .rungs
+            .iter()
+            .filter_map(|r| r.block.clone())
+            .collect();
+        return InstallPlan {
+            tool,
+            preset: effective_preset,
+            selected_rung: None,
+            command: String::new(),
+            binary_path: None,
+            binary_paths: Vec::new(),
+            config_path,
+            source_checkout: None,
+            ready: false,
+            block: Some(format!("no install rung available: {}", blocks.join("; "))),
+        };
+    };
+
+    let rung_status = assessment.rungs.iter().find(|r| r.rung == rung);
+    if let Some(rs) = rung_status {
+        if !rs.available {
+            return InstallPlan {
+                tool,
+                preset: effective_preset,
+                selected_rung: Some(rung),
+                command: rs.command.clone().unwrap_or_default(),
+                binary_path: None,
+                binary_paths: Vec::new(),
+                config_path,
+                source_checkout: None,
+                ready: false,
+                block: rs.block.clone(),
+            };
+        }
+    }
+
+    let source_checkout = if rung == InstallRung::LocalCheckout {
+        resolve_source_root(tool)
+            .ok()
+            .map(|p| p.display().to_string())
+    } else {
+        None
+    };
+
+    if tool == ExternalTool::Devmap && effective_preset == DevcouncilInstallPreset::Analysis {
+        let cargo_bin = cargo_bin_dir();
+        let mut binary_paths = Vec::with_capacity(DEVCOUNCIL_ANALYSIS_CRATES.len());
+        for spec in DEVCOUNCIL_ANALYSIS_CRATES {
+            let path = if spec.id == "devmap" && rung == InstallRung::PrebuiltRelease {
+                release::app_bin_dir_path()
+                    .ok()
+                    .map(|dir| dir.join(exe_name("devmap")))
+                    .unwrap_or_else(|| cargo_bin.join(exe_name("devmap")))
+            } else {
+                cargo_bin.join(exe_name(spec.id))
+            };
+            binary_paths.push(path.display().to_string());
+        }
+        let command = match rung {
+            InstallRung::PrebuiltRelease => {
+                let first = rung_status
+                    .and_then(|rs| rs.command.clone())
+                    .unwrap_or_else(|| "download devmap prebuilt release".into());
+                let rest: Vec<String> = DEVCOUNCIL_ANALYSIS_CRATES
+                    .iter()
+                    .filter(|spec| spec.id != "devmap")
+                    .map(|spec| format!("cargo {}", analysis_remote_args(spec).join(" ")))
+                    .collect();
+                format!("{first} && {}", rest.join(" && "))
+            }
+            InstallRung::LocalCheckout => {
+                let checkout_cmds = resolve_source_root(ExternalTool::Devmap)
+                    .ok()
+                    .and_then(|root| analysis_checkout_targets(&root).ok())
+                    .map(|targets| {
+                        DEVCOUNCIL_ANALYSIS_CRATES
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, spec)| {
+                                let path = targets[idx].1.display();
+                                match spec.bin {
+                                    Some(bin) => {
+                                        format!("cargo install --path {path} --locked --force --bin {bin}")
+                                    }
+                                    None => format!("cargo install --path {path} --locked --force"),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" && ")
+                    });
+                checkout_cmds.unwrap_or_else(|| {
+                    rung_status
+                        .and_then(|rs| rs.command.clone())
+                        .unwrap_or_else(|| documented_command(tool, None))
+                })
+            }
+            InstallRung::ToolchainRemote => DEVCOUNCIL_ANALYSIS_CRATES
+                .iter()
+                .map(|spec| format!("cargo {}", analysis_remote_args(spec).join(" ")))
+                .collect::<Vec<_>>()
+                .join(" && "),
+            InstallRung::AlreadyOnPath => "already installed".into(),
+        };
+        return InstallPlan {
+            tool,
+            preset: effective_preset,
+            selected_rung: Some(rung),
+            command,
+            binary_path: binary_paths.first().cloned(),
+            binary_paths,
+            config_path,
+            source_checkout,
+            ready: true,
+            block: None,
+        };
+    }
+
+    let binary_path = target_binary_for_rung(tool, rung).map(|p| p.display().to_string());
+    let binary_paths = binary_path.iter().cloned().collect();
+    let command = match rung {
+        InstallRung::AlreadyOnPath => "already installed".into(),
+        InstallRung::PrebuiltRelease => rung_status
+            .and_then(|rs| rs.command.clone())
+            .unwrap_or_else(|| format!("download {} prebuilt release", tool.as_str())),
+        InstallRung::ToolchainRemote => rung_status
+            .and_then(|rs| rs.command.clone())
+            .unwrap_or_else(|| remote_install_command(tool)),
+        InstallRung::LocalCheckout => rung_status
+            .and_then(|rs| rs.command.clone())
+            .unwrap_or_else(|| documented_command(tool, None)),
+    };
+
+    InstallPlan {
+        tool,
+        preset: effective_preset,
+        selected_rung: Some(rung),
+        command,
+        binary_path,
+        binary_paths,
+        config_path,
+        source_checkout,
+        ready: true,
+        block: None,
+    }
 }
 
 pub fn install_with_rung(tool: ExternalTool, preferred: Option<InstallRung>) -> InstallOutcome {
@@ -3449,5 +3704,181 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    fn stub_assessment(
+        tool: ExternalTool,
+        available_rung: InstallRung,
+        command: &str,
+    ) -> LadderAssessment {
+        LadderAssessment {
+            tool,
+            selected: Some(available_rung),
+            rungs: vec![
+                RungStatus {
+                    rung: InstallRung::AlreadyOnPath,
+                    available: available_rung == InstallRung::AlreadyOnPath,
+                    block: (available_rung != InstallRung::AlreadyOnPath).then(|| "missing".into()),
+                    command: None,
+                    cost: "nothing".into(),
+                },
+                RungStatus {
+                    rung: InstallRung::PrebuiltRelease,
+                    available: available_rung == InstallRung::PrebuiltRelease,
+                    block: (available_rung != InstallRung::PrebuiltRelease)
+                        .then(|| "unavailable".into()),
+                    command: (available_rung == InstallRung::PrebuiltRelease)
+                        .then(|| command.into()),
+                    cost: "seconds".into(),
+                },
+                RungStatus {
+                    rung: InstallRung::ToolchainRemote,
+                    available: available_rung == InstallRung::ToolchainRemote,
+                    block: (available_rung != InstallRung::ToolchainRemote)
+                        .then(|| "unavailable".into()),
+                    command: (available_rung == InstallRung::ToolchainRemote)
+                        .then(|| command.into()),
+                    cost: "1 min".into(),
+                },
+                RungStatus {
+                    rung: InstallRung::LocalCheckout,
+                    available: available_rung == InstallRung::LocalCheckout,
+                    block: (available_rung != InstallRung::LocalCheckout)
+                        .then(|| "unavailable".into()),
+                    command: (available_rung == InstallRung::LocalCheckout).then(|| command.into()),
+                    cost: "1 min".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn plan_install_resolves_prebuilt_without_creating_app_bin_dir() {
+        let _lock = crate::test_support::env::env_lock();
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("cfg/tools.json");
+        let _cfg_guard =
+            crate::test_support::env::EnvGuard::set("WAYLODE_TOOL_CONFIG", cfg.to_str().unwrap());
+        let assessment = stub_assessment(
+            ExternalTool::Devmap,
+            InstallRung::PrebuiltRelease,
+            "download devmap.tar.gz + verify checksum",
+        );
+
+        let plan = plan_install_with_assessment(
+            ExternalTool::Devmap,
+            None,
+            DevcouncilInstallPreset::Devmap,
+            &assessment,
+        );
+        assert!(plan.ready);
+        assert_eq!(plan.selected_rung, Some(InstallRung::PrebuiltRelease));
+        assert_eq!(plan.config_path, cfg.display().to_string());
+        let expected_bin = tmp.path().join("cfg/bin").join(exe_name("devmap"));
+        assert_eq!(plan.binary_path, Some(expected_bin.display().to_string()));
+        assert_eq!(plan.binary_paths, vec![expected_bin.display().to_string()]);
+        assert!(
+            !tmp.path().join("cfg/bin").exists(),
+            "plan_install must be strictly read-only and never create app bin dir"
+        );
+    }
+
+    #[test]
+    fn plan_install_resolves_cargo_and_go_and_local_checkout_paths() {
+        let _lock = crate::test_support::env::env_lock();
+        let tmp = TempDir::new().unwrap();
+        let cfg = tmp.path().join("tools.json");
+        let cargo_home = tmp.path().join("cargo-home");
+        let gopath = tmp.path().join("gopath");
+        let _cfg_guard =
+            crate::test_support::env::EnvGuard::set("WAYLODE_TOOL_CONFIG", cfg.to_str().unwrap());
+        let _cargo_guard =
+            crate::test_support::env::EnvGuard::set("CARGO_HOME", cargo_home.to_str().unwrap());
+        let _gobin_guard = crate::test_support::env::EnvGuard::unset("GOBIN");
+        let _gopath_guard =
+            crate::test_support::env::EnvGuard::set("GOPATH", gopath.to_str().unwrap());
+
+        let cargo_assessment = stub_assessment(
+            ExternalTool::Devmap,
+            InstallRung::ToolchainRemote,
+            "cargo install --git devmap",
+        );
+        let cargo_plan = plan_install_with_assessment(
+            ExternalTool::Devmap,
+            None,
+            DevcouncilInstallPreset::Analysis,
+            &cargo_assessment,
+        );
+        assert!(cargo_plan.ready);
+        assert_eq!(cargo_plan.selected_rung, Some(InstallRung::ToolchainRemote));
+        assert_eq!(cargo_plan.binary_paths.len(), 4);
+        assert_eq!(
+            cargo_plan.binary_paths[0],
+            cargo_home
+                .join("bin")
+                .join(exe_name("devmap"))
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            cargo_plan.binary_paths[1],
+            cargo_home
+                .join("bin")
+                .join(exe_name("dcstore"))
+                .display()
+                .to_string()
+        );
+
+        let go_assessment = stub_assessment(
+            ExternalTool::Manvi,
+            InstallRung::ToolchainRemote,
+            "go install manvi",
+        );
+        let go_plan = plan_install_with_assessment(
+            ExternalTool::Manvi,
+            None,
+            DevcouncilInstallPreset::Devmap,
+            &go_assessment,
+        );
+        assert!(go_plan.ready);
+        assert_eq!(go_plan.selected_rung, Some(InstallRung::ToolchainRemote));
+        assert_eq!(
+            go_plan.binary_path,
+            Some(
+                gopath
+                    .join("bin")
+                    .join(exe_name("manvi"))
+                    .display()
+                    .to_string()
+            )
+        );
+
+        let local_assessment = stub_assessment(
+            ExternalTool::Devmap,
+            InstallRung::LocalCheckout,
+            "cargo install --path /checkout/rust/devmap-cli",
+        );
+        let local_plan = plan_install_with_assessment(
+            ExternalTool::Devmap,
+            Some(InstallRung::LocalCheckout),
+            DevcouncilInstallPreset::Devmap,
+            &local_assessment,
+        );
+        assert!(local_plan.ready);
+        assert_eq!(local_plan.selected_rung, Some(InstallRung::LocalCheckout));
+        assert_eq!(
+            local_plan.binary_path,
+            Some(
+                cargo_home
+                    .join("bin")
+                    .join(exe_name("devmap"))
+                    .display()
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            local_plan.command,
+            "cargo install --path /checkout/rust/devmap-cli"
+        );
     }
 }

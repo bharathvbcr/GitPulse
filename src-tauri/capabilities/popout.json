@@ -127,6 +127,7 @@
     "allow-cmd-exit-request-answer",
     "allow-cmd-external-tool-install",
     "allow-cmd-external-tool-install-cancel",
+    "allow-cmd-external-tool-install-plan",
     "allow-cmd-external-tool-set-disabled",
     "allow-cmd-external-tool-uninstall",
     "allow-cmd-external-tools-status",

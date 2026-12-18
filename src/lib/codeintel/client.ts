@@ -226,19 +226,23 @@ export async function previewDevmapEdits(
 /* ── Per-repository initialization ─────────────────────────────────────── */
 
 /**
- * Prepare one opened repository: keep its DevMap state directory out of
- * `git status`, then make its workspace registry match the open tabs.
+ * Prepare one opened repository: check (or, when `applyExclude` is true after
+ * explicit user confirmation, apply) ignore hygiene for its DevMap state
+ * directory, then make its workspace registry match the open tabs.
  *
- * Writes only inside `.git/info/exclude` and the resolved state directory —
- * never tracked content. Agent guides, editor rules and MCP files are a
- * separate, previewed action (`previewDevmapIntegration` / `applyDevmap…`).
+ * Read-only with respect to `$GIT_COMMON_DIR/info/exclude` by default. Never
+ * modifies tracked `.gitignore` files.
  */
 export async function initializeDevcouncil(
   repoPath: string,
   openRepos: string[],
+  applyExclude?: boolean,
 ): Promise<InitReport> {
+  const payload = applyExclude
+    ? { repoPath, openRepos, applyExclude: true }
+    : { repoPath, openRepos };
   return parseInitReport(
-    await invoke("cmd_devcouncil_init", { repoPath, openRepos }),
+    await invoke("cmd_devcouncil_init", payload),
     "cmd_devcouncil_init",
   );
 }

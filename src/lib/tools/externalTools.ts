@@ -22,6 +22,7 @@ const MAP_FAILURE_MAX_CHARS = 240;
 export type ExternalTool = "devmap" | "manvi";
 
 export type DevcouncilInAppPreset = "devmap" | "analysis";
+export type DevcouncilInstallPreset = DevcouncilInAppPreset;
 
 export type ToolLookup =
   | "explicit_env"
@@ -64,6 +65,20 @@ export interface ToolStatus {
 export interface ToolsStatus {
   devmap: ToolStatus;
   manvi: ToolStatus;
+}
+
+/** Read-only preview of what installing an external tool would write to disk. */
+export interface InstallPlan {
+  tool: ExternalTool;
+  preset: DevcouncilInstallPreset;
+  selected_rung: InstallRung | null;
+  command: string;
+  binary_path: string | null;
+  binary_paths: string[];
+  config_path: string;
+  source_checkout: string | null;
+  ready: boolean;
+  block: string | null;
 }
 
 export interface InstallOutcome {
@@ -167,6 +182,24 @@ export function bestInstallRung(ladder: LadderAssessment | null): InstallRung | 
   if (!ladder) return null;
   const available = ladder.rungs.find((r) => r.available && r.rung !== "already_on_path");
   return available?.rung ?? null;
+}
+
+/**
+ * Dry-run preview of an external tool install: resolves the selected rung,
+ * command, exact target binary paths, and `tools.json` path without writing
+ * to disk.
+ */
+export function getExternalToolInstallPlan(
+  tool: ExternalTool,
+  rung?: InstallRung | null,
+  preset?: DevcouncilInAppPreset | null,
+): Promise<InstallPlan> {
+  const payload = {
+    tool,
+    rung: rung ?? null,
+    ...(preset ? { preset } : {}),
+  };
+  return invoke<InstallPlan>("cmd_external_tool_install_plan", payload);
 }
 
 export async function installExternalTool(
