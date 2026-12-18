@@ -12,10 +12,68 @@
 use super::rate_governor::{RateGovernor, RateLimitWait, RatePermit};
 use super::verification_gate::{self, Gate};
 use super::{intake, is_record_id, query, terminal_launch, WorkbenchError, WorkbenchState};
+use crate::engine::land_queue::LandTelemetry;
 use dc_store::Store;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+/// Speculative merge-train and bisection telemetry recorded alongside
+/// cross-repository queue verification without changing per-repository
+/// manual publication semantics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTrainTelemetry {
+    pub train_slot_depth: usize,
+    pub speculative_hits: usize,
+    pub speculative_invalidations: usize,
+    pub bisection_steps: usize,
+}
+
+impl From<&LandTelemetry> for QueueTrainTelemetry {
+    fn from(t: &LandTelemetry) -> Self {
+        Self {
+            train_slot_depth: t.train_slot_depth,
+            speculative_hits: t.speculative_hits,
+            speculative_invalidations: t.speculative_invalidations,
+            bisection_steps: t.bisection_steps,
+        }
+    }
+}
+
+fn parse_train_telemetry(raw: Option<&Value>) -> Result<QueueTrainTelemetry, WorkbenchError> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(QueueTrainTelemetry::default());
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| invalid("train_telemetry must be a JSON object"))?;
+    check_allowed_keys(
+        obj,
+        &[
+            "train_slot_depth",
+            "speculative_hits",
+            "speculative_invalidations",
+            "bisection_steps",
+        ],
+        "train_telemetry",
+    )?;
+    let parse_usize = |key: &str| -> Result<usize, WorkbenchError> {
+        match obj.get(key).filter(|v| !v.is_null()) {
+            None => Ok(0),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid(format!("{key} must be a non-negative integer"))),
+        }
+    };
+    Ok(QueueTrainTelemetry {
+        train_slot_depth: parse_usize("train_slot_depth")?,
+        speculative_hits: parse_usize("speculative_hits")?,
+        speculative_invalidations: parse_usize("speculative_invalidations")?,
+        bisection_steps: parse_usize("bisection_steps")?,
+    })
+}
 
 const SWEEP_PAGE_SIZE: usize = 100;
 const SWEEP_MAX_PAGES: usize = 10;
@@ -290,9 +348,11 @@ pub(super) fn verify_combined(
             "publication",
             "checkouts",
             "results",
+            "train_telemetry",
         ],
         "queue.verify_combined",
     )?;
+    let train_telemetry = parse_train_telemetry(top.get("train_telemetry"))?;
     let queue_id = required_string(&top, "id")?;
     let request_id = required_string(&top, "request_id")?;
     let expected_revision = top
@@ -495,7 +555,12 @@ pub(super) fn verify_combined(
         "publication": "manual_per_repository",
         "results": verified_results,
     });
-    state.with_store(|store| query(store, "queue.verify", &verify_payload.to_string()))
+    let mut response =
+        state.with_store(|store| query(store, "queue.verify", &verify_payload.to_string()))?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("train_telemetry".into(), json!(train_telemetry));
+    }
+    Ok(response)
 }
 
 /// Sweeps active queues (`leased` / `verifying`) and times out any queue that
@@ -1068,5 +1133,96 @@ mod tests {
         let shared_cd = record_queue_rate_limit(shared_provider, Some(Duration::from_millis(10)));
         assert!(shared_cd >= Duration::from_millis(1));
         record_queue_success(shared_provider);
+    }
+
+    #[test]
+    fn verify_combined_records_train_telemetry_and_keeps_manual_per_repository() {
+        use crate::engine::land_queue::LandTelemetry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        git_init(&repo_a);
+        let head_a = git_commit(&repo_a, "a.txt");
+
+        let state = host_state(&dir.path().join("profile.sqlite"));
+        register_repo(&state, "repo-a", &repo_a);
+        create_task(&state, "task-a", "repo-a");
+
+        let queued = state
+            .request(
+                "queue.enqueue_host",
+                &json!({
+                    "id": "q-train-tel",
+                    "request_id": "req-tt-1",
+                    "expected_revision": 0,
+                    "title": "Train telemetry verification",
+                    "concurrency_limit": 2,
+                    "members": [{
+                        "member_id": "m-a",
+                        "repository_id": "repo-a",
+                        "repo_path": repo_a,
+                        "task_id": "task-a",
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let acquired = state
+            .request(
+                "queue.acquire",
+                &json!({
+                    "id": "q-train-tel",
+                    "request_id": "req-tt-2",
+                    "expected_revision": queued["item"]["revision"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let updated = state
+            .request(
+                "queue.member.update",
+                &json!({
+                    "id": "q-train-tel",
+                    "request_id": "req-tt-3",
+                    "expected_revision": acquired["item"]["revision"],
+                    "member_id": "m-a",
+                    "state": "passed",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        record_verification_evidence(&state, "task-a", &repo_a, &head_a, "passed", "A ok");
+
+        let land_telemetry = LandTelemetry {
+            train_slot_depth: 3,
+            speculative_hits: 2,
+            speculative_invalidations: 1,
+            bisection_steps: 6,
+            ..LandTelemetry::default()
+        };
+        let queue_telemetry = QueueTrainTelemetry::from(&land_telemetry);
+
+        let verdict = state
+            .request(
+                "queue.verify_combined",
+                &json!({
+                    "id": "q-train-tel",
+                    "request_id": "req-tt-4",
+                    "expected_revision": updated["item"]["revision"],
+                    "checkouts": { "m-a": repo_a },
+                    "train_telemetry": queue_telemetry,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(verdict["item"]["state"], "passed");
+        assert_eq!(
+            verdict["item"]["verification"]["publication"],
+            "manual_per_repository"
+        );
+        assert_eq!(verdict["train_telemetry"]["train_slot_depth"], 3);
+        assert_eq!(verdict["train_telemetry"]["speculative_hits"], 2);
+        assert_eq!(verdict["train_telemetry"]["speculative_invalidations"], 1);
+        assert_eq!(verdict["train_telemetry"]["bisection_steps"], 6);
     }
 }

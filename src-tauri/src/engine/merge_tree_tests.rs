@@ -818,3 +818,105 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     .unwrap();
     assert!(!checkout_only.verified);
 }
+
+#[test]
+fn pooled_scratch_slots_allow_k_concurrent_verifiers_and_overflow_to_pool_busy() {
+    use crate::engine::merge_tree::{verify_in_scratch_with_pool_slots, ScratchFallback};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+    let slots_root = common.join("gitpulse").join("verify-scratch").join("slots");
+
+    let entered = Arc::new(Barrier::new(4));
+    let release = Arc::new(Barrier::new(4));
+    let seen_paths = Arc::new(Mutex::new(Vec::<(Option<usize>, std::path::PathBuf)>::new()));
+
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let repo_p = repo.to_path_buf();
+        let head_s = head.clone();
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let seen_c = Arc::clone(&seen_paths);
+        handles.push(std::thread::spawn(move || {
+            let mut recorded_path = None;
+            let report = verify_in_scratch_with_pool_slots(
+                &repo_p,
+                &head_s,
+                Some(&mut |scratch: &std::path::Path, _: &str| {
+                    recorded_path = Some(scratch.to_path_buf());
+                    entered_c.wait();
+                    release_c.wait();
+                    Ok(())
+                }),
+                &mut allow_all,
+                crate::sysload::free_bytes,
+                3,
+                None,
+            )
+            .unwrap();
+            seen_c
+                .lock()
+                .unwrap()
+                .push((report.slot_id, recorded_path.unwrap()));
+            report
+        }));
+    }
+
+    // Wait until all 3 pooled slots are simultaneously inside their verifiers.
+    entered.wait();
+
+    // A 4th concurrent verifier against the 3-slot pool must fall back with PoolBusy.
+    let overflow = verify_in_scratch_with_pool_slots(
+        repo,
+        &head,
+        Some(&mut |_: &std::path::Path, _: &str| Ok(())),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        3,
+        None,
+    )
+    .unwrap();
+    assert_eq!(overflow.fallback, Some(ScratchFallback::PoolBusy));
+    assert_eq!(overflow.slot_id, None);
+    assert!(overflow.verified);
+
+    // Release the 3 pooled verifiers and verify each used a distinct slot under slots/<slot_id>.
+    release.wait();
+    let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for r in &reports {
+        assert_eq!(r.fallback, None, "pooled slot must not fall back");
+        assert!(r.verified);
+        assert!(r.slot_id.is_some());
+    }
+    let seen = seen_paths.lock().unwrap();
+    let slot_ids: HashSet<usize> = seen.iter().filter_map(|(id, _)| *id).collect();
+    assert_eq!(slot_ids, HashSet::from([0, 1, 2]));
+    for (slot_id, path) in seen.iter() {
+        let id = slot_id.unwrap();
+        assert_eq!(
+            *path,
+            slots_root.join(id.to_string()).join("worktree"),
+            "slot {id} must verify under slots/{id}/worktree"
+        );
+    }
+
+    // Cooperative cancellation before checkout aborts cleanly without mutating the repo.
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let err = verify_in_scratch_with_pool_slots(
+        repo,
+        &head,
+        Some(&mut |_: &std::path::Path, _: &str| Ok(())),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+        3,
+        Some(&cancel),
+    )
+    .expect_err("canceled verification must return an error");
+    assert!(format!("{err:?}").contains("canceled"), "{err:?}");
+}

@@ -27,8 +27,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Hard upper bound on concurrent copy-on-write scratch verification pool slots.
+pub(crate) const MAX_SCRATCH_POOL_SLOTS: usize = 4;
+
+/// Serializes first-time `git worktree prune` / `git worktree add` creation across
+/// concurrent pool slots so parallel slot initialization never races on git's
+/// worktree admin directory. Verification itself runs completely lock-free across slots.
+static WORKTREE_CREATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// How this call decides whether `merge-tree` can write a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,6 +527,9 @@ pub(crate) struct ScratchReport {
     /// `true` only when a verifier ran against the checkout and passed.
     /// A checkout with no verifier is not a verdict.
     pub verified: bool,
+    /// Pool slot index under `verify-scratch/slots/<slot_id>` when verified in the
+    /// multi-slot CoW pool.
+    pub slot_id: Option<usize>,
 }
 
 /// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
@@ -619,6 +630,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
         return Ok(ScratchReport {
             fallback: None,
             verified: false,
+            slot_id: None,
         });
     };
     match verify(&checkout_dir, candidate) {
@@ -627,6 +639,173 @@ pub(crate) fn verify_in_scratch_with_free_space(
             Ok(ScratchReport {
                 fallback: None,
                 verified: true,
+                slot_id: None,
+            })
+        }
+        Err(why) => Err(IntegrateFailure::CandidateFailed {
+            message: format!(
+                "The candidate {candidate} for merging into the target failed verification ({why}). \
+                 Nothing was merged."
+            ),
+            candidate: candidate.to_string(),
+        }),
+    }
+}
+
+/// Checks `candidate` out in a bounded `slot_count`-slot copy-on-write scratch
+/// pool under `<common>/gitpulse/verify-scratch/slots/<slot_id>` and runs
+/// `verify` when provided.
+///
+/// Up to `slot_count` (clamped to `1..=MAX_SCRATCH_POOL_SLOTS`) verifications
+/// run concurrently in separate CoW-seeded worktrees without hitting
+/// [`ScratchFallback::PoolBusy`]. Checks `cancel` cooperatively before checkout
+/// and before running `verify` so canceled speculative slots release their pool
+/// lock cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_in_scratch_with_pool_slots(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    slot_count: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let is_canceled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_canceled() {
+        return Err(refused_text(format!(
+            "speculative scratch verification canceled for {candidate}"
+        )));
+    }
+
+    let Ok(common) = resolve_git_common_dir(repo) else {
+        log::warn!(
+            "Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved",
+            repo.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
+    };
+    let pool_root = common.join("gitpulse").join("verify-scratch");
+    let slots_root = pool_root.join("slots");
+    if let Err(err) = crate::fs_entry::ensure_private_dir(&pool_root)
+        .and_then(|()| crate::fs_entry::ensure_private_dir(&slots_root))
+    {
+        log::warn!(
+            "Cold scratch fallback (pool unavailable): pooled verify scratch dir {} unavailable ({err}); using temp_dir",
+            slots_root.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolUnavailable,
+        );
+    }
+
+    if let Reading::Value(free) = crate::engine::cow_clone::read_free(free_space, &slots_root) {
+        if free < LOW_DISK_FLOOR {
+            log::warn!(
+                "Cold scratch fallback (low disk): free disk ({free} B) is below LOW_DISK_FLOOR ({LOW_DISK_FLOOR} B); using detached temp_dir for verify_in_scratch"
+            );
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::LowDisk,
+            );
+        }
+    }
+
+    let capacity = slot_count.clamp(1, MAX_SCRATCH_POOL_SLOTS);
+    let mut acquired: Option<(usize, PathBuf, PoolLockGuard)> = None;
+    for slot_id in 0..capacity {
+        let slot_dir = slots_root.join(slot_id.to_string());
+        if crate::fs_entry::ensure_private_dir(&slot_dir).is_err() {
+            continue;
+        }
+        let lock_path = slot_dir.join("slot.lock");
+        if let Some(guard) = try_acquire_pool_lock(&lock_path) {
+            acquired = Some((slot_id, slot_dir, guard));
+            break;
+        }
+    }
+
+    let Some((slot_id, slot_dir, _slot_guard)) = acquired else {
+        log::warn!(
+            "Cold scratch fallback (pool busy): all {capacity} scratch pool slot(s) under {} are held; using detached temp_dir",
+            slots_root.display()
+        );
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolBusy,
+        );
+    };
+
+    if is_canceled() {
+        return Err(refused_text(format!(
+            "speculative scratch verification canceled for {candidate}"
+        )));
+    }
+
+    let pooled = slot_dir.join("worktree");
+    let checkout_dir = match pooled.to_str() {
+        Some(text) => PathBuf::from(plain_path_text(text)),
+        None => pooled,
+    };
+    match prepare_pooled_worktree(repo, &common, &checkout_dir, candidate, gate, free_space) {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(_slot_guard);
+            log::warn!(
+                "Cold scratch fallback (pool setup failed): slot {slot_id} setup failed; using detached temp_dir"
+            );
+            return verify_in_detached_temp_dir(
+                repo,
+                candidate,
+                verify,
+                gate,
+                ScratchFallback::PoolSetupFailed,
+            );
+        }
+        Err(failure) => return Err(failure),
+    }
+
+    if is_canceled() {
+        return Err(refused_text(format!(
+            "speculative scratch verification canceled for {candidate}"
+        )));
+    }
+
+    let Some(verify) = verify else {
+        return Ok(ScratchReport {
+            fallback: None,
+            verified: false,
+            slot_id: Some(slot_id),
+        });
+    };
+    match verify(&checkout_dir, candidate) {
+        Ok(()) => {
+            if is_canceled() {
+                return Err(refused_text(format!(
+                    "speculative scratch verification canceled for {candidate}"
+                )));
+            }
+            record_verified_candidate(repo, candidate);
+            Ok(ScratchReport {
+                fallback: None,
+                verified: true,
+                slot_id: Some(slot_id),
             })
         }
         Err(why) => Err(IntegrateFailure::CandidateFailed {
@@ -702,6 +881,9 @@ fn prepare_pooled_worktree(
         ready = reset_pooled_worktree(checkout_dir, candidate, gate)?;
     }
     if !ready {
+        let _create_guard = WORKTREE_CREATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if checkout_dir.exists() {
             let _ = std::fs::remove_dir_all(checkout_dir);
         }
@@ -840,6 +1022,7 @@ fn verify_in_detached_temp_dir(
                 Ok(ScratchReport {
                     fallback: Some(fallback),
                     verified: ran,
+                    slot_id: None,
                 })
             }
             Err(_) => Err(refused_text(format!(
