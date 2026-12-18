@@ -262,6 +262,7 @@
   import CommitGraphRail from "./CommitGraphRail.svelte";
   import { formatError } from "../ui/formatError";
   import { invoke } from "../ipc/invoke";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import {
     ArrowDownWideNarrow,
     ArrowUpWideNarrow,
@@ -270,10 +271,12 @@
     ChevronUp,
     Code,
     Copy,
+    Download,
     ExternalLink,
     Eye,
     FileCode,
     GitBranch,
+    HardDrive,
     History,
     MessageSquare,
     MessageSquarePlus,
@@ -308,6 +311,15 @@
     replacementBlock,
     type ReplacementBlock,
   } from "../diff/wordDiff";
+  import { detectLfsPointerDiff, type LfsPointer } from "../diff/lfsPointer";
+  import {
+    formatTaskMetrics,
+    formatTransferBytes,
+    nextOperationId,
+    REPO_TASK_PROGRESS_EVENT,
+    type LfsObjectPreview,
+    type RepoTaskProgressEvent,
+  } from "../repos/lfs";
   import {
     isSvgFile,
     svgBlobToPreviewResult,
@@ -2182,6 +2194,19 @@
   const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
+  const lfsPointerDiff = $derived(
+    outline.files.length <= 1 ? detectLfsPointerDiff(lines) : null,
+  );
+  let lfsShowRaw = $state(false);
+  let lfsOldPreview = $state<LfsObjectPreview | null>(null);
+  let lfsNewPreview = $state<LfsObjectPreview | null>(null);
+  let lfsPreviewLoading = $state(false);
+  let lfsPreviewError = $state<string | null>(null);
+  let lfsPulling = $state(false);
+  let lfsPullProgress = $state<RepoTaskProgressEvent | null>(null);
+  let lfsPullError = $state<string | null>(null);
+  let lfsPreviewNonce = $state(0);
+
   const isSingleImageCandidate = $derived(
     isImagePath(activeImagePath) &&
       (singleSection?.binary === true || lines.length === 0 || outline.files.length <= 1),
@@ -2193,8 +2218,18 @@
       lines.length > 0,
   );
   let showingImage = $derived(
-    isSingleImageCandidate && (!isTextSvgDiff || svgDiffView === "visual"),
+    isSingleImageCandidate &&
+      (!lfsPointerDiff || !lfsShowRaw) &&
+      (!isTextSvgDiff || svgDiffView === "visual"),
   );
+  const showingLfsCard = $derived(Boolean(lfsPointerDiff) && !lfsShowRaw && !showingImage);
+  const showingLfsImageBanner = $derived(Boolean(lfsPointerDiff) && !lfsShowRaw && showingImage);
+  const lfsNeedsPull = $derived.by(() => {
+    if (!lfsPointerDiff) return false;
+    const oldMissing = Boolean(lfsPointerDiff.oldPointer && lfsOldPreview && !lfsOldPreview.downloaded);
+    const newMissing = Boolean(lfsPointerDiff.newPointer && lfsNewPreview && !lfsNewPreview.downloaded);
+    return oldMissing || newMissing;
+  });
 
   /**
    * Two reset keys, not one.
@@ -2231,6 +2266,9 @@
       splitScroll = 0;
       forceWrapOverride = false;
       commentComposer = null;
+      lfsShowRaw = false;
+      lfsPullError = null;
+      lfsPullProgress = null;
     });
   });
 
@@ -2257,6 +2295,89 @@
     else unifiedScroll = Math.min(offset, Math.max(0, count * ROW_HEIGHT - viewportHeight));
   }
 
+  let lfsPreviewKey: string | null = null;
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const pointerDiff = lfsPointerDiff;
+    const path = singleSection?.path ?? currentFilePath;
+    const nonce = lfsPreviewNonce;
+    const key =
+      repo && pointerDiff
+        ? `${repo}\u0000${path ?? ""}\u0000${pointerDiff.oldPointer?.oid ?? ""}\u0000${pointerDiff.newPointer?.oid ?? ""}\u0000${nonce}`
+        : null;
+    if (key === lfsPreviewKey) return;
+    lfsPreviewKey = key;
+    lfsOldPreview = null;
+    lfsNewPreview = null;
+    lfsPreviewError = null;
+    if (!key || !repo || !pointerDiff) {
+      lfsPreviewLoading = false;
+      return;
+    }
+    lfsPreviewLoading = true;
+    void (async () => {
+      try {
+        const [oldPrev, newPrev] = await Promise.all([
+          pointerDiff.oldPointer
+            ? invoke<LfsObjectPreview>("cmd_lfs_read_object_preview", {
+                repoPath: repo,
+                oid: pointerDiff.oldPointer.oid,
+                filePath: path ?? null,
+                includeBlob: false,
+              })
+            : Promise.resolve(null),
+          pointerDiff.newPointer
+            ? invoke<LfsObjectPreview>("cmd_lfs_read_object_preview", {
+                repoPath: repo,
+                oid: pointerDiff.newPointer.oid,
+                filePath: path ?? null,
+                includeBlob: false,
+              })
+            : Promise.resolve(null),
+        ]);
+        if (lfsPreviewKey !== key) return;
+        lfsOldPreview = oldPrev;
+        lfsNewPreview = newPrev;
+      } catch (err) {
+        if (lfsPreviewKey !== key) return;
+        lfsPreviewError = formatError(err);
+      } finally {
+        if (lfsPreviewKey === key) lfsPreviewLoading = false;
+      }
+    })();
+  });
+
+  async function pullLfsObjects(): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || lfsPulling) return;
+    lfsPulling = true;
+    lfsPullError = null;
+    lfsPullProgress = null;
+    const operationId = nextOperationId("lfs-pull");
+    let unlisten: UnlistenFn | null = null;
+    try {
+      try {
+        unlisten = await listen<RepoTaskProgressEvent>(REPO_TASK_PROGRESS_EVENT, (event) => {
+          if (event.payload?.operation_id === operationId) {
+            lfsPullProgress = event.payload;
+          }
+        });
+      } catch {
+        // Non-Tauri browser harness environments do not provide Tauri event listeners.
+      }
+      await invoke("cmd_lfs_pull", { repoPath: repo, operationId });
+      lfsPreviewNonce += 1;
+      toastStore.success("Git LFS objects pulled");
+    } catch (err) {
+      lfsPullError = formatError(err);
+      toastStore.error("Git LFS pull failed", lfsPullError);
+    } finally {
+      unlisten?.();
+      lfsPulling = false;
+    }
+  }
+
   let imageBlobKey: string | null = null;
   /** What the current key reads, kept so Retry asks again for exactly that. */
   let imageRequest: {
@@ -2266,6 +2387,9 @@
     commitId: string | null;
     /** The old side's commit when a comparison is on screen; else the commit's parent. */
     baseId: string | null;
+    oldLfsPointer: LfsPointer | null;
+    newLfsPointer: LfsPointer | null;
+    isLfsPointerDiff: boolean;
   } | null = null;
 
   $effect(() => {
@@ -2273,9 +2397,11 @@
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
     const baseId = compareBase;
+    const pointerDiff = lfsPointerDiff;
+    const nonce = lfsPreviewNonce;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}`
+        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -2289,7 +2415,16 @@
       imageLoading = false;
       return;
     }
-    const request = { key, repo, path, commitId: commitId || null, baseId };
+    const request = {
+      key,
+      repo,
+      path,
+      commitId: commitId || null,
+      baseId,
+      oldLfsPointer: pointerDiff?.oldPointer ?? null,
+      newLfsPointer: pointerDiff?.newPointer ?? null,
+      isLfsPointerDiff: Boolean(pointerDiff),
+    };
     imageRequest = request;
     void loadImageBlobs(request);
   });
@@ -2299,8 +2434,39 @@
     repo: string,
     path: string,
     commitId: string | null,
+    lfsSide?: { readonly pointer: LfsPointer | null; readonly isLfsDiff: boolean },
   ): Promise<LoadedImageSide> {
     try {
+      if (lfsSide?.isLfsDiff) {
+        if (!lfsSide.pointer) {
+          return { blob: null, path, readError: null };
+        }
+        const preview = await invoke<LfsObjectPreview>("cmd_lfs_read_object_preview", {
+          repoPath: repo,
+          oid: lfsSide.pointer.oid,
+          filePath: path,
+          includeBlob: true,
+        });
+        if (!preview.downloaded) {
+          return {
+            blob: null,
+            path,
+            readError: "Git LFS object is not downloaded locally. Use Pull LFS objects above to preview.",
+          };
+        }
+        if (preview.oversize) {
+          return {
+            blob: null,
+            path,
+            readError: `Git LFS object (${formatTransferBytes(preview.size_bytes ?? lfsSide.pointer.size)}) exceeds the ${formatTransferBytes(preview.max_bytes)} preview limit.`,
+          };
+        }
+        return {
+          blob: preview.blob ?? null,
+          path,
+          readError: preview.blob ? null : "Local Git LFS object could not be decoded as an image.",
+        };
+      }
       const blob = await invoke<FileBlob>("cmd_get_file_blob", {
         repoPath: repo,
         filePath: path,
@@ -2330,14 +2496,23 @@
     path: string;
     commitId: string | null;
     baseId: string | null;
+    oldLfsPointer: LfsPointer | null;
+    newLfsPointer: LfsPointer | null;
+    isLfsPointerDiff: boolean;
   }): Promise<void> {
     imageLoading = true;
     // A comparison's old side is its base; a commit's is its first parent;
     // the working tree's is HEAD.
     const previousRev = request.baseId ?? (request.commitId ? `${request.commitId}^` : "HEAD");
     const [current, previous] = await Promise.all([
-      readImageSide(request.repo, request.path, request.commitId),
-      readImageSide(request.repo, request.path, previousRev),
+      readImageSide(request.repo, request.path, request.commitId, {
+        pointer: request.newLfsPointer,
+        isLfsDiff: request.isLfsPointerDiff,
+      }),
+      readImageSide(request.repo, request.path, previousRev, {
+        pointer: request.oldLfsPointer,
+        isLfsDiff: request.isLfsPointerDiff,
+      }),
     ]);
     if (imageBlobKey !== request.key) return;
     newImageSide = current;
@@ -2789,7 +2964,7 @@
     </div>
   </div>
 
-  {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
+  {#if !wrapAvailable && !showingImage && !showingLfsCard && !showEmpty && !pending && !diffError}
     <div
       class="gp-notice flex shrink-0 items-center justify-between gap-2 font-sans"
       data-tone="unknown"
@@ -2949,6 +3124,27 @@
         </div>
       {/if}
 
+      {#if lfsPointerDiff && lfsShowRaw && !pending && !diffError}
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 bg-surface px-3 py-1.5 font-sans text-meta text-textMuted"
+          data-testid="diff-lfs-raw-banner"
+        >
+          <span class="flex items-center gap-1.5">
+            <HardDrive size={13} class="text-accent shrink-0" />
+            <span>Showing raw Git LFS v1 pointer diff</span>
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="diff-lfs-raw-toggle"
+            onclick={() => (lfsShowRaw = false)}
+          >
+            Back to LFS preview
+          </button>
+        </div>
+      {/if}
+
       <!-- `aria-busy` on the region, not on the message: a reader that has
            landed inside the diff needs to be told the content under it is
            being replaced, and a spinner is a picture of nothing to a screen
@@ -2980,24 +3176,223 @@
                belong in the chunk every launch parses. Mounted inside the
                frame rather than in place of it, so the rail and the file
                stepper survive a `.png` the way they survive an empty diff. -->
-          <LazyMount
-            load={loadImageDiffViewer}
-            name="The image comparison view"
-            props={{
-              filePath: singleSection?.path ?? $repoStore.selectedFilePath ?? "image",
-              oldSrc,
-              newSrc,
-              status: imageStatus,
-              error: imageError,
-              oldError,
-              newError,
-              canvas: effectiveImageCanvas,
-              onCanvasChange: (next: ImageDiffCanvas) => {
-                imageCanvasOverride = next;
-              },
-              onRetry: retryImage,
-            }}
-          />
+          <div class="flex min-h-0 flex-1 flex-col">
+            {#if showingLfsImageBanner && lfsPointerDiff}
+              <div
+                class="flex flex-wrap items-center justify-between gap-2 bg-surface px-3 py-2 font-sans text-meta"
+                data-testid="diff-lfs-pointer-card"
+              >
+                <div class="flex flex-wrap items-center gap-2 min-w-0">
+                  <span class="inline-flex items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 text-micro font-semibold text-accent">
+                    <HardDrive size={11} />
+                    Git LFS
+                  </span>
+                  {#if lfsPointerDiff.oldPointer}
+                    <span class="font-mono text-micro text-textMuted">
+                      old {lfsPointerDiff.oldPointer.oid.slice(0, 12)} ({formatTransferBytes(lfsPointerDiff.oldPointer.size)})
+                    </span>
+                  {/if}
+                  {#if lfsPointerDiff.oldPointer && lfsPointerDiff.newPointer}
+                    <span class="text-faint">→</span>
+                  {/if}
+                  {#if lfsPointerDiff.newPointer}
+                    <span class="font-mono text-micro text-textPrimary">
+                      new {lfsPointerDiff.newPointer.oid.slice(0, 12)} ({formatTransferBytes(lfsPointerDiff.newPointer.size)})
+                    </span>
+                  {/if}
+                  {#if lfsPullProgress && lfsPulling}
+                    <span class="text-micro text-accent">
+                      {lfsPullProgress.message}{formatTaskMetrics(lfsPullProgress) ? ` (${formatTaskMetrics(lfsPullProgress)})` : ""}
+                    </span>
+                  {:else if lfsPullError}
+                    <span class="text-micro text-danger">{lfsPullError}</span>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant={lfsNeedsPull ? "primary" : "ghost"}
+                    data-size="sm"
+                    data-testid="diff-lfs-pull-btn"
+                    disabled={lfsPulling || !$currentRepoPath}
+                    onclick={() => void pullLfsObjects()}
+                  >
+                    <Download size={12} />
+                    <span>{lfsPulling ? "Pulling LFS…" : "Pull LFS objects"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="diff-lfs-raw-toggle"
+                    onclick={() => (lfsShowRaw = true)}
+                  >
+                    <Code size={12} />
+                    <span>Raw pointer</span>
+                  </button>
+                </div>
+              </div>
+            {/if}
+            <div class="flex min-h-0 flex-1">
+              <LazyMount
+                load={loadImageDiffViewer}
+                name="The image comparison view"
+                props={{
+                  filePath: singleSection?.path ?? $repoStore.selectedFilePath ?? "image",
+                  oldSrc,
+                  newSrc,
+                  status: imageStatus,
+                  error: imageError,
+                  oldError,
+                  newError,
+                  canvas: effectiveImageCanvas,
+                  onCanvasChange: (next: ImageDiffCanvas) => {
+                    imageCanvasOverride = next;
+                  },
+                  onRetry: retryImage,
+                }}
+              />
+            </div>
+          </div>
+        {:else if showingLfsCard && lfsPointerDiff}
+          {@const lfsChangeLabel =
+            lfsPointerDiff.oldPointer && lfsPointerDiff.newPointer
+              ? "Modified"
+              : lfsPointerDiff.newPointer
+                ? "Added"
+                : "Deleted"}
+          <div class="flex flex-1 items-start justify-center overflow-y-auto p-6 font-sans">
+            <div
+              class="w-full max-w-2xl rounded-lg border border-edge bg-surface p-4 shadow-sm"
+              data-testid="diff-lfs-pointer-card"
+            >
+              <div class="flex flex-wrap items-start justify-between gap-3 pb-3">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <HardDrive size={15} class="text-accent shrink-0" />
+                    <span class="font-semibold text-textPrimary text-sm">Git LFS Pointer</span>
+                    <span class="rounded bg-accent/15 px-1.5 py-0.5 text-micro font-medium text-accent">
+                      {lfsChangeLabel}
+                    </span>
+                  </div>
+                  <p class="mt-1 truncate font-mono text-meta text-textMuted">
+                    {singleSection?.path ?? $repoStore.selectedFilePath ?? "LFS object"}
+                  </p>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant={lfsNeedsPull ? "primary" : "ghost"}
+                    data-size="sm"
+                    data-testid="diff-lfs-pull-btn"
+                    disabled={lfsPulling || !$currentRepoPath}
+                    onclick={() => void pullLfsObjects()}
+                  >
+                    <Download size={12} />
+                    <span>{lfsPulling ? "Pulling LFS…" : "Pull LFS objects"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="diff-lfs-raw-toggle"
+                    onclick={() => (lfsShowRaw = true)}
+                  >
+                    <Code size={12} />
+                    <span>Raw pointer</span>
+                  </button>
+                </div>
+              </div>
+
+              {#if lfsPullProgress && lfsPulling}
+                <div class="mt-3 rounded border border-accent/35 bg-accent/10 px-3 py-2 text-meta text-textPrimary" role="status">
+                  <span>{lfsPullProgress.message}</span>
+                  {#if formatTaskMetrics(lfsPullProgress)}
+                    <span class="ml-2 font-mono text-micro text-textMuted">{formatTaskMetrics(lfsPullProgress)}</span>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if lfsPullError}
+                <div class="gp-notice mt-3 flex items-center gap-2" data-tone="unknown" role="alert">
+                  <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+                  <span class="min-w-0 text-meta">{lfsPullError}</span>
+                </div>
+              {/if}
+
+              {#if lfsPreviewError}
+                <div class="gp-notice mt-3 flex items-center gap-2" data-tone="unknown" role="alert">
+                  <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+                  <span class="min-w-0 text-meta">{lfsPreviewError}</span>
+                </div>
+              {/if}
+
+              <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                {#each [
+                  { label: "Previous object", pointer: lfsPointerDiff.oldPointer, preview: lfsOldPreview },
+                  { label: "New object", pointer: lfsPointerDiff.newPointer, preview: lfsNewPreview },
+                ] as side (side.label)}
+                  <div class="rounded border border-edge bg-background p-3">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="gp-label text-textMuted">
+                        {side.label}
+                      </span>
+                      {#if side.pointer}
+                        {#if lfsPreviewLoading}
+                          <span class="text-micro text-textMuted">Checking local cache…</span>
+                        {:else if side.preview?.oversize}
+                          <span class="rounded bg-warn/20 px-1.5 py-0.5 text-micro font-medium text-warn">
+                            Oversize
+                          </span>
+                        {:else if side.preview?.downloaded}
+                          <span class="rounded bg-ok/15 px-1.5 py-0.5 text-micro font-medium text-ok">
+                            Downloaded locally
+                          </span>
+                        {:else if side.preview}
+                          <span class="rounded bg-warn/15 px-1.5 py-0.5 text-micro font-medium text-warn">
+                            Not downloaded
+                          </span>
+                        {/if}
+                      {/if}
+                    </div>
+
+                    {#if side.pointer}
+                      <dl class="mt-2 space-y-1.5 text-meta">
+                        <div>
+                          <dt class="text-micro text-textMuted">Size</dt>
+                          <dd class="font-mono text-textPrimary">
+                            {formatTransferBytes(side.pointer.size)}
+                            <span class="text-micro text-textMuted">({side.pointer.size.toLocaleString()} bytes)</span>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt class="text-micro text-textMuted">SHA-256 OID</dt>
+                          <dd class="break-all font-mono text-micro text-textPrimary">
+                            {side.pointer.oid}
+                          </dd>
+                        </div>
+                      </dl>
+                      {#if side.preview?.oversize}
+                        <p class="mt-2 text-micro text-warn">
+                          Exceeds the {formatTransferBytes(side.preview.max_bytes)} local preview ceiling.
+                        </p>
+                      {:else if side.preview && !side.preview.downloaded}
+                        <p class="mt-2 text-micro text-textMuted">
+                          Object is not in the local LFS cache. Click Pull LFS objects to download.
+                        </p>
+                      {/if}
+                    {:else}
+                      <p class="mt-2 text-meta italic text-faint">Absent on this side</p>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            </div>
+          </div>
         {:else if showEmpty}
           <div class="flex flex-1 items-center justify-center">
             <EmptyState icon={FileCode} title={emptyCopy.title} hint={emptyCopy.hint} action={emptyAction} />
@@ -3040,7 +3435,7 @@
 
         <!-- Minimap: ticks, file boundaries and the viewport band, all
              projected from the list actually on screen. -->
-        {#if ticks.length > 0 && !showingImage && !showEmpty && !pending && !diffError}
+        {#if ticks.length > 0 && !showingImage && !showingLfsCard && !showEmpty && !pending && !diffError}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <!-- Justified: pointer-only by design, and marked presentation so
                assistive tech skips it. Everything it does has a keyboard
