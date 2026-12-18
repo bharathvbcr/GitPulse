@@ -87,6 +87,9 @@ pub(crate) const WALK_SQL: &str =
 /// What the walk found, and what it can vouch for.
 struct Walked {
     known: HashMap<String, Entry>,
+    /// Newest settled passing record per `(repository_identity, tree_oid)` for
+    /// records carrying a validated full `tree_oid`.
+    by_tree: HashMap<(String, String), Record>,
     /// Asked about, and proven to have no record. Empty unless the walk read
     /// the whole table.
     absent: HashSet<String>,
@@ -99,6 +102,7 @@ struct Walked {
 struct Held {
     version: i64,
     known: HashMap<String, Entry>,
+    by_tree: HashMap<(String, String), Record>,
     absent: HashSet<String>,
     complete: bool,
     bytes: usize,
@@ -189,7 +193,115 @@ impl Slot {
         wanted: &HashSet<&str>,
     ) -> Result<HashMap<String, Entry>, String> {
         self.reset();
-        walk(store.connection(), wanted, self.max_bytes).map(|walked| walked.found(wanted))
+        walk(store.connection(), wanted, None, self.max_bytes).map(|walked| walked.found(wanted))
+    }
+
+    fn read_direct_by_tree(
+        &mut self,
+        store: &Store,
+        repository_identity: &str,
+        tree_oid: &str,
+    ) -> Result<Option<Record>, String> {
+        self.reset();
+        let empty = HashSet::new();
+        walk(
+            store.connection(),
+            &empty,
+            Some((repository_identity, tree_oid)),
+            self.max_bytes,
+        )
+        .map(|mut walked| {
+            walked
+                .by_tree
+                .remove(&(repository_identity.to_owned(), tree_oid.to_owned()))
+        })
+    }
+
+    fn resolve_by_tree(
+        &mut self,
+        path: &Path,
+        store: &Store,
+        repository_identity: &str,
+        tree_oid: &str,
+        make_room: &dyn Fn(usize),
+    ) -> Result<Option<Record>, String> {
+        let Some(now) = FileId::at(path) else {
+            return self.read_direct_by_tree(store, repository_identity, tree_oid);
+        };
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.opened_as().replaced_by(&now))
+        {
+            self.reset();
+        }
+        if self.probe.is_none() {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            match ChangeProbe::open(path, flags, BUSY) {
+                Ok(probe) => self.probe = Some(probe),
+                Err(_) => return self.read_direct_by_tree(store, repository_identity, tree_oid),
+            }
+        }
+        let before = match self.probe.as_ref().map(ChangeProbe::data_version) {
+            Some(Ok(version)) => version,
+            _ => return self.read_direct_by_tree(store, repository_identity, tree_oid),
+        };
+        if let Some(held) = &self.held {
+            if held.version == before {
+                if let Some(record) = held
+                    .by_tree
+                    .get(&(repository_identity.to_owned(), tree_oid.to_owned()))
+                {
+                    return Ok(Some(record.clone()));
+                }
+                if held.complete {
+                    return Ok(None);
+                }
+            } else {
+                self.release();
+            }
+        }
+        let room = self.room();
+        let empty = HashSet::new();
+        let walked = match self.probe.as_ref().map(|probe| {
+            walk(
+                probe.connection(),
+                &empty,
+                Some((repository_identity, tree_oid)),
+                room,
+            )
+        }) {
+            Some(Ok(walked)) => walked,
+            Some(Err(error)) => {
+                self.reset();
+                return Err(error);
+            }
+            None => return self.read_direct_by_tree(store, repository_identity, tree_oid),
+        };
+        let found = walked
+            .by_tree
+            .get(&(repository_identity.to_owned(), tree_oid.to_owned()))
+            .cloned();
+        let after = self
+            .probe
+            .as_ref()
+            .and_then(|probe| probe.data_version().ok());
+        if after != Some(before) {
+            self.release();
+            return Ok(found);
+        }
+        if walked.complete {
+            let next = Held {
+                version: before,
+                known: walked.known,
+                by_tree: walked.by_tree,
+                absent: walked.absent,
+                complete: true,
+                bytes: walked.bytes,
+            };
+            self.hold(next, make_room);
+        }
+        Ok(found)
     }
 
     fn resolve(
@@ -241,7 +353,7 @@ impl Slot {
         let walked = match self
             .probe
             .as_ref()
-            .map(|probe| walk(probe.connection(), wanted, room))
+            .map(|probe| walk(probe.connection(), wanted, None, room))
         {
             Some(Ok(walked)) => walked,
             Some(Err(error)) => {
@@ -266,6 +378,9 @@ impl Slot {
                 // The same version again: what both read is one state of the
                 // store, so the two merge.
                 held.known.extend(walked.known);
+                for (key, record) in walked.by_tree {
+                    held.by_tree.entry(key).or_insert(record);
+                }
                 held.absent.extend(walked.absent);
                 held.bytes = held.bytes.saturating_add(walked.bytes);
                 held
@@ -273,6 +388,7 @@ impl Slot {
             _ => Held {
                 version: before,
                 known: walked.known,
+                by_tree: walked.by_tree,
                 absent: walked.absent,
                 complete: walked.complete,
                 bytes: walked.bytes,
@@ -362,13 +478,45 @@ impl Memo {
         self.resolve(store, &wanted)?.remove(item_id).transpose()
     }
 
+    /// Newest settled passing verification record across all tasks whose
+    /// repository identity and validated full `tree_oid` match.
+    pub(crate) fn latest_by_tree(
+        &self,
+        store: &Store,
+        repository_identity: &str,
+        tree_oid: &str,
+    ) -> Result<Option<Record>, String> {
+        if !super::is_full_commit_id(tree_oid) {
+            return Ok(None);
+        }
+        let Some(path) = file_of(store) else {
+            let empty = HashSet::new();
+            return walk(
+                store.connection(),
+                &empty,
+                Some((repository_identity, tree_oid)),
+                self.max_bytes,
+            )
+            .map(|mut walked| {
+                walked
+                    .by_tree
+                    .remove(&(repository_identity.to_owned(), tree_oid.to_owned()))
+            });
+        };
+        let slot = self.slot_for(path);
+        let mut slot = crate::supervisor::lock_or_recover(&slot);
+        slot.resolve_by_tree(path, store, repository_identity, tree_oid, &|need| {
+            self.make_room(need)
+        })
+    }
+
     fn resolve(
         &self,
         store: &Store,
         wanted: &HashSet<&str>,
     ) -> Result<HashMap<String, Entry>, String> {
         let Some(path) = file_of(store) else {
-            return walk(store.connection(), wanted, self.max_bytes)
+            return walk(store.connection(), wanted, None, self.max_bytes)
                 .map(|walked| walked.found(wanted));
         };
         let slot = self.slot_for(path);
@@ -437,14 +585,25 @@ fn weight(task: &str, entry: &Entry) -> usize {
         }
 }
 
+/// What a `(repository_identity, tree_oid)` index entry costs to hold.
+fn tree_weight(repo_id: &str, tree_oid: &str, record: &Record) -> usize {
+    ENTRY_OVERHEAD + repo_id.len() + tree_oid.len() + record.heap_bytes()
+}
+
 /// One pass over the verification rows, newest first, keeping the first row
 /// seen for each task. The record text is read, and parsed, only for a row that
 /// is kept.
 ///
 /// It keeps every task while that fits in `max_bytes`, so the answer can say
 /// that a task not in it has none; past that it keeps only the tasks in
-/// `wanted`. It stops as soon as every task in `wanted` is found.
-fn walk(conn: &Connection, wanted: &HashSet<&str>, max_bytes: usize) -> Result<Walked, String> {
+/// `wanted` (and any `wanted_tree` match). It stops as soon as every task in
+/// `wanted` is found.
+fn walk(
+    conn: &Connection,
+    wanted: &HashSet<&str>,
+    wanted_tree: Option<(&str, &str)>,
+    max_bytes: usize,
+) -> Result<Walked, String> {
     #[cfg(test)]
     seam::walked(conn);
     let unreadable =
@@ -454,6 +613,8 @@ fn walk(conn: &Connection, wanted: &HashSet<&str>, max_bytes: usize) -> Result<W
         .query(rusqlite::params![super::EVIDENCE_TYPE])
         .map_err(unreadable)?;
     let mut known: HashMap<String, Entry> = HashMap::new();
+    let mut by_tree: HashMap<(String, String), Record> = HashMap::new();
+    let mut repo_identities: HashMap<String, Option<String>> = HashMap::new();
     let mut bytes = 0usize;
     let mut keep_all = true;
     let mut found_wanted = 0usize;
@@ -474,7 +635,7 @@ fn walk(conn: &Connection, wanted: &HashSet<&str>, max_bytes: usize) -> Result<W
             continue;
         }
         let is_wanted = wanted.contains(task);
-        if !keep_all && !is_wanted {
+        if !keep_all && !is_wanted && wanted_tree.is_none() {
             continue;
         }
         let data = row
@@ -487,19 +648,77 @@ fn walk(conn: &Connection, wanted: &HashSet<&str>, max_bytes: usize) -> Result<W
         {
             copied += 1;
         }
-        bytes = bytes.saturating_add(weight(task, &entry));
-        known.insert(task.to_owned(), entry);
+        if let Ok(ref record) = entry {
+            if record.state == "settled"
+                && record.outcome == "passed"
+                && !record.worktree.trim().is_empty()
+            {
+                if let Some(tree_oid) = record
+                    .tree_oid
+                    .as_deref()
+                    .filter(|t| super::is_full_commit_id(t))
+                {
+                    let identity = repo_identities
+                        .entry(record.worktree.clone())
+                        .or_insert_with(|| {
+                            super::resolve(&record.worktree)
+                                .ok()
+                                .map(|local| local.identity)
+                        })
+                        .clone();
+                    if let Some(identity) = identity {
+                        let matches_wanted_tree =
+                            wanted_tree == Some((identity.as_str(), tree_oid));
+                        if keep_all || matches_wanted_tree {
+                            let key = (identity, tree_oid.to_owned());
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                by_tree.entry(key)
+                            {
+                                let w = tree_weight(&slot.key().0, &slot.key().1, record);
+                                bytes = bytes.saturating_add(w);
+                                slot.insert(record.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if keep_all || is_wanted {
+            bytes = bytes.saturating_add(weight(task, &entry));
+            known.insert(task.to_owned(), entry);
+        }
         if is_wanted {
             found_wanted += 1;
-            if found_wanted == wanted.len() {
+            if !wanted.is_empty() && found_wanted == wanted.len() {
                 stopped_early = true;
                 break;
+            }
+        }
+        if !keep_all && wanted.is_empty() {
+            if let Some((target_repo, target_tree)) = wanted_tree {
+                if by_tree
+                    .keys()
+                    .any(|(r, t)| r == target_repo && t == target_tree)
+                {
+                    stopped_early = true;
+                    break;
+                }
             }
         }
         if keep_all && bytes > max_bytes {
             keep_all = false;
             known.retain(|task, _| wanted.contains(task.as_str()));
-            bytes = known.iter().map(|(task, entry)| weight(task, entry)).sum();
+            by_tree.retain(|(r, t), _| wanted_tree == Some((r.as_str(), t.as_str())));
+            bytes = known
+                .iter()
+                .map(|(task, entry)| weight(task, entry))
+                .sum::<usize>()
+                .saturating_add(
+                    by_tree
+                        .iter()
+                        .map(|((r, t), record)| tree_weight(r, t, record))
+                        .sum(),
+                );
         }
     }
     drop(rows);
@@ -518,6 +737,7 @@ fn walk(conn: &Connection, wanted: &HashSet<&str>, max_bytes: usize) -> Result<W
     bytes = bytes.saturating_add(absent.iter().map(|task| task.len() + ENTRY_OVERHEAD).sum());
     Ok(Walked {
         known,
+        by_tree,
         absent,
         complete: keep_all && !stopped_early,
         bytes,

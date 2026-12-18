@@ -2306,6 +2306,212 @@ fn clone_cargo_target(
     )
 }
 
+/// Outcome of promoting a completed lane's Cargo `target` directory into the
+/// anchor worktree's warm copy-on-write baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorPromotion {
+    /// Anchor's `target/` was atomically refreshed via copy-on-write staging.
+    Promoted(ReflinkResult),
+    /// Promotion was skipped cleanly without modifying the anchor's `target/`.
+    Skipped { reason: String },
+}
+
+/// Finds the `Cargo.lock` relative path used by `anchor_root` (preferring the
+/// workspace root `Cargo.lock`, falling back to `src-tauri/Cargo.lock`) and
+/// confirms `lane_root` has byte-for-byte identical lockfile contents.
+fn lockfiles_match(lane_root: &Path, anchor_root: &Path) -> Result<(), String> {
+    const CANDIDATES: [&str; 2] = ["Cargo.lock", "src-tauri/Cargo.lock"];
+    let Some(rel) = CANDIDATES
+        .iter()
+        .copied()
+        .find(|rel| anchor_root.join(rel).is_file())
+    else {
+        return Err("anchor worktree has no Cargo.lock to compare against".to_string());
+    };
+    let anchor_bytes =
+        fs::read(anchor_root.join(rel)).map_err(|e| format!("could not read anchor {rel}: {e}"))?;
+    let lane_path = lane_root.join(rel);
+    let lane_bytes =
+        fs::read(&lane_path).map_err(|e| format!("lane is missing matching {rel} ({e})"))?;
+    if anchor_bytes != lane_bytes {
+        return Err(format!(
+            "lane {rel} does not match the anchor worktree's {rel}"
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically promotes a completed lane's Cargo `target` directory into the
+/// anchor worktree's copy-on-write baseline (`<anchor>/target`) when the
+/// lockfiles match and no build locks are held in either the lane or the
+/// anchor target directory.
+///
+/// Always uses copy-on-write staging (`require_clone: true`) with build-script
+/// path rewriting from lane -> anchor, and skips cleanly if any Cargo build
+/// lock (`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) is held.
+pub fn promote_cargo_target_to_anchor(
+    lane_root: &Path,
+    anchor_root: &Path,
+    lane_target_dir: Option<&Path>,
+    caps: CowCaps,
+) -> Result<AnchorPromotion, CommandError> {
+    let lane_canon = fs::canonicalize(lane_root).unwrap_or_else(|_| lane_root.to_path_buf());
+    let anchor_canon = fs::canonicalize(anchor_root).unwrap_or_else(|_| anchor_root.to_path_buf());
+    if lane_canon == anchor_canon {
+        return Ok(AnchorPromotion::Skipped {
+            reason: "lane and anchor are the same checkout".to_string(),
+        });
+    }
+    if let Err(reason) = lockfiles_match(&lane_canon, &anchor_canon) {
+        return Ok(AnchorPromotion::Skipped { reason });
+    }
+    let source_target = match lane_target_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => lane_canon.join(CARGO_TARGET_DIR),
+    };
+    let Ok(src_meta) = source_target.symlink_metadata() else {
+        return Ok(AnchorPromotion::Skipped {
+            reason: format!(
+                "lane target directory '{}' does not exist",
+                source_target.display()
+            ),
+        });
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Ok(AnchorPromotion::Skipped {
+            reason: "lane target is a symlink or not a directory".to_string(),
+        });
+    }
+    let anchor_target = anchor_canon.join(CARGO_TARGET_DIR);
+    let anchor_exists = match anchor_target.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Ok(AnchorPromotion::Skipped {
+                    reason: "anchor target is a symlink to a shared build directory".to_string(),
+                });
+            }
+            if !meta.is_dir() {
+                return Ok(AnchorPromotion::Skipped {
+                    reason: "anchor target path exists and is not a directory".to_string(),
+                });
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(format!("Cannot read '{}': {e}", anchor_target.display()).into());
+        }
+    };
+
+    let _lane_locks = match hold_cargo_build_locks(&source_target) {
+        Ok(locks) => locks,
+        Err(err) => {
+            return Ok(AnchorPromotion::Skipped {
+                reason: format!("lane build lock held: {}", err.message()),
+            });
+        }
+    };
+    let anchor_locks = if anchor_exists {
+        match hold_cargo_build_locks(&anchor_target) {
+            Ok(locks) => Some(locks),
+            Err(err) => {
+                return Ok(AnchorPromotion::Skipped {
+                    reason: format!("anchor build lock held: {}", err.message()),
+                });
+            }
+        }
+    } else {
+        None
+    };
+
+    let from_target = utf8_path(&source_target, "Source")?
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+    let to_target = utf8_path(&anchor_target, "Destination")?
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+    let from_root = utf8_path(&lane_canon, "Source")?
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+    let to_root = utf8_path(&anchor_canon, "Destination")?
+        .trim_end_matches(['/', '\\'])
+        .to_string();
+
+    let mut pairs = vec![
+        (from_target.as_str(), to_target.as_str()),
+        (from_root.as_str(), to_root.as_str()),
+    ];
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let rewrite = |staging: &Path| rewrite_build_outputs(staging, &pairs);
+
+    let start = Instant::now();
+    let staging = staging_path(&anchor_target)?;
+    let mut guard = StagingGuard {
+        path: &staging,
+        armed: true,
+    };
+    let tally = match clone_tree(
+        &source_target,
+        &staging,
+        caps,
+        CopyRules {
+            require_clone: true,
+            finish: None,
+        },
+        None,
+    )
+    .and_then(|tally| {
+        rewrite(&staging)?;
+        Ok(tally)
+    }) {
+        Ok(tally) => tally,
+        Err(stop) => {
+            return Ok(AnchorPromotion::Skipped {
+                reason: stop.into_message(),
+            });
+        }
+    };
+
+    let backup = if anchor_exists {
+        let backup = staging_path(&anchor_target)?;
+        fs::rename(&anchor_target, &backup).map_err(|e| {
+            format!(
+                "Could not stage previous anchor target '{}' aside: {e}",
+                anchor_target.display()
+            )
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(e) = fs::rename(&staging, &anchor_target) {
+        if let Some(ref backup_path) = backup {
+            let _ = fs::rename(backup_path, &anchor_target);
+        }
+        return Err(format!(
+            "Could not promote staged target into '{}': {e}",
+            anchor_target.display()
+        )
+        .into());
+    }
+    guard.armed = false;
+    drop(anchor_locks);
+    if let Some(backup_path) = backup {
+        let _ = fs::remove_dir_all(&backup_path);
+    }
+    mark_macos_backup_excluded(&anchor_target);
+
+    Ok(AnchorPromotion::Promoted(ReflinkResult {
+        source: from_target,
+        destination: to_target,
+        files_cloned: tally.files,
+        bytes_cloned: tally.bytes,
+        is_cow: tally.is_cow,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4056,6 +4262,96 @@ mod tests {
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
         );
+    }
+
+    #[test]
+    fn warm_anchor_promotion_replaces_target_atomically_and_rewrites_paths() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, script) = anchor_with_cargo_target();
+            let lock_contents = "# Cargo.lock v3\nname = \"demo\"\nversion = \"1.0.0\"\n";
+            fs::write(anchor.join("Cargo.lock"), lock_contents).unwrap();
+            fs::write(worktree.join("Cargo.lock"), lock_contents).unwrap();
+
+            // Build a fresh target in the lane with a new crate artifact and build-script output.
+            let lane_target = worktree.join("target");
+            fs::create_dir_all(lane_target.join("debug/deps")).unwrap();
+            fs::write(
+                lane_target.join("debug/deps/libfresh-9999.rlib"),
+                b"fresh-rlib",
+            )
+            .unwrap();
+            let lane_script_dir = lane_target.join(&script);
+            fs::create_dir_all(lane_script_dir.join("out")).unwrap();
+            fs::write(
+                lane_script_dir.join("output"),
+                format!(
+                    "cargo:rustc-env=OUT_DIR={}\n",
+                    lane_script_dir.join("out").display()
+                ),
+            )
+            .unwrap();
+
+            let outcome =
+                promote_cargo_target_to_anchor(&worktree, &anchor, None, CowCaps::DEFAULT)
+                    .expect("promotion should succeed");
+            assert!(
+                matches!(outcome, AnchorPromotion::Promoted(ref r) if r.files_cloned >= 2),
+                "{outcome:?}"
+            );
+            assert!(anchor
+                .join("target/debug/deps/libfresh-9999.rlib")
+                .is_file());
+            let rewritten =
+                fs::read_to_string(anchor.join("target").join(&script).join("output")).unwrap();
+            assert!(
+                rewritten.contains(anchor.join("target").to_str().unwrap()),
+                "expected anchor path in rewritten output: {rewritten}"
+            );
+            assert!(
+                !rewritten.contains(lane_target.to_str().unwrap()),
+                "lane path leaked into anchor target: {rewritten}"
+            );
+        });
+    }
+
+    #[test]
+    fn warm_anchor_promotion_skips_when_anchor_cargo_lock_is_held_or_lockfile_differs() {
+        with_emulated_clone(|| {
+            let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
+            fs::write(anchor.join("Cargo.lock"), "v1\n").unwrap();
+            fs::write(worktree.join("Cargo.lock"), "v2\n").unwrap();
+            fs::create_dir_all(worktree.join("target/debug/deps")).unwrap();
+            fs::write(worktree.join("target/debug/deps/libnew.rlib"), b"new").unwrap();
+
+            // 1. Mismatched Cargo.lock skips cleanly.
+            let skipped_lockfile =
+                promote_cargo_target_to_anchor(&worktree, &anchor, None, CowCaps::DEFAULT)
+                    .expect("skip should not error");
+            assert!(
+                matches!(skipped_lockfile, AnchorPromotion::Skipped { ref reason } if reason.contains("Cargo.lock")),
+                "{skipped_lockfile:?}"
+            );
+
+            // 2. Matching Cargo.lock but anchor `.cargo-lock` is held skips cleanly without waiting.
+            fs::write(worktree.join("Cargo.lock"), "v1\n").unwrap();
+            let lock_path = anchor.join("target/debug/.cargo-lock");
+            fs::write(&lock_path, "").unwrap();
+            let held = File::open(&lock_path).unwrap();
+            held.lock().unwrap();
+            let started = Instant::now();
+            let skipped_locked =
+                promote_cargo_target_to_anchor(&worktree, &anchor, None, CowCaps::DEFAULT)
+                    .expect("locked anchor should skip cleanly");
+            let elapsed = started.elapsed();
+            held.unlock().unwrap();
+
+            assert!(
+                matches!(skipped_locked, AnchorPromotion::Skipped { ref reason } if reason.contains("anchor build lock held")),
+                "{skipped_locked:?}"
+            );
+            assert!(elapsed < std::time::Duration::from_secs(5));
+            assert!(!anchor.join("target/debug/deps/libnew.rlib").exists());
+        });
     }
 }
 

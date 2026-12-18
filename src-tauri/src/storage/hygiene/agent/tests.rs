@@ -2695,3 +2695,57 @@ fn the_owner_marker_never_writes_through_a_symlink_planted_at_its_temporary_name
     );
     assert_eq!(read_owner_marker(&target), Some(marker));
 }
+
+#[test]
+fn repo_cache_under_gitpulse_cache_is_reported_and_pruned_within_retention_and_byte_caps() {
+    let (_temp, root) = temp_root();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    crate::test_support::trust_repo(&repo);
+    fs::write(repo.join(".git/info/exclude"), ".gitpulse/\n").unwrap();
+
+    // 1. Old sccache cache (30 days old) -> eligible for pruning.
+    let sccache_dir = repo.join(".gitpulse/cache/sccache");
+    fs::create_dir_all(sccache_dir.join("0/a")).unwrap();
+    fs::write(sccache_dir.join("0/a/obj.o"), vec![b'x'; 2048]).unwrap();
+    age(&sccache_dir, 30);
+
+    // 2. Fresh turbo cache (0 days old) -> kept due to retention.
+    let turbo_dir = repo.join(".gitpulse/cache/turbo");
+    fs::create_dir_all(&turbo_dir).unwrap();
+    fs::write(turbo_dir.join("entry.tar.zst"), b"recent").unwrap();
+
+    let scan = run(&nobody(), &idle, |ctx| scan_repo_cache(&repo, ctx, false));
+    assert!(scan.complete, "{scan:?}");
+    assert_eq!(
+        scan.candidates.len(),
+        1,
+        "{:?} / {:?}",
+        scan.candidates,
+        scan.kept
+    );
+    let cand = &scan.candidates[0];
+    assert_eq!(cand.scope, SCOPE_REPO_CACHE);
+    assert_eq!(cand.provider, "Waylode repo sccache");
+    assert!(cand.path.ends_with(".gitpulse/cache/sccache"));
+    assert!(
+        scan.kept
+            .iter()
+            .any(|k| k.path.ends_with(".gitpulse/cache/turbo") && k.reason.contains("too recent")),
+        "{:?}",
+        scan.kept
+    );
+
+    // Exceeding byte cap refuses removal.
+    let over_cap = run(&nobody(), &idle, |ctx| remove(cand, ctx, 100));
+    assert!(over_cap.is_err(), "{over_cap:?}");
+    assert!(sccache_dir.is_dir());
+
+    // Within byte cap prunes sccache while leaving fresh turbo cache untouched.
+    if let Some(removed) = remove_offered(cand) {
+        assert!(removed >= 2048, "removed={removed}");
+        assert!(!sccache_dir.exists());
+        assert!(turbo_dir.is_dir());
+    }
+}

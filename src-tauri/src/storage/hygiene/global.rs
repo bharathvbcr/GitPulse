@@ -738,11 +738,12 @@ impl Cleaner {
             // fresh judgement the delete step makes (live session, process
             // use, producer evidence, age), which has no state to read here.
             super::agent::SCOPE_SESSION => Ok(()),
-            // Scratch output is ignored by git, so a dirty tree elsewhere is
-            // no reason to keep it; an active task lease is.
-            super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => {
-                leases_clear(&candidate.repo_path, None)
-            }
+            // Scratch output and repo-scoped build caches are ignored by git,
+            // so a dirty tree elsewhere is no reason to keep them; an active
+            // task lease is.
+            super::agent::SCOPE_REPOSITORY
+            | super::agent::SCOPE_CLAUDE
+            | super::agent::SCOPE_REPO_CACHE => leases_clear(&candidate.repo_path, None),
             _ if scopes.per_tree_vetoes => quiet_project(&candidate.repo_path, &candidate.path),
             _ => quiet_repo(&candidate.repo_path),
         }
@@ -1493,6 +1494,9 @@ impl Cleaner {
                     });
                 }
                 agent.scan(&mut result, &excludes, |ctx| {
+                    super::agent::scan_repo_cache(&repo, ctx, measure)
+                });
+                agent.scan(&mut result, &excludes, |ctx| {
                     super::agent::scan_claude_targets(&checkouts, ctx, measure)
                 });
             }
@@ -2088,6 +2092,7 @@ impl Cleaner {
                 if candidate.scope == super::agent::SCOPE_SESSION
                     || candidate.scope == super::agent::SCOPE_REPOSITORY
                     || candidate.scope == super::agent::SCOPE_CLAUDE
+                    || candidate.scope == super::agent::SCOPE_REPO_CACHE
                 {
                     // Agent scratch builds: judged again from scratch here
                     // (live session, process use, producer evidence, symlinks,
@@ -2654,7 +2659,9 @@ fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
     match candidate.scope.as_str() {
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
-        super::agent::SCOPE_REPOSITORY | super::agent::SCOPE_CLAUDE => candidate.repo_path.clone(),
+        super::agent::SCOPE_REPOSITORY
+        | super::agent::SCOPE_CLAUDE
+        | super::agent::SCOPE_REPO_CACHE => candidate.repo_path.clone(),
         SCOPE_REPOSITORY if scopes.per_tree_vetoes => format!(
             "{}\0{}",
             candidate.repo_path,

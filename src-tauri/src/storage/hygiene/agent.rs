@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const SCOPE_SESSION: &str = "agent-session-scratch";
 pub(super) const SCOPE_REPOSITORY: &str = "agent-repo-scratch";
 pub(super) const SCOPE_CLAUDE: &str = "agent-claude-target";
+pub(super) const SCOPE_REPO_CACHE: &str = "repo-build-cache";
 
 /// The signature in `CACHEDIR.TAG`. It is the cache-directory convention's
 /// generic signature, shared by every tool that follows it, not Cargo's own.
@@ -1335,11 +1336,21 @@ fn candidate_from(
     } else {
         (verdict.snapshot.bytes, None)
     };
+    let provider = if scope == SCOPE_REPO_CACHE {
+        match target.file_name().and_then(|n| n.to_str()) {
+            Some("sccache") => "Waylode repo sccache",
+            Some("turbo") => "Waylode repo Turbo cache",
+            Some("nx") => "Waylode repo Nx cache",
+            _ => "Waylode repo build cache",
+        }
+    } else {
+        "Rust / Cargo scratch build"
+    };
     evidence.extend(verdict.evidence);
     CleanerCandidate {
         repo_path: scope_root.to_string_lossy().into_owned(),
         path: target.to_string_lossy().into_owned(),
-        provider: "Rust / Cargo scratch build".into(),
+        provider: provider.into(),
         bytes,
         scope: scope.into(),
         private_bytes,
@@ -1459,6 +1470,56 @@ pub(crate) fn scan_sessions(tmp_root: &Path, uid: u32, ctx: &Context<'_>, measur
             folders - MAX_SESSION_FOLDERS,
             scope_root.display()
         ));
+    }
+    scan
+}
+
+/// Repo-scoped shared build and task caches under `<repo>/.gitpulse/cache/`
+/// (`sccache`, `turbo`, `nx`). Ignored by git, with nothing tracked inside.
+pub(crate) fn scan_repo_cache(repo: &Path, ctx: &Context<'_>, measure: bool) -> Scan {
+    let mut scan = Scan {
+        complete: true,
+        ..Scan::default()
+    };
+    let cache_root = repo.join(".gitpulse").join("cache");
+    if !scan.is_dir(&cache_root, SCOPE_REPO_CACHE) {
+        return scan;
+    }
+    let entries = match std::fs::read_dir(&cache_root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            scan.unreadable_io(&cache_root, SCOPE_REPO_CACHE, "it could not be listed", &e);
+            return scan;
+        }
+    };
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for entry in scan.entries(&cache_root, SCOPE_REPO_CACHE, entries) {
+        let path = entry.path();
+        if scan.is_dir(&path, SCOPE_REPO_CACHE) {
+            targets.push(path);
+        }
+    }
+    targets.sort();
+    for target in targets {
+        if scan.out_of_time(ctx, "repo-scoped build caches") {
+            break;
+        }
+        match judge_repo_cache(repo, &target, ctx) {
+            Ok(verdict) => {
+                let evidence =
+                    vec!["Waylode repo-scoped build/task cache under .gitpulse/cache/".into()];
+                scan.push_candidate(
+                    SCOPE_REPO_CACHE,
+                    repo,
+                    &target,
+                    verdict,
+                    evidence,
+                    measure,
+                    ctx.deadline,
+                );
+            }
+            Err(refusal) => scan.refuse(&target, SCOPE_REPO_CACHE, &refusal),
+        }
     }
     scan
 }
@@ -1709,6 +1770,112 @@ fn repository_scratch_root(checkout: &Path, target: &Path) -> Result<PathBuf, St
         .ok_or_else(|| "it is not inside this checkout's .gitpulse/scratch or tmp".to_string())
 }
 
+fn judge_repo_cache(checkout: &Path, target: &Path, ctx: &Context<'_>) -> Result<Verdict, Refusal> {
+    let cache_root = checkout.join(".gitpulse").join("cache");
+    let root = crate::engine::process::canonicalize_plain(&cache_root)
+        .map_err(|e| read_failure("its cache root could not be resolved", &e))?;
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("its path is not a plain absolute path".into());
+    }
+    tree::no_symlinks_checked(target).map_err(|e| match e {
+        tree::WalkError::CouldNotRead(why) => Refusal::Unexamined(why),
+        tree::WalkError::Denied(why) => Refusal::Denied(format!("Waylode may not read it: {why}")),
+        other => Refusal::Kept(other.message()),
+    })?;
+    let real = crate::engine::process::canonicalize_plain(target)
+        .map_err(|e| read_failure("it could not be resolved", &e))?;
+    if real != target || !real.starts_with(&root) || real == root {
+        return Err("it is not inside this checkout's .gitpulse/cache".into());
+    }
+    let rel = target
+        .strip_prefix(checkout)
+        .map_err(|_| "it is not inside the repository".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    match git_ignores(checkout, &rel) {
+        GitAnswer::Yes => {}
+        GitAnswer::No => {
+            return Err("git does not ignore it, so it could be work in progress".into());
+        }
+        GitAnswer::Unknown(why) => return Err(Refusal::Unexamined(why)),
+    }
+    match git_tracks(checkout, &rel) {
+        GitAnswer::No => {}
+        GitAnswer::Yes => return Err("it holds files git tracks".into()),
+        GitAnswer::Unknown(why) => return Err(Refusal::Unexamined(why)),
+    }
+    let relative = target
+        .strip_prefix(&cache_root)
+        .map_err(|_| "it is not inside .gitpulse/cache".to_string())?;
+    if devmap_query::hygiene::protected_artifact(&relative.to_string_lossy()) {
+        return Err(format!(
+            "its path {} is on the preserved-name list",
+            relative.display()
+        )
+        .into());
+    }
+    let other_users = unused_now(ctx, target)?;
+    let mut evidence = vec![format!(
+        "no process uses {}{}",
+        target.display(),
+        if other_users > 0 {
+            format!("; {other_users} other-user process(es) not inspected")
+        } else {
+            String::new()
+        }
+    )];
+    let snapshot = tree::snapshot_within(target, true, ctx.cancel, ctx.target_budget).map_err(
+        |e| match e {
+            tree::WalkError::Refused(why) => Refusal::Kept(why),
+            tree::WalkError::Budget => Refusal::Kept(format!(
+                "too large to verify within {} entries / {} s, so it is kept",
+                ctx.target_budget.entries, ctx.target_budget.seconds
+            )),
+            tree::WalkError::TimedOut => Refusal::Unexamined(format!(
+                "the walk did not finish within {} s",
+                ctx.target_budget.seconds
+            )),
+            tree::WalkError::CouldNotRead(why) => Refusal::Unexamined(why),
+            tree::WalkError::Denied(why) => {
+                Refusal::Denied(format!("Waylode may not read it: {why}"))
+            }
+            tree::WalkError::Cancelled => Refusal::Unexamined("the walk was cancelled".into()),
+        },
+    )?;
+    if let Some(inside) = tree::crossing_device(&snapshot) {
+        return Err(format!(
+            "it holds a different filesystem (a mount point) at {}",
+            inside.display()
+        )
+        .into());
+    }
+    if ctx.retention_days > 0 {
+        tree::require_age(&snapshot, ctx.retention_days, at(ctx.now))
+            .map_err(|e| format!("too recent: {e}"))?;
+    } else if snapshot.newest > u128::from(ctx.now.saturating_add(60)) * 1_000_000_000 {
+        return Err(
+            "too recent: newest entry is dated in the future, so its age cannot be trusted".into(),
+        );
+    }
+    let newest_days = ctx
+        .now
+        .saturating_sub((snapshot.newest / 1_000_000_000) as u64)
+        / 86400;
+    evidence.push(format!(
+        "nothing inside was modified for {newest_days} day(s) (retention is {})",
+        ctx.retention_days
+    ));
+    Ok(Verdict {
+        snapshot,
+        evidence,
+        guarded: target.to_path_buf(),
+    })
+}
+
 fn judge_repository(checkout: &Path, target: &Path, ctx: &Context<'_>) -> Result<Verdict, Refusal> {
     let scratch = repository_scratch_root(checkout, target)?;
     let rel = target
@@ -1769,6 +1936,7 @@ pub(crate) fn remove_judged(
         }
         SCOPE_REPOSITORY => judge_repository(scope_root, target, ctx),
         SCOPE_CLAUDE => judge_claude(scope_root, target, ctx),
+        SCOPE_REPO_CACHE => judge_repo_cache(scope_root, target, ctx),
         other => return Err(format!("{other} is not an agent scratch scope").into()),
     }?;
     let bytes = verdict.snapshot.bytes;

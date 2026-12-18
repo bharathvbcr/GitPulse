@@ -161,6 +161,33 @@ fn parse_record(data: &str) -> Result<Record, String> {
 /// `complete_task`. `None` is a head that could not be read. It matters only
 /// to the landed path: a pass whose worktree no longer answers for it counts
 /// only when it is for exactly the claimed commit.
+fn check_cross_task_tree(
+    memo: &Memo,
+    store: &Store,
+    item_id: &str,
+    repository_identity: &str,
+    claimant_head: Option<&str>,
+) -> Option<Gate> {
+    let claimed = claimant_head?;
+    let checkout = checkout_of(repository_identity)?;
+    let claimant_tree = resolve_tree_oid(Path::new(&checkout), claimed).ok()?;
+    let record = memo
+        .latest_by_tree(store, repository_identity, &claimant_tree)
+        .ok()
+        .flatten()?;
+    match judge(
+        &record,
+        item_id,
+        repository_identity,
+        &current_head,
+        &landed_on_default,
+        claimant_head,
+    ) {
+        passed @ Gate::Passed(_) => Some(passed),
+        Gate::Held(_) => None,
+    }
+}
+
 pub(crate) fn check(
     memo: &Memo,
     store: &Store,
@@ -170,17 +197,38 @@ pub(crate) fn check(
 ) -> Gate {
     match memo.latest(store, item_id) {
         Err(reason) => Gate::Held(reason),
-        Ok(None) => Gate::Held(
-            "no verification record exists for this task: Manvi's work.verify.task has not judged it".into(),
-        ),
-        Ok(Some(record)) => judge(
-            &record,
-            item_id,
-            repository_identity,
-            &current_head,
-            &landed_on_default,
-            claimant_head,
-        ),
+        Ok(None) => {
+            if let Some(passed) =
+                check_cross_task_tree(memo, store, item_id, repository_identity, claimant_head)
+            {
+                return passed;
+            }
+            Gate::Held(
+                "no verification record exists for this task: Manvi's work.verify.task has not judged it".into(),
+            )
+        }
+        Ok(Some(record)) => {
+            let gate = judge(
+                &record,
+                item_id,
+                repository_identity,
+                &current_head,
+                &landed_on_default,
+                claimant_head,
+            );
+            if matches!(gate, Gate::Passed(_)) {
+                return gate;
+            }
+            if record.item_id == item_id && record.state == "settled" && record.outcome == "passed"
+            {
+                if let Some(passed) =
+                    check_cross_task_tree(memo, store, item_id, repository_identity, claimant_head)
+                {
+                    return passed;
+                }
+            }
+            gate
+        }
     }
 }
 
@@ -340,6 +388,42 @@ pub(crate) fn landed_on_default(repository_identity: &str, commit: &str) -> Resu
     .map_err(|e| e.message().to_owned())
 }
 
+/// Accepts a settled passing record from another task in the same repository
+/// only when it carries a validated full `tree_oid` that matches the claimant
+/// head's resolved Git tree OID. Fails closed on any missing or invalid OID.
+fn cross_task_tree_pass(
+    record: &Record,
+    repository_identity: &str,
+    claimant_head: Option<&str>,
+    verdict: &str,
+) -> Option<Gate> {
+    if record.state != "settled" || record.outcome != "passed" {
+        return None;
+    }
+    let tree = record.tree_oid.as_deref()?;
+    if !is_full_commit_id(tree) {
+        return None;
+    }
+    if record.worktree.trim().is_empty() {
+        return None;
+    }
+    let local = resolve(&record.worktree).ok()?;
+    if local.identity != repository_identity {
+        return None;
+    }
+    let claimed = claimant_head?;
+    let checkout = checkout_of(repository_identity)?;
+    let claimant_tree = resolve_tree_oid(Path::new(&checkout), claimed).ok()?;
+    if claimant_tree != tree {
+        return None;
+    }
+    Some(Gate::Passed(format!(
+        "{verdict}\nReused verified tree {} from task {}.",
+        short(tree),
+        record.item_id
+    )))
+}
+
 pub(crate) fn judge(
     record: &Record,
     item_id: &str,
@@ -350,6 +434,11 @@ pub(crate) fn judge(
 ) -> Gate {
     let verdict = summarize(record);
     if record.item_id != item_id {
+        if let Some(passed) =
+            cross_task_tree_pass(record, repository_identity, claimant_head, &verdict)
+        {
+            return passed;
+        }
         return Gate::Held(format!(
             "the newest verification record is for another task ({:?}), not this one",
             record.item_id
@@ -817,6 +906,110 @@ mod tests {
             &landed_on_default,
             Some(&sha_b),
         );
+        assert!(matches!(gate, Gate::Held(_)), "{gate:?}");
+    }
+
+    #[test]
+    fn check_reuses_settled_passing_tree_oid_across_tasks_in_same_repo() {
+        let repo = init_repo();
+        let repo_id = resolve(repo.path().to_str().unwrap()).unwrap().identity;
+        let sha_a = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let tree_a = git_out(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        // Create a second commit with identical tree OID (e.g. rebased/duplicate branch).
+        crate::test_support::git_in(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "duplicate tree"],
+        );
+        let sha_b = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(sha_a, sha_b);
+        assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD^{tree}"]), tree_a);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("wb.sqlite")).unwrap();
+        let memo = Memo::new();
+
+        // Store a settled passing record for task-1 with explicit validated tree_oid.
+        let rec = passed_record("task-1", repo.path(), &sha_a, Some(tree_a.clone()));
+        store
+            .evidence_append(
+                EVIDENCE_TYPE,
+                Some("task-1"),
+                None,
+                None,
+                &serde_json::to_string(&rec).unwrap(),
+            )
+            .unwrap();
+
+        // task-2 has no record of its own, but its claimant head has the exact same tree_oid.
+        let gate = check(&memo, &store, "task-2", &repo_id, Some(&sha_b));
+        assert!(
+            matches!(gate, Gate::Passed(ref msg) if msg.contains("task-1")),
+            "{gate:?}"
+        );
+
+        // A commit whose tree differs by even a single byte must still be held.
+        std::fs::write(repo.path().join("app.txt"), "v2\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "app.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "changed"]);
+        let sha_c = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let gate_diff = check(&memo, &store, "task-2", &repo_id, Some(&sha_c));
+        assert!(matches!(gate_diff, Gate::Held(_)), "{gate_diff:?}");
+
+        // A different repository with the exact same tree OID must NOT reuse task-1's verdict.
+        let other_repo = init_repo();
+        let other_id = resolve(other_repo.path().to_str().unwrap())
+            .unwrap()
+            .identity;
+        let other_sha = git_out(other_repo.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            git_out(other_repo.path(), &["rev-parse", "HEAD^{tree}"]),
+            tree_a
+        );
+        let gate_other = check(&memo, &store, "task-3", &other_id, Some(&other_sha));
+        assert!(matches!(gate_other, Gate::Held(_)), "{gate_other:?}");
+    }
+
+    #[test]
+    fn check_holds_when_prior_verdict_is_failed_degraded_or_could_not_run_or_lacks_tree_oid() {
+        let repo = init_repo();
+        let repo_id = resolve(repo.path().to_str().unwrap()).unwrap().identity;
+        let sha_a = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let tree_a = git_out(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("wb.sqlite")).unwrap();
+        let memo = Memo::new();
+
+        for (task, state, outcome, tree) in [
+            ("task-failed", "settled", "failed", Some(tree_a.clone())),
+            ("task-degraded", "settled", "degraded", Some(tree_a.clone())),
+            ("task-cnr", STATE_COULD_NOT_RUN, "", Some(tree_a.clone())),
+            ("task-no-tree", "settled", "passed", None),
+        ] {
+            let rec = Record {
+                request_id: format!("req-{task}"),
+                item_id: task.into(),
+                state: state.into(),
+                outcome: outcome.into(),
+                worktree: repo.path().to_str().unwrap().into(),
+                head: sha_a.clone(),
+                tree_oid: tree,
+                ..Record::default()
+            };
+            store
+                .evidence_append(
+                    EVIDENCE_TYPE,
+                    Some(task),
+                    None,
+                    None,
+                    &serde_json::to_string(&rec).unwrap(),
+                )
+                .unwrap();
+        }
+
+        // None of those records qualify for cross-task reuse.
+        let gate = check(&memo, &store, "task-claimant", &repo_id, Some(&sha_a));
         assert!(matches!(gate, Gate::Held(_)), "{gate:?}");
     }
 }

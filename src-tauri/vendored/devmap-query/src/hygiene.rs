@@ -157,7 +157,7 @@ pub fn local_provider(repo: &Path, relative: &str) -> Result<&'static str, Strin
 }
 
 pub const CACHE_ADVICE: &[(&str, &str, &str)] = &[
-    ("Cargo", "Automatic global GC", "Cargo 1.88+ expires unused global data during substantial online commands. Leave it enabled; target directories need separate review. Give each concurrent lane its own target directory and remove it when the lane ends; do not share one target directory across lanes or add a compiler cache."),
+    ("Cargo", "Automatic global GC", "Cargo 1.88+ expires unused global data during substantial online commands. Leave it enabled; target directories need separate review. Give each concurrent lane its own target directory and remove it when the lane ends; do not share one target directory across lanes or configure a machine-wide compiler cache (Waylode's build-lease wrapper manages repo-scoped sccache under <repo>/.gitpulse/cache/sccache)."),
     ("Go", "Automatic build-cache expiry", "Go already expires unused build-cache entries. Clear the build cache only to reclaim space or investigate cgo changes. Preserve module downloads and fuzzing inputs."),
     ("Gradle", "Automatic cache retention", "Use Gradle's built-in cache retention. Keep module downloads, wrappers and daemon state; avoid invoking project clean tasks during discovery."),
     ("Swift / Xcode", "Preserve package checkouts", "Use swift package clean or Xcode's build cleanup after stopping builds. Do not delete all of .build: it also holds dependency checkouts and repository state."),
@@ -170,7 +170,7 @@ pub const AGENT_RULES: &str = "## Repository hygiene\n\n\
 - Keep generated output in ignored, producer-owned directories and reuse valid caches; use the native Go build cache.\n\
 - A Rust build in a linked worktree or agent lane writes to its own `<repo>/.gitpulse/scratch/target-<label>` through an absolute `CARGO_TARGET_DIR`, with `CARGO_INCREMENTAL=0`; only the main checkout's edit loop keeps an incremental target. Never point two concurrent lanes at one target directory, and never start a build tree inside `.claude/` or a fresh in-tree `target/` of a scratch worktree.\n\
 - Build through the host's build-lease shims when they are on PATH. When a lane ends, its owner removes that lane's scratch target and one-off build worktrees after checking nothing holds them (no live process, no fresh `.cargo-lock`); never delete another session's build output.\n\
-- Do not set `RUSTC_WRAPPER`, sccache or other machine-wide Cargo configuration.\n\
+- Do not edit global Cargo configuration or manually set machine-wide `RUSTC_WRAPPER` / sccache settings; let Waylode's build-lease wrapper inject its repo-scoped `<repo>/.gitpulse/cache/sccache` wrapper when available.\n\
 - Before cleanup, measure the exact paths and check producer markers, the Git index, ignore rules, nested repositories, symlinks, active tasks, open files and retention. An unavailable or partial check is a refusal, not approval.\n\
 - Preserve source, uncommitted work, secrets, environments, dependencies, models, datasets, agent state and Git history. Never use home-wide rm sweeps or git clean -X as routine hygiene.\n\
 - Prefer Cargo automatic GC, Go automatic expiry, npm cache verify, uv cache prune and pnpm store prune for shared caches. Explain download and rebuild costs; never silently change global target/cache configuration.\n\
@@ -216,7 +216,8 @@ mod hygiene_tests {
         assert!(AGENT_RULES.contains(".gitpulse/scratch/target-<label>"));
         assert!(AGENT_RULES.contains("CARGO_INCREMENTAL=0"));
         assert!(AGENT_RULES.contains("Never point two concurrent lanes at one target directory"));
-        assert!(AGENT_RULES.contains("Do not set `RUSTC_WRAPPER`, sccache"));
+        assert!(AGENT_RULES.contains("Do not edit global Cargo configuration or manually set machine-wide `RUSTC_WRAPPER` / sccache"));
+        assert!(AGENT_RULES.contains("<repo>/.gitpulse/cache/sccache"));
         assert!(!AGENT_RULES.contains("per-workspace Cargo targets"));
         let cargo = super::CACHE_ADVICE
             .iter()
@@ -227,7 +228,7 @@ mod hygiene_tests {
             .contains("Prefer per-project targets or a compiler cache"));
         assert!(cargo
             .2
-            .contains("do not share one target directory across lanes or add a compiler cache"));
+            .contains("do not share one target directory across lanes or configure a machine-wide compiler cache"));
     }
 
     #[test]

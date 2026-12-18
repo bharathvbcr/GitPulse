@@ -714,6 +714,112 @@ fn record_scratch_owner(target: &Path, cwd: &str, session_id: &str) {
     }
 }
 
+/// Marker file recording that the one-time missing-sccache advisory was already
+/// shown. Kept separate from [`MISS_PREFIX`] so Health's unleased-build counter
+/// never counts it.
+const SCCACHE_MISSING_MARKER: &str = "advisory-sccache-missing";
+
+/// Resolves the shared repository root for `<repo>/.gitpulse/cache/` from any
+/// checkout or linked worktree so parallel worktrees of one repository share
+/// the same local cache directory.
+pub fn repo_root_for_cache(cwd: &Path) -> Option<PathBuf> {
+    if let Ok(common) = crate::engine::git_cli::resolve_git_common_dir(cwd) {
+        if common.file_name() == Some(OsStr::new(".git")) {
+            if let Some(parent) = common.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    let top = crate::engine::git_cli::git_text(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let trimmed = top.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// Emits a one-time advisory notice on stderr when `sccache` is absent from
+/// `PATH`, without blocking or failing the build.
+fn emit_sccache_missing_notice_in(dir: &Path, say: &mut dyn FnMut(&str)) {
+    let notice = "waylode: sccache is not installed on PATH; running cargo without a shared compiler cache. Install sccache to share compiled crates across worktrees under <repo>/.gitpulse/cache/sccache.";
+    if private_dir(dir).is_err() {
+        say(notice);
+        return;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(SCCACHE_MISSING_MARKER))
+    {
+        Ok(_) => say(notice),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => say(notice),
+    }
+}
+
+/// Computes repo-scoped cache environment defaults for leased builds:
+/// - `cargo`: detects `sccache` on `PATH` and injects `RUSTC_WRAPPER` +
+///   `SCCACHE_DIR=<repo>/.gitpulse/cache/sccache` (or emits a one-time advisory
+///   notice when `sccache` is absent).
+/// - `bun`, `npm`, `pnpm`, `vitest`, `tsc`: injects `TURBO_CACHE_DIR` and
+///   `NX_CACHE_DIRECTORY` under `<repo>/.gitpulse/cache/`.
+pub fn repo_cache_env(
+    program: &str,
+    repo_root: Option<&Path>,
+    path: Option<&OsStr>,
+    skip: &[PathBuf],
+    own_exe: &Path,
+    advisory_dir: &Path,
+    say: &mut dyn FnMut(&str),
+) -> Vec<(&'static str, String)> {
+    let Some(repo_root) = repo_root else {
+        return Vec::new();
+    };
+    let cache_base = repo_root.join(".gitpulse").join("cache");
+    match program {
+        "cargo" => match path.and_then(|p| resolve_program("sccache", p, skip, own_exe)) {
+            Some(sccache) => {
+                let sccache_dir = cache_base.join("sccache");
+                if let Err(e) = std::fs::create_dir_all(&sccache_dir) {
+                    say(&format!(
+                        "waylode: could not create repo sccache directory {} ({e}); running cargo without RUSTC_WRAPPER",
+                        sccache_dir.display()
+                    ));
+                    return Vec::new();
+                }
+                vec![
+                    ("RUSTC_WRAPPER", sccache.to_string_lossy().into_owned()),
+                    ("SCCACHE_DIR", sccache_dir.to_string_lossy().into_owned()),
+                ]
+            }
+            None => {
+                emit_sccache_missing_notice_in(advisory_dir, say);
+                Vec::new()
+            }
+        },
+        "bun" | "npm" | "pnpm" | "vitest" | "tsc" => {
+            let mut vars = Vec::new();
+            let turbo_dir = cache_base.join("turbo");
+            if let Err(e) = std::fs::create_dir_all(&turbo_dir) {
+                say(&format!(
+                    "waylode: could not create repo turbo cache directory {} ({e}); skipping TURBO_CACHE_DIR",
+                    turbo_dir.display()
+                ));
+            } else {
+                vars.push(("TURBO_CACHE_DIR", turbo_dir.to_string_lossy().into_owned()));
+            }
+            let nx_dir = cache_base.join("nx");
+            if let Err(e) = std::fs::create_dir_all(&nx_dir) {
+                say(&format!(
+                    "waylode: could not create repo nx cache directory {} ({e}); skipping NX_CACHE_DIRECTORY",
+                    nx_dir.display()
+                ));
+            } else {
+                vars.push(("NX_CACHE_DIRECTORY", nx_dir.to_string_lossy().into_owned()));
+            }
+            vars
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The environment the build starts with: `base` with `set` overriding and
 /// `defaults` filling what is absent.
 pub fn exec_env(
@@ -1095,6 +1201,20 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             "CMAKE_BUILD_PARALLEL_LEVEL",
             jobs_for(cpus, in_force).to_string(),
         ));
+    }
+    if matches!(program, "cargo" | "bun" | "npm" | "pnpm" | "vitest" | "tsc") {
+        let repo_root = repo_root_for_cache(Path::new(&tpl.cwd));
+        let path_env = std::env::var_os("PATH");
+        let cache_vars = repo_cache_env(
+            program,
+            repo_root.as_deref(),
+            path_env.as_deref(),
+            &skip,
+            &own_exe,
+            &marker_dir(),
+            &mut say_stderr,
+        );
+        defaults.extend(cache_vars);
     }
     let grant = match acquired {
         Acquired::Granted {
@@ -1518,5 +1638,156 @@ mod universal_lease_tests {
                 "{prog} {args:?} should NOT be leased"
             );
         }
+    }
+
+    #[test]
+    fn repo_cache_env_injects_sccache_when_present_and_warns_once_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bin_with = tmp.path().join("bin-with");
+        std::fs::create_dir_all(&bin_with).unwrap();
+        let fake_sccache = bin_with.join("sccache");
+        std::fs::write(&fake_sccache, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_sccache, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bin_empty = tmp.path().join("bin-empty");
+        std::fs::create_dir_all(&bin_empty).unwrap();
+        let advisory_dir = tmp.path().join("advisories");
+        let own_exe = tmp.path().join("waylode-hook");
+
+        // 1. sccache present on PATH -> injects RUSTC_WRAPPER + SCCACHE_DIR.
+        let mut notices = Vec::new();
+        let vars = repo_cache_env(
+            "cargo",
+            Some(&repo),
+            Some(bin_with.as_os_str()),
+            &[],
+            &own_exe,
+            &advisory_dir,
+            &mut |msg| notices.push(msg.to_string()),
+        );
+        assert!(notices.is_empty(), "unexpected notices: {notices:?}");
+        assert_eq!(
+            vars,
+            vec![
+                ("RUSTC_WRAPPER", fake_sccache.to_string_lossy().into_owned()),
+                (
+                    "SCCACHE_DIR",
+                    repo.join(".gitpulse/cache/sccache")
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+            ]
+        );
+        assert!(repo.join(".gitpulse/cache/sccache").is_dir());
+
+        // 2. sccache absent -> returns empty env and emits advisory exactly once.
+        let vars_first = repo_cache_env(
+            "cargo",
+            Some(&repo),
+            Some(bin_empty.as_os_str()),
+            &[],
+            &own_exe,
+            &advisory_dir,
+            &mut |msg| notices.push(msg.to_string()),
+        );
+        assert!(vars_first.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("sccache is not installed on PATH"));
+
+        let vars_second = repo_cache_env(
+            "cargo",
+            Some(&repo),
+            Some(bin_empty.as_os_str()),
+            &[],
+            &own_exe,
+            &advisory_dir,
+            &mut |msg| notices.push(msg.to_string()),
+        );
+        assert!(vars_second.is_empty());
+        assert_eq!(notices.len(), 1, "advisory should be emitted only once");
+    }
+
+    #[test]
+    fn repo_cache_env_injects_turbo_and_nx_for_js_ts_tools_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let advisory_dir = tmp.path().join("advisories");
+        let own_exe = tmp.path().join("waylode-hook");
+        let expected_turbo = repo
+            .join(".gitpulse/cache/turbo")
+            .to_string_lossy()
+            .into_owned();
+        let expected_nx = repo
+            .join(".gitpulse/cache/nx")
+            .to_string_lossy()
+            .into_owned();
+
+        for prog in ["bun", "npm", "pnpm", "vitest", "tsc"] {
+            let mut notices = Vec::new();
+            let vars = repo_cache_env(
+                prog,
+                Some(&repo),
+                None,
+                &[],
+                &own_exe,
+                &advisory_dir,
+                &mut |msg| notices.push(msg.to_string()),
+            );
+            assert!(notices.is_empty(), "{prog}: {notices:?}");
+            assert_eq!(
+                vars,
+                vec![
+                    ("TURBO_CACHE_DIR", expected_turbo.clone()),
+                    ("NX_CACHE_DIRECTORY", expected_nx.clone()),
+                ],
+                "program={prog}"
+            );
+        }
+
+        for prog in ["go", "pytest", "cmake", "xcodebuild"] {
+            let vars = repo_cache_env(
+                prog,
+                Some(&repo),
+                None,
+                &[],
+                &own_exe,
+                &advisory_dir,
+                &mut |_| {},
+            );
+            assert!(vars.is_empty(), "program={prog} should not get cache vars");
+        }
+    }
+
+    #[test]
+    fn repo_root_for_cache_resolves_linked_worktree_to_main_repo() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::git_in(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        );
+        let lane_parent = tempfile::tempdir().unwrap();
+        let lane = lane_parent.path().join("lane");
+        crate::test_support::git_in(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                lane.to_str().unwrap(),
+            ],
+        );
+        let main_canon = repo.path().canonicalize().unwrap();
+        let from_main = repo_root_for_cache(repo.path())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let from_lane = repo_root_for_cache(&lane).unwrap().canonicalize().unwrap();
+        assert_eq!(from_main, main_canon);
+        assert_eq!(from_lane, main_canon);
     }
 }

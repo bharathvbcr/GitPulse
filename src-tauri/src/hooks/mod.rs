@@ -4899,7 +4899,7 @@ pub fn session_brief(snapshot: &InsightsSnapshot, here: &str, source: &str) -> S
 fn scratch_build_line(checkout: &str) -> String {
     let root = checkout.trim_end_matches('/');
     format!(
-        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir or CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; delete it when the lane ends once nothing holds it; never put build output directly inside a checkout's .claude/ folder: new worktrees are seeded with a copy of it"
+        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir/CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; delete it when the lane ends; no global Cargo edits (lease wrapper sets repo cache); never put build output directly inside a checkout's .claude/ (seeded with a copy)"
     )
 }
 
