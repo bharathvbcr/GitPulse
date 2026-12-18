@@ -8,6 +8,9 @@ pub struct Contract {
     pub schema_version: u32,
     pub id: String,
     pub criteria: Vec<Criterion>,
+    /// Optional DevMap subsystem identifiers scoping this contract.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsystem_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +20,9 @@ pub struct Criterion {
     pub fact: String,
     pub required: bool,
     pub predicate: Predicate,
+    /// Optional DevMap subsystem identifiers associated with this criterion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsystem_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +70,9 @@ pub struct Bundle {
     /// Locator ladder resolution hits (strategy_index > 0 is drift).
     #[serde(default)]
     pub locator_hits: Vec<LocatorHit>,
+    /// Optional DevMap subsystem identifiers touched by the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subsystem_ids: Vec<String>,
 }
 
 /// Concluded capability outcome. `kind` mirrors Manvi workflow outcomes:

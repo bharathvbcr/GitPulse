@@ -24,8 +24,8 @@ fn module(dir: &str, prefix: &str, replaces: &[(&str, &str)]) -> GoModule {
 /// conflict.
 #[test]
 fn a_conflicting_receiver_bind_poisons_the_key_permanently() {
-    let mut map = BTreeMap::new();
-    let mut poisoned = BTreeSet::new();
+    let mut map = deps::TrackedMap::new(deps::TableId::ScopedReceiverTypes);
+    let mut poisoned = deps::TrackedSet::new(deps::TableId::PoisonedReceiverKeys);
     let key = || "file.go:scope:w".to_string();
 
     // First bind wins.

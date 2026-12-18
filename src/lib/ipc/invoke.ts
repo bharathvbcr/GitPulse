@@ -675,11 +675,31 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   }
 }
 
+/**
+ * Optional transport override (such as the Stage 2 GPUI bridge in `gpuiBridge.ts`).
+ *
+ * Injected rather than imported for the same reason as `sharedReads` and
+ * `cancellable`: `gpuiBridge.ts` lists `cmd_*` literals, and this module is
+ * reached by every window's bundle. The status popover's ACL contract derives
+ * its allowed commands from its value-import graph, so importing `gpuiBridge.ts`
+ * here would credit the popover with commands it never calls.
+ */
+let transport: Raw | null = null;
+
+/** Registers an alternate raw transport wrapper (e.g. `createTransportInvoke`). Pass `null` to restore `tauriInvoke`. */
+export function configureTransportInvoke(wrap: ((fallback: Raw) => Raw) | null): void {
+  transport = wrap ? wrap(tauriInvoke) : null;
+}
+
+function withTransportOverride(fallback: Raw): Raw {
+  return <T>(cmd: string, ...rest: Rest) => (transport ?? fallback)<T>(cmd, ...rest);
+}
+
 // Each answer is noted for UI stall attribution (diagnostics/activity.ts), and
 // a rejection leaves here as an `IpcError` when the backend sent one.
 export const invoke = withDeferralRetry(
   observeSettled(
-    tauriInvoke,
+    withTransportOverride(tauriInvoke),
     (cmd) => activity.noteCommandSettled(cmd),
     (error) => readIpcError(error) ?? error,
   ),

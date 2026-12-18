@@ -574,8 +574,12 @@ struct Staged {
     scope_locals: Vec<(String, String)>,
     local_bindings: Vec<LocalBinding>,
     scope_receivers: Vec<ScopeReceiver>,
+    kotlin_lambda_spans: Vec<TextRange>,
+    kotlin_fn_facts: Vec<crate::model::KotlinFnFact>,
+    kotlin_call_type_args: Vec<crate::model::KotlinCallTypeArg>,
     jvm_decls: Vec<JvmDeclFact>,
     local_extents: Vec<LocalExtent>,
+    clone_blocks: Vec<crate::model::ExtractedCloneBlock>,
     diagnostics: Vec<String>,
 }
 
@@ -615,8 +619,12 @@ impl Staged {
             scope_locals: inner.scope_locals,
             local_bindings: Vec::new(),
             scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: inner.kotlin_fn_facts,
+            kotlin_call_type_args: Vec::new(),
             jvm_decls: Vec::new(),
             local_extents: Vec::new(),
+            clone_blocks: Vec::new(),
             diagnostics: inner.diagnostics,
         };
         for mut symbol in inner.symbols {
@@ -660,6 +668,13 @@ impl Staged {
                 end_byte: shift(range.end_byte)?,
             })
         };
+        for lambda in inner.kotlin_lambda_spans {
+            staged.kotlin_lambda_spans.push(shift_range(&lambda)?);
+        }
+        for mut cta in inner.kotlin_call_type_args {
+            cta.start_byte = shift(cta.start_byte)?;
+            staged.kotlin_call_type_args.push(cta);
+        }
         for mut fact in inner.jvm_decls {
             fact.start_byte = shift(fact.start_byte)?;
             fact.header = fact.header.as_ref().map(shift_range).transpose()?;
@@ -669,6 +684,10 @@ impl Staged {
         for mut extent in inner.local_extents {
             extent.extent = shift_range(&extent.extent)?;
             staged.local_extents.push(extent);
+        }
+        for mut block in inner.clone_blocks {
+            block.span = shift_span(&block.span)?;
+            staged.clone_blocks.push(block);
         }
         // Field by field, so a refusal names what leaked.
         fn leak<T: serde::Serialize>(label: &str, items: &[T]) -> Result<(), String> {
@@ -691,8 +710,12 @@ impl Staged {
         leak("scope locals", &staged.scope_locals)?;
         leak("local bindings", &staged.local_bindings)?;
         leak("scope receivers", &staged.scope_receivers)?;
+        leak("kotlin lambda spans", &staged.kotlin_lambda_spans)?;
+        leak("kotlin fn facts", &staged.kotlin_fn_facts)?;
+        leak("kotlin call type args", &staged.kotlin_call_type_args)?;
         leak("jvm decls", &staged.jvm_decls)?;
         leak("local extents", &staged.local_extents)?;
+        leak("clone blocks", &staged.clone_blocks)?;
         Ok(staged)
     }
 
@@ -707,8 +730,8 @@ impl Staged {
     /// considered:
     ///
     /// * `symbols`, `calls`, `references`, `local_bindings`, `scope_receivers`,
-    ///   `jvm_decls` and `local_extents` have spans or start bytes and are
-    ///   replaced by span;
+    ///   `jvm_decls`, `local_extents` and `clone_blocks` have spans or start
+    ///   bytes and are replaced by span;
     /// * `wiring` and `scope_locals` are keyed by names, never emitted inside a
     ///   region, and contributed by the re-parse for a recovered one;
     /// * `exports` is derived from `symbols`;
@@ -736,11 +759,18 @@ impl Staged {
             .scope_receivers
             .retain(|receiver| receiver.body_start < start || receiver.body_end > end);
         extraction
+            .kotlin_lambda_spans
+            .retain(|range| range.start_byte < start || range.end_byte > end);
+        extraction
+            .kotlin_call_type_args
+            .retain(|cta| cta.start_byte < start || cta.start_byte >= end);
+        extraction
             .jvm_decls
             .retain(|fact| fact.start_byte < start || fact.start_byte >= end);
         extraction
             .local_extents
             .retain(|extent| extent.extent.start_byte < start || extent.extent.end_byte > end);
+        extraction.clone_blocks.retain(|block| !inside(&block.span));
         extraction.symbols.extend(self.symbols);
         extraction.calls.extend(self.calls);
         extraction.references.extend(self.references);
@@ -748,8 +778,16 @@ impl Staged {
         extraction.scope_locals.extend(self.scope_locals);
         extraction.local_bindings.extend(self.local_bindings);
         extraction.scope_receivers.extend(self.scope_receivers);
+        extraction
+            .kotlin_lambda_spans
+            .extend(self.kotlin_lambda_spans);
+        extraction.kotlin_fn_facts.extend(self.kotlin_fn_facts);
+        extraction
+            .kotlin_call_type_args
+            .extend(self.kotlin_call_type_args);
         extraction.jvm_decls.extend(self.jvm_decls);
         extraction.local_extents.extend(self.local_extents);
+        extraction.clone_blocks.extend(self.clone_blocks);
         extraction.diagnostics.extend(self.diagnostics);
     }
 }

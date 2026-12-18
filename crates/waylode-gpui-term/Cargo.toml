@@ -1,0 +1,27 @@
+[package]
+name = "waylode-gpui-term"
+version = "0.1.0"
+edition = "2021"
+description = "Stage 1 standalone GPUI terminal pane prototype isolated outside src-tauri"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_gpui_term"
+path = "src/lib.rs"
+
+[[bin]]
+name = "waylode-gpui-term"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+waylode-vt = { path = "../../src-tauri/crates/waylode-vt" }
+portable-pty = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

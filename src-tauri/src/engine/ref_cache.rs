@@ -41,12 +41,37 @@ const RACY_WINDOW: Duration = Duration::from_secs(3);
 /// Upper bound on how long any answer is served, whatever its stamp says.
 pub(crate) const TTL: Duration = Duration::from_secs(60);
 
-/// Files and directories one stamp may cover. A repository with more loose
-/// refs than this is answered by git every time, as it was before.
-const MAX_STAMP_ENTRIES: usize = 4096;
+/// Default files and directories one stamp may cover. Configurable via
+/// `WAYLODE_REF_CACHE_MAX_STAMP_ENTRIES`; raised from 4,096 so repositories
+/// with thousands of branches, tags, and worktree refs stay cached.
+const MAX_STAMP_ENTRIES: usize = 16_384;
 
-/// Answers kept at once, across every repository and listing.
-const MAX_ENTRIES: usize = 64;
+/// Default answers kept at once across every repository and listing.
+/// Configurable via `WAYLODE_REF_CACHE_MAX_ENTRIES`, strictly bounded by
+/// [`MAX_KEPT_BYTES`] and fair eviction across worktrees.
+const MAX_ENTRIES: usize = 1024;
+
+fn max_stamp_entries() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("WAYLODE_REF_CACHE_MAX_STAMP_ENTRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_STAMP_ENTRIES)
+    })
+}
+
+fn max_entries() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("WAYLODE_REF_CACHE_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_ENTRIES)
+    })
+}
 
 /// Bytes kept across every answer. A history page is far larger than a ref
 /// listing, and an entry count alone would let 64 of them hold hundreds of
@@ -335,7 +360,7 @@ struct Walk {
 
 impl Walk {
     fn note(&mut self, path: PathBuf, meta: &std::fs::Metadata) -> Option<()> {
-        if self.entries.len() >= MAX_STAMP_ENTRIES {
+        if self.entries.len() >= max_stamp_entries() {
             return None;
         }
         let identity = FileIdentity::of(meta);
@@ -346,7 +371,7 @@ impl Walk {
     }
 
     fn absent(&mut self, path: PathBuf) -> Option<()> {
-        if self.entries.len() >= MAX_STAMP_ENTRIES {
+        if self.entries.len() >= max_stamp_entries() {
             return None;
         }
         self.entries.push((path, None));
@@ -384,9 +409,10 @@ impl Walk {
             }
             self.note(path.clone(), &meta)?;
             if meta.is_dir() {
+                let cap = max_stamp_entries();
                 for entry in std::fs::read_dir(&path).ok()? {
                     pending.push(entry.ok()?.path());
-                    if pending.len() + self.entries.len() > MAX_STAMP_ENTRIES {
+                    if pending.len() + self.entries.len() > cap {
                         return None;
                     }
                 }
@@ -405,6 +431,7 @@ struct Key {
 struct Kept {
     stamp: RefStamp,
     stored_at: Instant,
+    last_used: Instant,
     value: String,
 }
 
@@ -510,6 +537,77 @@ fn head_namespaces(repo: &Path) -> (Vec<String>, Option<String>) {
     (vec![target.to_string()], Some(format!("ref: {target}")))
 }
 
+/// Narrows a single git revision (`"HEAD"`, a 40/64-char hex commit OID, a
+/// plain `refs/...` path, or an unambiguous short branch name) to the exact
+/// loose ref file(s) it depends on. Falls back to `[ALL_REFS]` for complex
+/// revspecs (ranges, `~`, `^`, `@{`, etc.), symref chains, or reftable repos.
+pub(crate) fn revision_namespaces(repo: &Path, rev: &str) -> Vec<String> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return vec![ALL_REFS.to_string()];
+    }
+    if rev == "HEAD" {
+        return head_namespaces(repo).0;
+    }
+    if matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Full commit OID: immutable once written (replace/shallow are always stamped).
+        return Vec::new();
+    }
+    let Ok((private, common)) = crate::repository_trust::git_directories(repo) else {
+        return vec![ALL_REFS.to_string()];
+    };
+    if common.join("reftable").exists() {
+        return vec![ALL_REFS.to_string()];
+    }
+    // Reject any revspec operators or metacharacters.
+    if rev.contains("..")
+        || rev.contains('^')
+        || rev.contains('~')
+        || rev.contains(':')
+        || rev.contains("@{")
+        || rev.contains('*')
+        || rev.contains('?')
+        || rev.contains('[')
+    {
+        return vec![ALL_REFS.to_string()];
+    }
+    let is_plain = |p: &str| {
+        !p.is_empty()
+            && Path::new(p)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    let is_symref = |target: &str| {
+        [&private, &common].iter().any(|dir| {
+            std::fs::read_to_string(dir.join(target))
+                .is_ok_and(|content| content.trim_start().starts_with("ref:"))
+        })
+    };
+    if rev.starts_with("refs/") {
+        if !is_plain(rev) || is_symref(rev) {
+            return vec![ALL_REFS.to_string()];
+        }
+        return vec![rev.to_string()];
+    }
+    if !is_plain(rev) {
+        return vec![ALL_REFS.to_string()];
+    }
+    // Short branch name: safe to narrow to `refs/heads/<rev>` when it exists
+    // as a non-symref loose branch and is not shadowed by a tag/remote/ref of
+    // the same short name.
+    let branch_ref = format!("refs/heads/{rev}");
+    let tag_ref = format!("refs/tags/{rev}");
+    let remote_ref = format!("refs/remotes/{rev}");
+    if common.join(&branch_ref).is_file()
+        && !is_symref(&branch_ref)
+        && !common.join(&tag_ref).exists()
+        && !common.join(&remote_ref).exists()
+    {
+        return vec![branch_ref];
+    }
+    vec![ALL_REFS.to_string()]
+}
+
 /// [`git_text`] for an answer that is a function of `HEAD` alone (`rev-parse
 /// --verify HEAD^{commit}`): the stamp covers `HEAD`, the one ref it names and
 /// `packed-refs`, not the whole ref store. With dozens of agents moving refs
@@ -587,14 +685,16 @@ pub(crate) fn through_stamped(
         .map(|stamp| &stamp.0)
         .cloned();
     if let Some(stamp) = &stamp {
-        let table = kept().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = table.get(&key) {
+        let mut table = kept().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = table.get_mut(&key) {
             // An entry stamped after `now` (the clock stepped back) has no
             // age, and is not trusted rather than treated as brand new.
-            let fresh = mono_now()
+            let now = mono_now();
+            let fresh = now
                 .checked_duration_since(entry.stored_at)
                 .is_some_and(|age| age < TTL);
             if &entry.stamp == stamp && fresh {
+                entry.last_used = now;
                 note_hit();
                 return Ok(entry.value.clone());
             }
@@ -604,31 +704,66 @@ pub(crate) fn through_stamped(
     if let (Some(stamp), true) = (stamp, keep && value.len() <= MAX_ENTRY_BYTES) {
         let mut table = kept().lock().unwrap_or_else(PoisonError::into_inner);
         table.remove(&key);
-        // Oldest first, until both bounds hold with this answer added.
+        let now = mono_now();
+        // First purge expired entries so active worktrees are not evicted for
+        // stale rows that can never be served again.
+        table.retain(|_, entry| {
+            now.checked_duration_since(entry.stored_at)
+                .is_some_and(|age| age < TTL)
+        });
+        let entry_cap = max_entries();
+        // Fair per-worktree LRU eviction until both entry-count and byte bounds
+        // hold with this answer added.
         loop {
             let bytes: usize = table.values().map(|entry| entry.value.len()).sum();
-            if table.len() < MAX_ENTRIES && bytes + value.len() <= MAX_KEPT_BYTES {
+            if table.len() < entry_cap && bytes + value.len() <= MAX_KEPT_BYTES {
                 break;
             }
-            let Some(oldest) = table
-                .iter()
-                .min_by_key(|(_, entry)| entry.stored_at)
-                .map(|(key, _)| key.clone())
-            else {
+            let victim = select_eviction_victim(&table);
+            let Some(victim) = victim else {
                 break;
             };
-            table.remove(&oldest);
+            table.remove(&victim);
         }
         table.insert(
             key,
             Kept {
                 stamp,
-                stored_at: mono_now(),
+                stored_at: now,
+                last_used: now,
                 value: value.clone(),
             },
         );
     }
     Ok(value)
+}
+
+/// Picks the next cache entry to evict: when multiple repositories/worktrees
+/// share the table and at least one holds multiple entries, evicts the
+/// least-recently-used entry from the repository holding the most entries so
+/// one noisy worktree cannot thrash idle siblings. Falls back to global LRU
+/// when a single repository owns the table or all repositories hold 1 entry.
+fn select_eviction_victim(table: &HashMap<Key, Kept>) -> Option<Key> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut counts: HashMap<&Path, usize> = HashMap::new();
+    for key in table.keys() {
+        *counts.entry(key.repo.as_path()).or_insert(0) += 1;
+    }
+    let max_count = counts.values().copied().max().unwrap_or(0);
+    if counts.len() > 1 && max_count > 1 {
+        table
+            .iter()
+            .filter(|(k, _)| counts.get(k.repo.as_path()).copied().unwrap_or(0) == max_count)
+            .min_by_key(|(_, entry)| (entry.last_used, entry.stored_at))
+            .map(|(k, _)| k.clone())
+    } else {
+        table
+            .iter()
+            .min_by_key(|(_, entry)| (entry.last_used, entry.stored_at))
+            .map(|(k, _)| k.clone())
+    }
 }
 
 /// [`through_stamped`] for an answer that costs far more than a listing
@@ -2024,5 +2159,154 @@ mod tests {
         assert!(evicted >= 2, "expected >= 2 evicted, got {evicted}");
         assert_eq!(trim_idle(), 0, "second trim finds cache empty");
         assert!(computed(&fx, &["log", "trim-a"], &stamp));
+    }
+
+    #[test]
+    fn ref_stamp_succeeds_past_4096_ref_entries_and_serves_cached_responses() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let heads = fx.main.join(".git/refs/heads/scale");
+        std::fs::create_dir_all(&heads).unwrap();
+        let tip = git_cli::git_text(&fx.main, &["rev-parse", "HEAD"]).unwrap();
+        for index in 0..4_200 {
+            write(&heads.join(format!("r{index}")), &tip);
+        }
+        assert!(
+            RefStamp::read(&fx.main, BRANCHES).is_some(),
+            "RefStamp::read must succeed on > 4,096 ref entries"
+        );
+        let before = hits();
+        eager(|| {
+            let a = git_text(&fx.main, BRANCHES, &["rev-parse", "HEAD"]).unwrap();
+            let b = git_text(&fx.main, BRANCHES, &["rev-parse", "HEAD"]).unwrap();
+            assert_eq!(a, b);
+        });
+        assert!(
+            hits() > before,
+            "cached response must be served on repo with > 4,096 refs"
+        );
+    }
+
+    #[test]
+    fn fair_eviction_retains_active_entries_across_120_worktrees_within_byte_budget() {
+        let _held = retention();
+        trim_idle();
+        let fx = fixture(None).unwrap();
+        let clock = ManualClock::install();
+        let stamp = stamp_aged(&clock, Duration::from_secs(10));
+
+        // Simulate 120 distinct worktrees each caching an active entry.
+        let mut worktrees = Vec::with_capacity(120);
+        for i in 0..120 {
+            let wt = fx.main.clone();
+            // Insert directly into the kept table with distinct synthetic worktree keys
+            // to exercise fair per-worktree eviction without creating 120 real git repos.
+            worktrees.push(wt.join(format!(".sim-wt-{i}")));
+        }
+        let now = mono_now();
+        {
+            let mut table = kept().lock().unwrap();
+            for (i, wt) in worktrees.iter().enumerate() {
+                table.insert(
+                    Key {
+                        repo: wt.clone(),
+                        argv: vec!["rev-parse".into(), "HEAD".into()],
+                    },
+                    Kept {
+                        stamp: stamp.0.clone(),
+                        stored_at: now,
+                        last_used: now,
+                        value: format!("commit-{i:040}"),
+                    },
+                );
+            }
+            // One noisy worktree inserts 200 large entries; fair eviction must
+            // evict from the noisy worktree rather than thrashing the 120 siblings.
+            let noisy = fx.main.join(".sim-noisy");
+            for j in 0..200 {
+                let value = "z".repeat(256 * 1024);
+                let key = Key {
+                    repo: noisy.clone(),
+                    argv: vec!["log".into(), format!("noisy-{j}")],
+                };
+                loop {
+                    let bytes: usize = table.values().map(|e| e.value.len()).sum();
+                    if table.len() < max_entries() && bytes + value.len() <= MAX_KEPT_BYTES {
+                        break;
+                    }
+                    let victim = select_eviction_victim(&table).expect("victim");
+                    table.remove(&victim);
+                }
+                table.insert(
+                    key,
+                    Kept {
+                        stamp: stamp.0.clone(),
+                        stored_at: now,
+                        last_used: now,
+                        value,
+                    },
+                );
+            }
+            let total_bytes: usize = table.values().map(|e| e.value.len()).sum();
+            assert!(
+                total_bytes <= MAX_KEPT_BYTES,
+                "total bytes {total_bytes} exceeded MAX_KEPT_BYTES {MAX_KEPT_BYTES}"
+            );
+            for wt in &worktrees {
+                assert!(
+                    table.contains_key(&Key {
+                        repo: wt.clone(),
+                        argv: vec!["rev-parse".into(), "HEAD".into()],
+                    }),
+                    "active entry for {} was evicted by a noisy sibling",
+                    wt.display()
+                );
+            }
+        }
+        trim_idle();
+    }
+
+    #[test]
+    fn head_id_and_verification_base_hit_cache_while_sibling_branch_commits() {
+        let _held = retention();
+        let fx = fixture(None).unwrap();
+        let clock = ManualClock::install();
+        let main_path = fx.main.to_str().unwrap();
+        let linked_path = fx.linked.to_str().unwrap();
+
+        // Advance `side` one commit ahead of `main` so `verification_base` has
+        // a valid merge-base with the default branch to resolve.
+        write(&fx.linked.join("side.txt"), "feature work\n");
+        git_in(&fx.linked, &["add", "side.txt"]);
+        git_in(&fx.linked, &["commit", "-q", "-m", "side work"]);
+
+        // Advance clock past RACY_WINDOW so initial repo files are settled.
+        clock.advance(RACY_WINDOW + Duration::from_secs(1));
+
+        // Prime head_id and verification_base on the linked worktree (`side`).
+        let linked_head = crate::engine::GitReader::head_id(linked_path).unwrap();
+        let _base1 =
+            crate::workbench::verification_driver::verification_base(&fx.linked, &linked_head)
+                .unwrap();
+
+        // Now commit repeatedly on a sibling branch (`other-agent`) inside RACY_WINDOW.
+        git_in(&fx.main, &["checkout", "-q", "-b", "other-agent"]);
+        let before_hits = hits();
+        for step in 0..4 {
+            write(&fx.main.join("a.txt"), &format!("sibling-{step}\n"));
+            git_in(&fx.main, &["commit", "-q", "-am", &format!("sib {step}")]);
+            clock.advance(Duration::from_millis(500));
+
+            let h = crate::engine::GitReader::head_id(linked_path).unwrap();
+            assert_eq!(h, linked_head);
+            let _base =
+                crate::workbench::verification_driver::verification_base(&fx.linked, &linked_head)
+                    .unwrap();
+        }
+        let gained = hits() - before_hits;
+        assert!(
+            gained >= 8,
+            "expected head_id + verification_base to hit cache across 4 sibling commits, got {gained} hits (main={main_path})"
+        );
     }
 }
