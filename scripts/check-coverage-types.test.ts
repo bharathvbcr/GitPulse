@@ -528,3 +528,60 @@ describe("check:types on a flattened LedgerStatus", () => {
     }
   }
 });
+
+describe("check:types on exported class wire twins", () => {
+  it("parses an exported Error subclass and catches field type drift", () => {
+    const rust = parseRustStructs(
+      `pub struct ApiError { pub code: String, pub message: String }`,
+      ["ApiError"],
+    );
+    const matchingTs = parseTsInterfaces(
+      `export class ApiError extends Error {
+        readonly code: string;
+        constructor(code: string, message: string) {
+          super(message);
+          this.code = code;
+        }
+      }`,
+      ["ApiError"],
+    );
+    expect(matchingTs.violations).toEqual([]);
+    expect(matchingTs.unparseable).toEqual([]);
+    const ok = compareTypes(rust, matchingTs, ["ApiError"]);
+    expect(ok.drifts).toEqual([]);
+    expect(ok.typeDrifts).toEqual([]);
+    expect(ok.fieldCount).toBe(2);
+
+    const driftedTs = parseTsInterfaces(
+      `export class ApiError extends Error {
+        readonly code: number;
+        constructor(code: number, message: string) {
+          super(message);
+          this.code = code;
+        }
+      }`,
+      ["ApiError"],
+    );
+    const drifted = compareTypes(rust, driftedTs, ["ApiError"]);
+    expect(drifted.typeDrifts).toHaveLength(1);
+    expect(drifted.typeDrifts[0]?.field).toBe("code");
+  });
+
+  it("extracts constructor parameter properties from exported classes", () => {
+    const rust = parseRustStructs(
+      `pub struct ApiError { pub code: String, pub message: String }`,
+      ["ApiError"],
+    );
+    const ts = parseTsInterfaces(
+      `export class ApiError extends Error {
+        constructor(readonly code: string, message: string) { super(message); }
+      }`,
+      ["ApiError"],
+    );
+    expect(ts.violations).toEqual([]);
+    const res = compareTypes(rust, ts, ["ApiError"]);
+    expect(res.drifts).toEqual([]);
+    expect(res.typeDrifts).toEqual([]);
+    expect(res.fieldCount).toBe(2);
+  });
+});
