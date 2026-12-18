@@ -205,7 +205,7 @@ fn extract_one_cached_with(
 ) -> anyhow::Result<(Extraction, bool)> {
     let language = detect_language(Path::new(path));
     let key = CacheKey::for_source(language, src);
-    if let Some(cached) = store.try_get_cached_extraction(&key)? {
+    if let Some(cached) = store.try_get_cached_extraction_for_path(path, &key)? {
         // The current cache payload includes path-derived qualified names,
         // wiring, and file identity. A content key may be shared by many files;
         // never reuse a path-bound payload for a different path.
@@ -687,5 +687,142 @@ mod tests {
         let produced_paths: Vec<&str> = produced.iter().map(|e| e.file_path.as_str()).collect();
         let scanned_paths: Vec<&str> = scanned.sources.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(produced_paths, scanned_paths);
+    }
+
+    fn save_extractions(store: &Store, extractions: &[Extraction]) {
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(extractions);
+        let resolution = resolver.resolve_all(extractions).expect("resolve");
+        let analysis = devmap_analyze::analyze(extractions, &resolution);
+        store
+            .save_generation(extractions, &resolution, &analysis)
+            .expect("save generation");
+    }
+
+    #[test]
+    fn prose_and_data_files_hit_cache_on_warm_builds_while_unavailable_failures_miss() {
+        let mut scanned = devmap_extract::ScannedTree::default();
+        scanned
+            .sources
+            .push(("README.md".into(), "# Guide\n\nDetails.\n".into()));
+        scanned
+            .sources
+            .push(("config.json".into(), "{\"enabled\": true}\n".into()));
+        scanned
+            .sources
+            .push(("settings.yaml".into(), "enabled: true\n".into()));
+        scanned
+            .sources
+            .push(("Cargo.toml".into(), "[package]\nname = \"demo\"\n".into()));
+        scanned
+            .sources
+            .push(("broken.ipynb".into(), "not json".into()));
+
+        // Production AtGenerationCommit path: cold build -> save_generation -> warm build.
+        let store = Store::open_in_memory().unwrap();
+        let cold_progress = devmap_extract::progress::FileProgress::default();
+        let cold = extract_scanned_for_generation(&store, &scanned, Some(&cold_progress), None)
+            .expect("cold extraction");
+        let cold_snapshot = cold_progress.snapshot();
+        assert_eq!(cold_snapshot.cache_hits, 0);
+        assert_eq!(cold_snapshot.failed, 1);
+        for ext in &cold[..4] {
+            assert!(
+                matches!(
+                    ext.engine,
+                    devmap_extract::model::ExtractionEngine::NotApplicable { .. }
+                ),
+                "{} expected NotApplicable engine, got {:?}",
+                ext.file_path,
+                ext.engine
+            );
+            assert!(
+                matches!(ext.parse_outcome, ParseOutcome::Skipped { .. }),
+                "{} expected Skipped outcome, got {:?}",
+                ext.file_path,
+                ext.parse_outcome
+            );
+        }
+        assert!(matches!(
+            cold[4].engine,
+            devmap_extract::model::ExtractionEngine::Unavailable { .. }
+        ));
+        assert!(matches!(cold[4].parse_outcome, ParseOutcome::Failed { .. }));
+
+        save_extractions(&store, &cold);
+
+        let warm_progress = devmap_extract::progress::FileProgress::default();
+        let warm = extract_scanned_for_generation(&store, &scanned, Some(&warm_progress), None)
+            .expect("warm extraction");
+        let warm_snapshot = warm_progress.snapshot();
+        assert!(warm_snapshot.valid);
+        assert_eq!(warm_snapshot.completed, 5);
+        assert_eq!(
+            warm_snapshot.cache_hits, 4,
+            "all four prose/data files must hit cache on warm build"
+        );
+        assert_eq!(
+            warm_snapshot.failed, 1,
+            "malformed notebook must still miss cache and count as failed"
+        );
+        assert_eq!(warm.len(), 5);
+
+        // Immediate cache admission path also admits prose/data files and rejects Failed.
+        let immediate_store = Store::open_in_memory().unwrap();
+        let first_progress = devmap_extract::progress::FileProgress::default();
+        extract_scanned_cached_with_progress(&immediate_store, &scanned, Some(&first_progress))
+            .expect("first immediate pass");
+        assert_eq!(first_progress.snapshot().cache_hits, 0);
+
+        let second_progress = devmap_extract::progress::FileProgress::default();
+        extract_scanned_cached_with_progress(&immediate_store, &scanned, Some(&second_progress))
+            .expect("second immediate pass");
+        let second_snapshot = second_progress.snapshot();
+        assert_eq!(second_snapshot.cache_hits, 4);
+        assert_eq!(second_snapshot.failed, 1);
+    }
+
+    #[test]
+    fn byte_identical_twins_both_hit_cache_after_generation_commit() {
+        let mut scanned = devmap_extract::ScannedTree::default();
+        let shared_py = "def shared():\n    return 42\n";
+        let shared_md = "# Shared README\n";
+        scanned
+            .sources
+            .push(("pkg/alpha.py".into(), shared_py.into()));
+        scanned
+            .sources
+            .push(("pkg/beta.py".into(), shared_py.into()));
+        scanned.sources.push(("docs/a.md".into(), shared_md.into()));
+        scanned.sources.push(("docs/b.md".into(), shared_md.into()));
+
+        let store = Store::open_in_memory().unwrap();
+        let cold =
+            extract_scanned_for_generation(&store, &scanned, None, None).expect("cold extraction");
+        save_extractions(&store, &cold);
+
+        let warm_progress = devmap_extract::progress::FileProgress::default();
+        let warm = extract_scanned_with_progress(
+            &store,
+            &scanned,
+            Some(&warm_progress),
+            CacheAdmission::AtGenerationCommit,
+            BuildControl {
+                extractor: |path, _| panic!("twin {path} must hit cache without re-extracting"),
+                ..BuildControl::default()
+            },
+        )
+        .expect("warm extraction");
+
+        let snapshot = warm_progress.snapshot();
+        assert!(snapshot.valid);
+        assert_eq!(snapshot.completed, 4);
+        assert_eq!(snapshot.cache_hits, 4);
+        assert_eq!(snapshot.failed, 0);
+        let paths: Vec<&str> = warm.iter().map(|e| e.file_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["pkg/alpha.py", "pkg/beta.py", "docs/a.md", "docs/b.md"]
+        );
     }
 }

@@ -60,7 +60,7 @@ pub(super) fn enclosing_scope_node(node: Node) -> Node {
 /// node it came from must be the *binding* part of its parent — a default
 /// value or a computed key is a use. Every comparison is a direct child
 /// identity, so the check is linear in the pattern's depth.
-pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
+pub(super) fn module_binding_is_symbol(node: Node, _source: &str) -> bool {
     let is_field_child = |parent: Node, field: &str, child: Node| {
         parent
             .child_by_field_name(field)
@@ -88,22 +88,17 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
                 return is_field_child(parent, "left", current) && python_is_module_scope(parent);
             }
             "variable_declarator" => {
-                return is_field_child(parent, "name", current)
-                    && is_module_level(parent)
-                    && (js_symbol_is_exported(parent, source) || js_owns_member_symbols(parent));
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             "const_spec" | "var_spec" => {
                 let mut cursor = parent.walk();
                 return parent
                     .children_by_field_name("name", &mut cursor)
                     .any(|name| name.id() == node.id())
-                    && !go_name_is_unexported(&get_node_text(node, source))
                     && is_module_level(parent);
             }
             "const_item" | "static_item" => {
-                return is_field_child(parent, "name", current)
-                    && rust_item_is_pub(parent, source)
-                    && is_module_level(parent);
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             _ => return false,
         }
@@ -172,9 +167,13 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
             | "type_declaration"
             | "struct_item"
             | "enum_item"
+            | "union_item"
             | "trait_item"
             | "enum_declaration"
             | "alias_declaration"
+            | "field_declaration"
+            | "public_field_definition"
+            | "property_signature"
     ) && field_contains(parent, "name", node)
     {
         return true;
@@ -190,16 +189,65 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     false
 }
 
-pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<String> {
+fn is_python_tree(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        current = parent;
+    }
+    current.kind() == "module"
+}
+
+fn collect_python_import_locals(node: Node, source: &str, out: &mut HashMap<String, usize>) {
+    let at = node.start_byte();
+    match node.kind() {
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for target in node.children_by_field_name("name", &mut cursor) {
+                let local = match target.kind() {
+                    "aliased_import" => target.child_by_field_name("alias"),
+                    _ => target.named_child(0),
+                };
+                if let Some(local) = local {
+                    let name = get_node_text(local, source);
+                    if is_user_ident(&name) {
+                        out.entry(name)
+                            .and_modify(|prev| *prev = (*prev).min(at))
+                            .or_insert(at);
+                    }
+                }
+            }
+        }
+        "import_from_statement" => {
+            let (_, locals) = python_import_bindings(node, source);
+            for name in locals {
+                if is_user_ident(&name) {
+                    out.entry(name)
+                        .and_modify(|prev| *prev = (*prev).min(at))
+                        .or_insert(at);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> ScopeLocals {
     let mut locals = HashSet::new();
+    let mut py_outer_decls = HashSet::new();
+    let is_python = is_python_tree(scope);
+    let mut py_imported: HashMap<String, usize> = HashMap::new();
+    let mut py_globals: HashMap<String, usize> = HashMap::new();
+    let mut py_nonlocals: HashSet<String> = HashSet::new();
     // Names a module-level `Variable` binds. Filtered out at the end rather
     // than per occurrence: `lines = [...]` binds the symbol and a later
     // `lines += [...]` is not itself a symbol binding, but both name the one
     // module attribute, so neither may make `lines` a local that shadows the
     // module-level reads of it. Only module scope can contain these.
     let mut module_bindings = HashSet::new();
+    let table = kind_table_for_node(scope);
+    let mut cursor = scope.walk();
     let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    push_children(scope, &mut cursor, &mut worklist);
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         // Same stride idiom as `walk_tree`: this loop is per-scope and a
@@ -212,16 +260,109 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
+        let (is_callable, is_local_ident) = match table {
+            Some(t) => {
+                let f = t.flags(node.kind_id());
+                ((f & flag::CALLABLE) != 0, (f & flag::LOCAL_IDENT) != 0)
+            }
+            None => (
+                is_callable_node(node),
+                matches!(
+                    node.kind(),
+                    "identifier"
+                        | "simple_identifier"
+                        | "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern"
+                ),
+            ),
+        };
+        if is_callable || in_charged_region(node) {
             continue;
         }
-        if matches!(
-            node.kind(),
-            "identifier"
-                | "simple_identifier"
-                | "shorthand_property_identifier"
-                | "shorthand_property_identifier_pattern"
-        ) && is_defining_name(node)
+        if is_python {
+            match node.kind() {
+                // Function-scoped Python imports are resolved through
+                // `python_scoped_import_bindings`, not shadowed as local
+                // rebindings. Track their bound names only so an import
+                // followed by `global <name>` in the same scope still marks
+                // `<name>` as rebound.
+                "import_statement" | "import_from_statement" => {
+                    collect_python_import_locals(node, source, &mut py_imported);
+                    continue;
+                }
+                "global_statement" => {
+                    let at = node.start_byte();
+                    let mut child_cursor = node.walk();
+                    for child in node
+                        .named_children(&mut child_cursor)
+                        .filter(|child| child.kind() == "identifier")
+                    {
+                        let name = get_node_text(child, source);
+                        if is_user_ident(&name) {
+                            py_globals
+                                .entry(name)
+                                .and_modify(|prev| *prev = (*prev).max(at))
+                                .or_insert(at);
+                        }
+                    }
+                    continue;
+                }
+                "nonlocal_statement" => {
+                    let mut child_cursor = node.walk();
+                    for child in node
+                        .named_children(&mut child_cursor)
+                        .filter(|child| child.kind() == "identifier")
+                    {
+                        let name = get_node_text(child, source);
+                        if is_user_ident(&name) {
+                            py_nonlocals.insert(name);
+                        }
+                    }
+                    continue;
+                }
+                "delete_statement" => {
+                    if let Some(target) = node.named_child(0) {
+                        for name in python_bound_names(target, source) {
+                            if is_user_ident(&name) {
+                                locals.insert(name);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                "case_clause" => {
+                    let mut names = Vec::new();
+                    let mut child_cursor = node.walk();
+                    for pattern in node
+                        .named_children(&mut child_cursor)
+                        .filter(|child| child.kind() == "case_pattern")
+                    {
+                        python_pattern_captures(pattern, source, &mut names);
+                    }
+                    for name in names {
+                        if is_user_ident(&name) {
+                            locals.insert(name);
+                        }
+                    }
+                    // Walk the case clause's guard and consequence body, but
+                    // skip `case_pattern` children already captured above.
+                    let mut body_cursor = node.walk();
+                    let children: Vec<Node> = node
+                        .named_children(&mut body_cursor)
+                        .filter(|child| child.kind() != "case_pattern")
+                        .collect();
+                    worklist.extend(children.into_iter().rev());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let is_defining = is_local_ident
+            && match table {
+                Some(t) => is_defining_name_with_table(node, t),
+                None => is_defining_name(node),
+            };
+        if is_defining
             && !js_names_a_loaded_module(node, source)
             && !is_js_export_specifier_name(node)
         {
@@ -234,44 +375,30 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                 }
             }
         }
-        push_children_reversed(node, &mut worklist);
+        push_children_reversed(node, &mut cursor, &mut worklist);
+    }
+    if is_python {
+        for name in py_nonlocals {
+            locals.remove(&name);
+            py_outer_decls.insert(name);
+        }
+        for (name, global_at) in py_globals {
+            if py_imported
+                .get(&name)
+                .is_some_and(|import_at| global_at > *import_at)
+            {
+                locals.insert(name);
+            } else {
+                locals.remove(&name);
+                py_outer_decls.insert(name);
+            }
+        }
     }
     locals.retain(|name| !module_bindings.contains(name));
-    locals
-}
-
-/// Whether a module-level declarator's value is an object literal with a
-/// function-valued member, which makes the declarator the owner of those member
-/// symbols ([`js_object_member_owner`]) and therefore a symbol itself even when
-/// it is not exported: `const core = { log() {} }; export const l = { ...core }`.
-pub(super) fn js_owns_member_symbols(declarator: Node) -> bool {
-    let Some(mut value) = declarator.child_by_field_name("value") else {
-        return false;
-    };
-    while matches!(
-        value.kind(),
-        "as_expression"
-            | "satisfies_expression"
-            | "parenthesized_expression"
-            | "non_null_expression"
-    ) {
-        let Some(inner) = value.named_child(0) else {
-            return false;
-        };
-        value = inner;
+    ScopeLocals {
+        locals,
+        py_outer_decls,
     }
-    if value.kind() != "object" || !is_module_level(declarator) {
-        return false;
-    }
-    let mut cursor = value.walk();
-    let found = value.named_children(&mut cursor).any(|member| {
-        member.kind() == "method_definition"
-            || (member.kind() == "pair"
-                && member
-                    .child_by_field_name("value")
-                    .is_some_and(|function| js_object_member_owner(function).is_some()))
-    });
-    found
 }
 
 /// Whether `name` is written in an export specifier: `f` and `g` in
@@ -346,35 +473,48 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
         })
 }
 
+fn with_scope_entry<R>(scope: Node, source: &str, visit: impl FnOnce(&ScopeLocals) -> R) -> R {
+    let id = scope.id();
+    let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
+    if !known {
+        let entry = collect_non_symbol_locals(scope, source);
+        if walk_overran() {
+            // A set the deadline cut short is not this scope's local-name set.
+            // The file is refused either way, but caching it would serve the
+            // wrong answer to every later lookup of the same scope in the
+            // meantime, so it is used once and not kept.
+            return visit(&entry);
+        }
+        SCOPE_LOCALS.with(|cache| cache.borrow_mut().insert(id, entry));
+    }
+    SCOPE_LOCALS.with(|cache| {
+        let borrowed = cache.borrow();
+        match borrowed.get(&id) {
+            Some(entry) => visit(entry),
+            // Unreachable: inserted just above when absent, and nothing removes
+            // an entry within a file. Answering "no locals" rather than
+            // panicking keeps a cache defect from failing extraction.
+            None => visit(&ScopeLocals {
+                locals: HashSet::new(),
+                py_outer_decls: HashSet::new(),
+            }),
+        }
+    })
+}
+
 /// Run `visit` over one scope's local-name set, computing it once per scope.
 pub(super) fn with_scope_locals<R>(
     scope: Node,
     source: &str,
     visit: impl FnOnce(&HashSet<String>) -> R,
 ) -> R {
-    let id = scope.id();
-    let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
-    if !known {
-        let locals = collect_non_symbol_locals(scope, source);
-        if walk_overran() {
-            // A set the deadline cut short is not this scope's local-name set.
-            // The file is refused either way, but caching it would serve the
-            // wrong answer to every later lookup of the same scope in the
-            // meantime, so it is used once and not kept.
-            return visit(&locals);
-        }
-        SCOPE_LOCALS.with(|cache| cache.borrow_mut().insert(id, locals));
-    }
-    SCOPE_LOCALS.with(|cache| {
-        let borrowed = cache.borrow();
-        match borrowed.get(&id) {
-            Some(locals) => visit(locals),
-            // Unreachable: inserted just above when absent, and nothing removes
-            // an entry within a file. Answering "no locals" rather than
-            // panicking keeps a cache defect from failing extraction.
-            None => visit(&HashSet::new()),
-        }
-    })
+    with_scope_entry(scope, source, |entry| visit(&entry.locals))
+}
+
+/// Whether `name` is declared `global` or `nonlocal` in `scope` (excluding
+/// names rebound by an earlier local import followed by `global`).
+pub(super) fn python_scope_declares_outer(scope: Node, source: &str, name: &str) -> bool {
+    with_scope_entry(scope, source, |entry| entry.py_outer_decls.contains(name))
 }
 
 /// The member and receiver a JS/TS name stands for when it is a `const`
@@ -470,8 +610,10 @@ fn collect_destructured_call_members(
             .and_modify(|seen| *seen = None)
             .or_insert(entry);
     };
+    let table = kind_table_for_node(scope);
+    let mut cursor = scope.walk();
     let mut worklist = Vec::new();
-    push_children(scope, &mut worklist);
+    push_children(scope, &mut cursor, &mut worklist);
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         since_check += 1;
@@ -481,10 +623,20 @@ fn collect_destructured_call_members(
                 break;
             }
         }
-        if is_callable_node(node) || in_charged_region(node) {
+        let (is_callable, is_var_decl) = match table {
+            Some(t) => {
+                let f = t.flags(node.kind_id());
+                (
+                    (f & flag::CALLABLE) != 0,
+                    (f & flag::VARIABLE_DECLARATOR) != 0,
+                )
+            }
+            None => (is_callable_node(node), node.kind() == "variable_declarator"),
+        };
+        if is_callable || in_charged_region(node) {
             continue;
         }
-        if node.kind() == "variable_declarator" {
+        if is_var_decl {
             if let Some(pattern) = node
                 .child_by_field_name("name")
                 .filter(|pattern| pattern.kind() == "object_pattern")
@@ -534,7 +686,7 @@ fn collect_destructured_call_members(
                 }
             }
         }
-        push_children_reversed(node, &mut worklist);
+        push_children_reversed(node, &mut cursor, &mut worklist);
     }
     members
 }
@@ -653,14 +805,16 @@ pub(super) fn python_fixture_names(
 
 /// Establish binding facts while the syntax tree still exists. A named graph
 /// caller may own many anonymous scopes; it cannot stand in for lexical scope.
-pub(super) fn collect_site_bindings(
-    root: Node,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_site_bindings<'tree>(
+    root: Node<'tree>,
     source: &str,
     lang: &str,
     file_symbol_name: &str,
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -669,10 +823,23 @@ pub(super) fn collect_site_bindings(
     }
     let mut initializers = binding_initializers(references, calls);
     collapse_initializers_to_statements(root, &mut initializers);
+    if lang == "kotlin" {
+        filter_kotlin_compound_initializers(root, source, &mut initializers);
+    }
     let mut sites = BTreeSet::new();
     let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
+    // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
+    // Skip entirely when the file has no JS_ELEMENT_SLOT collection declarations.
+    let has_js_elements = matches!(lang, "javascript" | "typescript" | "tsx")
+        && references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.assigned_to
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
+        });
+    let mut js_blocks = JsBlockIndex::default();
     let inputs = calls
         .iter()
         .map(|call| {
@@ -703,10 +870,15 @@ pub(super) fn collect_site_bindings(
         if walk_deadline_passed() {
             break;
         }
-        let Some(node) = root.descendant_for_byte_range(span.start_byte, span.end_byte) else {
+        let Some(node) = site_nodes
+            .get(&(span.start_byte, span.end_byte))
+            .copied()
+            .or_else(|| root.descendant_for_byte_range(span.start_byte, span.end_byte))
+        else {
             continue;
         };
         let mut ancestor = bounded_parent(node);
+        let mut emitted_binding = false;
         while let Some(scope) = ancestor {
             let swift_scope = lang == "swift" && crate::swiftscope::is_scope(scope);
             if is_callable_node(scope) || swift_scope || java_constructor(lang, scope) {
@@ -746,6 +918,7 @@ pub(super) fn collect_site_bindings(
                     }
                     if let Some(written) = bound.get(name) {
                         let initializer = written.init.clone();
+                        let element_of = written.element_of.clone();
                         let written = written.ty.clone();
                         let scope_name = scope.child(0).and_then(|child| {
                             enclosing_callable_qualified(child, source, file_symbol_name)
@@ -759,6 +932,8 @@ pub(super) fn collect_site_bindings(
                             initializer,
                             scope: scope_name,
                             held_by: None,
+                            element_of,
+                            lambda_param_of: None,
                         });
                         break;
                     }
@@ -810,17 +985,18 @@ pub(super) fn collect_site_bindings(
                             }
                             let named_scope = callable_binding_name(scope, source).is_some()
                                 || is_c_family_callable(scope)
-                                || lang == "java";
+                                || matches!(lang, "java" | "csharp");
                             let scope_name = named_scope
                                 .then(|| {
                                     scope.child(0).and_then(|child| {
                                         // Kotlin names a member `Type.m` and an
                                         // extension `Receiver.m`, which only the
-                                        // declaration emitter spells; the generic
-                                        // walk would answer `F::m`, so the binding
-                                        // would never meet the type facts keyed by
-                                        // the emitted identity.
-                                        if matches!(lang, "kotlin" | "java") {
+                                        // declaration emitter spells; Java and C#
+                                        // also emit record/struct/interface owners
+                                        // through `langdecl`, so the generic walk
+                                        // would answer `F::m` and miss the emitted
+                                        // identity.
+                                        if matches!(lang, "kotlin" | "java" | "csharp") {
                                             crate::langcalls::scope::enclosing_emitted_symbol(
                                                 child,
                                                 source,
@@ -859,6 +1035,22 @@ pub(super) fn collect_site_bindings(
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
+                            let lambda_param_of = (lang == "kotlin"
+                                && scope.kind() == "lambda_literal"
+                                && declared_type.is_none())
+                            .then(|| kotlin_lambda_param_of(scope, source, name))
+                            .flatten();
+                            let element_of = (has_js_elements && declared_type.is_none())
+                                .then(|| {
+                                    js_ts_element_of_at(
+                                        node,
+                                        Some(scope),
+                                        source,
+                                        name,
+                                        &mut js_blocks,
+                                    )
+                                })
+                                .flatten();
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -866,13 +1058,30 @@ pub(super) fn collect_site_bindings(
                                 declared_type,
                                 initializer,
                                 held_by,
+                                element_of,
+                                lambda_param_of,
                             });
+                            emitted_binding = true;
                         }
                         break;
                     }
                 }
             }
             ancestor = bounded_parent(scope);
+        }
+        if !emitted_binding && has_js_elements {
+            if let Some(coll) = js_ts_element_of_at(node, None, source, name, &mut js_blocks) {
+                sites.insert(LocalBinding {
+                    start_byte: span.start_byte,
+                    name: name.to_string(),
+                    scope: Some(file_symbol_name.to_string()),
+                    declared_type: None,
+                    initializer: None,
+                    held_by: None,
+                    element_of: Some(coll),
+                    lambda_param_of: None,
+                });
+            }
         }
     }
     if matches!(lang, "javascript" | "typescript" | "tsx") {
@@ -884,8 +1093,12 @@ pub(super) fn collect_site_bindings(
             if !on_this {
                 continue;
             }
-            let Some(node) =
-                root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+            let Some(node) = site_nodes
+                .get(&(call.span.start_byte, call.span.end_byte))
+                .copied()
+                .or_else(|| {
+                    root.descendant_for_byte_range(call.span.start_byte, call.span.end_byte)
+                })
             else {
                 continue;
             };
@@ -897,11 +1110,77 @@ pub(super) fn collect_site_bindings(
                     declared_type: Some(class),
                     initializer: None,
                     held_by: None,
+                    element_of: None,
+                    lambda_param_of: None,
                 });
             }
         }
     }
     sites.into_iter().collect()
+}
+
+/// For a Kotlin `lambda_literal` passed to a call (`zqQuery { f -> ... }`),
+/// return `(callee_shape, param_index)` when `name` is an explicit lambda
+/// parameter (or implicit `it` when no parameters are listed).
+fn kotlin_lambda_param_of(lambda: Node, source: &str, name: &str) -> Option<(String, usize)> {
+    let mut param_idx = None;
+    let mut cursor = lambda.walk();
+    let mut has_params = false;
+    for child in lambda.named_children(&mut cursor) {
+        if child.kind() == "lambda_parameters" {
+            has_params = true;
+            let mut p_cur = child.walk();
+            for (idx, param) in child.named_children(&mut p_cur).enumerate() {
+                let ident = if param.kind() == "variable_declaration" {
+                    param.named_child(0)
+                } else {
+                    Some(param)
+                };
+                if let Some(ident) = ident {
+                    if get_node_text(ident, source) == name {
+                        param_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !has_params && name == "it" {
+        param_idx = Some(0);
+    }
+    let idx = param_idx?;
+    let mut current = lambda;
+    for _ in 0..4 {
+        let parent = bounded_parent(current)?;
+        match parent.kind() {
+            "annotated_lambda" | "value_argument" | "value_arguments" | "call_suffix" => {
+                current = parent;
+            }
+            "call_expression" => {
+                let callee = parent.named_child(0)?;
+                let shape = match callee.kind() {
+                    "identifier" => get_node_text(callee, source),
+                    "navigation_expression" => {
+                        let count = callee.named_child_count();
+                        if count >= 2 {
+                            let recv = get_node_text(callee.named_child(0)?, source);
+                            let method = get_node_text(
+                                callee.named_child(u32::try_from(count - 1).ok()?)?,
+                                source,
+                            );
+                            format!("{recv}.{method}")
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+                return (!shape.is_empty()).then_some((shape, idx));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The class `this` denotes at `node` when it is *lexical*: written inside a
@@ -1062,7 +1341,213 @@ pub(super) fn collapse_initializers_to_statements(
             current = statement;
             !repeats
         });
+        for (start, shape) in assignments.iter_mut() {
+            if !shape.starts_with("await ") && initializer_is_awaited(root, *start) {
+                *shape = format!("await {shape}");
+            }
+        }
     }
+}
+
+/// Whether the initializer reference starting at `start` is the directly
+/// awaited expression of a `variable_declarator` or `assignment_expression`
+/// (`const s = await loadSvc()`, `this.s = await loadSvc()`).
+fn initializer_is_awaited(root: Node, start: usize) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(start, start) else {
+        return false;
+    };
+    for _ in 0..12 {
+        let Some(parent) = bounded_parent(node) else {
+            return false;
+        };
+        match parent.kind() {
+            "await_expression" => {
+                // Ensure the await expression itself is the value being assigned,
+                // not an argument or sub-receiver of a larger expression.
+                let mut cur = parent;
+                for _ in 0..4 {
+                    let Some(up) = bounded_parent(cur) else {
+                        return false;
+                    };
+                    match up.kind() {
+                        "parenthesized_expression" | "non_null_expression" | "as_expression" => {
+                            cur = up;
+                        }
+                        "variable_declarator" => {
+                            return up
+                                .child_by_field_name("value")
+                                .is_some_and(|v| v.id() == cur.id());
+                        }
+                        "assignment_expression" => {
+                            return up
+                                .child_by_field_name("right")
+                                .is_some_and(|r| r.id() == cur.id());
+                        }
+                        _ => return false,
+                    }
+                }
+                return false;
+            }
+            "identifier"
+            | "property_identifier"
+            | "member_expression"
+            | "call_expression"
+            | "new_expression"
+            | "parenthesized_expression"
+            | "non_null_expression" => node = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// For Kotlin `val x = <rhs>`, only retain an initializer when `<rhs>` is a
+/// direct call (`f()`, `Recv.f()`, `x.f()`) or an `if (...) f() else emptyList()`
+/// where `emptyList`/`emptySet`/`emptyMap` is not shadowed in the same file.
+/// Casts (`as`), elvis (`?:`), chained calls (`make().next()`, `.let {}`),
+/// `when` expressions, and disagreeing `if` branches abstain.
+fn filter_kotlin_compound_initializers(
+    root: Node,
+    source: &str,
+    initializers: &mut HashMap<String, Vec<(usize, String)>>,
+) {
+    let mut local_fns: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_declaration" {
+            let mut cur = node.walk();
+            for child in node.named_children(&mut cur) {
+                if child.kind() == "identifier" || child.kind() == "simple_identifier" {
+                    local_fns.insert(get_node_text(child, source));
+                    break;
+                }
+            }
+        }
+        let mut cur = node.walk();
+        for child in node.named_children(&mut cur) {
+            stack.push(child);
+        }
+    }
+
+    for assignments in initializers.values_mut() {
+        assignments.retain(|(start, _)| {
+            let Some(mut cur) = root.descendant_for_byte_range(*start, *start) else {
+                return true;
+            };
+            let mut prop = None;
+            while let Some(parent) = bounded_parent(cur) {
+                if parent.kind() == "property_declaration" {
+                    prop = Some(parent);
+                    break;
+                }
+                if is_callable_node(parent) || parent.kind() == "source_file" {
+                    break;
+                }
+                cur = parent;
+            }
+            let Some(prop) = prop else {
+                return true;
+            };
+            // Find the initializer expression after `=`.
+            let mut seen_eq = false;
+            let mut rhs = None;
+            let mut cursor = prop.walk();
+            for child in prop.children(&mut cursor) {
+                if !child.is_named() && child.kind() == "=" {
+                    seen_eq = true;
+                    continue;
+                }
+                if seen_eq && child.is_named() {
+                    rhs = Some(child);
+                    break;
+                }
+            }
+            let Some(rhs) = rhs else {
+                return true;
+            };
+            kotlin_rhs_is_direct_initializer(rhs, source, &local_fns)
+        });
+    }
+}
+
+fn kotlin_unwrap_parens(mut node: Node) -> Node {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn kotlin_unwrap_branch(mut node: Node) -> Node {
+    loop {
+        if matches!(
+            node.kind(),
+            "parenthesized_expression" | "control_structure_body" | "statements"
+        ) && node.named_child_count() == 1
+        {
+            if let Some(inner) = node.named_child(0) {
+                node = inner;
+                continue;
+            }
+        }
+        break;
+    }
+    node
+}
+
+fn kotlin_is_direct_call(node: Node) -> bool {
+    let node = kotlin_unwrap_branch(node);
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = node.named_child(0) else {
+        return false;
+    };
+    match callee.kind() {
+        "identifier" | "simple_identifier" => true,
+        "navigation_expression" => callee
+            .named_child(0)
+            .is_some_and(|recv| matches!(recv.kind(), "identifier" | "simple_identifier")),
+        _ => false,
+    }
+}
+
+fn kotlin_empty_collection_call(node: Node, source: &str) -> Option<&'static str> {
+    let node = kotlin_unwrap_branch(node);
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = node.named_child(0)?;
+    if !matches!(callee.kind(), "identifier" | "simple_identifier") {
+        return None;
+    }
+    match get_node_text(callee, source).as_str() {
+        "emptyList" => Some("emptyList"),
+        "emptySet" => Some("emptySet"),
+        "emptyMap" => Some("emptyMap"),
+        _ => None,
+    }
+}
+
+fn kotlin_rhs_is_direct_initializer(rhs: Node, source: &str, local_fns: &BTreeSet<String>) -> bool {
+    let rhs = kotlin_unwrap_parens(rhs);
+    if kotlin_is_direct_call(rhs) {
+        return true;
+    }
+    if rhs.kind() == "if_expression" && rhs.named_child_count() == 3 {
+        if let (Some(b0), Some(b1)) = (rhs.named_child(1), rhs.named_child(2)) {
+            let one_empty = |empty_node: Node, other_node: Node| {
+                kotlin_empty_collection_call(empty_node, source)
+                    .is_some_and(|name| !local_fns.contains(name))
+                    && kotlin_is_direct_call(other_node)
+            };
+            return one_empty(b0, b1) || one_empty(b1, b0);
+        }
+    }
+    false
 }
 
 /// Start byte of the statement holding the byte at `start`: the highest
@@ -1305,7 +1790,15 @@ pub(super) fn binding_declared_type_for(
     })
 }
 
-pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, name: &str) -> bool {
+pub(super) fn name_is_shadowed_by_local(
+    node: Node,
+    source: &str,
+    name: &str,
+    receiver_expr: Option<&str>,
+) -> bool {
+    if receiver_expr.is_some() {
+        return false;
+    }
     let scope = enclosing_scope_node(node);
     with_scope_locals(scope, source, |locals| locals.contains(name))
 }
@@ -1626,6 +2119,7 @@ pub(super) fn collect_scope_locals(
 ) -> Vec<(String, String)> {
     let mut by_scope: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut worklist = vec![root];
+    let mut work_cursor = root.walk();
     let mut since_check = 0u32;
     while let Some(node) = worklist.pop() {
         since_check += 1;
@@ -1667,10 +2161,18 @@ pub(super) fn collect_scope_locals(
             // `scope_locals_are_keyed_by_the_identity_calls_report_as_their_caller`.
             let skip_merge = node.kind() == "closure_expression";
             if !skip_merge {
-                if let Some(scope) = node
-                    .child(0)
-                    .and_then(|child| enclosing_callable_qualified(child, source, file_symbol_name))
-                {
+                if let Some(scope) = node.child(0).and_then(|child| {
+                    if lang == "csharp" {
+                        crate::langcalls::scope::enclosing_emitted_symbol(
+                            child,
+                            source,
+                            lang,
+                            file_symbol_name,
+                        )
+                    } else {
+                        enclosing_callable_qualified(child, source, file_symbol_name)
+                    }
+                }) {
                     let entry = by_scope.entry(scope).or_default();
                     with_scope_locals(node, source, |locals| {
                         entry.extend(locals.iter().cloned());
@@ -1699,7 +2201,7 @@ pub(super) fn collect_scope_locals(
                 }
             }
         }
-        push_children(node, &mut worklist);
+        push_children(node, &mut work_cursor, &mut worklist);
     }
     // A JS/TS module-scope `const x = …` is a binding of the file itself, keyed
     // by the file's own name — the caller a module-level call reports. Only the
@@ -1746,7 +2248,7 @@ pub(super) fn collect_scope_locals(
         // What `from this_module import *` takes, when `__all__` says: filed
         // under a scope no symbol can have (`{file}::__all__`), so a reader that
         // asks about a real scope never sees it.
-        let all = python_all_exports(source);
+        let all = python_all_exports(root, source);
         if !all.is_empty() {
             by_scope
                 .entry(format!("{file_symbol_name}::__all__"))
@@ -1867,8 +2369,9 @@ pub(super) fn is_call_callee(node: Node) -> bool {
     // resolved on the name alone — `super.go()` inside `Child.go` was read as a
     // use of `Child.go` itself.
     if parent.kind() == "navigation_expression"
-        && parent
-            .named_child(parent.named_child_count().saturating_sub(1))
+        && u32::try_from(parent.named_child_count().saturating_sub(1))
+            .ok()
+            .and_then(|idx| parent.named_child(idx))
             .is_some_and(|member| member.id() == node.id())
         && parent.named_child_count() >= 2
         && bounded_parent(parent).is_some_and(|grand| {
@@ -2149,9 +2652,22 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
 pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String> {
     let origin = node;
     for _ in 0..4 {
+        // The child of `node` this climb came up through: `origin` is in
+        // exactly that child's subtree and no other.
+        let came_from = node;
         node = bounded_parent(node)?;
         if node.kind() == "assignment" {
             if let Some(field) = python_self_field_binding(node, origin, source) {
+                return Some(field);
+            }
+        }
+        if node.kind() == "assignment_expression" {
+            if let Some(field) = js_this_field_binding(node, origin, source) {
+                return Some(field);
+            }
+        }
+        if matches!(node.kind(), "public_field_definition" | "field_definition") {
+            if let Some(field) = js_field_initializer_binding(node, origin, source) {
                 return Some(field);
             }
         }
@@ -2179,6 +2695,18 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
             "let_declaration" => node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("name")),
+            // `origin` is in the `value` field exactly when the climb came up
+            // through the `value` child. Asked of the child rather than by
+            // searching the field from the top (`field_contains`): a C array
+            // initializer is one `initializer_list` with tens of thousands of
+            // children, every call inside it reaches this arm, and a search
+            // that scans the list's children once per call is quadratic in
+            // the list — a generated tree-sitter `parser.c` went from 1.5 s
+            // to over the 25 s parse budget on it.
+            "init_declarator" => node.child_by_field_name("declarator").filter(|_| {
+                node.child_by_field_name("value")
+                    .is_some_and(|value| value.id() == came_from.id())
+            }),
             _ => None,
         };
         if let Some(binding) = binding {
@@ -2209,7 +2737,16 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
 /// `value, err := New()` nothing here says which target receives the
 /// constructed value, and a guess would bind a real name to the wrong type,
 /// which is worse than leaving it unresolved.
-pub(super) fn simple_binding_name(node: Node, source: &str) -> Option<String> {
+pub(super) fn simple_binding_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        if matches!(node.kind(), "pointer_declarator" | "reference_declarator") {
+            node = node
+                .child_by_field_name("declarator")
+                .or_else(|| node.named_child(0))?;
+            continue;
+        }
+        break;
+    }
     if matches!(node.kind(), "expression_list" | "pattern_list") {
         if node.named_child_count() != 1 {
             return None;
@@ -2382,40 +2919,963 @@ pub(super) fn rust_let_bound_from_type_annotation(node: Node, source: &str) -> O
     None
 }
 
-/// The parameter a TypeScript/JavaScript type annotation types.
-pub(super) fn ts_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
-    let mut current = node;
-    for _ in 0..8 {
-        let parent = bounded_parent(current)?;
-        if matches!(
-            parent.kind(),
-            "required_parameter" | "optional_parameter" | "typed_parameter"
-        ) {
-            return parent
-                .child_by_field_name("pattern")
-                .or_else(|| parent.child_by_field_name("name"))
-                .and_then(|pattern| {
-                    if pattern.kind() == "identifier" {
-                        let name = get_node_text(pattern, source);
-                        is_user_ident(&name).then_some(name)
-                    } else {
-                        simple_binding_name(pattern, source)
-                    }
-                });
+/// The field a JavaScript/TypeScript `this.name = new Foo()` or
+/// `this.name = makeFoo()` assigns, spelled `this.name`, when `origin` is the
+/// constructor/call that is the assignment's direct right-hand side.
+///
+/// Mirrors [`python_self_field_binding`]: spelled with the `this.` prefix so it
+/// can never collide with a local variable's bare name. The resolver reads the
+/// prefix and routes the initializer to the owning class's `field_initializers`
+/// table with conflict and shadowing poisoning.
+pub(super) fn js_this_field_binding(
+    assignment: Node,
+    origin: Node,
+    source: &str,
+) -> Option<String> {
+    let left = assignment.child_by_field_name("left")?;
+    if left.kind() != "member_expression" {
+        return None;
+    }
+    let object = left.child_by_field_name("object")?;
+    let property = left.child_by_field_name("property")?;
+    if object.kind() != "this" || property.kind() != "property_identifier" {
+        return None;
+    }
+    let mut right = assignment.child_by_field_name("right")?;
+    for _ in 0..4 {
+        match right.kind() {
+            "parenthesized_expression" | "await_expression" | "non_null_expression" => {
+                right = right.named_child(0)?;
+            }
+            _ => break,
         }
-        if matches!(
-            parent.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "arrow_function"
-                | "method_definition"
-                | "generator_function_declaration"
-                | "statement_block"
-                | "program"
-        ) {
+    }
+    let target = match right.kind() {
+        "new_expression" => right.child_by_field_name("constructor")?,
+        "call_expression" => right.child_by_field_name("function")?,
+        _ => return None,
+    };
+    if !js_is_dotted_name(target) {
+        return None;
+    }
+    let field_name = get_node_text(property, source);
+    if !is_user_ident(&field_name) {
+        return None;
+    }
+    (origin.id() == right.id()
+        || (origin.start_byte() >= right.start_byte() && origin.end_byte() <= target.end_byte()))
+    .then(|| format!("this.{field_name}"))
+}
+
+fn js_is_dotted_name(node: Node) -> bool {
+    match node.kind() {
+        "identifier" => true,
+        "member_expression" => {
+            node.child_by_field_name("property")
+                .is_some_and(|p| p.kind() == "property_identifier")
+                && node
+                    .child_by_field_name("object")
+                    .is_some_and(js_is_dotted_name)
+        }
+        _ => false,
+    }
+}
+
+/// The `this.<field>` target of a non-static JS/TS class field initializer
+/// (`field = new Map()`, `field = (new Map())`) when `origin` is the
+/// initializer expression itself (after transparent wrappers), never a
+/// descendant nested inside an array/object/call argument (`values = [new Map()]`).
+fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> Option<String> {
+    if js_field_is_static(field_def, source) {
+        return None;
+    }
+    let name_node = field_def
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "property_identifier")?;
+    let mut right = field_def.child_by_field_name("value")?;
+    for _ in 0..4 {
+        match right.kind() {
+            "parenthesized_expression"
+            | "await_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                right = right.named_child(0)?;
+            }
+            _ => break,
+        }
+    }
+    let direct_match = origin.id() == right.id()
+        || (right.kind() == "new_expression"
+            && right
+                .child_by_field_name("constructor")
+                .is_some_and(|ctor| ctor.id() == origin.id()))
+        || (right.kind() == "call_expression"
+            && right
+                .child_by_field_name("function")
+                .is_some_and(|func| func.id() == origin.id()));
+    if !direct_match {
+        return None;
+    }
+    let field_name = get_node_text(name_node, source);
+    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+}
+
+pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named() && get_node_text(child, source).trim() == "static" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `union_node` is a single non-nullish type union (`T | null`,
+/// `T | undefined`, `T | null | undefined`), returning that single non-nullish
+/// child when true. Refuses multi-type unions (`A | B`).
+fn ts_single_non_nullish_union_member<'a>(union_node: Node<'a>, source: &str) -> Option<Node<'a>> {
+    let mut cursor = union_node.walk();
+    let mut single: Option<Node<'a>> = None;
+    for child in union_node.named_children(&mut cursor) {
+        let text = get_node_text(child, source);
+        let trimmed = text.trim();
+        if trimmed == "null" || trimmed == "undefined" {
+            continue;
+        }
+        if single.is_some() {
             return None;
         }
+        single = Some(child);
+    }
+    single
+}
+
+/// Climb from a TypeScript type identifier (e.g. `Service`, `Map`, `ReadonlySet`)
+/// up through admissible outer type wrappers (`parenthesized_type`,
+/// `type_annotation`, `readonly_type`, nullable single-type `union_type`,
+/// `Readonly<T>`, or the head of a `generic_type`) to the owning declaration
+/// node (`variable_declarator`, parameter, or class field) and the `type` child
+/// it entered through.
+///
+/// Refuses type arguments of non-`Readonly` generics (`Map<K, V>` does not bind
+/// `K` or `V`), `array_type` element types (`T[]` does not bind `T`), multi-type
+/// unions (`A | B`), tuples, and function types.
+fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, Node<'a>)> {
+    let mut current = node;
+    for _ in 0..10 {
+        let parent = bounded_parent(current)?;
+        match parent.kind() {
+            "parenthesized_type" | "type_annotation" | "readonly_type" => current = parent,
+            "union_type" => {
+                ts_single_non_nullish_union_member(parent, source)?;
+                current = parent;
+            }
+            "generic_type" => {
+                let head = parent
+                    .child_by_field_name("name")
+                    .or_else(|| parent.named_child(0))?;
+                if head.id() != current.id() || get_node_text(head, source) == "Readonly" {
+                    return None;
+                }
+                current = parent;
+            }
+            "type_arguments" => {
+                let generic = bounded_parent(parent).filter(|p| p.kind() == "generic_type")?;
+                let head = generic
+                    .child_by_field_name("name")
+                    .or_else(|| generic.named_child(0))?;
+                if get_node_text(head, source) != "Readonly" || parent.named_child_count() != 1 {
+                    return None;
+                }
+                current = generic;
+            }
+            "variable_declarator"
+            | "required_parameter"
+            | "optional_parameter"
+            | "typed_parameter"
+            | "public_field_definition"
+            | "field_definition" => return Some((parent, current)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The local variable a TypeScript `variable_declarator` type annotation types:
+/// `const x: Service = ...`, `let x: Service | null = null`,
+/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`.
+pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if parent.kind() != "variable_declarator" || js_node_in_anonymous_callable(parent, source) {
+        return None;
+    }
+    if !parent
+        .child_by_field_name("type")
+        .is_some_and(|ty| ty.id() == type_child.id())
+    {
+        return None;
+    }
+    let name_node = parent
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "identifier")?;
+    let name = get_node_text(name_node, source);
+    is_user_ident(&name).then_some(name)
+}
+
+/// Whether `node` sits directly inside an anonymous JS/TS callable
+/// (`arrow_function`, `function_expression`, `generator_function`) that has no
+/// emitted callable symbol of its own (`callable_binding_name` is `None`).
+/// Emitting a lexical binding for such a node would attribute it to the outer
+/// enclosing named function and collide with outer parameters or locals.
+pub(super) fn js_node_in_anonymous_callable(node: Node, source: &str) -> bool {
+    let mut current = node;
+    for _ in 0..64 {
+        let Some(parent) = bounded_parent(current) else {
+            return false;
+        };
+        if matches!(
+            parent.kind(),
+            "arrow_function"
+                | "function_expression"
+                | "generator_function"
+                | "function_declaration"
+                | "method_definition"
+                | "generator_function_declaration"
+        ) {
+            return callable_binding_name(parent, source).is_none();
+        }
         current = parent;
+    }
+    false
+}
+
+/// The parameter a TypeScript/JavaScript type annotation types.
+pub(super) fn ts_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if !matches!(
+        parent.kind(),
+        "required_parameter" | "optional_parameter" | "typed_parameter"
+    ) || js_node_in_anonymous_callable(parent, source)
+    {
+        return None;
+    }
+    if let Some(ty) = parent.child_by_field_name("type") {
+        if ty.id() != type_child.id() {
+            return None;
+        }
+    }
+    ts_parameter_binding_name(parent, source)
+}
+
+/// Extract the simple identifier name of a TypeScript parameter node
+/// (`required_parameter`, `optional_parameter`, `typed_parameter`), unwrapping
+/// `rest_pattern` (`...args: string[]`).
+pub(super) fn ts_parameter_binding_name(param: Node, source: &str) -> Option<String> {
+    let pattern = param
+        .child_by_field_name("pattern")
+        .or_else(|| param.child_by_field_name("name"))?;
+    let pattern = if pattern.kind() == "rest_pattern" {
+        pattern.named_child(0)?
+    } else {
+        pattern
+    };
+    if pattern.kind() == "identifier" {
+        let name = get_node_text(pattern, source);
+        is_user_ident(&name).then_some(name)
+    } else {
+        simple_binding_name(pattern, source)
+    }
+}
+
+/// The class field (`this.<field>`) a TypeScript `public_field_definition` or
+/// `field_definition` type annotation types (e.g. `private openApprovals: ReadonlyMap<...>`).
+pub(super) fn ts_field_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if !matches!(
+        parent.kind(),
+        "public_field_definition" | "field_definition"
+    ) || js_field_is_static(parent, source)
+    {
+        return None;
+    }
+    if !parent
+        .child_by_field_name("type")
+        .is_some_and(|ty| ty.id() == type_child.id())
+    {
+        return None;
+    }
+    let name_node = parent
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "property_identifier")?;
+    let field_name = get_node_text(name_node, source);
+    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+}
+
+/// Builtin type name (`Array`, `string`, `number`, `boolean`, `bigint`, `symbol`)
+/// for a TypeScript `type_annotation` whose outermost admissible type is an
+/// `array_type` (`T[]`, `readonly T[]`) or `predefined_type` (including nullable
+/// single-type unions `string | null`, `T[] | undefined`).
+pub(super) fn ts_type_annotation_builtin_name(
+    mut node: Node,
+    source: &str,
+) -> Option<&'static str> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "array_type" => return Some("Array"),
+            "predefined_type" => {
+                return match get_node_text(node, source).trim() {
+                    "string" => Some("string"),
+                    "number" => Some("number"),
+                    "boolean" => Some("boolean"),
+                    "bigint" => Some("bigint"),
+                    "symbol" => Some("symbol"),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Builtin type name for a JS/TS literal initializer expression:
+/// `[]` -> `"Array"`, string / template literal -> `"string"`, `/.../` -> `"RegExp"`.
+pub(super) fn js_literal_initializer_type(mut node: Node) -> Option<&'static str> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    match node.kind() {
+        "array" => Some("Array"),
+        "string" | "template_string" => Some("string"),
+        "regex" => Some("RegExp"),
+        _ => None,
+    }
+}
+
+/// Whether `name` is a JS/TS primitive, special type, or builtin container/utility
+/// type that must not be emitted as a nominal collection element type.
+fn ts_is_non_nominal_element_type(name: &str) -> bool {
+    matches!(
+        name,
+        "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "null"
+            | "undefined"
+            | "object"
+            | "string"
+            | "number"
+            | "boolean"
+            | "bigint"
+            | "symbol"
+            | "Array"
+            | "ReadonlyArray"
+            | "Set"
+            | "ReadonlySet"
+            | "Map"
+            | "ReadonlyMap"
+            | "WeakMap"
+            | "WeakSet"
+            | "Record"
+            | "Promise"
+            | "Function"
+            | "Object"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "Readonly"
+            | "Partial"
+            | "Required"
+            | "Pick"
+            | "Omit"
+            | "Exclude"
+            | "Extract"
+            | "NonNullable"
+            | "ReturnType"
+            | "Parameters"
+            | "InstanceType"
+    )
+}
+
+/// Whether `name` is declared as a generic type parameter (`<T>`) on any
+/// enclosing TypeScript function, method, class, interface, or type alias.
+fn ts_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool {
+    let mut current = Some(node);
+    for _ in 0..64 {
+        let Some(cur) = current else {
+            break;
+        };
+        if let Some(params) = cur.child_by_field_name("type_parameters") {
+            let mut cursor = params.walk();
+            for child in params.named_children(&mut cursor) {
+                if child.kind() == "type_parameter" {
+                    let param_name = child
+                        .child_by_field_name("name")
+                        .or_else(|| child.named_child(0));
+                    if let Some(param_name) = param_name {
+                        if get_node_text(param_name, source).trim() == name {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        current = bounded_parent(cur);
+    }
+    false
+}
+
+/// Extract a single nominal `type_identifier` from an element type node,
+/// peeling parentheses, `readonly`, `Readonly<T>`, and single-non-nullish
+/// unions (`T | null`). Fails closed on multi-type unions, tuples,
+/// intersections, inline object types, primitives, `any`/`unknown`, nested
+/// arrays, and enclosing generic type parameters.
+fn ts_unwrap_nominal_element_type(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                if get_node_text(head, source) != "Readonly" {
+                    return None;
+                }
+                let args = node.child_by_field_name("type_arguments")?;
+                if args.named_child_count() != 1 {
+                    return None;
+                }
+                node = args.named_child(0)?;
+            }
+            "type_identifier" => {
+                let name = get_node_text(node, source);
+                if !is_user_ident(&name)
+                    || ts_is_non_nominal_element_type(&name)
+                    || ts_is_enclosing_type_parameter(node, source, &name)
+                {
+                    return None;
+                }
+                return Some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Explicit nominal element type `T` from a TypeScript collection annotation:
+/// `T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`, `Set<T>`,
+/// `ReadonlySet<T>`, and nullable single-type forms like `T[] | null`.
+pub(super) fn ts_type_annotation_collection_element(
+    mut node: Node,
+    source: &str,
+) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "array_type" => {
+                let elem = node.named_child(0)?;
+                return ts_unwrap_nominal_element_type(elem, source);
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                let head_name = get_node_text(head, source);
+                if !matches!(
+                    head_name.as_str(),
+                    "Array" | "ReadonlyArray" | "Set" | "ReadonlySet"
+                ) {
+                    return None;
+                }
+                let args = node.child_by_field_name("type_arguments")?;
+                if args.named_child_count() != 1 {
+                    return None;
+                }
+                let elem = args.named_child(0)?;
+                return ts_unwrap_nominal_element_type(elem, source);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Explicit nominal element type `T` from `new Set<T>()` or `new Array<T>()`.
+pub(super) fn ts_new_collection_element(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    if node.kind() != "new_expression" {
+        return None;
+    }
+    let ctor = node.child_by_field_name("constructor")?;
+    if ctor.kind() != "identifier" {
+        return None;
+    }
+    let ctor_name = get_node_text(ctor, source);
+    if !matches!(ctor_name.as_str(), "Set" | "Array") {
+        return None;
+    }
+    let args = node.child_by_field_name("type_arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let elem = args.named_child(0)?;
+    ts_unwrap_nominal_element_type(elem, source)
+}
+
+/// Extract the collection receiver name (`nodes` or `this.nodes`) from a JS/TS
+/// collection expression, unwrapping parentheses, non-null assertions,
+/// single-spread copies (`[...nodes]`), and element-preserving array methods
+/// (`.filter`, `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
+fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..6 {
+        match node.kind() {
+            "parenthesized_expression" | "non_null_expression" => {
+                node = node.named_child(0)?;
+            }
+            "array" if node.named_child_count() == 1 => {
+                let only = node.named_child(0)?;
+                if only.kind() == "spread_element" {
+                    node = only.named_child(0)?;
+                } else {
+                    return None;
+                }
+            }
+            "call_expression" => {
+                let func = node.child_by_field_name("function")?;
+                if func.kind() != "member_expression" {
+                    return None;
+                }
+                let prop = func.child_by_field_name("property")?;
+                let method = get_node_text(prop, source);
+                if matches!(
+                    method.as_str(),
+                    "filter" | "slice" | "sort" | "reverse" | "toSorted" | "toReversed"
+                ) {
+                    node = func.child_by_field_name("object")?;
+                } else {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+    match node.kind() {
+        "identifier" => {
+            let name = get_node_text(node, source);
+            is_user_ident(&name).then_some(name)
+        }
+        "member_expression" => {
+            let obj = node.child_by_field_name("object")?;
+            let prop = node.child_by_field_name("property")?;
+            if obj.kind() == "this" && prop.kind() == "property_identifier" {
+                let field = get_node_text(prop, source);
+                is_user_ident(&field).then(|| format!("this.{field}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `pattern` (identifier or destructuring pattern) binds `name`.
+fn js_pattern_binds_name(pattern: Node, source: &str, name: &str) -> bool {
+    if pattern.kind() == "identifier" {
+        return get_node_text(pattern, source) == name;
+    }
+    js_pattern_bound_names(pattern, source)
+        .iter()
+        .any(|bound| bound == name)
+}
+
+/// Lazily cached index of direct `variable_declarator`s per JS/TS block node,
+/// keyed by `(block_id -> (bound_name -> [(decl_end_byte, declarator_node)]))`
+/// in source order so repeated lookups across thousands of sites stay linear.
+#[derive(Default)]
+struct JsBlockIndex<'tree> {
+    blocks: HashMap<usize, HashMap<String, Vec<(usize, Node<'tree>)>>>,
+}
+
+impl<'tree> JsBlockIndex<'tree> {
+    fn last_preceding_declarator(
+        &mut self,
+        block: Node<'tree>,
+        before_byte: usize,
+        source: &str,
+        name: &str,
+    ) -> Option<Node<'tree>> {
+        let entry = self.blocks.entry(block.id()).or_insert_with(|| {
+            let mut map: HashMap<String, Vec<(usize, Node<'tree>)>> = HashMap::new();
+            let mut cursor = block.walk();
+            for stmt in block.named_children(&mut cursor) {
+                let decl_node = if stmt.kind() == "export_statement" {
+                    stmt.child_by_field_name("declaration").unwrap_or(stmt)
+                } else {
+                    stmt
+                };
+                if !matches!(
+                    decl_node.kind(),
+                    "lexical_declaration" | "variable_declaration"
+                ) {
+                    continue;
+                }
+                let mut d_cur = decl_node.walk();
+                for child in decl_node.named_children(&mut d_cur) {
+                    if child.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let Some(target) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    if target.kind() == "identifier" {
+                        map.entry(get_node_text(target, source))
+                            .or_default()
+                            .push((child.end_byte(), child));
+                    } else {
+                        for bound in js_pattern_bound_names(target, source) {
+                            map.entry(bound)
+                                .or_default()
+                                .push((child.end_byte(), child));
+                        }
+                    }
+                }
+            }
+            map
+        });
+        let list = entry.get(name)?;
+        let idx = list.partition_point(|(end_byte, _)| *end_byte <= before_byte);
+        idx.checked_sub(1).map(|i| list[i].1)
+    }
+}
+
+/// Inspect a JS/TS callable's parameters for `name`, returning
+/// `(param_index, has_type_annotation, is_simple_identifier, param_node)`.
+fn js_callable_param_info<'a>(
+    callable: Node<'a>,
+    source: &str,
+    name: &str,
+) -> Option<(usize, bool, bool, Node<'a>)> {
+    if let Some(single) = callable.child_by_field_name("parameter") {
+        if single.kind() == "identifier" && get_node_text(single, source) == name {
+            return Some((0, false, true, single));
+        }
+    }
+    let params = callable.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    let mut idx = 0usize;
+    for child in params.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => {
+                if get_node_text(child, source) == name {
+                    return Some((idx, false, true, child));
+                }
+                idx += 1;
+            }
+            "required_parameter" | "optional_parameter" | "typed_parameter" => {
+                let pattern = child
+                    .child_by_field_name("pattern")
+                    .or_else(|| child.child_by_field_name("name"));
+                if let Some(pat) = pattern {
+                    if js_pattern_binds_name(pat, source, name) {
+                        let has_type = child.child_by_field_name("type").is_some();
+                        let is_simple = pat.kind() == "identifier";
+                        return Some((idx, has_type, is_simple, child));
+                    }
+                }
+                idx += 1;
+            }
+            "rest_pattern" | "assignment_pattern" | "object_pattern" | "array_pattern" => {
+                if js_pattern_binds_name(child, source, name) {
+                    return Some((idx, false, false, child));
+                }
+                idx += 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `for_in_statement` is a `for..of` loop (not `for..in`).
+fn js_for_in_is_of(for_node: Node) -> bool {
+    for i in 0..for_node.child_count() {
+        if let Some(child) = for_node.child(u32::try_from(i).unwrap_or(u32::MAX)) {
+            if !child.is_named() {
+                if child.kind() == "of" {
+                    return true;
+                }
+                if child.kind() == "in" {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verify that `coll` (a bare identifier referenced at `binder`) is not lexically
+/// shadowed by an untyped/non-collection local or parameter, nor declared only
+/// inside an anonymous callable whose bindings are not indexed in the outer scope.
+fn js_ts_collection_binding_valid_at<'tree>(
+    binder: Node<'tree>,
+    source: &str,
+    coll: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+) -> bool {
+    if coll.starts_with("this.") {
+        return true;
+    }
+    let mut current = bounded_parent(binder);
+    for _ in 0..64 {
+        let Some(node) = current else {
+            break;
+        };
+        match node.kind() {
+            "for_in_statement" => {
+                if let (Some(left), Some(body)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("body"),
+                ) {
+                    if body.start_byte() <= binder.start_byte()
+                        && binder.end_byte() <= body.end_byte()
+                        && js_pattern_binds_name(left, source, coll)
+                    {
+                        return false;
+                    }
+                }
+            }
+            "statement_block" | "program" | "switch_case" | "switch_default" => {
+                if let Some(decl) =
+                    js_blocks.last_preceding_declarator(node, binder.start_byte(), source, coll)
+                {
+                    if js_node_in_anonymous_callable(decl, source) {
+                        return false;
+                    }
+                    let has_elem = decl
+                        .child_by_field_name("type")
+                        .and_then(|ty| ts_type_annotation_collection_element(ty, source))
+                        .is_some()
+                        || decl
+                            .child_by_field_name("value")
+                            .and_then(|val| ts_new_collection_element(val, source))
+                            .is_some();
+                    return has_elem;
+                }
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "method_definition"
+            | "generator_function"
+            | "generator_function_declaration" => {
+                if let Some((_, _, is_simple, param_node)) =
+                    js_callable_param_info(node, source, coll)
+                {
+                    if !is_simple || callable_binding_name(node, source).is_none() {
+                        return false;
+                    }
+                    return param_node
+                        .child_by_field_name("type")
+                        .and_then(|ty| ts_type_annotation_collection_element(ty, source))
+                        .is_some();
+                }
+            }
+            _ => {}
+        }
+        current = bounded_parent(node);
+    }
+    true
+}
+
+/// If `callable` is an anonymous callback passed as the first argument to a
+/// standard array/set iteration call (`coll.map(...)`, `coll.filter(...)`,
+/// `coll.forEach(...)`, `coll.find(...)`, `coll.some(...)`, `coll.every(...)`,
+/// `coll.flatMap(...)`, or `coll.sort(...)`), return `(call_expr, coll_name)`
+/// when `param_idx` is an element parameter of that method.
+fn js_callback_collection_source<'a>(
+    callable: Node<'a>,
+    param_idx: usize,
+    source: &str,
+) -> Option<(Node<'a>, String)> {
+    let mut arg_node = callable;
+    for _ in 0..4 {
+        let parent = bounded_parent(arg_node)?;
+        if parent.kind() == "parenthesized_expression" {
+            arg_node = parent;
+        } else {
+            break;
+        }
+    }
+    let args = bounded_parent(arg_node)?;
+    if args.kind() != "arguments" {
+        return None;
+    }
+    if args.named_child(0)?.id() != arg_node.id() {
+        return None;
+    }
+    let call_expr = bounded_parent(args)?;
+    if call_expr.kind() != "call_expression" {
+        return None;
+    }
+    let func = call_expr.child_by_field_name("function")?;
+    if func.kind() != "member_expression" {
+        return None;
+    }
+    let prop = func.child_by_field_name("property")?;
+    let method = get_node_text(prop, source);
+    let admissible = match method.as_str() {
+        "map" | "filter" | "forEach" | "find" | "some" | "every" | "flatMap" => param_idx == 0,
+        "sort" => param_idx == 0 || param_idx == 1,
+        _ => false,
+    };
+    if !admissible {
+        return None;
+    }
+    let object = func.child_by_field_name("object")?;
+    let coll = js_collection_receiver_name(object, source)?;
+    Some((call_expr, coll))
+}
+
+/// Resolve the collection receiver name (`nodes` or `this.nodes`) whose element
+/// type flows into `name` at `use_node` in JS/TS/Svelte, respecting lexical
+/// shadowing across nested blocks and callables.
+fn js_ts_element_of_at<'tree>(
+    use_node: Node<'tree>,
+    stop_scope: Option<Node<'tree>>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+) -> Option<String> {
+    let mut current = bounded_parent(use_node);
+    for _ in 0..64 {
+        let Some(node) = current else {
+            break;
+        };
+        match node.kind() {
+            "for_in_statement" => {
+                if let (Some(left), Some(body)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("body"),
+                ) {
+                    if body.start_byte() <= use_node.start_byte()
+                        && use_node.end_byte() <= body.end_byte()
+                        && js_pattern_binds_name(left, source, name)
+                    {
+                        if left.kind() != "identifier" || !js_for_in_is_of(node) {
+                            return None;
+                        }
+                        let right = node.child_by_field_name("right")?;
+                        let coll = js_collection_receiver_name(right, source)?;
+                        return js_ts_collection_binding_valid_at(node, source, &coll, js_blocks)
+                            .then_some(coll);
+                    }
+                }
+            }
+            "statement_block" | "program" | "switch_case" | "switch_default" => {
+                if let Some(decl) =
+                    js_blocks.last_preceding_declarator(node, use_node.start_byte(), source, name)
+                {
+                    let target = decl.child_by_field_name("name")?;
+                    if target.kind() != "identifier" || decl.child_by_field_name("type").is_some() {
+                        return None;
+                    }
+                    let mut val = decl.child_by_field_name("value")?;
+                    for _ in 0..4 {
+                        if matches!(
+                            val.kind(),
+                            "parenthesized_expression" | "non_null_expression"
+                        ) {
+                            val = val.named_child(0)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    let coll = match val.kind() {
+                        "subscript_expression" => {
+                            let obj = val.child_by_field_name("object")?;
+                            js_collection_receiver_name(obj, source)?
+                        }
+                        "call_expression" => {
+                            let func = val.child_by_field_name("function")?;
+                            if func.kind() != "member_expression" {
+                                return None;
+                            }
+                            let prop = func.child_by_field_name("property")?;
+                            if get_node_text(prop, source) != "at" {
+                                return None;
+                            }
+                            let args = val.child_by_field_name("arguments")?;
+                            if args.named_child_count() != 1 {
+                                return None;
+                            }
+                            let obj = func.child_by_field_name("object")?;
+                            js_collection_receiver_name(obj, source)?
+                        }
+                        _ => return None,
+                    };
+                    return js_ts_collection_binding_valid_at(decl, source, &coll, js_blocks)
+                        .then_some(coll);
+                }
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "method_definition"
+            | "generator_function"
+            | "generator_function_declaration" => {
+                if let Some((param_idx, has_type, is_simple, _)) =
+                    js_callable_param_info(node, source, name)
+                {
+                    if !is_simple || has_type {
+                        return None;
+                    }
+                    if matches!(node.kind(), "arrow_function" | "function_expression") {
+                        let (call_expr, coll) =
+                            js_callback_collection_source(node, param_idx, source)?;
+                        return js_ts_collection_binding_valid_at(
+                            call_expr, source, &coll, js_blocks,
+                        )
+                        .then_some(coll);
+                    }
+                    return None;
+                }
+                if stop_scope.is_some_and(|s| s.id() == node.id()) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        current = bounded_parent(node);
     }
     None
 }
@@ -2611,6 +4071,7 @@ pub(super) fn kotlin_use_is_in_same_name_initializer(node: Node, source: &str, n
 }
 
 pub(super) fn rust_pattern_binds(pattern: Node, source: &str, name: &str) -> bool {
+    let mut cursor = pattern.walk();
     let mut worklist = vec![pattern];
     while let Some(node) = worklist.pop() {
         if node.kind() == "identifier" && get_node_text(node, source) == name {
@@ -2620,7 +4081,7 @@ pub(super) fn rust_pattern_binds(pattern: Node, source: &str, name: &str) -> boo
                 return true;
             }
         }
-        push_named_children(node, &mut worklist);
+        push_named_children(node, &mut cursor, &mut worklist);
     }
     false
 }

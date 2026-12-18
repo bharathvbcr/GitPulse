@@ -1,27 +1,40 @@
+pub mod architecture;
+pub mod ask_fts;
 pub mod coverage;
 pub mod csr;
 pub mod db;
 pub mod delta;
 pub mod edge_index;
-// The extraction cache belongs to the *build* path: it needs the parsing
-// frontend to produce what it caches. A read-only consumer never touches it.
+pub mod index_state;
+// The extraction and resolution-reuse caches belong to the *build* path: they
+// need the parsing frontend to produce what they cache. A read-only consumer
+// never touches them.
 #[cfg(feature = "parse")]
 pub mod extract_cache;
 pub(crate) mod payload_codec;
+#[cfg(feature = "parse")]
+pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
+pub mod summary_snapshot;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
+pub use architecture::{
+    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
+    StoredSubsystem, StoredSubsystemEdge,
+};
 pub use delta::{
-    DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot, DeltaStore,
+    DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
+    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaSnapshot, DeltaStore, DeltaSubsystemEdgeRecord,
     DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 
 pub use coverage::{
     add_manifest_refusals, discovery_refusals, excluded_by_policy_inventory, over_limit_inventory,
-    refusal_inventory, CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryInventory,
-    DiscoveryRefusal, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
+    refusal_inventory, CoverageGapCategorySummary, CoverageGapPathEntry, CoverageGapRow,
+    CoverageGapSample, CoverageGapSummary, CoverageGaps, DiscoveryInventory, DiscoveryRefusal,
+    OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
     GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
@@ -29,15 +42,19 @@ pub use csr::{
     FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, BuildHistoryRow, CallersPage, DeadPage, FileEdges,
-    FileSymbolsPage, GenerationWriteOpts, KeywordNarrowing, LiteralPage, PageSizeConversion,
-    PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
+    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, DeadFilter, DeadPage, FileEdges,
+    FileSymbolsPage, GenerationKindStats, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
+    MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
+    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
+    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute,
+    StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition,
     UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
     WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
     MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
+pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
     DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
@@ -48,4 +65,9 @@ pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
     extract_tree_cached, extract_tree_cached_with_report,
 };
+pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
+pub use summary_snapshot::{
+    GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
+    SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+};

@@ -746,6 +746,33 @@ pub fn assess_ladder_for_status(tool: ExternalTool) -> LadderAssessment {
 }
 
 fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessment {
+    // Rung 2 — prebuilt. Status uses cached verified manifest + static pins only (zero network);
+    // wizard/install fetches live manifest and HEAD-probes.
+    let release = match probe {
+        ReleaseProbe::UrlsOnly => release::release_urls(tool),
+        ReleaseProbe::Network => release::probe_release(tool),
+    };
+    assess_ladder_with_release(tool, release)
+}
+
+/// Assess the install ladder using explicit pinned releases and an optional
+/// verified signed manifest (no network calls).
+pub fn assess_ladder_with_pins(
+    tool: ExternalTool,
+    pinned: &[release::PinnedRelease],
+    signed_manifest: Option<(&release::SignedReleaseManifest, &[u8; 32])>,
+    target: &str,
+    installed_version: Option<&str>,
+) -> LadderAssessment {
+    let resolution =
+        release::resolve_with_fallback(pinned, signed_manifest, tool, target, installed_version);
+    assess_ladder_with_release(tool, resolution.availability)
+}
+
+fn assess_ladder_with_release(
+    tool: ExternalTool,
+    release: release::ReleaseAvailability,
+) -> LadderAssessment {
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
         ExternalTool::Manvi => crate::harness::sidecar::resolve_binary(),
@@ -775,11 +802,6 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         }
     });
 
-    // Rung 2 — prebuilt. Status uses URLs only; wizard/install HEAD-probes.
-    let release = match probe {
-        ReleaseProbe::UrlsOnly => release::release_urls(tool),
-        ReleaseProbe::Network => release::probe_release(tool),
-    };
     rungs.push(match release {
         release::ReleaseAvailability::Available { ref asset_name, .. } => RungStatus {
             rung: InstallRung::PrebuiltRelease,
@@ -2271,10 +2293,62 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
 }
 
 pub fn preflight(tool: ExternalTool) -> PreflightReport {
+    let release = release::probe_release(tool);
+    preflight_with(tool, &release, process::find_external_tool)
+}
+
+/// Evaluates install preflight requirements using an already-resolved
+/// [`release::ReleaseAvailability`] and injectable tool-lookup seam.
+///
+/// When a verified prebuilt release is available and `curl` is present,
+/// `ok` is `true` even if `cargo`, `cc`, and `go` are absent.
+pub fn preflight_with<F>(
+    tool: ExternalTool,
+    prebuilt: &release::ReleaseAvailability,
+    find_tool: F,
+) -> PreflightReport
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut requirements = Vec::new();
-    match tool {
+    let prebuilt_available = matches!(prebuilt, release::ReleaseAvailability::Available { .. });
+    let curl = find_tool("curl");
+    let prebuilt_ok = prebuilt_available && curl.is_some();
+
+    match prebuilt {
+        release::ReleaseAvailability::Available {
+            version,
+            asset_name,
+            ..
+        } => {
+            requirements.push(PreflightRequirement {
+                name: "prebuilt_release".into(),
+                found: true,
+                path: None,
+                version: Some(version.clone()),
+                satisfies: prebuilt_ok,
+                note: Some(if prebuilt_ok {
+                    format!("verified prebuilt {asset_name} available (no compiler needed)")
+                } else {
+                    format!("verified prebuilt {asset_name} requires curl to download")
+                }),
+            });
+        }
+        release::ReleaseAvailability::Unavailable { reason } => {
+            requirements.push(PreflightRequirement {
+                name: "prebuilt_release".into(),
+                found: false,
+                path: None,
+                version: None,
+                satisfies: false,
+                note: Some(reason.clone()),
+            });
+        }
+    }
+
+    let toolchain_ok = match tool {
         ExternalTool::Devmap => {
-            let cargo = process::find_external_tool("cargo");
+            let cargo = find_tool("cargo");
             let ver = cargo.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("--version");
@@ -2290,13 +2364,17 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                 path: cargo.clone(),
                 version: ver,
                 satisfies: cargo.is_some(),
-                note: cargo
-                    .is_none()
-                    .then(|| "needed for cargo install / --git".into()),
+                note: cargo.is_none().then(|| {
+                    if prebuilt_ok {
+                        "optional (verified prebuilt release available)".into()
+                    } else {
+                        "needed for cargo install / --git".into()
+                    }
+                }),
             });
-            let cc = process::find_external_tool("cc")
-                .or_else(|| process::find_external_tool("clang"))
-                .or_else(|| process::find_external_tool("gcc"));
+            let cc = find_tool("cc")
+                .or_else(|| find_tool("clang"))
+                .or_else(|| find_tool("gcc"));
             requirements.push(PreflightRequirement {
                 name: "c_compiler".into(),
                 found: cc.is_some(),
@@ -2304,13 +2382,18 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                 version: None,
                 satisfies: cc.is_some(),
                 note: cc.is_none().then(|| {
-                    "devmap-extract compiles tree-sitter grammars; missing cc fails mid-build"
-                        .into()
+                    if prebuilt_ok {
+                        "optional (verified prebuilt release available)".into()
+                    } else {
+                        "devmap-extract compiles tree-sitter grammars; missing cc fails mid-build"
+                            .into()
+                    }
                 }),
             });
+            cargo.is_some() && cc.is_some()
         }
         ExternalTool::Manvi => {
-            let go = process::find_external_tool("go");
+            let go = find_tool("go");
             let ver = go.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
                 cmd.arg("version");
@@ -2333,18 +2416,23 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                 path: go,
                 version: ver,
                 satisfies,
-                note: (!satisfies)
-                    .then(|| "Manvi go.mod directs go 1.27.4; install a matching toolchain".into()),
+                note: (!satisfies).then(|| {
+                    if prebuilt_ok {
+                        "optional (verified prebuilt release available)".into()
+                    } else {
+                        "Manvi go.mod directs go 1.27.5; install a matching toolchain".into()
+                    }
+                }),
             });
+            satisfies
         }
-    }
-    let curl = process::find_external_tool("curl");
+    };
     requirements.push(PreflightRequirement {
         name: "curl".into(),
         found: curl.is_some(),
         path: curl.clone(),
         version: None,
-        satisfies: curl.is_some(),
+        satisfies: prebuilt_ok,
         note: curl
             .is_none()
             .then(|| "needed only for the prebuilt-release rung".into()),
@@ -2362,7 +2450,7 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
     };
     PreflightReport {
         tool,
-        ok: requirements.iter().any(|r| r.satisfies),
+        ok: prebuilt_ok || toolchain_ok,
         requirements,
         estimate,
     }
@@ -3449,5 +3537,147 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[test]
+    fn assess_ladder_with_pins_surfaces_prebuilt_across_all_supported_triples() {
+        use base64::Engine;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[41u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+
+        let make_manifest = |tool: &str| {
+            let assets = release::SUPPORTED_TARGET_TRIPLES
+                .iter()
+                .filter(|triple| !(tool == "manvi" && triple.contains("windows")))
+                .map(|triple| {
+                    let (ext, format) = if triple.contains("windows") {
+                        ("zip", "zip")
+                    } else if tool == "manvi" {
+                        ("bin", "raw")
+                    } else {
+                        ("tar.xz", "tar.xz")
+                    };
+                    let asset_name = format!("{tool}-v0.3.0-{triple}.{ext}");
+                    release::ManifestAssetEntry {
+                        target: (*triple).to_string(),
+                        asset_url: format!(
+                            "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/{asset_name}"
+                        ),
+                        asset_name,
+                        sha256: "ef".repeat(32),
+                        format: format.to_string(),
+                    }
+                })
+                .collect();
+            let mut m = release::SignedReleaseManifest {
+                schema_version: 1,
+                tool: tool.to_string(),
+                version: "v0.3.0".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                signature: String::new(),
+                assets,
+            };
+            let payload = release::canonical_sidecar_manifest_payload(&m);
+            m.signature =
+                base64::engine::general_purpose::STANDARD.encode(signing.sign(&payload).to_bytes());
+            m
+        };
+
+        let devmap_m = make_manifest("devmap");
+        for triple in release::SUPPORTED_TARGET_TRIPLES {
+            let ladder = assess_ladder_with_pins(
+                ExternalTool::Devmap,
+                &[],
+                Some((&devmap_m, &verifying)),
+                triple,
+                None,
+            );
+            let prebuilt = ladder
+                .rungs
+                .iter()
+                .find(|r| r.rung == InstallRung::PrebuiltRelease)
+                .expect("prebuilt rung");
+            assert!(
+                prebuilt.available,
+                "devmap prebuilt should be available on {triple}: {:?}",
+                prebuilt.block
+            );
+        }
+
+        let manvi_m = make_manifest("manvi");
+        for triple in release::SUPPORTED_TARGET_TRIPLES {
+            let ladder = assess_ladder_with_pins(
+                ExternalTool::Manvi,
+                &[],
+                Some((&manvi_m, &verifying)),
+                triple,
+                None,
+            );
+            let prebuilt = ladder
+                .rungs
+                .iter()
+                .find(|r| r.rung == InstallRung::PrebuiltRelease)
+                .expect("prebuilt rung");
+            if triple.contains("windows") {
+                assert!(!prebuilt.available, "manvi must be unavailable on Windows");
+            } else {
+                assert!(
+                    prebuilt.available,
+                    "manvi prebuilt should be available on {triple}: {:?}",
+                    prebuilt.block
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_with_reports_ok_without_compilers_when_prebuilt_and_curl_available() {
+        let available = release::ReleaseAvailability::Available {
+            asset_url: "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-apple-darwin.tar.xz".into(),
+            version: "v0.3.0".into(),
+            sha256: "ab".repeat(32),
+            asset_name: "devmap-cli-aarch64-apple-darwin.tar.xz".into(),
+        };
+        let curl_only = |name: &str| (name == "curl").then(|| "/usr/bin/curl".to_string());
+
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            let report = preflight_with(tool, &available, curl_only);
+            assert!(
+                report.ok,
+                "{tool:?} preflight must be ok with verified prebuilt + curl and no cargo/cc/go"
+            );
+            let prebuilt_req = report
+                .requirements
+                .iter()
+                .find(|r| r.name == "prebuilt_release")
+                .expect("prebuilt_release requirement");
+            assert!(prebuilt_req.found && prebuilt_req.satisfies);
+
+            let unavailable = release::ReleaseAvailability::Unavailable {
+                reason: "no manifest".into(),
+            };
+            let blocked = preflight_with(tool, &unavailable, curl_only);
+            assert!(
+                !blocked.ok,
+                "{tool:?} preflight must not be ok when prebuilt is unavailable and compilers are absent"
+            );
+        }
+    }
+
+    #[test]
+    fn assess_ladder_for_status_makes_zero_network_probes() {
+        let _guard = network_serial();
+        let before = release::network_probes();
+        let _ = assess_ladder_for_status(ExternalTool::Devmap);
+        let _ = assess_ladder_for_status(ExternalTool::Manvi);
+        assert_eq!(
+            release::network_probes(),
+            before,
+            "assess_ladder_for_status must never make network probes"
+        );
     }
 }

@@ -71,6 +71,7 @@ impl EvidenceRole {
 pub struct EvidenceUnit {
     #[serde(flatten)]
     pub hit: SymbolHit,
+    #[serde(skip_serializing)]
     pub qualified_name: String,
     pub role: EvidenceRole,
     /// Qualified names of other hits this one calls, over admitted edges.
@@ -119,11 +120,33 @@ pub struct EvidencePack {
     pub resolution: ResolutionAvailability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Structured honesty caveats backing `walk_incomplete`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     /// The scope the hits were ranked within; see [`crate::Response::scope`].
     /// `related_tests` is restricted to it too, and
     /// `related_tests_outside_scope` counts what that left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::model::RecoveryHint>,
+}
+
+impl EvidencePack {
+    /// Returns the structured [`crate::honesty::HonestySummary`], falling back
+    /// to wrapping `walk_incomplete` if only the legacy string was populated.
+    pub fn effective_honesty(&self) -> crate::honesty::HonestySummary {
+        if !self.honesty.is_empty() {
+            return self.honesty.clone();
+        }
+        match &self.walk_incomplete {
+            Some(reason) => crate::honesty::HonestySummary::from_legacy_reason(reason),
+            None => crate::honesty::HonestySummary::default(),
+        }
+    }
 }
 
 /// Build the pack from an `ask` response and its index-aligned qualified names.
@@ -150,24 +173,31 @@ pub fn assemble(
         truncated,
         resolution,
         walk_incomplete,
+        honesty,
         scope,
+        recovery,
         ..
     } = response;
 
     let mut units: Vec<EvidenceUnit> = items
         .into_iter()
         .zip(qualified.iter().cloned())
-        .map(|(hit, qualified_name)| EvidenceUnit {
-            role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
-                EvidenceRole::Test
-            } else {
-                EvidenceRole::Implementation
-            },
-            hit,
-            qualified_name,
-            calls: Vec::new(),
-            called_by: Vec::new(),
-            contained_in: None,
+        .map(|(mut hit, qualified_name)| {
+            if hit.qualified_name.is_empty() {
+                hit.qualified_name = qualified_name.clone();
+            }
+            EvidenceUnit {
+                role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
+                    EvidenceRole::Test
+                } else {
+                    EvidenceRole::Implementation
+                },
+                hit,
+                qualified_name,
+                calls: Vec::new(),
+                called_by: Vec::new(),
+                contained_in: None,
+            }
         })
         .collect();
 
@@ -234,7 +264,9 @@ pub fn assemble(
         tokens_used,
         resolution,
         walk_incomplete,
+        honesty,
         scope,
+        recovery,
     })
 }
 
@@ -395,6 +427,7 @@ mod tests {
     fn hit(path: &str, name: &str, span: (u32, u32), source: &str, score: f32) -> SymbolHit {
         SymbolHit {
             symbol_name: name.to_string(),
+            qualified_name: format!("{path}::{name}"),
             file_path: path.to_string(),
             kind: "function".to_string(),
             span,

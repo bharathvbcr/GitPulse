@@ -39,8 +39,13 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use super::scope::{clamp_receiver, enclosing_emitted_symbol};
-use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use super::scope::{
+    clamp_receiver, enclosing_emitted_symbol, finish_value_chain, MAX_CHAIN_SEGMENTS,
+};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainStep, ReceiverChainStepKind,
+    ReferenceKind,
+};
 use crate::treesitter::{
     get_child_text, get_node_text, is_callee_identity, node_span, split_call_target,
     walk_deadline_passed, DEADLINE_CHECK_STRIDE,
@@ -94,7 +99,10 @@ fn extract_send(
         return;
     };
     let receiver = node.child_by_field_name("receiver");
-    let receiver_expr = receiver.and_then(|receiver| ruby_receiver_expr(receiver, source));
+    let (receiver_expr, receiver_chain) = match receiver {
+        Some(receiver) => ruby_receiver(receiver, source),
+        None => (None, None),
+    };
     let caller_symbol = enclosing_emitted_symbol(node, source, LANG, file_symbol_name);
     let assigned_to = ruby_assigned_binding(node, source);
 
@@ -121,6 +129,7 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
         None => ExtractedReference {
             name: callee_name.clone(),
@@ -130,12 +139,14 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
     });
     calls.push(ExtractedCall {
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain,
         span: node_span(node),
     });
 }
@@ -192,6 +203,106 @@ fn ruby_receiver_expr(receiver: Node, source: &str) -> Option<String> {
     clamp_receiver(&text)
 }
 
+/// The receiver of a Ruby send, paired with structured chain metadata when the
+/// receiver is a chained property/method send or `Class.new` constructor.
+fn ruby_receiver(receiver: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
+    let chain = collect_ruby_receiver_chain(receiver, source).and_then(finish_value_chain);
+    (ruby_receiver_expr(receiver, source), chain)
+}
+
+/// Collects typed steps of a Ruby receiver chain (`call`, `Class.new`,
+/// `self`, `@ivar`, `identifier`, `constant`, `scope_resolution`) in
+/// leaf-to-root order, bounded to [`MAX_CHAIN_SEGMENTS`].
+fn collect_ruby_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
+    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
+    let mut reversed = Vec::new();
+    for _ in 0..MAX_WALK_ITERATIONS {
+        if reversed.len() >= MAX_CHAIN_SEGMENTS {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_statements" => {
+                if node.named_child_count() != 1 {
+                    return None;
+                }
+                node = node.named_child(0)?;
+            }
+            "call" => {
+                let method_node = node.child_by_field_name("method")?;
+                let method_name = ruby_callee_name(method_node, source)?;
+                let recv = node.child_by_field_name("receiver");
+                // `ServiceBuilder.new` / `Ns::ServiceBuilder.new` is Ruby's constructor.
+                if method_name == "new" {
+                    if let Some(class_recv) =
+                        recv.filter(|r| matches!(r.kind(), "constant" | "scope_resolution"))
+                    {
+                        let class_name = ruby_receiver_expr(class_recv, source)?;
+                        reversed.push(ReceiverChainStep {
+                            kind: ReceiverChainStepKind::Constructor,
+                            name: class_name,
+                        });
+                        return Some(reversed);
+                    }
+                }
+                let has_args_or_block = node.child_by_field_name("arguments").is_some()
+                    || node.child_by_field_name("block").is_some();
+                match recv {
+                    Some(inner) => {
+                        let kind = if has_args_or_block {
+                            ReceiverChainStepKind::MethodCall
+                        } else {
+                            ReceiverChainStepKind::Field
+                        };
+                        reversed.push(ReceiverChainStep {
+                            kind,
+                            name: method_name,
+                        });
+                        node = inner;
+                    }
+                    None => {
+                        reversed.push(ReceiverChainStep {
+                            kind: ReceiverChainStepKind::MethodCall,
+                            name: method_name,
+                        });
+                        return Some(reversed);
+                    }
+                }
+            }
+            "self" => {
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name: "self".to_string(),
+                });
+                return Some(reversed);
+            }
+            "instance_variable" | "identifier" | "constant" => {
+                let name = get_node_text(node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
+                return Some(reversed);
+            }
+            "scope_resolution" => {
+                let name = get_child_text(node, "name", source)?;
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
+                return Some(reversed);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The local name receiving this call's value, when the grammar proves one.
 ///
 /// Only the single-target form counts: `a, b = Foo.new, Bar.new` says nothing
@@ -203,7 +314,7 @@ fn ruby_assigned_binding(node: Node, source: &str) -> Option<String> {
         return None;
     }
     let left = parent.child_by_field_name("left")?;
-    if left.kind() != "identifier" {
+    if !matches!(left.kind(), "identifier" | "instance_variable") {
         return None;
     }
     let name = get_node_text(left, source);
@@ -308,11 +419,13 @@ fn extract_bare_sends(
             enclosing_symbol: caller_symbol.clone(),
             assigned_to,
             receiver_expr: None,
+            access_mode: None,
         });
         calls.push(ExtractedCall {
             caller_symbol,
             callee_name: name,
             receiver_expr: None,
+            receiver_chain: None,
             span: node_span(node),
         });
     }

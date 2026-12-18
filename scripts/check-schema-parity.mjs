@@ -361,7 +361,26 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
     return toolNamesRow(ours, { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
   }
   const names = upstreamToolNames(String(shown.stdout));
-  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+  if (names !== null) {
+    return toolNamesRow(ours, { names });
+  }
+  const manifestShown = run("git", ["show", `${rev}:protocols/devmap/tools.v1.json`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (!manifestShown.error && manifestShown.status === 0) {
+    try {
+      const doc = JSON.parse(String(manifestShown.stdout));
+      const manifestNames = Array.isArray(doc?.tools)
+        ? doc.tools
+            .map((/** @type {{ name?: unknown }} */ t) => t?.name)
+            .filter((/** @type {unknown} */ n) => typeof n === "string" && n.length > 0)
+        : [];
+      if (manifestNames.length > 0) {
+        return toolNamesRow(ours, { names: manifestNames });
+      }
+    } catch {
+      // fall through to error below
+    }
+  }
+  return toolNamesRow(ours, { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` });
 }
 
 /**

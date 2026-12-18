@@ -18,6 +18,13 @@ name = "artifact_writer_security"
 name = "stacked_cstyle_family_split"
 required-features = ["parse"]
 
+# Answer-bounded cold-query performance tests.
+#
+# These bounds cover flat stores and clean stacked lanes (`!has_delta_changes()`).
+# Dirty stacked lanes intentionally perform a one-time corpus-proportional whole-graph
+# recomputation on the first `dead` query after a delta update to guarantee exact parity
+# with a cold flat store build, then cache the computed dead rows and clusters in
+# `StackedStore` so subsequent paged queries serve slices directly from memory.
 [[test]]
 name = "a_cold_query_pays_for_its_answer_not_the_generation"
 required-features = ["parse"]
@@ -53,6 +60,10 @@ regex = { version = "1.10" }
 # `open(2)` forever. Already a workspace dependency, linked by dc-grep and
 # devmap-cli, so nothing new enters the tree.
 libc = { version = "0.2" }
+# Workspace-level materialized index cache (`.devmap/workspace_index.sqlite`).
+# Already a workspace dependency built for devmap-store, so no new crate enters
+# the tree.
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 
 [features]
 default = ["parse"]

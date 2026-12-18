@@ -43,6 +43,8 @@ export interface GraphVizNode {
   file_count?: number;
   summary?: string;
   entry?: boolean;
+  boundary_hub?: boolean;
+  boundary_count?: number;
   /** Optional layout coordinates when the payload supplies them. */
   x?: number;
   y?: number;

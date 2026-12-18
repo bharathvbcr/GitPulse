@@ -928,6 +928,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        access_mode: None,
                     });
                     return;
                 }
@@ -944,6 +945,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        access_mode: None,
                     });
                 }
                 return;
@@ -962,6 +964,7 @@ fn take_expression(
                 enclosing_symbol: Some(file_path.to_string()),
                 assigned_to: None,
                 receiver_expr: None,
+                access_mode: None,
             });
             return;
         }
@@ -969,6 +972,7 @@ fn take_expression(
             caller_symbol: Some(file_path.to_string()),
             callee_name: name.clone(),
             receiver_expr: None,
+            receiver_chain: None,
             span: span.clone(),
         });
         extraction.references.push(ExtractedReference {
@@ -978,6 +982,7 @@ fn take_expression(
             enclosing_symbol: Some(file_path.to_string()),
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         });
         return;
     }
@@ -1064,6 +1069,8 @@ fn declare_snippet(
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
+        is_test_scoped: false,
     });
     if let Some(component) = component_parent(node, source) {
         extraction.wiring.push(crate::model::WiringAnnotation {
@@ -1144,6 +1151,7 @@ fn directive_reference(node: Node, source: &str, file_path: &str) -> Option<Extr
         enclosing_symbol: Some(file_path.to_string()),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     })
 }
 
@@ -1336,6 +1344,8 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
             declared_type: None,
             initializer: None,
             held_by: None,
+            element_of: None,
+            lambda_param_of: None,
         }));
 }
 
@@ -2116,6 +2126,7 @@ fn push_store_reads(
             enclosing_symbol: Some(enclosing),
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         });
     }
     Ok(())
@@ -2634,6 +2645,9 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
             fact
         }));
     extraction
+        .svelte_store_payloads
+        .extend(inner.svelte_store_payloads);
+    extraction
         .local_bindings
         .extend(inner.local_bindings.into_iter().map(|mut binding| {
             binding.start_byte = binding.start_byte.saturating_add(offset);
@@ -2732,6 +2746,8 @@ pub(crate) fn reorder_after_merge(extraction: &mut Extraction) {
     extraction
         .js_objects
         .sort_by_key(|fact| (fact.start_byte, !fact.declaration));
+    extraction.svelte_store_payloads.sort();
+    extraction.svelte_store_payloads.dedup();
     extraction.local_bindings.sort();
     extraction.local_bindings.dedup();
 }

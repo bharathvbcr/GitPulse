@@ -5,11 +5,596 @@
 //! bitsets for fast dirty node invalidation fulfilling Milestone 3 (F38).
 
 use devmap_extract::model::Extraction;
+use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
+
+/// Default maximum symbol diagnostics returned per category in [`SemanticConflictsReport`].
+pub const DEFAULT_SEMANTIC_CONFLICTS_LIMIT: usize = 16;
+/// Hard ceiling on symbol diagnostics returned per category in [`SemanticConflictsReport`].
+pub const MAX_SEMANTIC_CONFLICTS_LIMIT: usize = 128;
+
+/// Symbol reference resolved from a CSR node (schema-aligned with GitPulse `SemanticSymbolRef`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemanticSymbolRef {
+    pub file_path: String,
+    pub qualified_name: String,
+}
+
+/// 1-hop caller/callee symbol pair linking two dirty targets (schema-aligned with GitPulse).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemanticSymbolLink {
+    pub caller_file: String,
+    pub caller_symbol: String,
+    pub callee_file: String,
+    pub callee_symbol: String,
+}
+
+/// Cross-branch / multi-worktree semantic conflict report aligned with GitPulse's
+/// `SemanticLaneConflict` symbol diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SemanticConflictsReport {
+    pub target_a: String,
+    pub target_b: String,
+    pub base_head_sha: Option<String>,
+    #[serde(default)]
+    pub merge_base_a: Option<String>,
+    #[serde(default)]
+    pub merge_base_b: Option<String>,
+    /// `"clean"`, `"conflicts"`, or `"degraded"`.
+    pub status: String,
+    /// `true` when the CSR graph and base revision were verified without degradation.
+    pub verified: bool,
+    pub csr_graph_available: bool,
+    pub csr_generation: Option<u64>,
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub diagnostic_note: Option<String>,
+    /// `Some(true)` on conflicts, `Some(false)` when clean, `None` when degraded.
+    pub has_conflicts: Option<bool>,
+    /// `"same_csr_node"`, `"caller_callee_1hop"`, or `None` when clean/degraded.
+    pub relation: Option<String>,
+    pub direct_dirty_node_overlap: usize,
+    pub caller_callee_linked_nodes: usize,
+    #[serde(default)]
+    pub direct_symbols: Vec<SemanticSymbolRef>,
+    #[serde(default)]
+    pub caller_callee_links: Vec<SemanticSymbolLink>,
+    #[serde(default)]
+    pub diagnostics_truncated: bool,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl SemanticConflictsReport {
+    pub fn degraded(
+        target_a: impl Into<String>,
+        target_b: impl Into<String>,
+        base_head_sha: Option<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            target_a: target_a.into(),
+            target_b: target_b.into(),
+            base_head_sha,
+            merge_base_a: None,
+            merge_base_b: None,
+            status: "degraded".to_string(),
+            verified: false,
+            csr_graph_available: false,
+            csr_generation: None,
+            degraded_reason: Some(reason.into()),
+            diagnostic_note: None,
+            has_conflicts: None,
+            relation: None,
+            direct_dirty_node_overlap: 0,
+            caller_callee_linked_nodes: 0,
+            direct_symbols: Vec::new(),
+            caller_callee_links: Vec::new(),
+            diagnostics_truncated: false,
+            truncated: false,
+        }
+    }
+}
+
+/// Newly introduced call edge extracted on-demand from a target's added or modified file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConflictDeltaCallEdge {
+    pub caller_file: String,
+    pub caller_symbol: String,
+    pub callee_target: String,
+}
+
+/// Target-side overlay delta collected from added and modified files absent from (or
+/// updated relative to) the base CSR graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetConflictDelta {
+    pub added_files: BTreeSet<String>,
+    pub delta_symbols: BTreeSet<SemanticSymbolRef>,
+    pub delta_call_edges: Vec<ConflictDeltaCallEdge>,
+}
+
+/// Inclusive 1-based line range on the old (base) side of a `--unified=0` diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldLineRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// One hunk of a `--unified=0` diff located on the base side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldSideHunk {
+    Modified(OldLineRange),
+    Insertion { after: u32 },
+    Unparsed,
+}
+
+/// Parse every `@@ -old_start[,old_lines] +... @@` header into one [`OldSideHunk`].
+pub fn parse_old_side_ranges(diff: &str) -> Vec<OldSideHunk> {
+    diff.lines()
+        .filter(|line| line.starts_with("@@"))
+        .map(|line| parse_hunk_header(line).unwrap_or(OldSideHunk::Unparsed))
+        .collect()
+}
+
+fn parse_hunk_header(line: &str) -> Option<OldSideHunk> {
+    let mut tokens = line.strip_prefix("@@ ")?.split_whitespace();
+    let old = tokens.next()?.strip_prefix('-')?;
+    tokens.next()?.strip_prefix('+')?;
+    let (start, count) = match old.split_once(',') {
+        Some((s, c)) => (s.parse::<u32>().ok()?, c.parse::<u32>().ok()?),
+        None => (old.parse::<u32>().ok()?, 1),
+    };
+    match count {
+        0 => Some(OldSideHunk::Insertion { after: start }),
+        _ if start == 0 => None,
+        _ => Some(OldSideHunk::Modified(OldLineRange {
+            start,
+            end: start.checked_add(count - 1)?,
+        })),
+    }
+}
+
+struct LineSpan<'a> {
+    start: u32,
+    end: u32,
+    symbol: &'a StoredSymbol,
+}
+
+impl LineSpan<'_> {
+    fn contains_lines(&self, first: u32, last: u32) -> bool {
+        self.start <= first && last <= self.end
+    }
+
+    fn strictly_inside(&self, outer: &LineSpan<'_>) -> bool {
+        outer.start <= self.start
+            && self.end <= outer.end
+            && (outer.start, outer.end) != (self.start, self.end)
+    }
+}
+
+fn innermost<'a, 'b>(candidates: &[&'b LineSpan<'a>]) -> Vec<&'b LineSpan<'a>> {
+    candidates
+        .iter()
+        .filter(|s| !candidates.iter().any(|t| t.strictly_inside(s)))
+        .copied()
+        .collect()
+}
+
+/// Intersects `--unified=0` diff hunks with innermost indexed symbol line spans.
+/// Returns `None` when any hunk lies outside indexed symbol spans (such as top-level
+/// imports or unparsed headers), signalling the caller to fall back to file-wide marking.
+pub fn resolve_hunk_touched_symbols<'a>(
+    base_source: &str,
+    symbols: &'a [StoredSymbol],
+    hunks: &[OldSideHunk],
+) -> Option<Vec<&'a StoredSymbol>> {
+    let spans: Vec<LineSpan<'a>> = symbols
+        .iter()
+        .filter(|s| !s.kind.eq_ignore_ascii_case("file"))
+        .filter_map(|symbol| {
+            let span = devmap_extract::model::Span {
+                start_byte: symbol.span_start,
+                end_byte: symbol.span_end,
+            };
+            let (start, end) = span.line_range(base_source);
+            if start == 0 || end == 0 {
+                return None;
+            }
+            Some(LineSpan {
+                start,
+                end: end.max(start),
+                symbol,
+            })
+        })
+        .collect();
+
+    if spans.is_empty() {
+        return None;
+    }
+
+    let mut bounds: Vec<u32> = spans
+        .iter()
+        .flat_map(|s| [s.start, s.end.saturating_add(1)])
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let segments: Vec<(u32, u32, Vec<&LineSpan<'a>>)> = bounds
+        .windows(2)
+        .map(|w| {
+            let (first, last) = (w[0], w[1] - 1);
+            let cover: Vec<&LineSpan<'a>> = spans
+                .iter()
+                .filter(|s| s.contains_lines(first, last))
+                .collect();
+            (first, last, innermost(&cover))
+        })
+        .collect();
+
+    let mut touched_indices: BTreeSet<usize> = BTreeSet::new();
+    let ptr_to_idx: HashMap<*const StoredSymbol, usize> = symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s as *const StoredSymbol, i))
+        .collect();
+
+    for hunk in hunks {
+        match *hunk {
+            OldSideHunk::Modified(range) => {
+                let mut covered = 0u64;
+                let mut touched = Vec::new();
+                for (first, last, owners) in &segments {
+                    if *last < range.start || range.end < *first || owners.is_empty() {
+                        continue;
+                    }
+                    covered += u64::from(range.end.min(*last) - range.start.max(*first)) + 1;
+                    touched.extend(owners.iter().copied());
+                }
+                if covered != u64::from(range.end - range.start) + 1 {
+                    return None;
+                }
+                for s in touched {
+                    if let Some(&idx) = ptr_to_idx.get(&(s.symbol as *const StoredSymbol)) {
+                        touched_indices.insert(idx);
+                    }
+                }
+            }
+            OldSideHunk::Insertion { after } => {
+                let candidates: Vec<&LineSpan<'a>> = spans
+                    .iter()
+                    .filter(|s| after >= 1 && s.contains_lines(after, after.saturating_add(1)))
+                    .collect();
+                let owners = innermost(&candidates);
+                if owners.is_empty() {
+                    return None;
+                }
+                for s in owners {
+                    if let Some(&idx) = ptr_to_idx.get(&(s.symbol as *const StoredSymbol)) {
+                        touched_indices.insert(idx);
+                    }
+                }
+            }
+            OldSideHunk::Unparsed => return None,
+        }
+    }
+
+    Some(touched_indices.into_iter().map(|i| &symbols[i]).collect())
+}
+
+/// Scoped CSR digest lookup matching resolved symbols by `(file_path_hash, name_hash)`
+/// (plus leaf callee nodes with `file_path_hash == 0`), reserving `by_file_hash` strictly
+/// for file-wide fallback.
+pub struct CsrDigestLookup {
+    by_file_and_name: HashMap<(u64, u64), Vec<u32>>,
+    by_name_zero_file: HashMap<u64, Vec<u32>>,
+    by_file_hash: HashMap<u64, Vec<u32>>,
+}
+
+impl CsrDigestLookup {
+    pub fn from_reader(reader: &CsrGraphReader) -> Self {
+        let mut by_file_and_name: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
+        let mut by_name_zero_file: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
+        for idx in 0..reader.node_count() {
+            let node_id = idx as u32;
+            if let Some(rec) = reader.node(node_id) {
+                if rec.file_path_hash != 0 {
+                    by_file_hash
+                        .entry(rec.file_path_hash)
+                        .or_default()
+                        .push(rec.node_id);
+                    if rec.name_hash != 0 {
+                        by_file_and_name
+                            .entry((rec.file_path_hash, rec.name_hash))
+                            .or_default()
+                            .push(rec.node_id);
+                    }
+                } else if rec.name_hash != 0 {
+                    by_name_zero_file
+                        .entry(rec.name_hash)
+                        .or_default()
+                        .push(rec.node_id);
+                }
+            }
+        }
+        Self {
+            by_file_and_name,
+            by_name_zero_file,
+            by_file_hash,
+        }
+    }
+
+    pub fn matching_nodes(&self, file_path: &str, symbol_names: &[String]) -> BTreeSet<u32> {
+        let mut ids = BTreeSet::new();
+        if symbol_names.is_empty() {
+            return ids;
+        }
+        let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
+        for sym in symbol_names {
+            let s_hash = IncrementalDigestEngine::hash_bytes(sym.as_bytes());
+            if let Some(list) = self.by_file_and_name.get(&(f_hash, s_hash)) {
+                ids.extend(list.iter().copied());
+            }
+            if let Some(list) = self.by_name_zero_file.get(&s_hash) {
+                ids.extend(list.iter().copied());
+            }
+        }
+        ids
+    }
+
+    pub fn matching_nodes_file_wide(
+        &self,
+        file_path: &str,
+        symbol_names: &[String],
+    ) -> BTreeSet<u32> {
+        let mut ids = self.matching_nodes(file_path, symbol_names);
+        let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
+        if let Some(list) = self.by_file_hash.get(&f_hash) {
+            ids.extend(list.iter().copied());
+        }
+        ids
+    }
+}
+
+fn symbol_leaf_name(name: &str) -> &str {
+    name.rsplit(['.', ':']).next().unwrap_or(name)
+}
+
+fn delta_target_matches_symbol(callee_target: &str, sym: &SemanticSymbolRef) -> bool {
+    if sym.qualified_name.is_empty() || sym.qualified_name == sym.file_path {
+        return false;
+    }
+    if sym.qualified_name == callee_target {
+        return true;
+    }
+    let target_leaf = symbol_leaf_name(callee_target);
+    let sym_leaf = symbol_leaf_name(&sym.qualified_name);
+    !target_leaf.is_empty() && sym_leaf == target_leaf
+}
+
+/// Compares two dirty-node bitmaps against a shared [`CsrGraphReader`] for direct
+/// overlaps and 1-hop caller/callee adjacency.
+#[allow(clippy::too_many_arguments)]
+pub fn compare_dirty_bitmaps_with_csr(
+    target_a: &str,
+    target_b: &str,
+    base_head_sha: Option<String>,
+    bits_a: &RoaringBitmap,
+    syms_a: &HashMap<u32, SemanticSymbolRef>,
+    bits_b: &RoaringBitmap,
+    syms_b: &HashMap<u32, SemanticSymbolRef>,
+    csr: &CsrGraphReader,
+    limit: usize,
+    truncated: bool,
+) -> SemanticConflictsReport {
+    let empty_delta = TargetConflictDelta::default();
+    compare_dirty_bitmaps_with_csr_and_deltas(
+        target_a,
+        target_b,
+        base_head_sha,
+        None,
+        None,
+        bits_a,
+        syms_a,
+        &empty_delta,
+        bits_b,
+        syms_b,
+        &empty_delta,
+        csr,
+        limit,
+        truncated,
+        None,
+    )
+}
+
+/// Compares two dirty-node bitmaps and overlay delta symbol/edge sets against a shared
+/// [`CsrGraphReader`] for direct overlaps, path-level add/add collisions, and 1-hop
+/// caller/callee adjacency (including newly added files and newly added call edges).
+#[allow(clippy::too_many_arguments)]
+pub fn compare_dirty_bitmaps_with_csr_and_deltas(
+    target_a: &str,
+    target_b: &str,
+    base_head_sha: Option<String>,
+    merge_base_a: Option<String>,
+    merge_base_b: Option<String>,
+    bits_a: &RoaringBitmap,
+    syms_a: &HashMap<u32, SemanticSymbolRef>,
+    delta_a: &TargetConflictDelta,
+    bits_b: &RoaringBitmap,
+    syms_b: &HashMap<u32, SemanticSymbolRef>,
+    delta_b: &TargetConflictDelta,
+    csr: &CsrGraphReader,
+    limit: usize,
+    truncated: bool,
+    diagnostic_note: Option<String>,
+) -> SemanticConflictsReport {
+    let cap = limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
+    let resolve_sym = |nid: u32,
+                       primary: &HashMap<u32, SemanticSymbolRef>,
+                       secondary: &HashMap<u32, SemanticSymbolRef>| {
+        primary
+            .get(&nid)
+            .or_else(|| secondary.get(&nid))
+            .cloned()
+            .unwrap_or_else(|| SemanticSymbolRef {
+                file_path: String::new(),
+                qualified_name: format!("node#{nid}"),
+            })
+    };
+
+    let mut direct_overlap = 0usize;
+    let mut linked_1hop = 0usize;
+    let mut direct_set: BTreeSet<SemanticSymbolRef> = BTreeSet::new();
+    let mut link_set: BTreeSet<SemanticSymbolLink> = BTreeSet::new();
+
+    if !bits_a.is_empty() && !bits_b.is_empty() {
+        let vec_a = bits_a.to_vec();
+        let vec_b = bits_b.to_vec();
+
+        for &u in &vec_a {
+            if bits_b.contains(u) {
+                direct_overlap += 1;
+                direct_set.insert(resolve_sym(u, syms_a, syms_b));
+            }
+            for &target in csr.outgoing_edges(u) {
+                if target != u && bits_b.contains(target) {
+                    linked_1hop += 1;
+                    let caller = resolve_sym(u, syms_a, syms_b);
+                    let callee = resolve_sym(target, syms_b, syms_a);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+        for &v in &vec_b {
+            for &target in csr.outgoing_edges(v) {
+                if target != v && bits_a.contains(target) {
+                    linked_1hop += 1;
+                    let caller = resolve_sym(v, syms_b, syms_a);
+                    let callee = resolve_sym(target, syms_a, syms_b);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+    }
+
+    // Path-level add/add collisions between targets.
+    for path in delta_a.added_files.intersection(&delta_b.added_files) {
+        if direct_set.insert(SemanticSymbolRef {
+            file_path: path.clone(),
+            qualified_name: path.clone(),
+        }) {
+            direct_overlap += 1;
+        }
+    }
+
+    // Direct overlaps on delta-extracted symbols (e.g. concurrent new definitions).
+    for sym in delta_a.delta_symbols.intersection(&delta_b.delta_symbols) {
+        if direct_set.insert(sym.clone()) {
+            direct_overlap += 1;
+        }
+    }
+
+    // Merge delta call edges against base CSR dirty symbols and delta symbols of the
+    // opposite target.
+    if !delta_a.delta_call_edges.is_empty() {
+        let mut dirty_syms_b: Vec<&SemanticSymbolRef> = syms_b.values().collect();
+        dirty_syms_b.extend(delta_b.delta_symbols.iter());
+        for edge in &delta_a.delta_call_edges {
+            for callee in &dirty_syms_b {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee)
+                    && link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    })
+                {
+                    linked_1hop += 1;
+                }
+            }
+        }
+    }
+    if !delta_b.delta_call_edges.is_empty() {
+        let mut dirty_syms_a: Vec<&SemanticSymbolRef> = syms_a.values().collect();
+        dirty_syms_a.extend(delta_a.delta_symbols.iter());
+        for edge in &delta_b.delta_call_edges {
+            for callee in &dirty_syms_a {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee)
+                    && link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    })
+                {
+                    linked_1hop += 1;
+                }
+            }
+        }
+    }
+
+    let has_conflicts = direct_overlap > 0 || linked_1hop > 0;
+    let status = if has_conflicts { "conflicts" } else { "clean" };
+    let relation = if direct_overlap > 0 {
+        Some("same_csr_node".to_string())
+    } else if linked_1hop > 0 {
+        Some("caller_callee_1hop".to_string())
+    } else {
+        None
+    };
+
+    let direct_truncated = direct_set.len() > cap;
+    let links_truncated = link_set.len() > cap;
+    let direct_symbols: Vec<SemanticSymbolRef> = direct_set.into_iter().take(cap).collect();
+    let caller_callee_links: Vec<SemanticSymbolLink> = link_set.into_iter().take(cap).collect();
+
+    SemanticConflictsReport {
+        target_a: target_a.to_string(),
+        target_b: target_b.to_string(),
+        base_head_sha,
+        merge_base_a,
+        merge_base_b,
+        status: status.to_string(),
+        verified: true,
+        csr_graph_available: true,
+        csr_generation: Some(csr.generation()),
+        degraded_reason: None,
+        diagnostic_note,
+        has_conflicts: Some(has_conflicts),
+        relation,
+        direct_dirty_node_overlap: direct_overlap,
+        caller_callee_linked_nodes: linked_1hop,
+        direct_symbols,
+        caller_callee_links,
+        diagnostics_truncated: direct_truncated || links_truncated,
+        truncated,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Roaring Bitmap Implementation (No external dependency)
@@ -229,6 +814,21 @@ pub struct WorktreeOverlay {
     pub added_extractions: HashMap<String, Extraction>,
     /// Added or modified dependency edges in the worktree.
     pub delta_edges: Vec<OverlayEdge>,
+    /// Per-path tombstoned symbol qualified names so individual paths can be
+    /// re-patched or cleared without a full overlay rebuild.
+    #[serde(default)]
+    tombstoned_symbols_by_path: HashMap<String, Vec<String>>,
+    /// Reference counts for path-owned symbol tombstones (handles the edge case
+    /// where two paths ever tombstone the same qualified name).
+    #[serde(default)]
+    tombstoned_symbol_counts: HashMap<String, usize>,
+    /// Per-path delta edges tagged with an insertion sequence number matching
+    /// SQLite's `delta_edges ORDER BY id` order.
+    #[serde(default)]
+    delta_edges_by_path: HashMap<String, (u64, Vec<OverlayEdge>)>,
+    /// Monotonic sequence counter for `delta_edges_by_path`.
+    #[serde(default)]
+    delta_edges_seq: u64,
 }
 
 impl WorktreeOverlay {
@@ -242,6 +842,10 @@ impl WorktreeOverlay {
             modified_files: HashMap::new(),
             added_extractions: HashMap::new(),
             delta_edges: Vec::new(),
+            tombstoned_symbols_by_path: HashMap::new(),
+            tombstoned_symbol_counts: HashMap::new(),
+            delta_edges_by_path: HashMap::new(),
+            delta_edges_seq: 0,
         }
     }
 
@@ -300,6 +904,155 @@ impl WorktreeOverlay {
     /// Add an edge into the delta overlay.
     pub fn add_edge(&mut self, edge: OverlayEdge) {
         self.delta_edges.push(edge);
+    }
+
+    fn clear_path_tombstoned_symbols(&mut self, path: &str) {
+        let Some(old_syms) = self.tombstoned_symbols_by_path.remove(path) else {
+            return;
+        };
+        for sym in old_syms {
+            if let Some(count) = self.tombstoned_symbol_counts.get_mut(&sym) {
+                if *count <= 1 {
+                    self.tombstoned_symbol_counts.remove(&sym);
+                    self.tombstoned_symbols.remove(&sym);
+                } else {
+                    *count -= 1;
+                }
+            } else {
+                self.tombstoned_symbols.remove(&sym);
+            }
+        }
+    }
+
+    fn set_path_tombstoned_symbols(&mut self, path: &str, symbols: Vec<String>) {
+        self.clear_path_tombstoned_symbols(path);
+        if symbols.is_empty() {
+            return;
+        }
+        for sym in &symbols {
+            *self
+                .tombstoned_symbol_counts
+                .entry(sym.clone())
+                .or_insert(0) += 1;
+            self.tombstoned_symbols.insert(sym.clone());
+        }
+        self.tombstoned_symbols_by_path
+            .insert(path.to_string(), symbols);
+    }
+
+    /// Replace the tracked delta edges for `path` with `edges`, assigning the
+    /// next insertion sequence number so [`Self::rebuild_delta_edges`] matches
+    /// SQLite's `delta_edges ORDER BY id` order.
+    pub fn set_path_edges(&mut self, path: &str, edges: Vec<OverlayEdge>) {
+        if edges.is_empty() {
+            self.delta_edges_by_path.remove(path);
+        } else {
+            self.delta_edges_seq += 1;
+            let seq = self.delta_edges_seq;
+            self.delta_edges_by_path
+                .insert(path.to_string(), (seq, edges));
+        }
+    }
+
+    /// Append one edge belonging to `path` during initial snapshot loading
+    /// (where edges already arrive in `ORDER BY id` order).
+    pub fn append_snapshot_edge(&mut self, path: &str, edge: OverlayEdge) {
+        if let Some((_, list)) = self.delta_edges_by_path.get_mut(path) {
+            list.push(edge.clone());
+        } else {
+            self.delta_edges_seq += 1;
+            let seq = self.delta_edges_seq;
+            self.delta_edges_by_path
+                .insert(path.to_string(), (seq, vec![edge.clone()]));
+        }
+        self.delta_edges.push(edge);
+    }
+
+    /// Rebuild the flat `delta_edges` vector from per-path edges in sequence
+    /// order. Call once after a single-file or batch patch.
+    pub fn rebuild_delta_edges(&mut self) {
+        let mut entries: Vec<(u64, &Vec<OverlayEdge>)> = self
+            .delta_edges_by_path
+            .values()
+            .map(|(seq, edges)| (*seq, edges))
+            .collect();
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        let total: usize = entries.iter().map(|(_, edges)| edges.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for (_, edges) in entries {
+            flat.extend(edges.iter().cloned());
+        }
+        self.delta_edges = flat;
+    }
+
+    /// Incrementally patch `path` as an upserted (modified or added) file.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update so `self.delta_edges` reflects the updated per-path edges.
+    pub fn patch_upserted_file(
+        &mut self,
+        path: &str,
+        cas_hash: String,
+        extraction: Extraction,
+        base_symbols: Option<&BTreeSet<String>>,
+        edges: Vec<OverlayEdge>,
+    ) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.remove(&pb);
+        self.modified_files.insert(pb, cas_hash);
+        let removed_syms: Vec<String> = match base_symbols {
+            Some(base_syms) if !base_syms.is_empty() => {
+                let current_symbols: HashSet<&str> = extraction
+                    .symbols
+                    .iter()
+                    .map(|s| s.qualified_name.as_str())
+                    .collect();
+                base_syms
+                    .iter()
+                    .filter(|sym| !current_symbols.contains(sym.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        self.set_path_tombstoned_symbols(path, removed_syms);
+        self.added_extractions.insert(path.to_string(), extraction);
+        self.set_path_edges(path, edges);
+    }
+
+    /// Incrementally patch `path` as a tombstoned (deleted) file.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update.
+    pub fn patch_tombstoned_file(
+        &mut self,
+        path: &str,
+        tombstone_marker: String,
+        base_symbols: Option<&BTreeSet<String>>,
+    ) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.insert(pb.clone());
+        self.modified_files.insert(pb, tombstone_marker);
+        self.added_extractions.remove(path);
+        let removed_syms: Vec<String> = base_symbols
+            .map(|syms| syms.iter().cloned().collect())
+            .unwrap_or_default();
+        self.set_path_tombstoned_symbols(path, removed_syms);
+        self.delta_edges_by_path.remove(path);
+    }
+
+    /// Incrementally remove `path` from the overlay when it has been reverted
+    /// to match the base snapshot.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update.
+    pub fn clear_path(&mut self, path: &str) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.remove(&pb);
+        self.modified_files.remove(&pb);
+        self.added_extractions.remove(path);
+        self.clear_path_tombstoned_symbols(path);
+        self.delta_edges_by_path.remove(path);
     }
 
     /// Query whether a file is deleted in this worktree overlay.

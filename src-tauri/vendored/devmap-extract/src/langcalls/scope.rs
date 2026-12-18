@@ -31,7 +31,33 @@
 
 use tree_sitter::Node;
 
+use crate::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
 use crate::treesitter::{get_node_text, is_callee_identity};
+
+/// Maximum number of segments recorded in a structured [`ReceiverChain`].
+/// Bounds memory and traversal cost for deeply chained expressions.
+pub(crate) const MAX_CHAIN_SEGMENTS: usize = 16;
+
+/// Finalize a reversed root-to-leaf list of [`ReceiverChainStep`]s into a
+/// structured [`ReceiverChain`].
+///
+/// Returns `None` when the chain is empty, exceeds [`MAX_CHAIN_SEGMENTS`], or
+/// consists solely of a single `Root` binding (which is a plain receiver, not
+/// a chain). A single `Constructor` or `MethodCall` step (e.g.,
+/// `new ServiceBuilder().save()` or `getStore().save()`) is retained so the
+/// resolver can type the call directly without string re-parsing.
+pub(crate) fn finish_value_chain(
+    mut steps_reversed: Vec<ReceiverChainStep>,
+) -> Option<ReceiverChain> {
+    if steps_reversed.is_empty() || steps_reversed.len() > MAX_CHAIN_SEGMENTS {
+        return None;
+    }
+    steps_reversed.reverse();
+    if steps_reversed.len() == 1 && steps_reversed[0].kind == ReceiverChainStepKind::Root {
+        return None;
+    }
+    Some(ReceiverChain::value_chain(steps_reversed))
+}
 
 /// Qualified name of the nearest declaration enclosing `node` that the emitter
 /// names, or `None` at file scope.

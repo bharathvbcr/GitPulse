@@ -1,5 +1,29 @@
 use super::*;
 
+pub(crate) fn is_rust_primitive_or_slice_type(name: &str) -> bool {
+    matches!(
+        name,
+        "[T]"
+            | "str"
+            | "bool"
+            | "char"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
 pub(crate) fn rust_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
@@ -31,6 +55,32 @@ pub(crate) fn rust_type_name(node: Node, source: &str, depth: usize) -> Option<S
             Some(bare.split('<').next().unwrap_or(bare).trim().to_string())
                 .filter(|name| !name.is_empty())
         }
+        "primitive_type" => {
+            let text = get_node_text(node, source);
+            let trimmed = text.trim();
+            matches!(
+                trimmed,
+                "str"
+                    | "bool"
+                    | "char"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "f32"
+                    | "f64"
+            )
+            .then(|| trimmed.to_string())
+        }
+        "slice_type" | "array_type" => Some("[T]".to_string()),
         _ => None,
     }
 }
@@ -285,6 +335,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut blankets = BTreeSet::new();
     let mut complete = true;
     let mut stack = vec![root];
+    let mut walk_cursor = root.walk();
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
             complete = false;
@@ -542,7 +593,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 }
             }
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut walk_cursor, &mut stack);
     }
     for (names, start) in pending_derives {
         if names.iter().any(|name| foreign_derive_names.contains(name)) {
@@ -702,6 +753,221 @@ fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
         previous = crate::parent_index::prev_sibling_of(sibling);
     }
     has_cfg_attr.then_some(RustCfgKind::CfgAttr)
+}
+
+/// Whether a Rust `#[cfg(...)]` predicate requires `test` to be active.
+///
+/// - `test` -> `true`
+/// - `not(...)` -> `false` (specifically ensures `#[cfg(not(test))]` is never
+///   tagged as test-scoped)
+/// - `all(a, b, ...)` -> `true` if any conjunct requires `test` (e.g.
+///   `#[cfg(all(test, feature = "parse"))]`)
+/// - `any(a, b, ...)` -> `true` only if every disjunct requires `test` (so
+///   `#[cfg(any(test, feature = "bench"))]` stays production-scoped)
+pub(crate) fn cfg_predicate_requires_test(expr: &str) -> bool {
+    cfg_predicate_requires_test_inner(expr, 0)
+}
+
+fn cfg_predicate_requires_test_inner(expr: &str, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let expr = expr.trim();
+    if expr == "test" {
+        return true;
+    }
+    let Some(open) = expr.find('(') else {
+        return false;
+    };
+    let Some(args) = expr[open..]
+        .strip_prefix('(')
+        .and_then(|rest| rest.trim_end().strip_suffix(')'))
+    else {
+        return false;
+    };
+    let head = expr[..open].trim();
+    match head {
+        "not" => false,
+        "all" => rust_split_top_level_commas(args)
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .any(|part| cfg_predicate_requires_test_inner(part, depth + 1)),
+        "any" => {
+            let parts: Vec<&str> = rust_split_top_level_commas(args)
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect();
+            !parts.is_empty()
+                && parts
+                    .into_iter()
+                    .all(|part| cfg_predicate_requires_test_inner(part, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a Rust `attribute_item` or `inner_attribute_item` text is a
+/// `#[cfg(...)]` / `#![cfg(...)]` gate that requires `test`.
+///
+/// `#[cfg_attr(test, ...)]` does not gate the item's compilation and returns
+/// `false`.
+fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
+    let body = rust_attribute_body(attr_text);
+    let name_end = body
+        .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .unwrap_or(body.len());
+    if &body[..name_end] != "cfg" {
+        return false;
+    }
+    let rest = body[name_end..].trim();
+    let Some(args) = rest
+        .strip_prefix('(')
+        .and_then(|inner| inner.trim_end().strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_predicate_requires_test(args)
+}
+
+fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
+    let mut previous = crate::parent_index::prev_sibling_of(node);
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                let text = get_node_text(sibling, source);
+                if rust_attribute_is_cfg_test(&text) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = crate::parent_index::prev_sibling_of(sibling);
+    }
+    false
+}
+
+/// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
+/// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
+///
+/// Returns `None` if the walk deadline passes.
+pub(super) fn collect_rust_cfg_test_spans(
+    root: Node,
+    source: &str,
+) -> Option<(Vec<(usize, usize)>, bool)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut file_is_cfg_test = false;
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
+            return None;
+        }
+        visited += 1;
+        match node.kind() {
+            "inner_attribute_item" => {
+                let text = get_node_text(node, source);
+                if rust_attribute_is_cfg_test(&text) {
+                    if let Some(parent) = node.parent() {
+                        if parent.kind() == "source_file" {
+                            file_is_cfg_test = true;
+                        } else {
+                            spans.push((parent.start_byte(), parent.end_byte()));
+                        }
+                    }
+                }
+            }
+            "mod_item"
+            | "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "impl_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "macro_definition"
+            | "use_declaration"
+            | "foreign_mod_item"
+            | "extern_crate_declaration"
+            | "associated_type"
+            | "function_signature_item"
+            | "field_declaration"
+                if rust_item_has_cfg_test_attr(node, source) =>
+            {
+                spans.push((node.start_byte(), node.end_byte()));
+            }
+            _ => {}
+        }
+        push_named_children(node, &mut cursor, &mut stack);
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    Some((spans, file_is_cfg_test))
+}
+
+/// Tag every symbol in `extraction` that lives inside a test scope:
+/// - a test file (`WiringKind::TestFile`) or `#![cfg(test)]` file;
+/// - a Rust `#[cfg(test)]` module or item (excluding `#[cfg(not(test))]`);
+/// - a test-harness entry point (`is_test_harness_reason`), plus any symbol
+///   nested inside its span.
+pub(super) fn stamp_test_scopes(
+    extraction: &mut Extraction,
+    rust_cfg_test_spans: &[(usize, usize)],
+    rust_file_is_cfg_test: bool,
+) {
+    let is_test_file = rust_file_is_cfg_test
+        || extraction
+            .wiring
+            .iter()
+            .any(|w| w.kind == WiringKind::TestFile);
+    if is_test_file {
+        for sym in &mut extraction.symbols {
+            sym.is_test_scoped = true;
+        }
+        return;
+    }
+
+    let test_harness_targets: HashSet<String> = extraction
+        .wiring
+        .iter()
+        .filter(|w| {
+            w.kind == WiringKind::RuntimeEntryPoint
+                && crate::wiring::is_test_harness_reason(&w.details)
+        })
+        .map(|w| w.target_symbol.clone())
+        .collect();
+
+    if test_harness_targets.is_empty() && rust_cfg_test_spans.is_empty() {
+        return;
+    }
+
+    let harness_spans: Vec<(usize, usize)> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.kind != SymbolKind::File && test_harness_targets.contains(&sym.qualified_name)
+        })
+        .map(|sym| (sym.span.start_byte, sym.span.end_byte))
+        .collect();
+
+    for sym in &mut extraction.symbols {
+        if sym.kind == SymbolKind::File {
+            continue;
+        }
+        let in_harness = test_harness_targets.contains(&sym.qualified_name)
+            || harness_spans
+                .iter()
+                .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e);
+        let in_cfg_test = rust_cfg_test_spans
+            .iter()
+            .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e);
+        if in_harness || in_cfg_test {
+            sym.is_test_scoped = true;
+        }
+    }
 }
 
 /// The std derives that emit an `impl` and nothing else.
@@ -1590,7 +1856,7 @@ pub(super) fn c_param_name(node: Node, source: &str, depth: usize) -> Option<Str
 
 /// Bare type name for a C-family parameter type, unwrapping pointers and
 /// references so `S *` / `S&` / `const S` dispatch on `S`.
-pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
+pub(crate) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -1600,8 +1866,10 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
             (!text.is_empty()).then_some(text)
         }
         "type_descriptor" | "qualified_identifier" | "scoped_type_identifier" => {
-            if let Some(name) = get_child_text(node, "name", source).filter(|n| !n.is_empty()) {
-                return Some(name);
+            if let Some(name_node) = node.child_by_field_name("name") {
+                if let Some(name) = c_type_name(name_node, source, depth + 1) {
+                    return Some(name);
+                }
             }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -1702,7 +1970,11 @@ pub(crate) fn go_type_qualifier(node: Node, source: &str, depth: usize) -> Optio
 /// what an import can be matched against. `crate::`, `self::` and `super::`
 /// roots are returned as written and simply never match an external import,
 /// which is the correct outcome for an in-corpus path.
-pub(super) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Option<String> {
+/// The qualifying module path a written Rust type carries, or `None` for a
+/// bare type (`&std::sync::mpsc::Receiver<()>` -> `Some("std::sync::mpsc")`,
+/// `crate::foo::Bar` -> `Some("crate::foo")`, `&reqwest::Client` ->
+/// `Some("reqwest")`).
+pub(crate) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -1717,10 +1989,28 @@ pub(super) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Opt
         // `std`.
         "generic_type" => rust_generic_identity_node(node, source)
             .and_then(|inner| rust_type_qualifier(inner, source, depth + 1)),
+        "dynamic_type" | "abstract_type" => node
+            .child_by_field_name("trait")
+            .filter(|bound| {
+                matches!(
+                    bound.kind(),
+                    "type_identifier" | "scoped_type_identifier" | "generic_type"
+                )
+            })
+            .and_then(|bound| rust_type_qualifier(bound, source, depth + 1)),
         "scoped_type_identifier" => {
-            let text = get_node_text(node, source);
-            let root = text.split("::").next().unwrap_or_default().trim();
-            (!root.is_empty()).then(|| root.to_string())
+            if let Some(path) = node.child_by_field_name("path") {
+                let raw = get_node_text(path, source);
+                let normalized: String = raw
+                    .split("::")
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("::");
+                (!normalized.is_empty()).then_some(normalized)
+            } else {
+                let raw = get_node_text(node, source);
+                raw.trim_start().starts_with("::").then(|| "::".to_string())
+            }
         }
         _ => None,
     }
