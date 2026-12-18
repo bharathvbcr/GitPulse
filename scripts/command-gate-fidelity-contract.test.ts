@@ -44,6 +44,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_create_branch: "GitWriter::create_branch_argv builds the line the gate judges and create_branch runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_branch: "GitWriter::delete_branch_argv builds the line the gate judges and delete_branch (and its ledger journal) runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_rename_branch: "GitWriter::rename_branch_argv builds the line the gate judges and rename_branch runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_set_branch_upstream: "GitWriter::set_branch_upstream_argv builds the line the gate judges and set_branch_upstream runs; commands/parity_tests.rs asserts judged == spawned",
+  cmd_unset_branch_upstream: "GitWriter::unset_branch_upstream_argv builds the line the gate judges and unset_branch_upstream runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_create_tag: "GitWriter::create_tag_argv builds the line the gate judges and create_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_delete_tag: "GitWriter::delete_tag_argv builds the line the gate judges and delete_tag runs; commands/parity_tests.rs asserts judged == spawned",
   cmd_publish_release: "create_tag_argv and push_tag_argv build the two lines the gate judges, and create_tag and push_tag_with_policy run them; commands/parity_tests.rs asserts judged == spawned",

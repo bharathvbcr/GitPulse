@@ -13,7 +13,8 @@
   import { mergeRef, type MergeMode, type MergeRequest } from "../branches/mergeSelection";
   import type { SetUpstreamRequest } from "../branches/upstreamSelection";
   import LazyMount from "./LazyMount.svelte";
-  import { loadMergeBranchDialog, loadSetUpstreamDialog } from "./lazyLoaders";
+  import { loadMergeBranchDialog } from "./lazyLoaders";
+  import { loadSetUpstreamDialog } from "./lazyLoaders";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
   import {
     branchLeafName,
