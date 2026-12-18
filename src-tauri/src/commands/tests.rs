@@ -2124,3 +2124,274 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
 }
+
+#[test]
+fn commit_template_reads_relative_absolute_and_handles_missing_or_oversized() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let git_cfg = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git config runs");
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+
+    // Unset -> None
+    assert_eq!(GitReader::commit_template(&root).unwrap(), None);
+
+    // Relative template path resolved against repository root
+    std::fs::write(dir.path().join(".gitmessage"), "feat: \n\n# body\n").unwrap();
+    git_cfg(&["config", "commit.template", ".gitmessage"]);
+    assert_eq!(
+        GitReader::commit_template(&root).unwrap().as_deref(),
+        Some("feat: \n\n# body\n")
+    );
+    assert_eq!(
+        tauri::async_runtime::block_on(cmd_commit_template(root.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("feat: \n\n# body\n")
+    );
+
+    // Absolute template path
+    let abs_dir = tempfile::TempDir::new().unwrap();
+    let abs_file = abs_dir.path().join("global-template.txt");
+    std::fs::write(&abs_file, "fix: summary\n").unwrap();
+    git_cfg(&[
+        "config",
+        "commit.template",
+        abs_file.to_string_lossy().as_ref(),
+    ]);
+    assert_eq!(
+        GitReader::commit_template(&root).unwrap().as_deref(),
+        Some("fix: summary\n")
+    );
+
+    // Missing file -> Ok(None) instead of blocking commits
+    git_cfg(&["config", "commit.template", "does-not-exist.txt"]);
+    assert_eq!(GitReader::commit_template(&root).unwrap(), None);
+
+    // Oversized (> 64 KiB) -> Ok(None) instead of blocking commits
+    let oversized = vec![b'a'; 64 * 1024 + 1];
+    std::fs::write(dir.path().join("huge.txt"), oversized).unwrap();
+    git_cfg(&["config", "commit.template", "huge.txt"]);
+    assert_eq!(GitReader::commit_template(&root).unwrap(), None);
+}
+
+#[test]
+fn commit_argv_emits_allow_empty_and_reset_author_and_rejects_reset_without_amend() {
+    assert_eq!(
+        GitWriter::commit_argv("chore: trigger ci", false, true, false).unwrap(),
+        vec!["git", "commit", "-m", "chore: trigger ci", "--allow-empty"]
+    );
+    assert_eq!(
+        GitWriter::commit_argv("feat: update", true, false, true).unwrap(),
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "feat: update",
+            "--amend",
+            "--reset-author"
+        ]
+    );
+    assert_eq!(
+        GitWriter::commit_argv("", true, true, true).unwrap(),
+        vec![
+            "git",
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--allow-empty",
+            "--reset-author"
+        ]
+    );
+    let err = GitWriter::commit_argv("feat: bad", false, false, true)
+        .expect_err("reset_author without amend must be rejected");
+    assert!(
+        err.message().to_lowercase().contains("amend"),
+        "expected clear amend error, got: {}",
+        err.message()
+    );
+}
+
+#[test]
+fn cmd_commit_supports_allow_empty_and_amend_reset_author() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let git_run = |args: &[&str]| -> String {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Configure an explicit non-fixture identity for the new author.
+    git_run(&["config", "user.name", "New Author"]);
+    git_run(&["config", "user.email", "new.author@waylode.dev"]);
+
+    // 1. Create an empty commit with zero staged files via cmd_commit(allow_empty = Some(true)).
+    let before_count: usize = git_run(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    let res = tauri::async_runtime::block_on(cmd_commit(
+        root.clone(),
+        "chore: empty trigger".into(),
+        false,
+        None,
+        Some(true),
+        Some(false),
+    ))
+    .expect("empty commit should succeed with allow_empty = true");
+    assert!(!res.output.is_empty());
+    let after_count: usize = git_run(&["rev-list", "--count", "HEAD"]).parse().unwrap();
+    assert_eq!(after_count, before_count + 1);
+    assert_eq!(
+        git_run(&["log", "-1", "--format=%s"]),
+        "chore: empty trigger"
+    );
+
+    // 2. Reject reset_author when amend is false.
+    let err = tauri::async_runtime::block_on(cmd_commit(
+        root.clone(),
+        "chore: bad".into(),
+        false,
+        None,
+        Some(true),
+        Some(true),
+    ))
+    .expect_err("reset_author without amend must fail");
+    assert!(err.message.to_lowercase().contains("amend"));
+
+    // 3. Create a commit with an old author and old timestamp, then amend with reset_author = true.
+    std::fs::write(dir.path().join("authored.txt"), "v1\n").unwrap();
+    git_run(&["add", "authored.txt"]);
+    let mut old_commit = std::process::Command::new("git");
+    crate::test_support::pin_git(&mut old_commit);
+    let old_out = old_commit
+        .args(["commit", "-m", "old authored commit"])
+        .current_dir(dir.path())
+        .env("GIT_AUTHOR_NAME", "Old Author")
+        .env("GIT_AUTHOR_EMAIL", "old.author@waylode.dev")
+        .env("GIT_AUTHOR_DATE", "2020-01-02T03:04:05Z")
+        .env("GIT_COMMITTER_NAME", "Old Author")
+        .env("GIT_COMMITTER_EMAIL", "old.author@waylode.dev")
+        .output_locked()
+        .expect("old commit runs");
+    assert!(old_out.status.success());
+    let old_date = git_run(&["log", "-1", "--format=%at"]);
+    assert_eq!(
+        git_run(&["log", "-1", "--format=%an <%ae>"]),
+        "Old Author <old.author@waylode.dev>"
+    );
+
+    tauri::async_runtime::block_on(cmd_commit(
+        root.clone(),
+        "amended with reset author".into(),
+        true,
+        None,
+        Some(false),
+        Some(true),
+    ))
+    .expect("amend with reset_author should succeed");
+
+    assert_eq!(
+        git_run(&["log", "-1", "--format=%an <%ae>"]),
+        "New Author <new.author@waylode.dev>"
+    );
+    let new_date = git_run(&["log", "-1", "--format=%at"]);
+    assert_ne!(
+        new_date, old_date,
+        "author timestamp must update on --reset-author"
+    );
+}
+
+#[test]
+fn commit_composer_timing_benchmark() {
+    use crate::engine::git_writer::SecretPolicy;
+    use std::time::Instant;
+
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let git_run = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut command);
+        let out = command
+            .args(args)
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git runs");
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+
+    git_run(&["config", "user.name", "Bench Author"]);
+    git_run(&["config", "user.email", "bench.author@waylode.dev"]);
+    std::fs::write(dir.path().join(".gitmessage"), "feat: \n\n# template\n").unwrap();
+    git_run(&["config", "commit.template", ".gitmessage"]);
+
+    const RUNS: usize = 12;
+    let mut template_ms = Vec::with_capacity(RUNS);
+    let mut allow_empty_ms = Vec::with_capacity(RUNS);
+    let mut reset_author_ms = Vec::with_capacity(RUNS);
+
+    for i in 0..RUNS {
+        let t0 = Instant::now();
+        let tpl = GitReader::commit_template(&root).unwrap();
+        template_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert!(tpl.is_some());
+
+        let t1 = Instant::now();
+        GitWriter::commit_with_options(
+            &root,
+            &format!("bench: empty {i}"),
+            false,
+            true,
+            false,
+            SecretPolicy::Enforce,
+        )
+        .unwrap();
+        allow_empty_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+        let t2 = Instant::now();
+        GitWriter::commit_with_options(
+            &root,
+            &format!("bench: reset {i}"),
+            true,
+            true,
+            true,
+            SecretPolicy::Enforce,
+        )
+        .unwrap();
+        reset_author_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let stats = |mut samples: Vec<f64>| -> (f64, f64, f64) {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let mid = samples.len() / 2;
+        let median = if samples.len() % 2 == 0 {
+            (samples[mid - 1] + samples[mid]) / 2.0
+        } else {
+            samples[mid]
+        };
+        (median, samples[0], *samples.last().unwrap())
+    };
+
+    let (t_med, t_min, t_max) = stats(template_ms);
+    let (e_med, e_min, e_max) = stats(allow_empty_ms);
+    let (r_med, r_min, r_max) = stats(reset_author_ms);
+    eprintln!(
+        "BENCHMARK ({RUNS} runs): commit_template median={t_med:.2}ms (min={t_min:.2}ms, max={t_max:.2}ms) | allow_empty median={e_med:.2}ms (min={e_min:.2}ms, max={e_max:.2}ms) | amend_reset_author median={r_med:.2}ms (min={r_min:.2}ms, max={r_max:.2}ms)"
+    );
+}

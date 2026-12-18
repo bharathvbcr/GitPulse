@@ -732,6 +732,7 @@ pub fn run() {
             cmd_stage_selective_patch,
             cmd_unstage_selective_patch,
             cmd_commit,
+            cmd_commit_template,
             cmd_quick_commit,
             cmd_checkout_branch,
             cmd_checkout_detached,

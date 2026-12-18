@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import {
     harnessStore,
@@ -10,7 +11,15 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import {
+    Send,
+    Sparkles,
+    AlertTriangle,
+    ShieldCheck,
+    ShieldAlert,
+    Loader,
+    FileText,
+  } from "@lucide/svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import Checkbox from "./Checkbox.svelte";
@@ -66,6 +75,9 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let includeUnstaged = $state(false);
+  let allowEmpty = $state(false);
+  let resetAuthor = $state(false);
+  let commitTemplateText = $state<string | null>(null);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -82,7 +94,7 @@
   let quickCommit = $derived(includeUnstaged && !isAmending);
   let commitCount = $derived(quickCommit ? dirtyCount : stagedFiles.length);
   let nothingToCommit = $derived(
-    quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
+    quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && !allowEmpty,
   );
   let commitDisabled = $derived(
     !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
@@ -92,7 +104,9 @@
       ? AGENT_COMMIT_CLEAN
       : quickCommit
         ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+        : allowEmpty && stagedFiles.length === 0 && !isAmending
+          ? `Create empty commit (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -168,6 +182,9 @@
     () => $currentRepoPath,
     () => {
       includeUnstaged = false;
+      allowEmpty = false;
+      resetAuthor = false;
+      commitTemplateText = null;
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -184,6 +201,44 @@
       blastLoading = false;
     },
   );
+
+  // Load `commit.template` whenever the active repository changes, prefilling
+  // the draft only when it is empty so typed text is never clobbered. Stale
+  // responses across tab switches are discarded via `tabScope`.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      const epoch = tabScope.epoch;
+      commitTemplateText = null;
+      if (!repo) return;
+      void repoStore
+        .commitTemplate()
+        .then((template) => {
+          if (!tabScope.isCurrent(epoch)) return;
+          commitTemplateText = template;
+          if (template && !get(commitDraft).trim()) {
+            commitDraft.set(template);
+          }
+        })
+        .catch(() => {
+          if (tabScope.isCurrent(epoch)) commitTemplateText = null;
+        });
+    });
+  });
+
+  // Clearing Amend programmatically (e.g. from another surface) also clears
+  // Reset author so the flag can never linger onto a non-amend commit.
+  $effect(() => {
+    if (!isAmending && resetAuthor) {
+      resetAuthor = false;
+    }
+  });
+
+  function reloadTemplate() {
+    if (!commitTemplateText) return;
+    commitDraft.set(commitTemplateText);
+    void focusMessage();
+  }
 
   async function generateMessage() {
     const path = $repoStore.currentPath;
@@ -226,6 +281,8 @@
     }
     commitDraft.set("");
     repoStore.setAmending(false);
+    allowEmpty = false;
+    resetAuthor = false;
     generation = null;
   }
 
@@ -240,7 +297,7 @@
     lastAttemptQuick = useQuick;
     if (!message) return;
     if (conflictedCount > 0) return;
-    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
+    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && !allowEmpty) return;
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
@@ -248,7 +305,7 @@
       await finishCommit(
         useQuick
           ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          : await repoStore.commit(message, isAmending, allowSecrets, allowEmpty, isAmending && resetAuthor),
         epoch,
       );
     } finally {
@@ -268,6 +325,7 @@
     event.preventDefault();
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
+      allowEmpty = false;
       void handleCommit(true);
       return;
     }
@@ -284,32 +342,47 @@
      surface step mark it off the list above (no rule), and the sidebar's own
      rounded edge clips its bottom. -->
 <div class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0">
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-2">
     <span class="gp-label">Commit</span>
-    <button
-      type="button"
-      onclick={generateMessage}
-      disabled={isGenerating || stagedFiles.length === 0}
-      title={stagedFiles.length === 0
-        ? "Stage a change to describe"
-        : aiReady
-          ? `Write a message for the staged diff with ${aiTarget}`
-          : $aiReadiness.target === "cloud"
-            ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
-          : appleReady(apple)
-            ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
-            : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
-      class="gp-btn"
-      data-size="sm"
-    >
-      {#if isGenerating}
-        <Loader size={12} class="animate-spin" />
-        <span>Writing…</span>
-      {:else}
-        <Sparkles size={12} />
-        <span>Generate</span>
+    <div class="flex items-center gap-1.5">
+      {#if commitTemplateText}
+        <button
+          type="button"
+          onclick={reloadTemplate}
+          title="Load this repository's commit.template into the message box"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="ghost"
+        >
+          <FileText size={12} />
+          <span>Template</span>
+        </button>
       {/if}
-    </button>
+      <button
+        type="button"
+        onclick={generateMessage}
+        disabled={isGenerating || stagedFiles.length === 0}
+        title={stagedFiles.length === 0
+          ? "Stage a change to describe"
+          : aiReady
+            ? `Write a message for the staged diff with ${aiTarget}`
+            : $aiReadiness.target === "cloud"
+              ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
+            : appleReady(apple)
+              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
+              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
+        class="gp-btn"
+        data-size="sm"
+      >
+        {#if isGenerating}
+          <Loader size={12} class="animate-spin" />
+          <span>Writing…</span>
+        {:else}
+          <Sparkles size={12} />
+          <span>Generate</span>
+        {/if}
+      </button>
+    </div>
   </div>
 
   {#if stagedFiles.length > 0}
@@ -548,7 +621,34 @@
         <Checkbox
           label="Amend"
           checked={isAmending}
-          onchange={(next) => repoStore.setAmending(next)}
+          onchange={(next) => {
+            repoStore.setAmending(next);
+            if (!next) resetAuthor = false;
+          }}
+        />
+      </span>
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Update the amended commit's author and timestamp to your current identity (--reset-author)"
+      >
+        <Checkbox
+          label="Reset author"
+          ariaLabel="Reset commit author and timestamp when amending"
+          checked={resetAuthor}
+          disabled={!isAmending}
+          onchange={(next) => (resetAuthor = next)}
+        />
+      </span>
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Allow creating a commit with no staged changes (--allow-empty)"
+      >
+        <Checkbox
+          label="Allow empty"
+          ariaLabel="Allow creating an empty commit with no staged changes"
+          checked={allowEmpty}
+          disabled={quickCommit}
+          onchange={(next) => (allowEmpty = next)}
         />
       </span>
       <span
@@ -560,7 +660,10 @@
           ariaLabel="Include unstaged files in this commit"
           checked={includeUnstaged}
           disabled={isAmending}
-          onchange={(next) => (includeUnstaged = next)}
+          onchange={(next) => {
+            includeUnstaged = next;
+            if (next) allowEmpty = false;
+          }}
         />
       </span>
     </div>

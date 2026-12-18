@@ -1495,14 +1495,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo.join(".githooks/pre-commit").is_file()
     }
 
-    fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
+    fn refuse_fixture_identity(
+        repo: &Path,
+        amend: bool,
+        reset_author: bool,
+    ) -> Result<(), CommandError> {
         if !Self::guards_fixture_identity(repo) {
             return Ok(());
         }
-        // An amend keeps the existing author unless --reset-author is passed,
-        // and this writer never passes it. `git var` outside the hook reports
-        // the configured identity, not the author the amend will preserve.
-        if amend {
+        // An amend keeps the existing author unless --reset-author is passed.
+        // `git var` outside the hook reports the configured identity, not the
+        // author the amend will preserve; when --reset-author is passed, Git
+        // replaces the author with GIT_AUTHOR_IDENT, which is checked below.
+        if amend && !reset_author {
             let existing = git_text(repo, &["log", "-1", "--format=%ae"])?;
             Self::refuse_email("author", existing.trim())?;
         }
@@ -1633,7 +1638,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// identity must be configured, and it must not be the test fixture's.
     pub(crate) fn require_commit_identity(repo: &Path) -> Result<(), CommandError> {
         Self::require_identity(repo)?;
-        Self::refuse_fixture_identity(repo, false)
+        Self::refuse_fixture_identity(repo, false, false)
     }
 
     /// Restores the checkout at `repo` after a merge this call started failed
@@ -1821,6 +1826,40 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::identity_in(&repo)
     }
 
+    /// Exact `git commit ...` argv for `(message, amend, allow_empty, reset_author)`.
+    ///
+    /// Both the command gate (`cmd_commit`) and [`Self::commit_inner`] build
+    /// from this function so the judged command line is always the line that
+    /// executes. Rejects `reset_author == true` when `amend == false`.
+    pub fn commit_argv(
+        message: &str,
+        amend: bool,
+        allow_empty: bool,
+        reset_author: bool,
+    ) -> Result<Vec<String>, CommandError> {
+        if reset_author && !amend {
+            return Err("Cannot reset author without amending an existing commit".into());
+        }
+        let mut args = vec!["git".to_string(), "commit".to_string()];
+        if amend && message.is_empty() {
+            args.push("--amend".into());
+            args.push("--no-edit".into());
+        } else {
+            args.push("-m".into());
+            args.push(message.to_string());
+            if amend {
+                args.push("--amend".into());
+            }
+        }
+        if allow_empty {
+            args.push("--allow-empty".into());
+        }
+        if reset_author {
+            args.push("--reset-author".into());
+        }
+        Ok(args)
+    }
+
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
         Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
     }
@@ -1834,6 +1873,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_options(repo_path, message, amend, false, false, secrets)
+    }
+
+    /// [`Self::commit_with_policy`] with explicit `allow_empty` (`--allow-empty`)
+    /// and `reset_author` (`--reset-author`, valid only when `amend` is `true`).
+    pub fn commit_with_options(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        allow_empty: bool,
+        reset_author: bool,
+        secrets: SecretPolicy,
+    ) -> Result<String, CommandError> {
+        if reset_author && !amend {
+            return Err("Cannot reset author without amending an existing commit".into());
+        }
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
@@ -1844,22 +1899,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        Self::commit_inner(&repo, message, amend, allow_empty, reset_author)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::refuse_fixture_identity(repo, amend)?;
-        let mut args = vec!["commit"];
-        if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
-        } else {
-            args.push("-m");
-            args.push(message);
-            if amend {
-                args.push("--amend");
-            }
-        }
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        allow_empty: bool,
+        reset_author: bool,
+    ) -> Result<String, CommandError> {
+        Self::refuse_fixture_identity(repo, amend, reset_author)?;
+        let owned = Self::commit_argv(message, amend, allow_empty, reset_author)?;
+        let args: Vec<&str> = owned.iter().skip(1).map(String::as_str).collect();
         git_text(repo, &args)
     }
 
@@ -1910,7 +1962,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, false, false, false)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -2723,7 +2775,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if steps.is_empty() {
             return Err("Rebase sequence is empty".into());
         }
-        Self::refuse_fixture_identity(&repo, false)?;
+        Self::refuse_fixture_identity(&repo, false, false)?;
         validate_rebase_plan(steps)?;
         for step in steps {
             validate_oid_or_revision(&step.commit_id)?;
@@ -2775,7 +2827,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true)?;
+                        Self::commit_inner(&repo, "", true, false, false)?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -2797,7 +2849,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
+                        Self::commit_inner(&repo, &message, true, false, false)?;
                     }
                 }
             }
@@ -3252,7 +3304,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A pull that does not fast-forward records a merge or replays local
         // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
+        Self::refuse_fixture_identity(&repo, false, false)?;
         git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
     }
 
@@ -3439,7 +3491,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         // Only a fast-forward-only merge is guaranteed to write no commit.
         if mode != MergeMode::FfOnly {
-            Self::refuse_fixture_identity(&repo, false)?;
+            Self::refuse_fixture_identity(&repo, false, false)?;
         }
         let argv = Self::merge_argv(branch_name, mode);
         gate(&argv)?;
@@ -3611,7 +3663,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             )
             .into());
         }
-        Self::refuse_fixture_identity(repo_canon, false)?;
+        Self::refuse_fixture_identity(repo_canon, false, false)?;
         // Fail closed if `symbolic-ref HEAD` cannot be read.
         let _ = crate::engine::git_reader::head_branch(repo_canon)?;
 
@@ -3866,7 +3918,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .into());
         }
         // A restack re-commits every replayed commit as the configured committer.
-        Self::refuse_fixture_identity(repo_canon, false)?;
+        Self::refuse_fixture_identity(repo_canon, false, false)?;
 
         // symbolic-ref fails on detached HEAD; then there is no branch to restore.
         // A refused read is an error, never "detached": the restore below
@@ -3993,7 +4045,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::create_tag_argv(tag_name, commit_id, message)?;
         // An annotated tag records the configured identity as its tagger.
         if message.is_some() {
-            Self::refuse_fixture_identity(&repo, false)?;
+            Self::refuse_fixture_identity(&repo, false, false)?;
         }
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
@@ -4178,7 +4230,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // A replayed commit keeps its author but records the configured
         // committer; `--no-commit` records nothing.
         if !no_commit {
-            Self::refuse_fixture_identity(&repo, false)?;
+            Self::refuse_fixture_identity(&repo, false, false)?;
         }
         let argv = Self::replay_argv(subcommand, commits, no_commit);
         git_text(&repo, &argv[1..])

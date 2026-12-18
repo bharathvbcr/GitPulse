@@ -2599,6 +2599,69 @@ impl GitReader {
         Ok(stdout.split('\0').any(|p| !p.is_empty() && p == file_path))
     }
 
+    /// Reads the repository's configured `commit.template` file, or `None` when
+    /// unset, missing, unreadable, non-regular, or larger than 64 KiB.
+    ///
+    /// Relative paths are resolved against the validated repository root;
+    /// `--type=path` expands `~/` automatically. Failures reading the template
+    /// file return `Ok(None)` so a broken template never blocks committing.
+    pub fn commit_template(repo_path: &str) -> Result<Option<String>, CommandError> {
+        const COMMIT_TEMPLATE_CAP: usize = 64 * 1024;
+
+        let repo = validate_repo_git_safe(repo_path)?;
+        let run = git_cli::git_captured(
+            &repo,
+            &["config", "--type=path", "--get", "commit.template"],
+        )?
+        .require_complete("git config --get commit.template")?;
+        if !run.success {
+            if run.status_code == 1 {
+                return Ok(None);
+            }
+            let detail = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(format!("Failed to read commit.template config: {detail}").into());
+        }
+
+        let raw = String::from_utf8_lossy(&run.stdout);
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let configured = PathBuf::from(trimmed);
+        let template_path = if configured.is_absolute() {
+            configured
+        } else {
+            repo.join(configured)
+        };
+
+        let Ok(meta) = std::fs::metadata(&template_path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() > COMMIT_TEMPLATE_CAP as u64 {
+            return Ok(None);
+        }
+
+        let Ok(file) = std::fs::File::open(&template_path) else {
+            return Ok(None);
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(COMMIT_TEMPLATE_CAP as u64 + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if buf.len() > COMMIT_TEMPLATE_CAP || buf.is_empty() {
+            return Ok(None);
+        }
+        let Ok(text) = String::from_utf8(buf) else {
+            return Ok(None);
+        };
+        Ok(Some(text))
+    }
+
     pub fn knowledge_report(
         repo_path: &str,
         max_files: Option<usize>,

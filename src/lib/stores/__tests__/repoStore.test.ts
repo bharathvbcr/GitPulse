@@ -2827,6 +2827,58 @@ describe("repoStore diff selection", () => {
     expect(outcome.error).toContain("conflict");
     expect(get(store).error).toContain("conflict");
   });
+
+  it("commit forwards allowEmpty and resetAuthor flags to cmd_commit", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        calls.push({ ...(args ?? {}) });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/flags");
+
+    const emptyOutcome = await store.commit("chore: empty", false, false, true, false);
+    expect(emptyOutcome.ok).toBe(true);
+    const resetOutcome = await store.commit("fix: re-author", true, false, false, true);
+    expect(resetOutcome.ok).toBe(true);
+
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/flags",
+        message: "chore: empty",
+        amend: false,
+        allowSecrets: false,
+        allowEmpty: true,
+        resetAuthor: false,
+      },
+      {
+        repoPath: "/r/flags",
+        message: "fix: re-author",
+        amend: true,
+        allowSecrets: false,
+        allowEmpty: false,
+        resetAuthor: true,
+      },
+    ]);
+  });
+
+  it("commitTemplate invokes cmd_commit_template for the active repository", async () => {
+    const seen: string[] = [];
+    const invoke = makeInvoke({
+      cmd_commit_template: async (_cmd, args) => {
+        seen.push(String(args?.repoPath));
+        return "feat: \n\n# template\n" as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    expect(await store.commitTemplate()).toBeNull();
+
+    await store.openRepo("/r/templated");
+    expect(await store.commitTemplate()).toBe("feat: \n\n# template\n");
+    expect(seen).toEqual(["/r/templated"]);
+  });
 });
 
 describe("repoStore snapshot hydration ordering", () => {

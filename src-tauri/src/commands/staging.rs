@@ -111,6 +111,13 @@ pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
     }
 }
 
+/// Reads the repository's configured `commit.template` file, or `None` when
+/// unset or unavailable.
+#[tauri::command(async)]
+pub async fn cmd_commit_template(repo_path: String) -> Result<Option<String>, IpcError> {
+    off_thread(move || GitReader::commit_template(&repo_path)).await
+}
+
 /// Commits the index, after the harness's command gate has judged the exact
 /// command line this would run and the secret scan has read what it adds.
 #[tauri::command(async)]
@@ -119,25 +126,21 @@ pub async fn cmd_commit(
     message: String,
     amend: bool,
     allow_secrets: Option<bool>,
+    allow_empty: Option<bool>,
+    reset_author: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // Mirror GitWriter::commit_inner's branching exactly so the judged
-        // line is the line that would run: an amend with an empty message is
-        // `commit --amend --no-edit`, never a fictional `-m ''`.
-        let argv: Vec<&str> = if amend && message.is_empty() {
-            vec!["git", "commit", "--amend", "--no-edit"]
-        } else {
-            let mut argv = vec!["git", "commit", "-m", message.as_str()];
-            if amend {
-                argv.push("--amend");
-            }
-            argv
-        };
+        let allow_empty = allow_empty.unwrap_or(false);
+        let reset_author = reset_author.unwrap_or(false);
+        let owned_argv = GitWriter::commit_argv(&message, amend, allow_empty, reset_author)?;
+        let argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_policy(
+        let output = GitWriter::commit_with_options(
             &repo_path,
             &message,
             amend,
+            allow_empty,
+            reset_author,
             secret_policy(allow_secrets),
         )?;
         // After the commit landed, and unable to fail it: a local caller
@@ -226,16 +229,6 @@ pub(super) fn discard_file_op(repo_path: &str, file_path: &str) -> &'static str 
 /// (`commit_amend_argv_mirrors_commit_inner`); if the writer ever changes flag
 /// shape or order, both must move together.
 pub(super) fn commit_amend_argv(message: &str, amend: bool) -> Vec<String> {
-    let mut args = vec!["git".to_string(), "commit".to_string()];
-    if amend && message.is_empty() {
-        args.push("--amend".into());
-        args.push("--no-edit".into());
-    } else {
-        args.push("-m".into());
-        args.push(message.to_string());
-        if amend {
-            args.push("--amend".into());
-        }
-    }
-    args
+    GitWriter::commit_argv(message, amend, false, false)
+        .expect("reset_author is false, so commit_argv is infallible")
 }

@@ -67,9 +67,51 @@ describe("CommitComposer", () => {
   // commits the staged files without amending; Shift adds the unstaged files
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
-  it("passes the amend choice through the staged-only commit", () => {
+  it("passes the amend, allowEmpty, and resetAuthor choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    expect(source).toContain(
+      "repoStore.commit(message, isAmending, allowSecrets, allowEmpty, isAmending && resetAuthor)",
+    );
+  });
+
+  it("renders Allow empty and Reset author controls with Reset author disabled until Amend is checked", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain("Allow empty");
+    expect(body).toContain('aria-label="Allow creating an empty commit with no staged changes"');
+    expect(body).toContain("Reset author");
+    expect(body).toContain('aria-label="Reset commit author and timestamp when amending"');
+    const resetInput = body.match(/<input[^>]*aria-label="Reset commit author and timestamp when amending"[^>]*>/)?.[0] ?? "";
+    expect(resetInput).toContain("disabled");
+  });
+
+  it("permits committing with zero staged files when Allow empty is active and resets flags after commit", () => {
+    expect(source).toContain(
+      "quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && !allowEmpty",
+    );
+    expect(source).toContain(
+      "if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending && !allowEmpty) return;",
+    );
+    const finish = source.slice(source.indexOf("async function finishCommit"), source.indexOf("async function handleCommit"));
+    expect(finish).toContain("allowEmpty = false;");
+    expect(finish).toContain("resetAuthor = false;");
+    // Clearing Amend clears resetAuthor, and checking Include unstaged clears allowEmpty.
+    expect(source).toContain("if (!next) resetAuthor = false;");
+    expect(source).toContain("if (next) allowEmpty = false;");
+  });
+
+  it("loads commit.template into an empty draft without clobbering typed text and guards stale tab switches", () => {
+    const templateEffect = source.slice(
+      source.indexOf("// Load `commit.template`"),
+      source.indexOf("// Clearing Amend programmatically"),
+    );
+    expect(templateEffect).toContain("const repo = $currentRepoPath;");
+    expect(templateEffect).toContain("const epoch = tabScope.epoch;");
+    expect(templateEffect).toContain("repoStore");
+    expect(templateEffect).toContain(".commitTemplate()");
+    expect(templateEffect).toContain("if (!tabScope.isCurrent(epoch)) return;");
+    expect(templateEffect).toContain("if (template && !get(commitDraft).trim())");
+    expect(templateEffect).toContain("commitDraft.set(template);");
+    expect(source).toContain("onclick={reloadTemplate}");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
