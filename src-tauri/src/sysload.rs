@@ -76,8 +76,8 @@ pub use governor::{
     admit, admit_anyway, admit_on, decide, disk_remedy_due, exec_latency, grant_override,
     note_launch_advisory, report as governor_report, shed, shed_cause, shed_is_disk_only, Admitted,
     Advisory, Binding, Governor, GovernorPulse, GovernorReport, GovernorVerdict,
-    Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
-    EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
+    Input as GovernorInput, Observation, Reason, Refused, SensorDegradationMode, Shed, Site, Tier,
+    ENTER_SAMPLES, EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
 };
 #[cfg(test)]
 pub(crate) use governor::{
@@ -94,8 +94,8 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    profile, pulse_of, set_app_hibernated, start, start_app, start_headless, status, HostLoadPulse,
+    HostLoadStatus, PressureInput, Role, SamplerOptions, StopHandle,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,
@@ -253,23 +253,20 @@ pub const LEGACY_RUN_ID_ENV: &str = "GITPULSE_RUN_ID";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
-    /// macOS: measured, and the cards that consume it may govern on it.
+    /// macOS, Linux with PSI/cgroup v2 pressure sensors, and Windows with
+    /// native memory/volume sensors: measured and governed.
     Governed,
-    /// Linux: measured through PSI and advised on, never governed.
+    /// Linux hosts without readable PSI or cgroup v2 memory pressure:
+    /// measured and advised on, never governed.
     Advise,
     /// Anything else: no sensor. Readers see [`SensorState::Dead`].
     Unavailable,
 }
 
 impl Platform {
-    pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Governed
-        } else if cfg!(target_os = "linux") {
-            Self::Advise
-        } else {
-            Self::Unavailable
-        }
+    pub fn current() -> Self {
+        static CURRENT: std::sync::OnceLock<Platform> = std::sync::OnceLock::new();
+        *CURRENT.get_or_init(detect_platform)
     }
 
     fn code(self) -> u32 {
@@ -287,6 +284,33 @@ impl Platform {
             3 => Some(Self::Unavailable),
             _ => None,
         }
+    }
+}
+
+fn detect_platform() -> Platform {
+    #[cfg(target_os = "macos")]
+    {
+        Platform::Governed
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if probe::native_sensor_available() {
+            Platform::Governed
+        } else {
+            Platform::Advise
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if probe::native_sensor_available() {
+            Platform::Governed
+        } else {
+            Platform::Unavailable
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Platform::Unavailable
     }
 }
 
@@ -570,9 +594,23 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert_eq!(Platform::current(), Platform::Governed);
         #[cfg(target_os = "linux")]
-        assert_eq!(Platform::current(), Platform::Advise);
+        assert_eq!(
+            Platform::current(),
+            if probe::native_sensor_available() {
+                Platform::Governed
+            } else {
+                Platform::Advise
+            }
+        );
         #[cfg(windows)]
-        assert_eq!(Platform::current(), Platform::Unavailable);
+        assert_eq!(
+            Platform::current(),
+            if probe::native_sensor_available() {
+                Platform::Governed
+            } else {
+                Platform::Unavailable
+            }
+        );
     }
 }
 

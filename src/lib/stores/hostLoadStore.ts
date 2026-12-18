@@ -702,10 +702,19 @@ export interface HostLoadSettings {
    * instead of resumed. Stored as the top-level `host_load_supervisor_terminate`.
    */
   supervisor_terminate: boolean;
+  /**
+   * How the governor degrades on a governed host when the sensor is stale-old,
+   * dead, or unreadable (`defer_launches` default, `fail_open` opt-out).
+   * Stored as the top-level `host_load_sensor_degradation`.
+   */
+  sensor_degradation?: SensorDegradationMode;
 }
 
 /** Off does nothing, Advise only says what it would pause, Act pauses. */
 export type SupervisorMode = "off" | "advise" | "act";
+
+/** How the governor responds when the host-load sensor is unavailable. */
+export type SensorDegradationMode = "defer_launches" | "fail_open";
 
 /** Mirrors `HostLoadLeases::default` in Rust. */
 export const DEFAULT_LEASES: HostLoadLeases = {
@@ -1128,6 +1137,7 @@ export const DEFAULT_HOST_LOAD_SETTINGS: HostLoadSettings = {
   profile: "auto",
   supervisor: "act",
   supervisor_terminate: false,
+  sensor_degradation: "defer_launches",
 };
 
 /**

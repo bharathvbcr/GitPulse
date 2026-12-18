@@ -13,6 +13,27 @@ use super::sensor::{CpuUsage, Power, Reading, Why};
 #[path = "linux_pressure.rs"]
 pub(crate) mod linux_pressure;
 
+/// Whether this host has a native pressure sensor capable of driving
+/// `Platform::Governed`.
+pub(super) fn native_sensor_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_pressure::has_native_pressure_sensor()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        imp::native_sensor_available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -1741,7 +1762,192 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Classifies Windows `GlobalMemoryStatusEx` readings (`dwMemoryLoad`, `ullAvailPhys`,
+/// `ullTotalPhys`) into a host memory-pressure [`super::sensor::Level`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn classify_windows_memory_pressure(
+    memory_load_pct: u32,
+    avail_phys: u64,
+    total_phys: u64,
+) -> super::sensor::Level {
+    let avail_ratio = if total_phys > 0 {
+        avail_phys as f64 / total_phys as f64
+    } else {
+        1.0
+    };
+    if memory_load_pct >= 90 || (total_phys > 0 && avail_ratio <= 0.05) {
+        super::sensor::Level::Critical
+    } else if memory_load_pct >= 80 || (total_phys > 0 && avail_ratio <= 0.12) {
+        super::sensor::Level::Warn
+    } else {
+        super::sensor::Level::Normal
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::super::sensor::{Cores, HostSample, MemorySample, Reading, Why};
+    use std::path::PathBuf;
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn GetTickCount64() -> u64;
+    }
+
+    fn read_memory_status() -> Result<MemoryStatusEx, Why> {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: `status` is initialized with `dw_length = size_of::<MemoryStatusEx>()`.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return Err(Why::of_errno(
+                std::io::Error::last_os_error().raw_os_error(),
+            ));
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn native_sensor_available() -> bool {
+        read_memory_status().is_ok()
+    }
+
+    pub(crate) fn shared_monotonic_ns() -> u64 {
+        // SAFETY: `GetTickCount64` takes no arguments and returns milliseconds since boot.
+        unsafe { GetTickCount64() }.saturating_mul(1_000_000)
+    }
+
+    pub(crate) fn thread_cpu_ns() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn boot_id() -> u64 {
+        0
+    }
+
+    pub(super) fn set_user_initiated_qos() -> Result<(), String> {
+        Err(
+            "this platform has no macOS QoS classes; the sampler runs at the default priority"
+                .into(),
+        )
+    }
+
+    pub(crate) struct Activity;
+
+    impl Activity {
+        pub(crate) fn begin(_reason: &str) -> Result<Self, String> {
+            Ok(Self)
+        }
+    }
+
+    pub(crate) struct HostProbe {
+        disk_path: PathBuf,
+        cores: Reading<Cores>,
+    }
+
+    impl HostProbe {
+        pub(crate) fn new(disk_path: &std::path::Path) -> Self {
+            let logical = std::thread::available_parallelism()
+                .map(|n| u16::try_from(n.get()).unwrap_or(u16::MAX))
+                .map_or(Reading::Unavailable(Why::Failed), |logical| {
+                    Reading::Value(Cores {
+                        logical,
+                        levels: 0,
+                        perf0: logical,
+                        perf1: 0,
+                    })
+                });
+            Self {
+                disk_path: disk_path.to_path_buf(),
+                cores: logical,
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {}
+
+        pub(crate) fn sample(&mut self) -> HostSample {
+            let (free_disk, total_disk) = super::super::disk::volume_bytes(&self.disk_path);
+            let (pressure, memsize, memory, swap_used, swap_total) = match read_memory_status() {
+                Ok(st) => {
+                    let level = super::classify_windows_memory_pressure(
+                        st.dw_memory_load,
+                        st.ull_avail_phys,
+                        st.ull_total_phys,
+                    );
+                    let memsize = if st.ull_total_phys > 0 {
+                        Reading::Value(st.ull_total_phys)
+                    } else {
+                        Reading::Unavailable(Why::Failed)
+                    };
+                    let memory = if st.ull_total_phys > 0 {
+                        Reading::Value(MemorySample {
+                            used_bytes: st.ull_total_phys.saturating_sub(st.ull_avail_phys),
+                            app_bytes: None,
+                            wired_bytes: None,
+                            compressed_bytes: None,
+                            cached_bytes: None,
+                        })
+                    } else {
+                        Reading::Unavailable(Why::Failed)
+                    };
+                    let pagefile_total = st.ull_total_page_file.saturating_sub(st.ull_total_phys);
+                    let pagefile_used = st
+                        .ull_total_page_file
+                        .saturating_sub(st.ull_avail_page_file)
+                        .saturating_sub(st.ull_total_phys.saturating_sub(st.ull_avail_phys));
+                    (
+                        Reading::Value(level),
+                        memsize,
+                        memory,
+                        Reading::Value(pagefile_used),
+                        Reading::Value(pagefile_total),
+                    )
+                }
+                Err(why) => (
+                    Reading::Unavailable(why),
+                    Reading::Unavailable(why),
+                    Reading::Unavailable(why),
+                    Reading::Unavailable(why),
+                    Reading::Unavailable(why),
+                ),
+            };
+            HostSample {
+                pressure,
+                swap_used,
+                swap_total,
+                cores: self.cores,
+                memsize,
+                free_disk,
+                memory,
+                total_disk,
+                ..HostSample::default()
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::super::sensor::HostSample;
 

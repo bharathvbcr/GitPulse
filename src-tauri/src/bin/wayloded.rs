@@ -504,7 +504,17 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
+            let sampler = match waylode_lib::sysload::start_headless(Some(config_dir.clone())) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    log::debug!(target: "wayloded", "host-load sampler not started: {error}");
+                    None
+                }
+            };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            if let Some(handle) = sampler {
+                handle.stop();
+            }
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
@@ -513,14 +523,14 @@ fn main() {
             // writers on one ledger duplicate transcript rows, and an old
             // daemon left over from before an upgrade writes with the old
             // build's cursors.
-            let _daemon = match waylode_lib::daemon_lock::default_dir() {
+            let (daemon_dir, _daemon) = match waylode_lib::daemon_lock::default_dir() {
                 None => {
                     log::error!(target: "wayloded", "application config directory unavailable; cannot take the daemon lock");
                     waylode_lib::procguard::exit(1);
                 }
                 Some(dir) => {
                     match waylode_lib::daemon_lock::acquire(&dir, env!("CARGO_PKG_VERSION")) {
-                        waylode_lib::daemon_lock::Acquire::Held(lock) => lock,
+                        waylode_lib::daemon_lock::Acquire::Held(lock) => (dir, lock),
                         waylode_lib::daemon_lock::Acquire::Occupied(owner) => {
                             log::error!(
                                 target: "wayloded",
@@ -537,6 +547,16 @@ fn main() {
                     }
                 }
             };
+            // Start the shared host-load sampler using the same host-load.v1.lock
+            // single-writer election as the desktop app so headless hosts keep
+            // host-load.v1 fresh when the UI is not running.
+            let sampler = match waylode_lib::sysload::start_headless(Some(daemon_dir)) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    log::debug!(target: "wayloded", "host-load sampler not started: {error}");
+                    None
+                }
+            };
             let mut cycle = 0u64;
             loop {
                 cycle += 1;
@@ -548,6 +568,9 @@ fn main() {
                         // here would take down a daemon over a log line.
                         Err(e) => {
                             log::error!(target: "wayloded", "could not report cycle: {e}");
+                            if let Some(handle) = sampler {
+                                handle.stop();
+                            }
                             waylode_lib::procguard::exit(1);
                         }
                     }
@@ -556,6 +579,9 @@ fn main() {
                     break;
                 }
                 std::thread::sleep(config.interval);
+            }
+            if let Some(handle) = sampler {
+                handle.stop();
             }
         }
     }

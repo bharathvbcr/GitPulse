@@ -826,6 +826,26 @@ fn is_default_supervisor_mode(mode: &SupervisorMode) -> bool {
     *mode == SupervisorMode::default()
 }
 
+fn lenient_sensor_degradation<'de, D>(
+    deserializer: D,
+) -> Result<crate::sysload::SensorDegradationMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable host_load_sensor_degradation, keeping defer_launches: {error}"
+        );
+        crate::sysload::SensorDegradationMode::default()
+    }))
+}
+
+fn is_default_sensor_degradation(mode: &crate::sysload::SensorDegradationMode) -> bool {
+    *mode == crate::sysload::SensorDegradationMode::default()
+}
+
 /// Whether builds take a slot (`sysload::lease`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1265,6 +1285,12 @@ pub struct HostLoadSettings {
     /// `host_load_supervisor_terminate`, like `supervisor`.
     #[serde(default)]
     pub supervisor_terminate: bool,
+    /// How the governor degrades on a governed host when the sensor is
+    /// stale-old, dead, or unreadable (`defer_launches` by default, or
+    /// `fail_open` as an explicit opt-out). Stored at the top level as
+    /// `host_load_sensor_degradation`.
+    #[serde(default)]
+    pub sensor_degradation: crate::sysload::SensorDegradationMode,
 }
 
 fn is_default_hook_mode(mode: &HostLoadHookMode) -> bool {
@@ -1287,6 +1313,7 @@ impl Default for HostLoadSettings {
             idle: HostLoadIdle::default(),
             supervisor: SupervisorMode::default(),
             supervisor_terminate: false,
+            sensor_degradation: crate::sysload::SensorDegradationMode::default(),
         }
     }
 }
@@ -2103,6 +2130,15 @@ pub struct ToolConfig {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub host_load_supervisor_terminate: bool,
+    /// How the governor degrades on a governed host when the sensor is
+    /// stale-old, dead, or unreadable (`defer_launches` default, `fail_open`
+    /// opt-out). Stored as a sibling key of `host_load`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_sensor_degradation",
+        skip_serializing_if = "is_default_sensor_degradation"
+    )]
+    pub host_load_sensor_degradation: crate::sysload::SensorDegradationMode,
     /// Periodic Manvi system steward settings (host-wide and per-repository).
     #[serde(
         default,
@@ -2239,6 +2275,7 @@ impl Default for ToolConfig {
             host_load_sessions: HostLoadSessions::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
+            host_load_sensor_degradation: crate::sysload::SensorDegradationMode::default(),
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
@@ -4122,6 +4159,7 @@ pub fn host_load_settings() -> HostLoadSettings {
                 idle: cfg.host_load_idle,
                 supervisor: cfg.host_load_supervisor,
                 supervisor_terminate: cfg.host_load_supervisor_terminate,
+                sensor_degradation: cfg.host_load_sensor_degradation,
                 ..cfg.host_load
             }
         })
@@ -4254,6 +4292,7 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
         cfg.host_load_idle = next.idle.clone();
         cfg.host_load_supervisor = next.supervisor;
         cfg.host_load_supervisor_terminate = next.supervisor_terminate;
+        cfg.host_load_sensor_degradation = next.sensor_degradation;
         cfg.host_load = next;
         Ok(())
     })
@@ -6512,6 +6551,51 @@ mod tests {
             fs::write(path, r#"{"host_load_supervisor_terminate": "yes"}"#).unwrap();
             invalidate_cache();
             assert!(!host_load_supervisor_terminate());
+        });
+    }
+
+    #[test]
+    fn sensor_degradation_defaults_to_defer_launches_omits_default_and_survives_bad_values() {
+        use crate::sysload::SensorDegradationMode;
+        assert_eq!(
+            SensorDegradationMode::default(),
+            SensorDegradationMode::DeferLaunches
+        );
+        with_temp_config(|path| {
+            assert_eq!(
+                host_load_settings().sensor_degradation,
+                SensorDegradationMode::DeferLaunches
+            );
+            let mut next = host_load_settings();
+            next.sensor_degradation = SensorDegradationMode::FailOpen;
+            set_host_load_settings(next).unwrap();
+            invalidate_cache();
+            assert_eq!(
+                host_load_settings().sensor_degradation,
+                SensorDegradationMode::FailOpen
+            );
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["host_load_sensor_degradation"], "fail_open");
+            assert!(
+                stored["host_load"].get("sensor_degradation").is_none(),
+                "stored at top level, never inside host_load"
+            );
+
+            let mut back = host_load_settings();
+            back.sensor_degradation = SensorDegradationMode::DeferLaunches;
+            set_host_load_settings(back).unwrap();
+            invalidate_cache();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("host_load_sensor_degradation").is_none());
+
+            fs::write(path, r#"{"host_load_sensor_degradation": "bogus"}"#).unwrap();
+            invalidate_cache();
+            assert_eq!(
+                host_load_settings().sensor_degradation,
+                SensorDegradationMode::DeferLaunches
+            );
         });
     }
 

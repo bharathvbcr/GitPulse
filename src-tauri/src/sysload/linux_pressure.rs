@@ -324,6 +324,21 @@ pub(crate) fn read_linux_pressure_in(proc_root: &Path, cgroup_root: &Path) -> Re
     }
 }
 
+/// Returns true when at least one native Linux pressure signal (`/proc/pressure/*`
+/// PSI or a bounded cgroup v2 memory limit) is readable under the given roots.
+pub(crate) fn has_native_pressure_sensor_in(proc_root: &Path, cgroup_root: &Path) -> bool {
+    matches!(
+        read_linux_pressure_in(proc_root, cgroup_root),
+        Reading::Value(_)
+    )
+}
+
+/// Returns true when the running Linux host exposes PSI or bounded cgroup v2
+/// memory pressure readings.
+pub(crate) fn has_native_pressure_sensor() -> bool {
+    has_native_pressure_sensor_in(Path::new("/proc"), Path::new("/sys/fs/cgroup"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

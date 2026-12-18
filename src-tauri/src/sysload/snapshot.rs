@@ -2067,7 +2067,14 @@ mod tests {
         );
         assert!(handed_back.is_none());
         #[cfg(windows)]
-        assert_eq!(Platform::current(), Platform::Unavailable);
+        assert_eq!(
+            Platform::current(),
+            if super::probe::native_sensor_available() {
+                Platform::Governed
+            } else {
+                Platform::Unavailable
+            }
+        );
     }
 
     /// Replayed: one snapshot read at the four ages that bound the states.

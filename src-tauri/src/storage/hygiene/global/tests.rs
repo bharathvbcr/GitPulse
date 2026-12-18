@@ -1,5 +1,6 @@
 use super::{
-    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerRun, Saved, VERSION,
+    eligible_candidates, Cleaner, CleanerCandidate, CleanerConfig, CleanerRun, ReclaimScopes,
+    Saved, VERSION,
 };
 #[cfg(unix)]
 use crate::procguard::LockedSpawn;
@@ -1920,7 +1921,9 @@ fn worktree_caches_and_agent_scratch_are_on_by_default_and_absent_from_saved_sta
     assert!(config.scopes.worktree_caches);
     assert!(config.scopes.agent_scratch_builds);
     assert!(!config.scopes.per_tree_vetoes);
-    assert!(!config.scopes.prune_worktrees);
+    assert!(config.scopes.prune_worktrees);
+    assert!(!ReclaimScopes::none().prune_worktrees);
+    assert!(!ReclaimScopes::none().any());
     assert!(config.scopes.any());
     assert_eq!(config.scopes.worktree_idle_days, 7);
     assert_eq!(
@@ -4608,4 +4611,43 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
+}
+
+#[test]
+fn private_byte_ledger_tracks_totals_and_persists_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("private-bytes.v1.json");
+    let mut ledger = super::PrivateByteLedger::default();
+    assert_eq!(ledger.total_bytes("/repo/a"), 0);
+
+    ledger.record_worktree("/repo/a", "/repo/a-wt1", 1024);
+    ledger.record_worktree("/repo/a", "/repo/a-wt2", 2048);
+    ledger.record_worktree("/repo/b", "/repo/b-wt1", 4096);
+    assert_eq!(ledger.total_bytes("/repo/a"), 3072);
+    assert_eq!(ledger.total_bytes("/repo/b"), 4096);
+
+    ledger.save_to(&path);
+    let loaded = super::PrivateByteLedger::load_from(&path);
+    assert_eq!(loaded, ledger);
+
+    let mut loaded = loaded;
+    assert_eq!(loaded.remove_worktree("/repo/a", "/repo/a-wt1"), Some(1024));
+    assert_eq!(loaded.total_bytes("/repo/a"), 2048);
+    assert_eq!(loaded.remove_worktree("/repo/a", "/repo/a-wt2"), Some(2048));
+    assert_eq!(loaded.total_bytes("/repo/a"), 0);
+    assert!(!loaded.repos.contains_key("/repo/a"));
+}
+
+#[test]
+fn prune_worktrees_defaults_on_preserves_explicit_off_and_none_stays_all_off() {
+    let default_scopes = ReclaimScopes::default();
+    assert!(default_scopes.prune_worktrees);
+    let none = ReclaimScopes::none();
+    assert!(!none.prune_worktrees);
+    assert!(!none.any());
+
+    let explicit_off: ReclaimScopes = serde_json::from_str(r#"{"prune_worktrees":false}"#).unwrap();
+    assert!(!explicit_off.prune_worktrees);
+    let omitted: ReclaimScopes = serde_json::from_str(r#"{}"#).unwrap();
+    assert!(omitted.prune_worktrees);
 }

@@ -787,18 +787,6 @@ fn clone_tree(
     #[cfg(target_os = "macos")]
     if !byte_copy_forced() {
         let require_clone = rules.require_clone;
-        let pre_stats = if !require_clone {
-            // `copyfile(3)` clones where it can and writes bytes where it
-            // cannot (another volume), and does not say which. What it could
-            // write is counted first, against the same cap and floor, while
-            // recording `(files, logical_bytes)` in a single pass so a successful
-            // clone needs no post-clone directory walk.
-            let block = dest_block(caps, staging.parent().unwrap_or(staging));
-            let (_, files, bytes) = estimate_allocated(src, caps, block)?;
-            Some((files, bytes))
-        } else {
-            None
-        };
         let src_c = CString::new(utf8_path(src, "Source")?)
             .map_err(|e| format!("Invalid source path: {e}"))?;
         let dst_c = CString::new(utf8_path(staging, "Destination")?)
@@ -807,44 +795,42 @@ fn clone_tree(
             .symlink_metadata()
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(true);
-        let ret = if require_clone {
-            // `copyfile(3)`'s `COPYFILE_CLONE` quietly copies data where it
-            // cannot clone, and its `COPYFILE_CLONE_FORCE` refuses
-            // directories. `clonefile(2)` clones a whole hierarchy in one
-            // call, or fails (ENOTSUP off APFS, EXDEV across volumes).
-            // SAFETY: `src_c` and `dst_c` are NUL-terminated strings that
-            // outlive the call; `clonefile(2)` only reads them and touches no
-            // other Rust-owned memory.
+        // Attempt 1-syscall zero-copy APFS `clonefile(2)` FIRST without running
+        // `estimate_allocated` or applying `MAX_COW_BYTES`: a zero-copy clone
+        // allocates no duplicate file extents on disk.
+        let direct = if !src_is_symlink {
+            // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
             unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) }
         } else {
-            // Prefer 1-syscall APFS `clonefile(2)` on real directory roots before
-            // falling back to user-space recursive `copyfile(3)`.
-            let direct = if !src_is_symlink {
-                // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-                unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) }
-            } else {
-                -1
-            };
-            if direct == 0 {
-                0
-            } else {
-                let _ = fs::remove_dir_all(staging);
-                let flags = COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE;
-                // SAFETY: `src_c` and `dst_c` are NUL-terminated strings that
-                // outlive the call; `copyfile(3)` only reads them. A null `state`
-                // is the documented way to run without a copyfile_state_t.
-                unsafe { copyfile(src_c.as_ptr(), dst_c.as_ptr(), std::ptr::null_mut(), flags) }
-            }
+            -1
         };
-        if ret == 0 {
-            let (files, bytes) = match pre_stats {
-                Some(stats) => stats,
-                None => count_dir_stats(staging, 0, caps, &mut 0)?,
-            };
+        if direct == 0 {
+            let (files, bytes) = count_dir_stats(staging, 0, caps, &mut 0)?;
             return Ok(Tally {
                 files,
                 bytes,
                 is_cow: true,
+            });
+        }
+        let _ = fs::remove_dir_all(staging);
+        if require_clone {
+            return Err(CopyStop::from(NOT_CLONED.to_string()));
+        }
+        // `copyfile(3)` falls back to physical byte copying when cloning is
+        // unavailable (e.g. cross-volume), so count allocated bytes and enforce
+        // `MAX_COW_BYTES` before invoking it.
+        let block = dest_block(caps, staging.parent().unwrap_or(staging));
+        let (_, files, bytes) = estimate_allocated(src, caps, block)?;
+        let flags = COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE;
+        // SAFETY: `src_c` and `dst_c` are NUL-terminated strings that
+        // outlive the call; `copyfile(3)` only reads them. A null `state`
+        // is the documented way to run without a copyfile_state_t.
+        let ret = unsafe { copyfile(src_c.as_ptr(), dst_c.as_ptr(), std::ptr::null_mut(), flags) };
+        if ret == 0 {
+            return Ok(Tally {
+                files,
+                bytes,
+                is_cow: false,
             });
         }
         // The clone failed (cross-volume, an unreadable entry): whatever it
@@ -856,9 +842,6 @@ fn clone_tree(
                     staging.display()
                 )));
             }
-        }
-        if require_clone {
-            return Err(CopyStop::from(NOT_CLONED.to_string()));
         }
     }
 
@@ -942,8 +925,8 @@ fn try_clone_file(src: &Path, dst: &Path) -> bool {
 }
 
 /// This platform's per-file clone: `clonefile(2)` on macOS, FICLONE on Linux,
-/// none elsewhere.
-fn clone_primitive(src: &Path, dst: &Path) -> bool {
+/// ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows, none elsewhere.
+pub(crate) fn clone_primitive(src: &Path, dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) {
@@ -2160,48 +2143,69 @@ pub fn clone_ignored_caches(
         let mut caps = selection.caps;
         let mut reservation = None;
         let unknown_mid_copy = std::cell::Cell::new(false);
-        match read_free(selection.free_space, worktree) {
+        let free_reading = read_free(selection.free_space, worktree);
+        match free_reading {
             Reading::Value(free) => {
                 free_seen = Some(free);
                 if free < LOW_DISK_FLOOR {
                     skipped.push(dir_name.clone());
                     continue;
                 }
-                // What the copy may write is what the tree occupies on the
-                // destination volume; a clone-only copy (target/) writes none.
-                let planned = if *is_cargo_target {
-                    0
-                } else {
-                    match estimate_allocated(&anchor_dir, caps, dest_block(caps, worktree)) {
-                        Ok((planned, _, _)) => planned,
-                        Err(CopyStop::CapHit { .. }) => {
-                            cause = LowDiskCause::ByteCap;
-                            cap_seen = Some(caps.max_bytes);
-                            skipped.push(dir_name.clone());
-                            continue;
-                        }
-                        Err(stop) => {
-                            report
-                                .failures
-                                .push(format!("{dir_name}: {}", stop.into_message()));
-                            continue;
-                        }
-                    }
-                };
-                let held = Reservation::take(volume_of(worktree), free - LOW_DISK_FLOOR, planned);
-                if held.bytes < planned {
-                    cause = if held.contended {
-                        LowDiskCause::HeadroomReserved
-                    } else {
-                        LowDiskCause::BelowFloor
-                    };
-                    skipped.push(dir_name.clone());
-                    continue;
-                }
-                caps.max_bytes = held.bytes;
-                reservation = Some(held);
             }
             Reading::Unavailable(_) => report.disk_unknown = true,
+        }
+
+        // For non-Cargo caches, attempt zero-copy cloning FIRST without running
+        // `estimate_allocated` or applying `MAX_COW_BYTES`. If zero-copy
+        // succeeds, no physical bytes are duplicated on disk. Only fall back to
+        // `estimate_allocated`, `Reservation::take`, and `MAX_COW_BYTES` when
+        // physical byte-copying is required.
+        if !*is_cargo_target && !byte_copy_forced() {
+            let cow_rules = CopyRules {
+                require_clone: true,
+                finish: None,
+            };
+            if let Ok(res) = copy_dir_rechecked(&anchor_dir, &worktree_dir, caps, cow_rules, None) {
+                mark_macos_backup_excluded(&worktree_dir);
+                report.copied.push(res);
+                continue;
+            }
+        }
+
+        if let Reading::Value(free) = free_reading {
+            // What the copy may write is what the tree occupies on the
+            // destination volume; a clone-only copy (target/) writes none.
+            let planned = if *is_cargo_target {
+                0
+            } else {
+                match estimate_allocated(&anchor_dir, caps, dest_block(caps, worktree)) {
+                    Ok((planned, _, _)) => planned,
+                    Err(CopyStop::CapHit { .. }) => {
+                        cause = LowDiskCause::ByteCap;
+                        cap_seen = Some(caps.max_bytes);
+                        skipped.push(dir_name.clone());
+                        continue;
+                    }
+                    Err(stop) => {
+                        report
+                            .failures
+                            .push(format!("{dir_name}: {}", stop.into_message()));
+                        continue;
+                    }
+                }
+            };
+            let held = Reservation::take(volume_of(worktree), free - LOW_DISK_FLOOR, planned);
+            if held.bytes < planned {
+                cause = if held.contended {
+                    LowDiskCause::HeadroomReserved
+                } else {
+                    LowDiskCause::BelowFloor
+                };
+                skipped.push(dir_name.clone());
+                continue;
+            }
+            caps.max_bytes = held.bytes;
+            reservation = Some(held);
         }
         let recheck = || {
             let reading = read_free(selection.free_space, worktree);

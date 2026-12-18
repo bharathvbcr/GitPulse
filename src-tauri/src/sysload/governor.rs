@@ -228,6 +228,24 @@ impl Tier {
     }
 }
 
+/// How the governor responds on a governed host when the load sensor is
+/// unavailable (`StaleOld`, `Dead`, or an unreadable pressure level).
+///
+/// Defaults to [`SensorDegradationMode::DeferLaunches`] so an offline or stale
+/// sensor cannot silently admit new agent launches onto an unmonitored host.
+/// Operators can explicitly opt into [`SensorDegradationMode::FailOpen`] via
+/// `host_load_settings`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorDegradationMode {
+    /// Defer new agent launches (`admit = false`) when the sensor is stale-old,
+    /// dead, or unreadable on a governed host (unless `govern_launches` is off).
+    #[default]
+    DeferLaunches,
+    /// Fail open: admit launches with a warning when the sensor is unavailable.
+    FailOpen,
+}
+
 /// How hard the machine is pressed, as the verdict sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -309,6 +327,8 @@ pub struct Input {
     pub largest_foreign: Option<u64>,
     /// `host_load.govern_launches`: whether severe pressure refuses launches.
     pub govern_launches: bool,
+    /// How the governor degrades when the sensor is stale-old, dead, or unreadable.
+    pub sensor_degradation: SensorDegradationMode,
     /// The host readings the thresholds decide on (swap, load, disk, ...).
     pub readings: Readings,
     /// Each of those inputs' mode and thresholds, as this process reads them.
@@ -338,6 +358,7 @@ impl Input {
                 .map(|d| d.swapouts_pressure),
             largest_foreign: snapshot.and_then(|s| s.largest_foreign.value()),
             govern_launches,
+            sensor_degradation: SensorDegradationMode::default(),
             readings: snapshot.map_or_else(Readings::default, |s| Readings {
                 disk_fill: s.disk_fill_rate,
                 disk_fill_sustained: s.disk_fill_sustained,
@@ -345,6 +366,12 @@ impl Input {
             }),
             thresholds,
         }
+    }
+
+    /// Sets how this input degrades when the sensor is stale-old, dead, or unreadable.
+    pub fn with_sensor_degradation(mut self, mode: SensorDegradationMode) -> Self {
+        self.sensor_degradation = mode;
+        self
     }
 
     /// This input `extra` later: the age grows, the state follows it.
@@ -380,7 +407,10 @@ fn staler(a: SensorState, b: SensorState) -> SensorState {
 enum Availability {
     Governing,
     Off(Reason, &'static str),
-    Unavailable(String),
+    Unavailable {
+        message: String,
+        defer_launches: bool,
+    },
 }
 
 fn availability(input: &Input) -> Availability {
@@ -393,19 +423,41 @@ fn availability(input: &Input) -> Availability {
             "this platform is advised on, never governed",
         );
     }
+    let defer_launches =
+        input.govern_launches && input.sensor_degradation == SensorDegradationMode::DeferLaunches;
     match (input.state, input.level) {
-        (SensorState::StaleOld | SensorState::Dead, _) => Availability::Unavailable(format!(
-            "the load sensor is {}: memory pressure is unknown, so nothing is shed or refused",
-            match input.state {
+        (SensorState::StaleOld | SensorState::Dead, _) => {
+            let state_label = match input.state {
                 SensorState::Dead => "not running".to_string(),
                 _ => input
                     .age_ms
                     .map_or("stale".to_string(), |ms| format!("stale {}s", ms / 1000)),
+            };
+            let message = if defer_launches {
+                format!(
+                    "the load sensor is {state_label}: memory pressure is unknown, so agent launches are deferred until the sensor recovers (or set host_load_sensor_degradation to fail_open)"
+                )
+            } else {
+                format!(
+                    "the load sensor is {state_label}: memory pressure is unknown, so nothing is shed or refused"
+                )
+            };
+            Availability::Unavailable {
+                message,
+                defer_launches,
             }
-        )),
-        (_, None) => Availability::Unavailable(
-            "memory pressure is unreadable, so nothing is shed or refused".to_string(),
-        ),
+        }
+        (_, None) => {
+            let message = if defer_launches {
+                "memory pressure is unreadable, so agent launches are deferred until the sensor recovers (or set host_load_sensor_degradation to fail_open)".to_string()
+            } else {
+                "memory pressure is unreadable, so nothing is shed or refused".to_string()
+            };
+            Availability::Unavailable {
+                message,
+                defer_launches,
+            }
+        }
         _ => Availability::Governing,
     }
 }
@@ -629,14 +681,17 @@ pub fn decide(input: &Input, held: Tier, held_binding: Option<Binding>) -> Gover
         Availability::Off(reason, why) => {
             return base(reason, true, Tier::Clear, None, why.to_string(), Vec::new())
         }
-        Availability::Unavailable(why) => {
+        Availability::Unavailable {
+            message,
+            defer_launches,
+        } => {
             return base(
                 Reason::SensorUnavailable,
-                true,
+                !defer_launches,
                 Tier::Clear,
                 None,
-                why.clone(),
-                vec![why],
+                message.clone(),
+                vec![message],
             )
         }
         Availability::Governing => {}
@@ -935,6 +990,7 @@ impl Governor {
                     swapouts: None,
                     largest_foreign: None,
                     govern_launches: true,
+                    sensor_degradation: SensorDegradationMode::default(),
                     readings: Readings::default(),
                     thresholds: Thresholds::default(),
                 },
@@ -1675,6 +1731,7 @@ impl Input {
             swapouts: None,
             largest_foreign: None,
             govern_launches: true,
+            sensor_degradation: SensorDegradationMode::default(),
             readings: Readings::calm(),
             thresholds: Thresholds::default(),
         }
@@ -2017,6 +2074,10 @@ fn record(
         return;
     }
     let (action, outcome) = match decision {
+        Err(_) if verdict.reason == Reason::SensorUnavailable => (
+            "host_load.sensor_unavailable",
+            crate::ledger::Outcome::Blocked,
+        ),
         Err(_) => ("host_load.refuse", crate::ledger::Outcome::Blocked),
         Ok(admitted) if admitted.overridden => {
             ("host_load.override_admit", crate::ledger::Outcome::Ok)

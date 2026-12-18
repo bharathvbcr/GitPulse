@@ -302,20 +302,30 @@ fn stale_recent_governs_to_exactly_120_seconds_and_older_fails_open() {
         seen.verdict.warnings
     );
 
-    // 120.001 s is stale-old: admitted with a warning, nothing shed.
+    // 120.001 s is stale-old: conservatively defers launches by default, nothing shed.
     let mut over = at_120.clone();
     over.age_ms = Some(120_001);
     over.state = SensorState::from_age_ms(120_001);
-    let (seen, _) = feed(&mut governor, t0 + 12 * SECOND, vec![over]);
-    assert!(seen.verdict.admit);
+    let (seen, _) = feed(&mut governor, t0 + 12 * SECOND, vec![over.clone()]);
+    assert!(!seen.verdict.admit);
     assert_eq!(seen.verdict.reason, Reason::SensorUnavailable);
     assert_eq!(seen.verdict.shed, Shed::default());
     assert!(!seen.verdict.warnings.is_empty());
 
-    // Dead (601 s) and a snapshot from before this boot: the same.
+    // Explicit opt-out (`FailOpen`) admits with a warning.
+    let over_fail_open = over.with_sensor_degradation(SensorDegradationMode::FailOpen);
+    let (seen, _) = feed(&mut governor, t0 + 14 * SECOND, vec![over_fail_open]);
+    assert!(seen.verdict.admit);
+    assert_eq!(seen.verdict.reason, Reason::SensorUnavailable);
+    assert_eq!(seen.verdict.shed, Shed::default());
+
+    // Dead (601 s) and a snapshot from before this boot: defer by default, admit on FailOpen.
     let dead = replay(&rising, Level::Critical, 100, 701);
     assert_eq!(dead.state, SensorState::Dead);
-    let (seen, _) = feed(&mut Governor::default(), t0, vec![dead; 4]);
+    let (seen, _) = feed(&mut Governor::default(), t0, vec![dead.clone(); 4]);
+    assert!(!seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
+    let dead_fail_open = dead.with_sensor_degradation(SensorDegradationMode::FailOpen);
+    let (seen, _) = feed(&mut Governor::default(), t0, vec![dead_fail_open; 4]);
     assert!(seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
 }
 
@@ -334,11 +344,13 @@ fn a_sampler_that_stops_ticking_walks_the_verdict_out_of_governing() {
         "{:?}",
         v.warnings
     );
-    // 200 s on: stale-old, admitted with a warning.
+    // 200 s on: stale-old, conservatively defers launches by default with a warning.
     let v = governor.verdict(last + 200 * SECOND);
-    assert!(v.admit && v.reason == Reason::SensorUnavailable, "{v:?}");
-    // 700 s on: dead, still admitted.
-    assert!(governor.verdict(last + 700 * SECOND).admit);
+    assert!(!v.admit && v.reason == Reason::SensorUnavailable, "{v:?}");
+    assert_eq!(v.shed, Shed::default());
+    // 700 s on: dead, still conservatively defers launches by default.
+    let v = governor.verdict(last + 700 * SECOND);
+    assert!(!v.admit && v.reason == Reason::SensorUnavailable, "{v:?}");
 }
 
 #[test]
@@ -355,13 +367,22 @@ fn the_clock_going_backwards_changes_nothing() {
     let v = governor.verdict(earlier);
     assert_eq!(v.age_ms, Some(0));
     let _ = next;
-    // A snapshot dated after now has no age, so the sensor is dead: fail open.
+    // A snapshot dated after now has no age, so the sensor is dead: defers by default,
+    // and fails open when explicitly configured.
     let future = replay(&[(0, 0)], Level::Critical, 500, 100);
     assert_eq!(future.state, SensorState::Dead);
     assert!(
-        Governor::instant(Instant::now(), future)
+        !Governor::instant(Instant::now(), future.clone())
             .verdict(Instant::now())
             .admit
+    );
+    assert!(
+        Governor::instant(
+            Instant::now(),
+            future.with_sensor_degradation(SensorDegradationMode::FailOpen),
+        )
+        .verdict(Instant::now())
+        .admit
     );
 }
 
@@ -419,8 +440,7 @@ fn a_refusal_never_silently_becomes_an_allow() {
     let (released, _) = feed(&mut governor, now, vec![input(Level::Normal); 5]);
     assert!(released.verdict.admit);
     assert!(!governor.report(now + 10 * SECOND).notice);
-    // A sensor that goes away mid-run admits, and says why — it is not the
-    // quiet kind of allow.
+    // A sensor that goes away mid-run defers launches by default and says why.
     let mut governor = Governor::default();
     let (_, t) = feed(&mut governor, t0, vec![input(Level::Critical); 3]);
     let lost = Input {
@@ -429,7 +449,7 @@ fn a_refusal_never_silently_becomes_an_allow() {
         ..input(Level::Critical)
     };
     let (seen, _) = feed(&mut governor, t, vec![lost]);
-    assert!(seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
+    assert!(!seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
     assert!(!seen.verdict.warnings.is_empty());
 }
 
@@ -498,18 +518,24 @@ fn an_ungoverned_process_platform_or_switch_admits_without_shedding() {
     let (seen, _) = feed(
         &mut Governor::default(),
         Instant::now(),
-        vec![unreadable; 4],
+        vec![unreadable.clone(); 4],
+    );
+    assert!(!seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
+    let unreadable_fail_open = unreadable.with_sensor_degradation(SensorDegradationMode::FailOpen);
+    let (seen, _) = feed(
+        &mut Governor::default(),
+        Instant::now(),
+        vec![unreadable_fail_open; 4],
     );
     assert!(seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
 
-    // No sample yet: fail open. Where this platform is governed (macOS) the
-    // sensor that has not run is said so, with a warning; Linux is advised on
-    // and never governed (`Platform::Advise`), so there it admits as not
-    // governed, with nothing to warn about, exactly like the input above.
+    // No sample yet: on a governed platform the sensor that has not run defers
+    // launches by default with a warning; on an advise/unavailable platform it
+    // admits as NotGoverned.
     let v = Governor::default().verdict(Instant::now());
     if Platform::current() == Platform::Governed {
         assert!(
-            v.admit && v.reason == Reason::SensorUnavailable && !v.warnings.is_empty(),
+            !v.admit && v.reason == Reason::SensorUnavailable && !v.warnings.is_empty(),
             "{v:?}"
         );
     } else {
@@ -582,8 +608,8 @@ fn a_decision_is_recorded_in_the_ledger_with_its_binding_and_value() {
             age_ms: Some(900_000),
             ..input(Level::Critical)
         });
-        let admitted = admit(Site::EnsureRoom, path).unwrap();
-        assert!(admitted.warning.is_some());
+        let refused = admit(Site::EnsureRoom, path).unwrap_err();
+        assert_eq!(refused.verdict.reason, Reason::SensorUnavailable);
     }
     let events = crate::ledger::tail(path, 0, 20).unwrap();
     let actions: Vec<&str> = events.iter().map(|e| e.action.as_str()).collect();
@@ -633,14 +659,21 @@ fn one_sample_reread_never_trips_the_hysteresis() {
     let reread = governor.observe_repeat(t0 + 40 * SECOND, input(Level::Critical));
     assert!(!reread.verdict.admit);
     assert!(governor.report(t0 + 40 * SECOND).refusing_for_s.is_some());
-    // And a reread the stale walk made ungovernable fails open.
+    // And a reread the stale walk made ungovernable conservatively defers launches
+    // by default (and sheds nothing), while FailOpen admits.
     let old = Input {
         state: SensorState::StaleOld,
         age_ms: Some(130_000),
         ..input(Level::Critical)
     };
-    let seen = governor.observe_repeat(t0 + 170 * SECOND, old);
-    assert!(seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
+    let seen = governor.observe_repeat(t0 + 170 * SECOND, old.clone());
+    assert!(!seen.verdict.admit && seen.verdict.reason == Reason::SensorUnavailable);
+    assert_eq!(seen.verdict.shed, Shed::default());
+    let seen_open = governor.observe_repeat(
+        t0 + 172 * SECOND,
+        old.with_sensor_degradation(SensorDegradationMode::FailOpen),
+    );
+    assert!(seen_open.verdict.admit && seen_open.verdict.reason == Reason::SensorUnavailable);
 }
 
 /// A sampler that stops ticking mid-refusal walks the verdict to "sensor
@@ -659,9 +692,31 @@ fn a_stopped_sampler_ends_the_refusal_run_in_the_report() {
     );
     assert!(governor.report(later).notice);
     let quiet = governor.report(later + 200 * SECOND);
-    assert!(quiet.verdict.admit, "{:?}", quiet.verdict);
+    assert!(!quiet.verdict.admit, "{:?}", quiet.verdict);
+    assert_eq!(quiet.verdict.reason, Reason::SensorUnavailable);
     assert_eq!(quiet.refusing_for_s, None);
     assert!(!quiet.notice);
+
+    // Explicit FailOpen opt-out admits while still ending the refusal run.
+    let mut open_governor = Governor::default();
+    let (_, t_open) = feed(
+        &mut open_governor,
+        t0,
+        vec![input(Level::Critical).with_sensor_degradation(SensorDegradationMode::FailOpen); 3],
+    );
+    let later_open = t_open + REFUSAL_NOTICE_AFTER;
+    assert!(
+        open_governor
+            .observe(
+                later_open,
+                input(Level::Critical).with_sensor_degradation(SensorDegradationMode::FailOpen),
+            )
+            .notice_raised
+    );
+    let quiet_open = open_governor.report(later_open + 200 * SECOND);
+    assert!(quiet_open.verdict.admit, "{:?}", quiet_open.verdict);
+    assert_eq!(quiet_open.refusing_for_s, None);
+    assert!(!quiet_open.notice);
 }
 
 /// Hysteresis is symmetric: a run enters the lowest tier it held throughout
@@ -1128,20 +1183,27 @@ fn an_unreadable_session_count_does_not_refuse_on_count_and_says_so() {
 }
 
 #[test]
-fn a_dead_sensor_still_admits_and_the_session_cap_still_applies() {
+fn a_dead_sensor_defers_by_default_and_fail_open_still_applies_session_cap() {
     let mut governor = Governor::default();
     let lost = Input {
         state: SensorState::Dead,
         age_ms: Some(700_000),
         ..input(Level::Critical)
     };
-    let (seen, t) = feed(&mut governor, Instant::now(), vec![lost; 3]);
+    let (seen, _) = feed(&mut governor, Instant::now(), vec![lost.clone(); 3]);
+    assert!(!seen.verdict.admit, "default DeferLaunches defers on Dead");
+    assert_eq!(seen.verdict.reason, Reason::SensorUnavailable);
+    assert_eq!(seen.verdict.shed, Shed::default());
+
+    let mut governor_open = Governor::default();
+    let lost_open = lost.with_sensor_degradation(SensorDegradationMode::FailOpen);
+    let (seen, t) = feed(&mut governor_open, Instant::now(), vec![lost_open; 3]);
     assert!(seen.verdict.admit);
-    let report = governor.report(t);
+    let report = governor_open.report(t);
     let mut none = false;
     assert!(
         launch(&report, 10, &mut none).is_ok(),
-        "fail open on the sensor, as before"
+        "fail open on the sensor when opted out"
     );
     assert!(
         launch(&report, 48, &mut none).is_err(),
@@ -1151,6 +1213,110 @@ fn a_dead_sensor_still_admits_and_the_session_cap_still_applies() {
         launch(&report, 30, &mut none).is_ok(),
         "no memory reading, so no memory-tier rule"
     );
+}
+
+#[test]
+fn sensor_degradation_respects_govern_launches_off_and_override() {
+    let t0 = Instant::now();
+    let ungated_dead = Input {
+        state: SensorState::Dead,
+        age_ms: Some(900_000),
+        govern_launches: false,
+        ..input(Level::Normal)
+    };
+    let mut gov = Governor::default();
+    let (seen, _) = feed(&mut gov, t0, vec![ungated_dead]);
+    assert!(
+        seen.verdict.admit,
+        "switching govern_launches off admits even when sensor is dead"
+    );
+    assert_eq!(seen.verdict.reason, Reason::SensorUnavailable);
+
+    // Override ("Admit anyway") admits launches even when sensor is unavailable.
+    let mut gov2 = Governor::default();
+    let dead = Input {
+        state: SensorState::Dead,
+        age_ms: Some(900_000),
+        ..input(Level::Normal)
+    };
+    let (_, t1) = feed(&mut gov2, t0, vec![dead]);
+    assert!(admit_on(Site::PtySpawn, &gov2.report(t1)).is_err());
+    gov2.grant_override(t1);
+    let admitted = admit_on(Site::PtySpawn, &gov2.report(t1)).unwrap();
+    assert!(admitted.overridden);
+}
+
+#[test]
+fn cross_platform_windows_pressure_and_priority_helpers_behave_deterministically() {
+    use crate::sysload::probe::classify_windows_memory_pressure;
+    use crate::sysload::procscan::windows_priority_transition;
+
+    assert_eq!(
+        classify_windows_memory_pressure(50, 8 << 30, 16 << 30),
+        Level::Normal
+    );
+    assert_eq!(
+        classify_windows_memory_pressure(82, 3 << 30, 16 << 30),
+        Level::Warn
+    );
+    assert_eq!(
+        classify_windows_memory_pressure(93, 1 << 30, 16 << 30),
+        Level::Critical
+    );
+    // Low available physical memory triggers Critical even if memory_load lags.
+    assert_eq!(
+        classify_windows_memory_pressure(70, 1 << 30, 32 << 30),
+        Level::Critical
+    );
+
+    const NORMAL: u32 = 0x0000_0020;
+    const IDLE: u32 = 0x0000_0040;
+    const BELOW_NORMAL: u32 = 0x0000_4000;
+    assert_eq!(
+        windows_priority_transition(NORMAL, true, None),
+        Some(BELOW_NORMAL)
+    );
+    assert_eq!(windows_priority_transition(BELOW_NORMAL, true, None), None);
+    assert_eq!(windows_priority_transition(IDLE, true, None), None);
+    assert_eq!(
+        windows_priority_transition(BELOW_NORMAL, false, Some(NORMAL)),
+        Some(NORMAL)
+    );
+    assert_eq!(
+        windows_priority_transition(NORMAL, false, Some(NORMAL)),
+        None
+    );
+}
+
+#[test]
+fn linux_native_sensor_detection_reads_psi_and_cgroup_files() {
+    use crate::sysload::probe::linux_pressure::has_native_pressure_sensor_in;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proc_root = tmp.path().join("proc");
+    let cgroup_root = tmp.path().join("cgroup");
+    std::fs::create_dir_all(&proc_root).unwrap();
+    std::fs::create_dir_all(&cgroup_root).unwrap();
+    assert!(!has_native_pressure_sensor_in(&proc_root, &cgroup_root));
+
+    // Host PSI present -> sensor available.
+    std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
+    std::fs::write(
+        proc_root.join("pressure/memory"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .unwrap();
+    assert!(has_native_pressure_sensor_in(&proc_root, &cgroup_root));
+
+    // Remove host PSI, add bounded cgroup v2 memory files -> sensor available.
+    std::fs::remove_file(proc_root.join("pressure/memory")).unwrap();
+    std::fs::create_dir_all(proc_root.join("self")).unwrap();
+    std::fs::write(proc_root.join("self/cgroup"), "0::/my.slice\n").unwrap();
+    let cg = cgroup_root.join("my.slice");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("memory.max"), "4294967296\n").unwrap();
+    std::fs::write(cg.join("memory.current"), "1073741824\n").unwrap();
+    assert!(has_native_pressure_sensor_in(&proc_root, &cgroup_root));
 }
 
 #[test]

@@ -1311,6 +1311,17 @@ fn main() {
         exit_reaping(run_one_shot(&args));
     }
 
+    // Participate in the shared host-load.v1.lock single-writer election so
+    // headless MCP sessions keep host-load.v1 fresh when the desktop app is
+    // closed, and yield to the desktop app when it is open.
+    let sampler = match waylode_lib::sysload::start_headless(None) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::debug!(target: "mcp", "host-load sampler not started: {error}");
+            None
+        }
+    };
+
     let wire = Arc::new(Wire::new());
     let code = match serve(Arc::clone(&wire)) {
         Stop::EndOfInput => {
@@ -1334,6 +1345,9 @@ fn main() {
             1
         }
     };
+    if let Some(handle) = sampler {
+        handle.stop();
+    }
     // Exit without waiting on abandoned workers. They hold no lock the client
     // can observe, and blocking here would let one wedged git subprocess turn
     // the documented "close stdin and wait" shutdown into a forced kill.

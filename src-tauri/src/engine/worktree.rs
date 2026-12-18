@@ -3823,6 +3823,85 @@ use crate::engine::git_writer::repo_mutation_lock;
 
 /// Creates a linked worktree. Exactly one of `new_branch` / `detach` shapes the
 /// checkout; `start_point` may name any commit-ish.
+/// Formats a byte count for human-readable budget remediation messages.
+fn format_budget_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Counts linked (non-primary) worktrees of `repo` that currently hold a
+/// Cargo `target` directory, using O(worktrees) metadata checks without walking
+/// any directory tree.
+fn count_linked_target_clones(repo: &Path) -> usize {
+    let Ok(entries) = read_worktree_entries(repo) else {
+        return 0;
+    };
+    entries
+        .into_iter()
+        .skip(1)
+        .filter(|e| Path::new(&e.path).join("target").is_dir())
+        .count()
+}
+
+/// Enforces `CloneBudget` (`max_private_bytes` and `max_target_clones`) before
+/// creating a new linked worktree, using the cached per-repository private-byte
+/// ledger (no directory walks). When over budget and `prune_worktrees` is
+/// enabled, attempts safe idle-worktree reclamation first; if still over
+/// budget, fails fast with an actionable remediation message.
+pub(crate) fn enforce_clone_budget_with(
+    repo: &Path,
+    budget: crate::storage::hygiene::global::CloneBudget,
+    prune_enabled: bool,
+    idle_days: u32,
+) -> Result<(), CommandError> {
+    let repo_str = repo.to_string_lossy();
+    if budget.max_private_bytes > 0 {
+        let mut used = crate::storage::hygiene::global::cached_repo_private_bytes(&repo_str);
+        if used >= budget.max_private_bytes && prune_enabled {
+            let need = used
+                .saturating_sub(budget.max_private_bytes)
+                .saturating_add(1);
+            let _ = crate::storage::hygiene::global::reclaim_idle_worktrees_for_repo(
+                &repo_str, idle_days, 8, need,
+            );
+            used = crate::storage::hygiene::global::cached_repo_private_bytes(&repo_str);
+        }
+        if used >= budget.max_private_bytes {
+            return Err(format!(
+                "Worktree creation refused: linked worktrees for this repository use {} of clone-private bytes, reaching the {} clone budget (CloneBudget.max_private_bytes). Remove or prune idle worktrees in Storage Hygiene, or raise the budget in Settings -> Repo hygiene -> Build-cache clones.",
+                format_budget_bytes(used),
+                format_budget_bytes(budget.max_private_bytes),
+            )
+            .into());
+        }
+    }
+    if budget.max_target_clones > 0 {
+        let limit = budget.max_target_clones as usize;
+        let mut holding = count_linked_target_clones(repo);
+        if holding >= limit && prune_enabled {
+            let excess = holding.saturating_sub(limit).saturating_add(1);
+            let _ = crate::storage::hygiene::global::reclaim_idle_worktrees_for_repo(
+                &repo_str, idle_days, excess, 0,
+            );
+            holding = count_linked_target_clones(repo);
+        }
+        if holding >= limit {
+            return Err(format!(
+                "Worktree creation refused: {holding} linked worktree(s) already hold cloned Cargo target caches, reaching the {limit} clone budget (CloneBudget.max_target_clones). Remove or prune idle worktrees in Storage Hygiene, or raise the budget in Settings -> Repo hygiene -> Build-cache clones."
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub fn add_worktree(
     repo_path: &str,
     target_path: &str,
@@ -3831,6 +3910,12 @@ pub fn add_worktree(
     detach: bool,
 ) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
+    // Enforce CloneBudget before taking `repo_mutation_lock` so safe
+    // idle-worktree reclamation can call `remove_worktree` without deadlocking.
+    let budget = crate::storage::hygiene::global::clone_budget();
+    let (prune_enabled, idle_days) = crate::storage::hygiene::global::worktree_reclaim_policy();
+    enforce_clone_budget_with(&repo, budget, prune_enabled, idle_days)?;
+
     let _repo_lock = repo_mutation_lock(&repo);
     let _guard = _repo_lock
         .lock()
@@ -3849,9 +3934,8 @@ pub fn add_worktree(
     let target_path = plain_path_text(target_path);
     let target_path = target_path.as_str();
 
-    #[cfg(target_os = "macos")]
     if let Some(created_path) =
-        try_add_worktree_cow_macos(&repo, target_path, new_branch, start_point, detach)?
+        try_add_worktree_cow(&repo, target_path, new_branch, start_point, detach)?
     {
         propagate_claude_account_marker(&repo, Path::new(&created_path));
         return Ok(created_path);
@@ -3963,7 +4047,6 @@ fn propagate_claude_account_marker(source_repo: &Path, new_worktree: &Path) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
     let mut entries = Vec::new();
     for rec in raw.split(|&b| b == 0) {
@@ -3988,7 +4071,6 @@ fn parse_ls_files_stage0(raw: &[u8]) -> Vec<(String, String, String)> {
     entries
 }
 
-#[cfg(target_os = "macos")]
 fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String> {
     let mut dirty = std::collections::HashSet::new();
     let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -4017,26 +4099,13 @@ fn parse_porcelain_dirty_paths_z(raw: &[u8]) -> std::collections::HashSet<String
     dirty
 }
 
-#[cfg(target_os = "macos")]
-fn try_apfs_clone_regular_file(src: &Path, dst: &Path) -> bool {
-    let (Some(src_s), Some(dst_s)) = (src.to_str(), dst.to_str()) else {
-        return false;
-    };
-    let (Ok(src_c), Ok(dst_c)) = (std::ffi::CString::new(src_s), std::ffi::CString::new(dst_s))
-    else {
-        return false;
-    };
-    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings.
-    if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
-        true
-    } else {
-        let _ = std::fs::remove_file(dst);
-        false
-    }
+/// Cross-platform per-file zero-copy clone: APFS `clonefile(2)` on macOS,
+/// `FICLONE` on Linux (Btrfs/XFS), `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows ReFS.
+fn try_cow_clone_regular_file(src: &Path, dst: &Path) -> bool {
+    crate::engine::cow_clone::clone_primitive(src, dst)
 }
 
 /// The attributes that decide whether checkout writes the blob's bytes.
-#[cfg(target_os = "macos")]
 const CONVERSION_ATTRS: [&str; 6] = [
     "text",
     "eol",
@@ -4048,7 +4117,6 @@ const CONVERSION_ATTRS: [&str; 6] = [
 
 /// One path's value for each of [`CONVERSION_ATTRS`], as `git check-attr`
 /// prints them: `set`, `unset`, `unspecified` or a string.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConversionAttrs {
     text: String,
@@ -4059,7 +4127,6 @@ struct ConversionAttrs {
     ident: String,
 }
 
-#[cfg(target_os = "macos")]
 impl ConversionAttrs {
     /// Whether `git checkout` may write bytes other than the blob's for this
     /// path (`git help attributes`: `text`/`eol` with `core.autocrlf` and
@@ -4094,7 +4161,6 @@ impl ConversionAttrs {
 
 /// `core.autocrlf` / `core.eol` that could make checkout write CRLF. Only an
 /// unset key, `false`/`input` and `lf`/`native` rule it out.
-#[cfg(target_os = "macos")]
 fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
     let read = |key: &str| -> Result<Option<String>, CommandError> {
         let out = crate::engine::git_cli::git_captured(repo, &["config", "--get", key])?;
@@ -4110,14 +4176,17 @@ fn default_eol_may_be_crlf(repo: &Path) -> Result<bool, CommandError> {
     };
     let autocrlf_crlf = read("core.autocrlf")?
         .is_some_and(|v| !matches!(v.as_str(), "false" | "no" | "off" | "0" | "input"));
-    let eol_crlf = read("core.eol")?.is_some_and(|v| !matches!(v.as_str(), "lf" | "native"));
+    let eol_crlf = match read("core.eol")?.as_deref() {
+        Some("lf") => false,
+        Some("native") | None => cfg!(windows),
+        Some(_) => true,
+    };
     Ok(autocrlf_crlf || eol_crlf)
 }
 
 /// Parses `git check-attr -z` output (`path NUL attr NUL value NUL`, repeated)
 /// into one [`ConversionAttrs`] per path. A path that does not come back with
 /// every attribute is an error, never a path with nothing to convert.
-#[cfg(target_os = "macos")]
 fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>, CommandError> {
     let mut fields = raw.split(|&b| b == 0).collect::<Vec<_>>();
     if fields.last().is_some_and(|last| last.is_empty()) {
@@ -4169,7 +4238,6 @@ fn parse_conversion_attrs(raw: &[u8]) -> Result<HashMap<String, ConversionAttrs>
 /// bytes, judged against the attributes of the new worktree's own index (what
 /// checkout reads) and the repository's end-of-line configuration. These are
 /// left to `git checkout-index`; everything else may be cloned.
-#[cfg(target_os = "macos")]
 fn paths_converted_on_checkout(
     target: &Path,
     paths: &[&str],
@@ -4209,7 +4277,6 @@ fn paths_converted_on_checkout(
 /// file without the execute bit included. Git older than the subcommand exits
 /// 129 (usage), and it predates config-defined hooks too, so there the hook
 /// file is the whole answer ([`post_checkout_hook_file_is_executable`]).
-#[cfg(target_os = "macos")]
 fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
     let listed = crate::engine::git_cli::git_captured(repo, &["hook", "list", "post-checkout"])
         .ok()
@@ -4221,7 +4288,6 @@ fn post_checkout_hook_runs(repo: &Path) -> Option<bool> {
 /// status (`None` when git could not be run) and, for a git without the
 /// subcommand, the hook-file check. Any other status is git failing, which is
 /// not an answer.
-#[cfg(target_os = "macos")]
 fn post_checkout_hook_decision(
     list_status: Option<i32>,
     hook_file: impl FnOnce() -> Option<bool>,
@@ -4236,9 +4302,9 @@ fn post_checkout_hook_decision(
 
 /// The file `git rev-parse --git-path hooks/post-checkout` names (which
 /// honours `core.hooksPath` and a linked worktree's shared hooks directory), if
-/// it is a regular file with an execute bit.
-#[cfg(target_os = "macos")]
+/// it is a regular file with an execute bit (or any regular file on Windows).
 fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let out = crate::engine::git_cli::git_captured(
@@ -4250,9 +4316,18 @@ fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
         return None;
     }
     let printed = String::from_utf8(out.stdout).ok()?;
-    let hook = repo.join(printed.trim_end_matches('\n'));
+    let hook = repo.join(printed.trim_end_matches(['\n', '\r']));
     match std::fs::metadata(&hook) {
-        Ok(meta) => Some(meta.is_file() && meta.permissions().mode() & 0o111 != 0),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                Some(meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                Some(meta.is_file())
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
@@ -4263,7 +4338,6 @@ fn post_checkout_hook_file_is_executable(repo: &Path) -> Option<bool> {
 /// unquotes a line that starts with `"` (C-style), so `"x"` opens `x`; and it
 /// drops a CR before the newline, so `y\r` opens `y`. Such a path cannot be
 /// verified by hashing, and is therefore never cloned.
-#[cfg(target_os = "macos")]
 fn named_exactly_by_stdin_paths(rel: &str) -> bool {
     !rel.is_empty() && !rel.starts_with('"') && !rel.contains(['\n', '\r'])
 }
@@ -4272,7 +4346,6 @@ fn named_exactly_by_stdin_paths(rel: &str) -> bool {
 /// index blob. `cloned` is `(path, blob oid)` pairs. A path
 /// [`named_exactly_by_stdin_paths`] says cannot be named is reported as not
 /// matching, never hashed: the hash would be of some other file.
-#[cfg(target_os = "macos")]
 fn clones_that_are_not_their_blob(
     target: &Path,
     cloned: &[(String, String)],
@@ -4319,11 +4392,13 @@ fn clones_that_are_not_their_blob(
     Ok(wrong)
 }
 
-/// Zero-copy APFS tracked source materialization (`F15` / `P3.2`):
-/// creates the linked worktree with `--no-checkout`, `clonefile(2)`s clean tracked
-/// regular files whose `(mode, blob_oid)` matches `HEAD`, materializes only dirty,
-/// diverged, or symlink entries via `git checkout-index`, refreshes the index stat
-/// cache, and verifies zero working-tree drift via `git diff-files`.
+/// Cross-platform zero-copy tracked source materialization (`F15` / `P3.2`):
+/// creates the linked worktree with `--no-checkout`, zero-copy clones (APFS
+/// `clonefile(2)`, Linux `FICLONE`, or Windows ReFS
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE`) clean tracked regular files whose
+/// `(mode, blob_oid)` matches `HEAD`, materializes only dirty, diverged, or
+/// symlink entries via `git checkout-index`, refreshes the index stat cache,
+/// and verifies zero working-tree drift via `git diff-files`.
 ///
 /// A clone must be the bytes `git checkout` would write here, which is not what
 /// `git status` calling the donor clean proves. So a path is cloned only when
@@ -4331,16 +4406,13 @@ fn clones_that_are_not_their_blob(
 /// blob unchanged ([`ConversionAttrs::converted_on_checkout`]), and every clone
 /// is then hashed against its blob ([`clones_that_are_not_their_blob`]). The
 /// rest, and any clone that fails the hash, go through `git checkout-index`.
-#[cfg(target_os = "macos")]
-fn try_add_worktree_cow_macos(
+fn try_add_worktree_cow(
     repo: &Path,
     target_path: &str,
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
 ) -> Result<Option<String>, CommandError> {
-    use std::os::unix::fs::MetadataExt;
-
     if !repo.join(".git").exists() || (new_branch.is_none() && !detach) {
         return Ok(None);
     }
@@ -4364,12 +4436,16 @@ fn try_add_worktree_cow_macos(
         };
         ancestor = p;
     }
-    let (Ok(repo_meta), Ok(anc_meta)) = (std::fs::metadata(repo), std::fs::metadata(ancestor))
-    else {
-        return Ok(None);
-    };
-    if repo_meta.dev() != anc_meta.dev() {
-        return Ok(None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(repo_meta), Ok(anc_meta)) = (std::fs::metadata(repo), std::fs::metadata(ancestor))
+        else {
+            return Ok(None);
+        };
+        if repo_meta.dev() != anc_meta.dev() {
+            return Ok(None);
+        }
     }
 
     let Ok(ls_donor) = crate::engine::git_cli::git_captured(repo, &["ls-files", "-s", "-z"]) else {
@@ -4419,13 +4495,13 @@ fn try_add_worktree_cow_macos(
         return Ok(None);
     };
 
-    // Probe APFS `clonefile(2)` once in `ancestor` before running any git write.
+    // Probe native CoW cloning once in `ancestor` before running any git write.
     let probe_dst = ancestor.join(format!(
         ".gp-cow-probe-{}-{}",
         std::process::id(),
         donor_clean.len()
     ));
-    if !try_apfs_clone_regular_file(&probe_file, &probe_dst) {
+    if !try_cow_clone_regular_file(&probe_file, &probe_dst) {
         return Ok(None);
     }
     let _ = std::fs::remove_file(&probe_dst);
@@ -4492,7 +4568,7 @@ fn try_add_worktree_cow_macos(
                 }
             }
             let src = repo.join(&rel);
-            if try_apfs_clone_regular_file(&src, &dst) {
+            if try_cow_clone_regular_file(&src, &dst) {
                 cloned.push((rel, oid));
             } else {
                 need_checkout.push(rel);
@@ -4916,6 +4992,20 @@ pub fn add_worktree_with_devmap(
         created.devmap = devmap_outcome;
         match cache_outcome {
             Ok(report) => {
+                // Record physical (non-CoW) bytes copied into the cached
+                // per-repository private-byte ledger for O(1) CloneBudget checks.
+                let physical_bytes: u64 = report
+                    .copied
+                    .iter()
+                    .filter(|r| !r.is_cow)
+                    .fold(0u64, |acc, r| acc.saturating_add(r.bytes_cloned));
+                if physical_bytes > 0 {
+                    crate::storage::hygiene::global::record_worktree_private_bytes(
+                        repo_path,
+                        &created.path,
+                        physical_bytes,
+                    );
+                }
                 created.cache_error = report.error();
                 created.low_disk = report.low_disk;
                 created.disk_unknown = report.disk_unknown;
@@ -7801,6 +7891,7 @@ pub fn remove_worktree_with(
         // cut short after the rename. Finishing it is removing that record;
         // `validate_repo` below would refuse a path that is not there.
         if finish_vanished_worktree(&repo, target_path)? {
+            crate::storage::hygiene::global::forget_worktree_private_bytes(repo_path, target_path);
             let _ = crate::engine::agent_bus::release_lanes_matching(
                 repo_path,
                 Some(Path::new(&plain_path_text(target_path))),
@@ -7822,6 +7913,7 @@ pub fn remove_worktree_with(
         Some(Path::new(&plain_path_text(target_path))),
         None,
     );
+    crate::storage::hygiene::global::forget_worktree_private_bytes(repo_path, target_path);
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
@@ -19962,5 +20054,53 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[test]
+    fn enforce_clone_budget_refuses_when_private_bytes_exceed_cap_and_allows_when_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("budget-repo");
+        let wt = dir.path().join("budget-wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let wt_str = wt.to_string_lossy().to_string();
+        crate::storage::hygiene::global::record_worktree_private_bytes(
+            &repo_str,
+            &wt_str,
+            2 * 1024 * 1024 * 1024,
+        );
+
+        let tight = crate::storage::hygiene::global::CloneBudget {
+            max_private_bytes: 1024 * 1024 * 1024,
+            max_target_clones: 0,
+        };
+        let err = enforce_clone_budget_with(&repo, tight, false, 7)
+            .expect_err("over private-byte budget must fail fast");
+        assert!(
+            err.message().contains("CloneBudget.max_private_bytes"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("Storage Hygiene"),
+            "error should include actionable remediation: {}",
+            err.message()
+        );
+
+        let roomy = crate::storage::hygiene::global::CloneBudget {
+            max_private_bytes: 4 * 1024 * 1024 * 1024,
+            max_target_clones: 0,
+        };
+        enforce_clone_budget_with(&repo, roomy, false, 7).expect("under budget should pass");
+
+        let unlimited = crate::storage::hygiene::global::CloneBudget {
+            max_private_bytes: 0,
+            max_target_clones: 0,
+        };
+        enforce_clone_budget_with(&repo, unlimited, false, 7).expect("zero budget means unlimited");
+
+        crate::storage::hygiene::global::forget_worktree_private_bytes(&repo_str, &wt_str);
     }
 }

@@ -5,7 +5,7 @@ export type ResolvedScopes = Required<ReclaimScopes>;
 export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   worktree_caches: true,
   per_tree_vetoes: false,
-  prune_worktrees: false,
+  prune_worktrees: true,
   worktree_idle_days: 7,
   agent_scratch_builds: true,
   agent_scratch_days: 7,

@@ -396,6 +396,9 @@ pub struct SamplerOptions {
     /// `host_load.govern_launches`, read once per tick: whether severe
     /// pressure refuses agent launches.
     pub govern_launches: Box<dyn Fn() -> bool + Send>,
+    /// `host_load_sensor_degradation`, read once per tick: whether an
+    /// unavailable sensor defers launches or fails open.
+    pub sensor_degradation: Box<dyn Fn() -> super::SensorDegradationMode + Send>,
     /// `host_load_profile`, read once per tick: the tier the user asked for.
     pub profile_choice: Box<dyn Fn() -> ProfileChoice + Send>,
     /// Each input's mode and thresholds, read once per tick like
@@ -445,6 +448,7 @@ impl SamplerOptions {
             cadence: Duration::from_millis(CADENCE_MS),
             enabled: Box::new(|| true),
             govern_launches: Box::new(|| true),
+            sensor_degradation: Box::new(super::SensorDegradationMode::default),
             profile_choice: Box::new(|| ProfileChoice::Auto),
             thresholds: Box::new(super::Thresholds::default),
             on_tick: None,
@@ -578,6 +582,42 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
         handle.stop();
         return Err("the app's host-load sampler is already running".into());
     }
+    Ok(handle)
+}
+
+/// Starts the host-load sampler in a headless daemon or MCP server process
+/// (`wayloded`, `waylode-mcp`), participating in the same `host-load.v1.lock`
+/// single-writer election as the desktop app.
+///
+/// When the desktop app already holds the writer lock, this process runs as a
+/// `Role::Reader` and takes over automatically if the desktop app exits. When
+/// no desktop app is running, this process becomes the writer so hooks, build
+/// leases, and MCP tools always see a fresh `host-load.v1` snapshot.
+pub fn start_headless(dir: Option<PathBuf>) -> Result<StopHandle, String> {
+    let dir = dir
+        .or_else(crate::tool_config::default_config_dir)
+        .ok_or_else(|| "no per-user config directory for host-load sampler".to_string())?;
+    let mut options = SamplerOptions::new(dir.clone());
+    options.enabled = Box::new(|| crate::tool_config::host_load_settings().enabled);
+    options.govern_launches = Box::new(|| crate::tool_config::host_load_settings().govern_launches);
+    options.sensor_degradation =
+        Box::new(|| crate::tool_config::host_load_settings().sensor_degradation);
+    options.profile_choice = Box::new(|| crate::tool_config::host_load_settings().profile);
+    options.thresholds = Box::new(|| crate::tool_config::host_load_settings().thresholds);
+    // Headless daemons have no WebView to hibernate and no App Nap activity
+    // token to hold; they sample at the fixed cadence and run pressure relief
+    // when they hold the writer election.
+    options.begin_activity = Box::new(|| Ok(Box::new(()) as Box<dyn Send>));
+    options.hibernated = Box::new(|| false);
+    let relief_dir = dir;
+    options.relief = Some(Box::new(move || {
+        super::relief::Relief::os(relief_dir.clone())
+    }));
+    let handle = start(options)?;
+    // Register in APP_SAMPLER / APP_GOVERNOR if this process does not already
+    // have one, so in-process callers (e.g. MCP tool handlers) read live state.
+    let _ = APP_SAMPLER.set(handle.shared.clone());
+    let _ = governor::register_app(handle.shared.governor.clone());
     Ok(handle)
 }
 
@@ -1062,6 +1102,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         };
 
         let govern_launches = (options.govern_launches)();
+        let sensor_degradation = (options.sensor_degradation)();
         let thresholds = (options.thresholds)();
         let mut status = status;
         let mut relief_input = None;
@@ -1075,7 +1116,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 status.snapshot.as_ref(),
                 govern_launches,
                 thresholds,
-            );
+            )
+            .with_sensor_degradation(sensor_degradation);
             // Measured in this process, so it is not in the snapshot.
             input.readings.exec_latency = (options.exec_latency)();
             if relief.is_some() && writer.is_some() {

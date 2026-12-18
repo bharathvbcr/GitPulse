@@ -3,7 +3,7 @@
 use super::{discovery, tree};
 use crate::ipc_error::{CommandError, IpcErrorKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -113,7 +113,8 @@ pub struct ReclaimScopes {
     /// Remove linked worktrees the stale-worktree report calls stale (no
     /// process inside, clean, unlocked, integrated or idle past
     /// `worktree_idle_days`) with `git worktree remove`, never forced.
-    #[serde(default)]
+    /// On by default; explicit `false` is always serialized and preserved.
+    #[serde(default = "default_true")]
     pub prune_worktrees: bool,
     /// Idle days for the two worktree scopes. 7 to 3650: the scheduled
     /// minimum DevCouncil's retention policy sets.
@@ -179,7 +180,7 @@ impl Default for ReclaimScopes {
         Self {
             worktree_caches: true,
             per_tree_vetoes: false,
-            prune_worktrees: false,
+            prune_worktrees: true,
             worktree_idle_days: default_worktree_idle_days(),
             agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
@@ -193,6 +194,7 @@ impl ReclaimScopes {
     pub(crate) fn none() -> Self {
         Self {
             worktree_caches: false,
+            prune_worktrees: false,
             agent_scratch_builds: false,
             ..Self::default()
         }
@@ -1651,6 +1653,9 @@ impl Cleaner {
                             if let Ok(provider) =
                                 super::providers::local_provider(&path, &artifact.path)
                             {
+                                if let Some(private) = artifact.private_bytes {
+                                    record_worktree_private_bytes(repo_path, &worktree, private);
+                                }
                                 result.candidates.push(CleanerCandidate {
                                     repo_path: worktree.clone(),
                                     path: artifact.path,
@@ -1690,6 +1695,9 @@ impl Cleaner {
                         .into_iter()
                         .filter(|w| w.stale || (w.prunable && !w.locked))
                     {
+                        if let Some(private) = row.size.as_ref().and_then(|s| s.private_bytes) {
+                            record_worktree_private_bytes(repo_path, &row.path, private);
+                        }
                         let Some(path) = canonicalize_maybe_missing(Path::new(&row.path)) else {
                             continue;
                         };
@@ -2515,7 +2523,8 @@ fn adopt_legacy_policy_for_profile(target_dir: &Path) {
 /// scopes ticked, yet its preview no longer equals the set and
 /// `ReclaimScopes::effective` approves nothing until a person inspects again.
 fn pin_version_1_scope_defaults(value: &mut serde_json::Value) {
-    const OFF_BEFORE_VERSION_2: [&str; 2] = ["worktree_caches", "agent_scratch_builds"];
+    const OFF_BEFORE_VERSION_2: [&str; 3] =
+        ["worktree_caches", "prune_worktrees", "agent_scratch_builds"];
     let Some(previewed) = value
         .get_mut("previewed_scopes")
         .and_then(|p| p.as_object_mut())
@@ -2685,6 +2694,209 @@ pub fn clone_budget() -> CloneBudget {
             CloneBudget::default()
         }
     }
+}
+
+/// Returns `(prune_worktrees, worktree_idle_days)` from the saved policy (or
+/// defaults if unreadable). Used by worktree creation when reclaiming safe
+/// idle worktrees to stay within `CloneBudget`.
+pub fn worktree_reclaim_policy() -> (bool, u32) {
+    match service().and_then(|cleaner| cleaner.read()) {
+        Ok(saved) => (
+            saved.config.scopes.prune_worktrees,
+            saved.config.scopes.worktree_idle_days,
+        ),
+        Err(_) => {
+            let d = ReclaimScopes::default();
+            (d.prune_worktrees, d.worktree_idle_days)
+        }
+    }
+}
+
+/// Cached per-repository private-byte accounting ledger for linked worktrees.
+///
+/// Maintained incrementally at worktree creation, removal, and hygiene scans so
+/// worktree creation can enforce `CloneBudget::max_private_bytes` in O(1)
+/// without walking every worktree directory on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivateByteLedger {
+    /// Canonical repository root -> (canonical worktree path -> private bytes).
+    #[serde(default)]
+    pub repos: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+impl PrivateByteLedger {
+    pub fn total_bytes(&self, repo_key: &str) -> u64 {
+        self.repos
+            .get(repo_key)
+            .map(|entries| entries.values().fold(0u64, |acc, &b| acc.saturating_add(b)))
+            .unwrap_or(0)
+    }
+
+    pub fn worktree_bytes(&self, repo_key: &str, worktree_key: &str) -> u64 {
+        self.repos
+            .get(repo_key)
+            .and_then(|entries| entries.get(worktree_key).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn record_worktree(&mut self, repo_key: &str, worktree_key: &str, private_bytes: u64) {
+        self.repos
+            .entry(repo_key.to_string())
+            .or_default()
+            .insert(worktree_key.to_string(), private_bytes);
+    }
+
+    pub fn remove_worktree(&mut self, repo_key: &str, worktree_key: &str) -> Option<u64> {
+        let removed = self
+            .repos
+            .get_mut(repo_key)
+            .and_then(|entries| entries.remove(worktree_key));
+        if self
+            .repos
+            .get(repo_key)
+            .is_some_and(|entries| entries.is_empty())
+        {
+            self.repos.remove(repo_key);
+        }
+        removed
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(self) else {
+            return;
+        };
+        let tmp = parent.join(format!(".private-bytes.{}.tmp", std::process::id()));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+const PRIVATE_BYTE_LEDGER_FILE: &str = "private-bytes.v1.json";
+
+fn ledger_path() -> Option<PathBuf> {
+    crate::tool_config::default_config_dir()
+        .map(|dir| dir.join("hygiene").join(PRIVATE_BYTE_LEDGER_FILE))
+}
+
+fn ledger_state() -> &'static Mutex<PrivateByteLedger> {
+    static LEDGER: OnceLock<Mutex<PrivateByteLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| {
+        let loaded = ledger_path()
+            .map(|p| PrivateByteLedger::load_from(&p))
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn ledger_key(path: &str) -> String {
+    fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.trim().trim_end_matches('/').to_string())
+}
+
+/// Returns the cached total clone-private bytes recorded for `repo_path`
+/// without performing any directory walk.
+pub fn cached_repo_private_bytes(repo_path: &str) -> u64 {
+    let key = ledger_key(repo_path);
+    ledger_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .total_bytes(&key)
+}
+
+/// Records or updates the cached private-byte footprint for `worktree_path`
+/// under `repo_path` and persists the ledger best-effort.
+pub fn record_worktree_private_bytes(repo_path: &str, worktree_path: &str, private_bytes: u64) {
+    let rkey = ledger_key(repo_path);
+    let wkey = ledger_key(worktree_path);
+    let mut guard = ledger_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.record_worktree(&rkey, &wkey, private_bytes);
+    if let Some(path) = ledger_path() {
+        guard.save_to(&path);
+    }
+}
+
+/// Removes `worktree_path` from `repo_path`'s cached private-byte ledger and
+/// returns the bytes previously attributed to it.
+pub fn forget_worktree_private_bytes(repo_path: &str, worktree_path: &str) -> u64 {
+    let rkey = ledger_key(repo_path);
+    let wkey = ledger_key(worktree_path);
+    let mut guard = ledger_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = guard.remove_worktree(&rkey, &wkey).unwrap_or(0);
+    if let Some(path) = ledger_path() {
+        guard.save_to(&path);
+    }
+    removed
+}
+
+/// Outcome of safe idle-worktree reclamation triggered when worktree creation
+/// hits `CloneBudget`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleReclaimOutcome {
+    pub removed: Vec<String>,
+    pub reclaimed_bytes: u64,
+}
+
+/// Reclaims safe, clean, unlocked, idle linked worktrees (with no active
+/// processes or task leases) for `repo_path`, stopping as soon as
+/// `max_to_remove` worktrees are removed or `target_bytes_to_free` bytes are
+/// freed. Never forces removal and never touches the main worktree.
+pub fn reclaim_idle_worktrees_for_repo(
+    repo_path: &str,
+    idle_days: u32,
+    max_to_remove: usize,
+    target_bytes_to_free: u64,
+) -> IdleReclaimOutcome {
+    let mut outcome = IdleReclaimOutcome::default();
+    if max_to_remove == 0 {
+        return outcome;
+    }
+    let Ok(report) = crate::storage::stale_worktrees::stale_worktrees_with(
+        repo_path,
+        idle_days,
+        &crate::sysload::procscan::processes_using,
+        false,
+        current_time(),
+    ) else {
+        return outcome;
+    };
+    for row in report
+        .worktrees
+        .into_iter()
+        .filter(|w| w.stale && !w.locked && w.clean == Some(true) && w.processes == Some(0))
+    {
+        if outcome.removed.len() >= max_to_remove {
+            break;
+        }
+        if target_bytes_to_free > 0 && outcome.reclaimed_bytes >= target_bytes_to_free {
+            break;
+        }
+        // Never forced: git worktree remove refuses if anything became dirty.
+        if crate::engine::worktree::remove_worktree(repo_path, &row.path, false).is_ok() {
+            let freed = forget_worktree_private_bytes(repo_path, &row.path);
+            outcome.reclaimed_bytes = outcome.reclaimed_bytes.saturating_add(freed);
+            outcome.removed.push(row.path);
+        }
+    }
+    outcome
 }
 
 pub fn current_time() -> u64 {

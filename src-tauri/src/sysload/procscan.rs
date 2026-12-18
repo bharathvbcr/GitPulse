@@ -2642,11 +2642,132 @@ pub(crate) fn set_background_throttle(
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_set_process_throttled(pid, start_us, enable)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = enable;
         Err("process background throttling is not supported on this platform".into())
     }
+}
+
+/// Win32 priority classes used for background throttling on Windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WIN_BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WIN_NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const WIN_IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+/// Computes the next Win32 priority class for a process when throttling (`enable = true`)
+/// or restoring (`enable = false`). Returns `None` when no change is needed.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn windows_priority_transition(
+    current_class: u32,
+    enable: bool,
+    recorded: Option<u32>,
+) -> Option<u32> {
+    if enable {
+        if current_class == WIN_BELOW_NORMAL_PRIORITY_CLASS
+            || current_class == WIN_IDLE_PRIORITY_CLASS
+        {
+            None
+        } else {
+            Some(WIN_BELOW_NORMAL_PRIORITY_CLASS)
+        }
+    } else if current_class != WIN_BELOW_NORMAL_PRIORITY_CLASS {
+        None
+    } else {
+        Some(recorded.unwrap_or(WIN_NORMAL_PRIORITY_CLASS))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_set_process_throttled(pid: i32, start_us: u64, enable: bool) -> Result<bool, String> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const MAX_WINDOWS_SLOWED: usize = 256;
+
+    static WINDOWS_SLOWED_FROM: LazyLock<Mutex<HashMap<(i32, u64), u32>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn GetPriorityClass(h_process: *mut std::ffi::c_void) -> u32;
+        fn SetPriorityClass(h_process: *mut std::ffi::c_void, dw_priority_class: u32) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    let pid_u32 = u32::try_from(pid).map_err(|_| "invalid process id".to_string())?;
+    // SAFETY: `OpenProcess` returns a process handle or null on error; closed before return.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid_u32,
+        )
+    };
+    if handle.is_null() {
+        return Err(format!(
+            "OpenProcess failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    struct HandleGuard(*mut std::ffi::c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null Win32 handle owned by this guard.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _guard = HandleGuard(handle);
+
+    // SAFETY: `handle` is open with `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let current = unsafe { GetPriorityClass(handle) };
+    if current == 0 {
+        return Err(format!(
+            "GetPriorityClass failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut slowed = crate::supervisor::lock_or_recover(&WINDOWS_SLOWED_FROM);
+    let recorded = slowed.get(&(pid, start_us)).copied();
+    let Some(next_class) = windows_priority_transition(current, enable, recorded) else {
+        if !enable {
+            slowed.remove(&(pid, start_us));
+        }
+        return Ok(false);
+    };
+    if enable && slowed.len() >= MAX_WINDOWS_SLOWED && !slowed.contains_key(&(pid, start_us)) {
+        return Err("Waylode already holds as many slowed processes as it can put back".into());
+    }
+    // SAFETY: `handle` is open with `PROCESS_SET_INFORMATION`.
+    if unsafe { SetPriorityClass(handle, next_class) } == 0 {
+        return Err(format!(
+            "SetPriorityClass(0x{next_class:x}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if enable {
+        slowed.insert((pid, start_us), current);
+    } else {
+        slowed.remove(&(pid, start_us));
+    }
+    Ok(true)
 }
 
 /// Whether this platform has a process scan at all.

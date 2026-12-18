@@ -142,8 +142,50 @@ pub fn physical_memory() -> Option<u64> {
     })
 }
 
-/// Windows has no reader here: the automatic floors are the fixed ones.
-#[cfg(not(unix))]
+/// Physical memory in bytes on Windows via `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+pub fn physical_memory() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: `status` is properly sized with `dw_length` set to `size_of::<MemoryStatusEx>()`.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            Some(status.ull_total_phys)
+        } else {
+            None
+        }
+    })
+}
+
+/// Other non-Unix, non-Windows platforms have no physical memory reader.
+#[cfg(not(any(unix, windows)))]
 pub fn physical_memory() -> Option<u64> {
     None
 }
