@@ -11,8 +11,9 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { copyText as copyToClipboard } from "../desktop/clipboard";
   import { mergeRef, type MergeMode, type MergeRequest } from "../branches/mergeSelection";
+  import type { SetUpstreamRequest } from "../branches/upstreamSelection";
   import LazyMount from "./LazyMount.svelte";
-  import { loadMergeBranchDialog } from "./lazyLoaders";
+  import { loadMergeBranchDialog, loadSetUpstreamDialog } from "./lazyLoaders";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
   import {
     branchLeafName,
@@ -85,6 +86,7 @@
     Star,
     Tag,
     Trash2,
+    Unlink,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -187,6 +189,7 @@
   /** Roving index among [role=menuitem] children for arrow-key cycling. */
   let menuIndex = $state(-1);
   let mergeRequest = $state<MergeRequest | null>(null);
+  let upstreamRequest = $state<SetUpstreamRequest | null>(null);
 
   let containerEl: HTMLDivElement | undefined = $state();
   let chipScroller: HTMLDivElement | undefined = $state();
@@ -718,6 +721,32 @@
     reportFailure(outcome, "Couldn't rename the branch");
   }
 
+  function runSetUpstream(branch: BranchInfo) {
+    closeMenu();
+    if (branch.is_remote) return;
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath) return;
+    upstreamRequest = {
+      repoPath,
+      branchName: branch.name,
+      currentUpstream: branch.upstream ?? null,
+      isGone: branch.is_gone,
+      target: repoStore.captureTarget(),
+    };
+  }
+
+  async function runUnsetUpstream(branch: BranchInfo) {
+    closeMenu();
+    if (branch.is_remote || !branch.upstream) return;
+    const target = repoStore.captureTarget();
+    const outcome = await repoStore.unsetBranchUpstream(branch.name, target);
+    if (outcome.ok) {
+      toastStore.success(`Unset upstream of ${branch.name}`);
+      return;
+    }
+    reportFailure(outcome, "Couldn't unset the upstream");
+  }
+
   async function runDelete(branch: BranchInfo) {
     closeMenu();
     // Both confirms and the Undo run against the repository this was asked in.
@@ -771,7 +800,7 @@
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
     return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
+      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${Boolean(b.upstream)}`
       : menu.tag
         ? "tag"
         : "";
@@ -1510,6 +1539,14 @@
   />
 {/if}
 
+{#if upstreamRequest}
+  <LazyMount
+    load={loadSetUpstreamDialog}
+    name="The set upstream dialog"
+    props={{ request: upstreamRequest, onClose: () => { upstreamRequest = null; } }}
+  />
+{/if}
+
 {#if createMenuOpen}
   <div
     bind:this={createMenuEl}
@@ -1592,6 +1629,14 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…
         </button>
+        <button role="menuitem" class="gp-menu-item" onclick={() => runSetUpstream(b)}>
+          <Cloud size={12} /> Set upstream…
+        </button>
+        {#if b.upstream}
+          <button role="menuitem" class="gp-menu-item" onclick={() => void runUnsetUpstream(b)}>
+            <Unlink size={12} /> Unset upstream
+          </button>
+        {/if}
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
         </button>

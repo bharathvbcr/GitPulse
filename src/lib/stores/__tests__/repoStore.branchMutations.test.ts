@@ -115,6 +115,23 @@ function makeBranchHarness(config: BranchFixtureConfig) {
         return null as never;
       }
 
+      case "cmd_set_branch_upstream": {
+        const branchName = String(args?.branchName ?? "");
+        const upstream = String(args?.upstream ?? "");
+        currentBranches = currentBranches.map((b) =>
+          !b.is_remote && b.name === branchName ? { ...b, upstream, is_gone: false } : b,
+        );
+        return null as never;
+      }
+
+      case "cmd_unset_branch_upstream": {
+        const branchName = String(args?.branchName ?? "");
+        currentBranches = currentBranches.map((b) =>
+          !b.is_remote && b.name === branchName ? { ...b, upstream: undefined, is_gone: false } : b,
+        );
+        return null as never;
+      }
+
       case "cmd_delete_branch": {
         const branchName = String(args?.branchName ?? "");
         currentBranches = currentBranches.filter((b) => b.is_remote || b.name !== branchName);
@@ -239,6 +256,25 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
     const renamedBranch = get(store).branches.find((b) => b.name === "feat/renamed");
     expect(renamedBranch?.additions).toBe(42);
     expect(renamedBranch?.compared_to).toBe("main");
+
+    // Setting and unsetting upstream dispatches IPC payloads and refreshes only the branches facet.
+    harness.resetCounts();
+    const setUpstream = await store.setBranchUpstream("feat/renamed", "origin/main");
+    expect(setUpstream.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.calls.cmd_set_branch_upstream).toBe(1);
+    expect(harness.calls.cmd_list_branches).toBe(1);
+    expect(harness.calls.cmd_get_status ?? 0).toBe(0);
+    expect(get(store).branches.find((b) => b.name === "feat/renamed")?.upstream).toBe("origin/main");
+
+    harness.resetCounts();
+    const unsetUpstream = await store.unsetBranchUpstream("feat/renamed");
+    expect(unsetUpstream.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(harness.calls.cmd_unset_branch_upstream).toBe(1);
+    expect(harness.calls.cmd_list_branches).toBe(1);
+    expect(harness.calls.cmd_get_status ?? 0).toBe(0);
+    expect(get(store).branches.find((b) => b.name === "feat/renamed")?.upstream).toBeUndefined();
 
     // Deleting refreshes only branches and skips `cmd_branch_stats` when remaining branches are measured.
     harness.resetCounts();

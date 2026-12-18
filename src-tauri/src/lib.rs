@@ -738,6 +738,8 @@ pub fn run() {
             cmd_create_branch,
             cmd_delete_branch,
             cmd_rename_branch,
+            cmd_set_branch_upstream,
+            cmd_unset_branch_upstream,
             cmd_deadbranch_scan,
             cmd_deadbranch_clean,
             cmd_deadbranch_list_backups,

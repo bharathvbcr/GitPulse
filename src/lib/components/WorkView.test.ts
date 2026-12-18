@@ -445,3 +445,43 @@ describe("WorkView's lazily loaded disclosures", () => {
     expect(source).toContain("{#key activityAttempt}");
   });
 });
+
+describe("WorkView upstream controls", () => {
+  it("renders no upstream and upstream gone as interactive buttons while keeping detached HEAD static", () => {
+    const branchStart = source.indexOf("{#if !here.branch}");
+    const branchEnd = source.indexOf("{:else if here.upstream.ahead > 0", branchStart);
+    expect(branchStart).toBeGreaterThan(-1);
+    expect(branchEnd).toBeGreaterThan(branchStart);
+    const block = source.slice(branchStart, branchEnd);
+
+    // Detached HEAD stays non-interactive.
+    const detachedBlock = block.slice(0, block.indexOf("{:else if here.unmeasured}"));
+    expect(detachedBlock).toContain("No tracking branch");
+    expect(detachedBlock).not.toContain("<button");
+
+    // "no upstream" is a button opening the upstream picker.
+    expect(block).toContain('data-testid="overview-no-upstream-btn"');
+    expect(block).toContain("onclick={() => openUpstreamPicker(branchName, null, false)}");
+    expect(block).toContain("no upstream");
+
+    // "upstream gone" opens the upstream picker and offers a 1-click Unset button.
+    expect(block).toContain('data-testid="overview-upstream-gone-btn"');
+    expect(block).toContain("onclick={() => openUpstreamPicker(branchName, upstreamName, true)}");
+    expect(block).toContain("upstream gone");
+    expect(block).toContain('data-testid="overview-unset-gone-upstream-btn"');
+    expect(block).toContain("onclick={() => void clearGoneUpstream(branchName)}");
+  });
+
+  it("wires openUpstreamPicker to SetUpstreamDialog and clearGoneUpstream to repoStore.unsetBranchUpstream", () => {
+    const pickerBody = functionBody(source, "openUpstreamPicker");
+    expect(pickerBody).toContain("repoStore.captureTarget()");
+    expect(pickerBody).toContain("upstreamRequest = {");
+
+    const clearBody = functionBody(source, "clearGoneUpstream");
+    expect(clearBody).toContain("repoStore.captureTarget()");
+    expect(clearBody).toContain("repoStore.unsetBranchUpstream(branchName, target)");
+    expect(clearBody).toContain("reportFailure(");
+
+    expect(source).toContain("load={loadSetUpstreamDialog}");
+  });
+});

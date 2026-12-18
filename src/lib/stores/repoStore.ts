@@ -901,6 +901,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
         { target, facet: "branches" },
       ),
+    /** Configures or retargets the upstream tracking ref for a local branch. */
+    setBranchUpstream: async (
+      branchName: string,
+      upstream: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "branch-set-upstream",
+        `${branchName} → ${upstream}`,
+        (path) => invokeFn("cmd_set_branch_upstream", { repoPath: path, branchName, upstream }),
+        { target, facet: "branches" },
+      ),
+    /** Removes upstream tracking configuration from a local branch (including gone upstreams). */
+    unsetBranchUpstream: async (
+      branchName: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "branch-unset-upstream",
+        branchName,
+        (path) => invokeFn("cmd_unset_branch_upstream", { repoPath: path, branchName }),
+        { target, facet: "branches" },
+      ),
     deleteBranch: async (
       branchName: string,
       force: boolean = false,

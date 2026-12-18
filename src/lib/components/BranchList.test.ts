@@ -705,3 +705,35 @@ describe("BranchList keyboard reveal", () => {
     expect(body).not.toContain("viewportHeight");
   });
 });
+
+describe("BranchList upstream controls", () => {
+  it("shows Set upstream… only for local branches and hides Unset upstream when upstream is null", () => {
+    const localMenuStart = source.indexOf("{#if !b.is_remote}");
+    const localMenuEnd = source.indexOf("{/if}\n      <button role=\"menuitem\" class=\"gp-menu-item\" onclick={() => void copyText(b.name)}>", localMenuStart);
+    expect(localMenuStart).toBeGreaterThan(-1);
+    expect(localMenuEnd).toBeGreaterThan(localMenuStart);
+    const localMenu = source.slice(localMenuStart, localMenuEnd);
+
+    expect(localMenu).toContain("Set upstream…");
+    expect(localMenu).toContain("onclick={() => runSetUpstream(b)}");
+    expect(localMenu).toContain("{#if b.upstream}");
+    expect(localMenu).toContain("Unset upstream");
+    expect(localMenu).toContain("onclick={() => void runUnsetUpstream(b)}");
+  });
+
+  it("wires runSetUpstream to SetUpstreamDialog and runUnsetUpstream to repoStore.unsetBranchUpstream", () => {
+    const setBody = functionBody(source, "runSetUpstream");
+    expect(setBody).toContain("if (branch.is_remote) return;");
+    expect(setBody).toContain("repoStore.captureTarget()");
+    expect(setBody).toContain("upstreamRequest = {");
+
+    const unsetBody = functionBody(source, "runUnsetUpstream");
+    expect(unsetBody).toContain("if (branch.is_remote || !branch.upstream) return;");
+    expect(unsetBody).toContain("repoStore.captureTarget()");
+    expect(unsetBody).toContain("repoStore.unsetBranchUpstream(branch.name, target)");
+    expect(unsetBody).toContain("reportFailure(");
+
+    expect(source).toContain("load={loadSetUpstreamDialog}");
+    expect(source).toContain("Boolean(b.upstream)");
+  });
+});

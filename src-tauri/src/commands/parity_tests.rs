@@ -286,6 +286,18 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("rename branch");
     seen.assert_run_as_judged("rename branch", 1);
 
+    let (result, seen) = fx.observe(cmd_set_branch_upstream(
+        repo.clone(),
+        "feat/c".into(),
+        "main".into(),
+    ));
+    result.expect("set branch upstream");
+    seen.assert_run_as_judged("set branch upstream", 1);
+
+    let (result, seen) = fx.observe(cmd_unset_branch_upstream(repo.clone(), "feat/c".into()));
+    result.expect("unset branch upstream");
+    seen.assert_run_as_judged("unset branch upstream", 1);
+
     let (result, seen) = fx.observe(cmd_delete_branch(repo.clone(), "feat/c".into(), false));
     result.expect("delete branch");
     seen.assert_run_as_judged("delete branch -d", 1);

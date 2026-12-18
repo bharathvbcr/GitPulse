@@ -69,6 +69,10 @@
   import Skeleton from "./Skeleton.svelte";
   import RepoPanel from "./RepoPanel.svelte";
   import LazyView from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadSetUpstreamDialog } from "./lazyLoaders";
+  import type { SetUpstreamRequest } from "../branches/upstreamSelection";
+  import { reportFailure } from "../stores/mutationOutcome";
   import {
     degradedSummary,
     dirtyCount,
@@ -113,8 +117,35 @@
   let loadedAt = $state<number | null>(null);
   let refreshError = $state<string | null>(null);
   let navigationError = $state<string | null>(null);
+  let upstreamRequest = $state<SetUpstreamRequest | null>(null);
   let refreshEpoch = 0;
   let disposed = false;
+
+  function openUpstreamPicker(
+    branchName: string,
+    currentUpstream: string | null,
+    isGone: boolean,
+  ) {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath) return;
+    upstreamRequest = {
+      repoPath,
+      branchName,
+      currentUpstream,
+      isGone,
+      target: repoStore.captureTarget(),
+    };
+  }
+
+  async function clearGoneUpstream(branchName: string) {
+    const target = repoStore.captureTarget();
+    const outcome = await repoStore.unsetBranchUpstream(branchName, target);
+    if (outcome.ok) {
+      toastStore.success(`Unset upstream of ${branchName}`);
+      return;
+    }
+    reportFailure(outcome, "Couldn't unset the upstream");
+  }
 
   /**
    * Tone per policy status. Spelled out rather than derived from the name so
@@ -677,13 +708,39 @@
         {:else if here.unmeasured}
           <span class="text-meta text-textMuted font-mono">sync not measured yet</span>
         {:else if here.upstream === null}
-          <span class="text-meta text-textMuted font-mono" title="No tracking branch is configured">
+          {@const branchName = here.branch}
+          <button
+            type="button"
+            class="text-meta text-textMuted font-mono hover:text-textPrimary hover:underline cursor-pointer"
+            data-testid="overview-no-upstream-btn"
+            title="No tracking branch is configured — click to set upstream"
+            onclick={() => openUpstreamPicker(branchName, null, false)}
+          >
             no upstream
-          </span>
+          </button>
         {:else if here.upstream.gone}
-          <span class="gp-chip font-mono" data-tone="danger"
-            title="{here.upstream.name} no longer exists on the remote">
-            upstream gone
+          {@const branchName = here.branch}
+          {@const upstreamName = here.upstream.name}
+          <span class="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-chip font-mono cursor-pointer hover:opacity-90"
+              data-tone="danger"
+              data-testid="overview-upstream-gone-btn"
+              title="{upstreamName} no longer exists on the remote — click to change or unset upstream"
+              onclick={() => openUpstreamPicker(branchName, upstreamName, true)}
+            >
+              upstream gone
+            </button>
+            <button
+              type="button"
+              class="text-meta font-mono text-danger hover:underline cursor-pointer"
+              data-testid="overview-unset-gone-upstream-btn"
+              title="Unset gone upstream {upstreamName}"
+              onclick={() => void clearGoneUpstream(branchName)}
+            >
+              Unset
+            </button>
           </span>
         {:else if here.upstream.ahead > 0 || here.upstream.behind > 0}
           <span class="text-meta font-mono text-textMuted inline-flex items-center gap-1.5"
@@ -1330,6 +1387,14 @@
   {/if}
 </div>
 </div>
+
+{#if upstreamRequest}
+  <LazyMount
+    load={loadSetUpstreamDialog}
+    name="The set upstream dialog"
+    props={{ request: upstreamRequest, onClose: () => { upstreamRequest = null; } }}
+  />
+{/if}
 
 <style>
   .work-overview {

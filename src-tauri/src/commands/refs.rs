@@ -94,6 +94,39 @@ pub async fn cmd_rename_branch(
     .await
 }
 
+/// Sets the upstream tracking branch for a local branch via
+/// `git branch --set-upstream-to=<upstream> <branch>`.
+#[tauri::command(async)]
+pub async fn cmd_set_branch_upstream(
+    repo_path: String,
+    branch_name: String,
+    upstream: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::set_branch_upstream_argv(&branch_name, &upstream)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::set_branch_upstream(&repo_path, &branch_name, &upstream)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Clears the upstream tracking configuration for a local branch via
+/// `git branch --unset-upstream <branch>`.
+#[tauri::command(async)]
+pub async fn cmd_unset_branch_upstream(
+    repo_path: String,
+    branch_name: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::unset_branch_upstream_argv(&branch_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::unset_branch_upstream(&repo_path, &branch_name)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_deadbranch_scan(
     repo_path: String,

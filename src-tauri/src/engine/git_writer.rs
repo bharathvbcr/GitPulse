@@ -2189,6 +2189,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for `branch --set-upstream-to=<upstream> <branch>`, validated
+    /// like [`Self::rename_branch_argv`] so both ref names reject option flags
+    /// and `refs/...` DWIM decoys.
+    pub fn set_branch_upstream_argv(
+        branch_name: &str,
+        upstream: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        validate_short_ref_name(upstream)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            format!("--set-upstream-to={upstream}"),
+            branch_name.into(),
+        ])
+    }
+
+    /// Git's argv for `branch --unset-upstream <branch>`, validated like
+    /// [`Self::rename_branch_argv`].
+    pub fn unset_branch_upstream_argv(branch_name: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            "--unset-upstream".into(),
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `apply --cached --unidiff-zero --recount -`: the line
     /// both selective stage and selective unstage judge and
     /// [`Self::apply_patch_to_index`] runs. It takes no input, so there is
@@ -2694,6 +2723,68 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 }
             }
             Self::clear_stack_metadata(&repo, old_name)?;
+        }
+        Ok(())
+    }
+
+    /// Configures or retargets `branch_name` to track `upstream` via
+    /// `git branch --set-upstream-to=<upstream> <branch>`.
+    ///
+    /// Returns a clear, actionable message when `upstream` does not exist locally
+    /// so the user knows to fetch from the remote first.
+    pub fn set_branch_upstream(
+        repo_path: &str,
+        branch_name: &str,
+        upstream: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::set_branch_upstream_argv(branch_name, upstream)?;
+        if let Err(err) = git_text(&repo, &Self::argv_refs(&argv)[1..]) {
+            let lower = err.message().to_lowercase();
+            if lower.contains("does not exist") {
+                return Err(format!(
+                    "Upstream branch '{upstream}' does not exist locally. Fetch from the remote first and try again."
+                )
+                .into());
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Clears upstream tracking for `branch_name` via
+    /// `git branch --unset-upstream <branch>`.
+    ///
+    /// When `branch.<name>.remote` or `branch.<name>.merge` is only partially set
+    /// (stale config that `git branch --unset-upstream` refuses as "no upstream
+    /// information"), falls back to unsetting those local config keys so the
+    /// user can always recover.
+    pub fn unset_branch_upstream(repo_path: &str, branch_name: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::unset_branch_upstream_argv(branch_name)?;
+        if let Err(err) = git_text(&repo, &Self::argv_refs(&argv)[1..]) {
+            let remote_key = format!("branch.{branch_name}.remote");
+            let merge_key = format!("branch.{branch_name}.merge");
+            let has_remote = config_get_exact(&repo, &remote_key)?.is_some();
+            let has_merge = config_get_exact(&repo, &merge_key)?.is_some();
+            if has_remote || has_merge {
+                if has_remote {
+                    git_text(&repo, &["config", "--local", "--unset-all", &remote_key])?;
+                }
+                if has_merge {
+                    git_text(&repo, &["config", "--local", "--unset-all", &merge_key])?;
+                }
+                return Ok(());
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -11732,6 +11823,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Helper that creates a bare remote + cloned working repo with two remote
+    /// branches (`origin/main` and `origin/release`) for upstream tracking tests.
+    fn init_repo_with_remote_branches() -> (tempfile::TempDir, tempfile::TempDir) {
+        let remote = tempfile::tempdir().unwrap();
+        git_ok(remote.path(), &["init", "--bare", "-b", "main"]);
+
+        let local = init_repo_with_commit();
+        let remote_url = remote.path().to_str().unwrap();
+        git_ok(local.path(), &["remote", "add", "origin", remote_url]);
+        git_ok(local.path(), &["push", "origin", "HEAD:refs/heads/main"]);
+        git_ok(local.path(), &["push", "origin", "HEAD:refs/heads/release"]);
+        git_ok(local.path(), &["fetch", "origin"]);
+        (remote, local)
+    }
+
+    #[test]
+    fn set_retarget_and_unset_branch_upstream() {
+        let (_remote, local) = init_repo_with_remote_branches();
+        let path = repo_path(&local);
+
+        GitWriter::create_branch(&path, "feat/upstream-test", None).expect("create local branch");
+
+        // Initially no upstream is configured.
+        let before = crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let feat = before
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/upstream-test")
+            .expect("feat branch");
+        assert_eq!(feat.upstream, None);
+
+        // Set upstream to origin/main.
+        GitWriter::set_branch_upstream(&path, "feat/upstream-test", "origin/main")
+            .expect("set upstream to origin/main");
+        let after_set = crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let feat = after_set
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/upstream-test")
+            .expect("feat branch");
+        assert_eq!(feat.upstream.as_deref(), Some("origin/main"));
+        assert!(!feat.is_gone);
+
+        // Retarget upstream to origin/release.
+        GitWriter::set_branch_upstream(&path, "feat/upstream-test", "origin/release")
+            .expect("retarget upstream to origin/release");
+        let after_retarget =
+            crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let feat = after_retarget
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/upstream-test")
+            .expect("feat branch");
+        assert_eq!(feat.upstream.as_deref(), Some("origin/release"));
+
+        // Unset upstream.
+        GitWriter::unset_branch_upstream(&path, "feat/upstream-test").expect("unset upstream");
+        let after_unset = crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let feat = after_unset
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/upstream-test")
+            .expect("feat branch");
+        assert_eq!(feat.upstream, None);
+        assert!(!feat.is_gone);
+    }
+
+    #[test]
+    fn set_and_unset_branch_upstream_reject_invalid_refs_and_missing_remote() {
+        let (_remote, local) = init_repo_with_remote_branches();
+        let path = repo_path(&local);
+
+        for bad in ["-x", "--force", "refs/heads/main", "heads/refs/main", ""] {
+            assert!(
+                GitWriter::set_branch_upstream_argv(bad, "origin/main").is_err(),
+                "branch name {bad:?} must be rejected"
+            );
+            assert!(
+                GitWriter::set_branch_upstream_argv("main", bad).is_err(),
+                "upstream name {bad:?} must be rejected"
+            );
+            assert!(
+                GitWriter::unset_branch_upstream_argv(bad).is_err(),
+                "unset branch name {bad:?} must be rejected"
+            );
+        }
+
+        // Missing remote-tracking ref returns a clear error prompting a fetch first.
+        let err = GitWriter::set_branch_upstream(&path, "main", "origin/does-not-exist")
+            .expect_err("missing remote ref must fail");
+        let msg = err.message().to_lowercase();
+        assert!(
+            msg.contains("fetch"),
+            "expected error to prompt a fetch first, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn unset_branch_upstream_recovers_from_gone_and_stale_partial_config() {
+        let (remote, local) = init_repo_with_remote_branches();
+        let path = repo_path(&local);
+
+        GitWriter::create_branch(&path, "feat/gone", None).expect("create feat/gone");
+        GitWriter::set_branch_upstream(&path, "feat/gone", "origin/release")
+            .expect("set upstream to origin/release");
+
+        // Delete release on the remote and prune so the upstream is marked gone.
+        git_ok(remote.path(), &["branch", "-D", "release"]);
+        git_ok(local.path(), &["fetch", "--prune", "origin"]);
+
+        let gone_list = crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let gone_branch = gone_list
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/gone")
+            .expect("feat/gone");
+        assert!(gone_branch.is_gone, "upstream should be marked gone");
+
+        // Unsetting a gone upstream must succeed cleanly.
+        GitWriter::unset_branch_upstream(&path, "feat/gone").expect("unset gone upstream");
+        let cleared = crate::engine::git_reader::GitReader::list_branches(&path).expect("list");
+        let gone_branch = cleared
+            .iter()
+            .find(|b| !b.is_remote && b.name == "feat/gone")
+            .expect("feat/gone");
+        assert_eq!(gone_branch.upstream, None);
+        assert!(!gone_branch.is_gone);
+
+        // Stale partial config (only branch.<name>.remote set without merge) must also clear.
+        git_ok(
+            local.path(),
+            &["config", "--local", "branch.feat/gone.remote", "origin"],
+        );
+        GitWriter::unset_branch_upstream(&path, "feat/gone")
+            .expect("unset stale partial upstream config");
+        assert!(
+            config_get_exact(local.path(), "branch.feat/gone.remote")
+                .unwrap()
+                .is_none(),
+            "stale branch.<name>.remote must be removed"
+        );
+    }
+
+    #[test]
+    fn benchmark_branch_upstream_commands_five_runs() {
+        let (_remote, local) = init_repo_with_remote_branches();
+        let path = repo_path(&local);
+        GitWriter::create_branch(&path, "feat/bench", None).expect("create bench branch");
+
+        let mut set_ms = Vec::with_capacity(5);
+        let mut unset_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            GitWriter::set_branch_upstream(&path, "feat/bench", "origin/main")
+                .expect("bench set upstream");
+            set_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            GitWriter::unset_branch_upstream(&path, "feat/bench").expect("bench unset upstream");
+            unset_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        set_ms.sort_by(|a, b| a.total_cmp(b));
+        unset_ms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "upstream_bench set_ms: median={:.2} min={:.2} max={:.2} | unset_ms: median={:.2} min={:.2} max={:.2}",
+            set_ms[2], set_ms[0], set_ms[4], unset_ms[2], unset_ms[0], unset_ms[4]
+        );
+        assert_eq!(set_ms.len(), 5);
+        assert_eq!(unset_ms.len(), 5);
     }
 }
 
