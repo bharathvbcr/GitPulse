@@ -1022,12 +1022,16 @@ fn spawn_rate_cap_stops_a_burst_from_becoming_a_sustained_storm() {
         "sustained cap {rate}/s is still inside the measured 40-80/s storm"
     );
     assert!(burst >= rate);
-    assert_eq!(rate, 8);
-    assert_eq!(burst, 192);
+    assert!(
+        rate >= 8,
+        "sustained rate {rate}/s must be at least legacy 8/s"
+    );
+    assert!(burst >= 192, "burst {burst} must be at least legacy 192");
 }
 
 #[test]
 fn production_spawn_gate_spends_its_burst_and_then_stops() {
+    let (burst, rate) = super::production_spawn_rate();
     let gate = super::configured_spawn_gate(false);
     let mut admitted = 0u32;
     let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(400);
@@ -1040,9 +1044,10 @@ fn production_spawn_gate_spends_its_burst_and_then_stops() {
             None => break,
         }
     }
+    let upper = burst + rate.saturating_mul(2).max(16);
     assert!(
-        (192..192 + 16).contains(&admitted),
-        "production burst admitted {admitted}, want 192 plus at most one refill window"
+        (burst..upper).contains(&admitted),
+        "production burst admitted {admitted}, want {burst} plus at most one refill window (< {upper})"
     );
 }
 

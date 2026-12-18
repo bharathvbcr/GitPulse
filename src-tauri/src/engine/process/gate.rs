@@ -1883,7 +1883,11 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MIN_TOKEN_NAP: Duration = Duration::from_millis(1);
 
 pub(crate) fn production_spawn_rate() -> (u32, u32) {
-    (SPAWN_BURST, SPAWN_PER_SEC)
+    let caps = crate::sysload::host_tier::effective_caps();
+    (
+        caps.spawn_burst.max(SPAWN_BURST),
+        caps.spawn_per_sec.max(SPAWN_PER_SEC),
+    )
 }
 
 pub(super) fn configured_spawn_gate(testing: bool) -> SpawnGate {

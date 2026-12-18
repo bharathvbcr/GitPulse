@@ -266,6 +266,8 @@ export interface WorktreeInfo {
    * load. Absent when everything was measured.
    */
   scan_note?: string;
+  /** Epoch ms when this worktree's dirty status was last scanned in a paginated sweep. */
+  last_scanned_at?: number;
 }
 
 /**

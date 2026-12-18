@@ -1024,7 +1024,7 @@ where
 /// How many live agent sessions the launch gate tolerates (stored at the top
 /// level as `host_load_sessions`, only where it differs from the default). A
 /// session count is a load signal of its own, read from the process scan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLoadSessions {
     /// A launch is admitted with a warning from this many live sessions.
     pub warn_at: u32,
@@ -1048,6 +1048,18 @@ impl Default for HostLoadSessions {
 impl HostLoadSessions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Resolves effective session thresholds from a stored `tools.json` value
+    /// and the host-tier dynamic defaults (already scaled for live memory
+    /// pressure). Manual user overrides in `tools.json` take precedence; when
+    /// no override is stored, the host-tier defaults apply.
+    pub fn resolve_for_host(stored: Self, host_defaults: Self) -> Self {
+        if stored.is_default() {
+            host_defaults
+        } else {
+            stored
+        }
     }
 
     /// Reads the stored object leniently: a missing or unusable field keeps
@@ -4178,11 +4190,17 @@ pub fn host_load_idle() -> HostLoadIdle {
     load().map(|cfg| cfg.host_load_idle).unwrap_or_default()
 }
 
-/// The launch gate's session thresholds, or the defaults. An unreadable file is
-/// the defaults: the gate refuses only at 48 sessions, and a broken config
-/// must not be what quietly turns it off.
+/// The launch gate's session thresholds: preserves manual user overrides in
+/// `tools.json`, and otherwise uses the host-tier-scaled defaults (downscaled
+/// when the host-load sampler reports elevated memory pressure). An unreadable
+/// file falls back to the host-tier defaults so a broken config never disables
+/// the gate.
 pub fn host_load_sessions() -> HostLoadSessions {
-    load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
+    let host_defaults = crate::sysload::host_tier::effective_caps().sessions;
+    match load() {
+        Ok(cfg) => HostLoadSessions::resolve_for_host(cfg.host_load_sessions, host_defaults),
+        Err(_) => host_defaults,
+    }
 }
 
 /// What the pressure-relief supervisor does, or the default (act).
@@ -7999,6 +8017,37 @@ mod model_setting_tests {
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
+    }
+
+    #[test]
+    fn test_host_load_sessions_resolve_for_host_preserves_overrides_and_scales_defaults() {
+        use crate::sysload::host_tier::derive_host_tier_caps;
+
+        let high = derive_host_tier_caps(16, Some(32 * 1024 * 1024 * 1024), Some(524_288), true);
+        let high_pressured = high.scaled_for_pressure(true);
+
+        // When no manual overrides are set (stored == Default), defaults follow
+        // the host-tier profile and scale down under elevated memory pressure.
+        let unset = HostLoadSessions::default();
+        let resolved_high = HostLoadSessions::resolve_for_host(unset, high.sessions);
+        let resolved_pressured = HostLoadSessions::resolve_for_host(unset, high_pressured.sessions);
+        assert_eq!(resolved_high, high.sessions);
+        assert_eq!(resolved_pressured, high_pressured.sessions);
+        assert!(
+            resolved_pressured.warn_at < resolved_high.warn_at
+                && resolved_pressured.refuse_at < resolved_high.refuse_at,
+            "elevated memory pressure should downscale unset host_load_sessions defaults"
+        );
+
+        // Manual overrides in tools.json are preserved verbatim even under pressure.
+        let overridden = HostLoadSessions {
+            warn_at: 9,
+            refuse_at: 12,
+            elevated_refuse_above: 6,
+        };
+        let resolved_override =
+            HostLoadSessions::resolve_for_host(overridden, high_pressured.sessions);
+        assert_eq!(resolved_override, overridden);
     }
 }
 

@@ -157,6 +157,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
+    let _ = sysload::host_tier::log_startup_diagnostics();
     let Some(dir) = tool_config::default_config_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;

@@ -36,6 +36,8 @@ export interface WorktreeSummary {
   commits_since_base?: number | null;
   /** Why the three counts are absent for a checkout that has a `head`. */
   divergence_note?: string;
+  /** Epoch ms when this worktree's status was last scanned in a paginated sweep. */
+  last_scanned_at?: number;
 }
 
 export interface AgentKindCount {

@@ -710,6 +710,10 @@ pub struct WorktreeInfo {
     /// an absent count never reads the same as a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_note: Option<String>,
+    /// Epoch milliseconds when this worktree's dirty status was last scanned
+    /// during a paginated sweep (`None` if never scanned yet in this process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scanned_at: Option<u64>,
     /// The paths the same `git status` read that produced `dirty_files`
     /// returned, so a caller that wants both does not read twice. Never
     /// crosses IPC: it is a hand-off between Rust callers, not part of the
@@ -2219,6 +2223,11 @@ impl Base {
 /// A pattern matches its whole namespace (`refs/heads/x` also selects
 /// `refs/heads/x/y`), so a row counts only when its refname is exactly a
 /// branch that was asked for.
+/// Maximum refs passed to one `git for-each-ref` batch invocation so large
+/// multi-worktree repos (120+ branches) stay bounded on OS argv limits while
+/// avoiding per-branch `rev-list` spawns.
+const BATCH_REF_CHUNK_SIZE: usize = 64;
+
 fn batch_divergence(
     repo: &Path,
     base_oid: &str,
@@ -2227,29 +2236,115 @@ fn batch_divergence(
     if branches.is_empty() {
         return Some(HashMap::new());
     }
-    let patterns: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
-    let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
-    let query = crate::engine::git_reader::RefQuery {
-        namespaces: &["refs/heads"],
-        command: &["for-each-ref"],
-        patterns: &patterns,
-        fields: "%(refname)",
-    };
-    let listing =
-        crate::engine::git_reader::list_against(repo, &query, Some(base_oid), false).ok()?;
     let mut out = HashMap::new();
-    for row in listing.rows().ok()? {
-        let Some(branch) = row.fields[0].strip_prefix("refs/heads/") else {
-            continue;
+    for chunk in branches.chunks(BATCH_REF_CHUNK_SIZE) {
+        let patterns: Vec<String> = chunk.iter().map(|b| format!("refs/heads/{b}")).collect();
+        let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        let query = crate::engine::git_reader::RefQuery {
+            namespaces: &["refs/heads"],
+            command: &["for-each-ref"],
+            patterns: &patterns,
+            fields: "%(refname)",
         };
-        if !branches.contains(&branch) {
-            continue;
-        }
-        if let Some((ahead, behind)) = row.counts {
-            out.insert(branch.to_string(), WorktreeDivergence { ahead, behind });
+        let listing =
+            crate::engine::git_reader::list_against(repo, &query, Some(base_oid), false).ok()?;
+        for row in listing.rows().ok()? {
+            let Some(branch) = row.fields[0].strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if !chunk.contains(&branch) {
+                continue;
+            }
+            if let Some((ahead, behind)) = row.counts {
+                out.insert(branch.to_string(), WorktreeDivergence { ahead, behind });
+            }
         }
     }
     Some(out)
+}
+
+/// Batched `git diff-tree --stdin -r --name-only -z` per common Git directory.
+/// Reads committed changed paths for all distinct `heads` (against `base_oid`
+/// when provided, or against each commit's parent(s) with `--root` otherwise)
+/// in a single git subprocess instead of spawning one `diff-tree` per branch.
+#[allow(dead_code)]
+pub(crate) fn batch_diff_tree_paths(
+    repo: &Path,
+    heads: &[&str],
+    base_oid: Option<&str>,
+    max_paths_per_head: usize,
+    timeout: Duration,
+) -> HashMap<String, Vec<String>> {
+    if heads.is_empty() || timeout.is_zero() || max_paths_per_head == 0 {
+        return HashMap::new();
+    }
+    let base_trimmed = base_oid.map(str::trim).filter(|s| !s.is_empty());
+    let mut asked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stdin = String::new();
+    for &raw_head in heads {
+        let head = raw_head.trim();
+        if !is_full_oid(head) {
+            continue;
+        }
+        if base_trimmed.is_some_and(|base| base == head) {
+            continue;
+        }
+        if asked.insert(head.to_string()) {
+            match base_trimmed {
+                Some(base) => {
+                    stdin.push_str(head);
+                    stdin.push(' ');
+                    stdin.push_str(base);
+                    stdin.push('\n');
+                }
+                None => {
+                    stdin.push_str(head);
+                    stdin.push('\n');
+                }
+            }
+        }
+    }
+    if asked.is_empty() {
+        return HashMap::new();
+    }
+    let args: &[&str] = if base_trimmed.is_some() {
+        &["diff-tree", "--stdin", "-r", "--name-only", "-z"]
+    } else {
+        &["diff-tree", "--stdin", "--root", "-r", "--name-only", "-z"]
+    };
+    let Ok(run) = crate::engine::git_cli::git_captured_with_stdin_timeout(
+        repo,
+        args,
+        stdin.as_bytes(),
+        timeout,
+    ) else {
+        return HashMap::new();
+    };
+    if !run.success || run.incomplete.is_some() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for token in run.stdout.split(|&b| b == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(token);
+        if asked.contains(text.as_ref()) {
+            current = Some(text.into_owned());
+            continue;
+        }
+        if let Some(head) = &current {
+            let list = out.entry(head.clone()).or_default();
+            if list.len() < max_paths_per_head {
+                let path = text.into_owned();
+                if !list.contains(&path) {
+                    list.push(path);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// How far one checkout's HEAD commit is from the default base: commits it has
@@ -3013,13 +3108,15 @@ fn scan_listing(
             .collect());
     }
 
-    let scan_targets: Vec<usize> = parsed
+    let scan_entries: Vec<(usize, &str, bool)> = parsed
         .iter()
         .enumerate()
-        .filter(|(_, entry)| !entry.is_bare)
-        .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .map(|(idx, entry)| (idx, entry.path.as_str(), entry.is_bare))
         .collect();
+    let repo_key = pagination_repo_key(&repo, parsed.first().map(|e| e.path.as_str()));
+    let selection =
+        select_paginated_dirty_targets(&repo_key, &scan_entries, repo.to_str(), MAX_DIRTY_SCANS);
+    let scan_targets = selection.targets.clone();
 
     let caller = crate::engine::process::read_cancel::CallerScope::capture();
     // Asked once for the whole listing, whenever any scanned worktree is on a
@@ -3056,11 +3153,33 @@ fn scan_listing(
     let mut metrics = scan_in_waves(&scan_targets, &caller, None, |idx| {
         scan_worktree(&repo, &parsed[idx], depth, &base, None, &pass)
     });
+    let scanned_now_ms = now_epoch_ms();
+    let completed_indices: std::collections::HashSet<usize> = metrics
+        .iter()
+        .filter(|(_, scan)| !scan.cut)
+        .map(|(&idx, _)| idx)
+        .collect();
+    let completed_paths: Vec<String> = completed_indices
+        .iter()
+        .filter_map(|&idx| parsed.get(idx).map(|e| e.path.clone()))
+        .collect();
+    let freshness = commit_paginated_dirty_scan(
+        &repo_key,
+        &selection,
+        &completed_indices,
+        &completed_paths,
+        scanned_now_ms,
+    );
 
     Ok(parsed
         .into_iter()
         .enumerate()
         .map(|(idx, entry)| {
+            let last_scanned_at = if completed_indices.contains(&idx) {
+                Some(scanned_now_ms)
+            } else {
+                freshness.get(&entry.path).copied()
+            };
             let scan = metrics.remove(&idx).unwrap_or_else(|| WorktreeScan {
                 note: Some(if entry.is_bare {
                     "bare entry: no working tree to scan".to_string()
@@ -3069,7 +3188,9 @@ fn scan_listing(
                 }),
                 ..WorktreeScan::default()
             });
-            info_from(idx, entry, scan)
+            let mut info = info_from(idx, entry, scan);
+            info.last_scanned_at = last_scanned_at;
+            info
         })
         .collect())
 }
@@ -3165,6 +3286,7 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         main_divergence: scan.divergence,
         active_routes: scan.routes,
         scan_note: scan.note,
+        last_scanned_at: None,
         status_read: scan.status_read,
         path: entry.path,
         head: entry.head,
@@ -3219,13 +3341,27 @@ pub fn scan_dirty(info: &mut WorktreeInfo) {
 /// the deadline. Returns how many were cut off that way, so a caller can say
 /// the pass was cut short instead of inferring it from a clock it read later.
 pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
-    let targets: Vec<usize> = list
+    let scan_entries: Vec<(usize, &str, bool)> = list
         .iter()
         .enumerate()
-        .filter(|(_, info)| !info.is_bare)
-        .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .map(|(idx, info)| (idx, info.path.as_str(), info.is_bare))
         .collect();
+    let focused_path = list
+        .iter()
+        .find(|info| info.is_main)
+        .or_else(|| list.first())
+        .map(|info| info.path.clone());
+    let repo_key = focused_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let selection = select_paginated_dirty_targets(
+        &repo_key,
+        &scan_entries,
+        focused_path.as_deref(),
+        MAX_DIRTY_SCANS,
+    );
+    let targets = selection.targets.clone();
     let entries: Vec<ParsedWorktree> = list
         .iter()
         .map(|info| ParsedWorktree {
@@ -3250,8 +3386,26 @@ pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
             &pass,
         )
     });
+    let scanned_now_ms = now_epoch_ms();
+    let completed_indices: std::collections::HashSet<usize> = scans
+        .iter()
+        .filter(|(_, scan)| !scan.cut)
+        .map(|(&idx, _)| idx)
+        .collect();
+    let completed_paths: Vec<String> = completed_indices
+        .iter()
+        .filter_map(|&idx| list.get(idx).map(|info| info.path.clone()))
+        .collect();
+    let freshness = commit_paginated_dirty_scan(
+        &repo_key,
+        &selection,
+        &completed_indices,
+        &completed_paths,
+        scanned_now_ms,
+    );
     let mut cut = 0;
     for (idx, info) in list.iter_mut().enumerate() {
+        let was_completed = completed_indices.contains(&idx);
         let scan = match scans.remove(&idx) {
             Some(scan) => scan,
             None if targets.contains(&idx) => WorktreeScan::cut_off(),
@@ -3268,8 +3422,187 @@ pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
         info.dirty_files = scan.dirty;
         info.scan_note = scan.note;
         info.status_read = scan.status_read;
+        info.last_scanned_at = if was_completed {
+            Some(scanned_now_ms)
+        } else {
+            freshness.get(&info.path).copied()
+        };
     }
     cut
+}
+
+/// Bounded per-repository pagination state for dirty-file scans.
+/// Ensures repositories with more than [`MAX_DIRTY_SCANS`] worktrees rotate
+/// across every worktree over consecutive ticks while prioritizing focused and
+/// recently modified worktrees.
+#[derive(Default)]
+struct RepoDirtyScanCursor {
+    cursor: usize,
+    last_scanned_at: HashMap<String, u64>,
+}
+
+struct PaginatedDirtySelection {
+    targets: Vec<usize>,
+    non_priority_targets: Vec<usize>,
+    /// For each entry in `non_priority_targets`, the next cursor position in
+    /// the full `scannable` list after that entry completes.
+    next_cursor_after: Vec<(usize, usize)>,
+    start_cursor: usize,
+}
+
+const MAX_DIRTY_CURSOR_REPOS: usize = 256;
+
+fn dirty_scan_cursor_store() -> &'static Mutex<HashMap<PathBuf, RepoDirtyScanCursor>> {
+    static STORE: OnceLock<Mutex<HashMap<PathBuf, RepoDirtyScanCursor>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn pagination_repo_key(repo: &Path, first_entry: Option<&str>) -> PathBuf {
+    if let Some(first) = first_entry {
+        PathBuf::from(first)
+    } else {
+        repo.to_path_buf()
+    }
+}
+
+fn worktree_mtime_ms(path: &str) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+}
+
+fn select_paginated_dirty_targets(
+    repo_key: &Path,
+    entries: &[(usize, &str, bool)],
+    focused_path: Option<&str>,
+    page_size: usize,
+) -> PaginatedDirtySelection {
+    let scannable: Vec<(usize, &str)> = entries
+        .iter()
+        .filter(|(_, _, is_bare)| !*is_bare)
+        .map(|&(idx, path, _)| (idx, path))
+        .collect();
+    if scannable.len() <= page_size || page_size == 0 {
+        return PaginatedDirtySelection {
+            targets: scannable.into_iter().map(|(idx, _)| idx).collect(),
+            non_priority_targets: Vec::new(),
+            next_cursor_after: Vec::new(),
+            start_cursor: 0,
+        };
+    }
+
+    let mut store = dirty_scan_cursor_store()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if store.len() >= MAX_DIRTY_CURSOR_REPOS && !store.contains_key(repo_key) {
+        if let Some(evict) = store.keys().next().cloned() {
+            store.remove(&evict);
+        }
+    }
+    let state = store.entry(repo_key.to_path_buf()).or_default();
+
+    let max_priority = (page_size / 4).max(1);
+    let mut priority: Vec<usize> = Vec::new();
+    let mut priority_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    // 1. Focused worktree (or primary worktree at index 0) goes first.
+    if let Some((idx, _)) = scannable.iter().find(|&&(idx, path)| {
+        focused_path.is_some_and(|focus| path == focus) || (focused_path.is_none() && idx == 0)
+    }) {
+        priority.push(*idx);
+        priority_set.insert(*idx);
+    }
+
+    // 2. Recently modified worktrees (whose mtime advanced since their previous
+    // scan) get priority up to `max_priority` so edits surface quickly without
+    // starving the round-robin sweep.
+    if priority.len() < max_priority {
+        let mut modified_candidates: Vec<(u64, usize)> = scannable
+            .iter()
+            .filter(|(idx, _)| !priority_set.contains(idx))
+            .filter_map(|&(idx, path)| {
+                let prev = state.last_scanned_at.get(path).copied()?;
+                let mtime = worktree_mtime_ms(path)?;
+                (mtime > prev).then_some((mtime, idx))
+            })
+            .collect();
+        modified_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, idx) in modified_candidates
+            .into_iter()
+            .take(max_priority - priority.len())
+        {
+            priority.push(idx);
+            priority_set.insert(idx);
+        }
+    }
+
+    // Index the round-robin cursor into the full `scannable` list (not the
+    // priority-filtered slice) so changing focus/priority between ticks never
+    // shifts indices and skips an unscanned worktree.
+    let scannable_len = scannable.len();
+    let start_cursor = state.cursor % scannable_len;
+    let remaining_slots = page_size
+        .saturating_sub(priority.len())
+        .min(scannable_len.saturating_sub(priority.len()));
+    let mut non_priority_targets = Vec::with_capacity(remaining_slots);
+    let mut next_cursor_after = Vec::with_capacity(remaining_slots);
+    for offset in 0..scannable_len {
+        if non_priority_targets.len() >= remaining_slots {
+            break;
+        }
+        let pos = (start_cursor + offset) % scannable_len;
+        let idx = scannable[pos].0;
+        if priority_set.contains(&idx) {
+            continue;
+        }
+        non_priority_targets.push(idx);
+        next_cursor_after.push((idx, (pos + 1) % scannable_len));
+    }
+
+    let mut targets = Vec::with_capacity(priority.len() + non_priority_targets.len());
+    targets.extend(priority);
+    targets.extend(&non_priority_targets);
+
+    PaginatedDirtySelection {
+        targets,
+        non_priority_targets,
+        next_cursor_after,
+        start_cursor,
+    }
+}
+
+fn commit_paginated_dirty_scan(
+    repo_key: &Path,
+    selection: &PaginatedDirtySelection,
+    completed_indices: &std::collections::HashSet<usize>,
+    completed_paths: &[String],
+    scanned_now_ms: u64,
+) -> HashMap<String, u64> {
+    let mut store = dirty_scan_cursor_store()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let state = store.entry(repo_key.to_path_buf()).or_default();
+    for path in completed_paths {
+        state.last_scanned_at.insert(path.clone(), scanned_now_ms);
+    }
+    if !selection.next_cursor_after.is_empty() {
+        let mut next_cursor = selection.start_cursor;
+        for &(idx, after_pos) in &selection.next_cursor_after {
+            if completed_indices.contains(&idx) {
+                next_cursor = after_pos;
+            }
+        }
+        state.cursor = next_cursor;
+    }
+    state.last_scanned_at.clone()
 }
 
 /// What one worktree's scan measured, and why anything is missing.
@@ -19962,5 +20295,166 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[test]
+    fn test_paginated_dirty_scan_rotates_across_120_worktrees_with_priority_and_deadline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let common_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&common_dir).unwrap();
+
+        let paths: Vec<String> = (0..120)
+            .map(|i| format!("/tmp/synthetic-paginated-wt-{i:03}"))
+            .collect();
+        let candidates: Vec<(usize, &str, bool)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.as_str(), false))
+            .collect();
+
+        // Tick 1: focus index 115 (far past 64).
+        let page1 = super::select_paginated_dirty_targets(
+            &common_dir,
+            &candidates,
+            Some(paths[115].as_str()),
+            super::MAX_DIRTY_SCANS,
+        );
+        assert_eq!(page1.targets.len(), super::MAX_DIRTY_SCANS);
+        assert_eq!(
+            page1.targets[0], 115,
+            "focused worktree must be prioritized first"
+        );
+
+        let completed1_idx: std::collections::HashSet<usize> =
+            page1.targets.iter().copied().collect();
+        let completed1_paths: Vec<String> =
+            page1.targets.iter().map(|&i| paths[i].clone()).collect();
+        super::commit_paginated_dirty_scan(
+            &common_dir,
+            &page1,
+            &completed1_idx,
+            &completed1_paths,
+            1000,
+        );
+
+        // Tick 2: no focus -> cursor resumes where tick 1 stopped and covers the rest.
+        let page2 = super::select_paginated_dirty_targets(
+            &common_dir,
+            &candidates,
+            None,
+            super::MAX_DIRTY_SCANS,
+        );
+        assert_eq!(page2.targets.len(), super::MAX_DIRTY_SCANS);
+        let completed2_idx: std::collections::HashSet<usize> =
+            page2.targets.iter().copied().collect();
+        let completed2_paths: Vec<String> =
+            page2.targets.iter().map(|&i| paths[i].clone()).collect();
+        super::commit_paginated_dirty_scan(
+            &common_dir,
+            &page2,
+            &completed2_idx,
+            &completed2_paths,
+            2000,
+        );
+
+        let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for &idx in page1.targets.iter().chain(page2.targets.iter()) {
+            covered.insert(idx);
+        }
+        assert_eq!(
+            covered.len(),
+            120,
+            "two paginated ticks of 64 must cover all 120 worktrees"
+        );
+
+        // Partial deadline completion: if only 10 non-priority items finish before
+        // ScanDeadline, the cursor advances only by those 10 items.
+        let page3 = super::select_paginated_dirty_targets(
+            &common_dir,
+            &candidates,
+            None,
+            super::MAX_DIRTY_SCANS,
+        );
+        let partial_indices: std::collections::HashSet<usize> = page3
+            .non_priority_targets
+            .iter()
+            .take(10)
+            .copied()
+            .collect();
+        let partial_paths: Vec<String> =
+            partial_indices.iter().map(|&i| paths[i].clone()).collect();
+        let next_expected_idx = page3.non_priority_targets[10];
+        super::commit_paginated_dirty_scan(
+            &common_dir,
+            &page3,
+            &partial_indices,
+            &partial_paths,
+            3000,
+        );
+
+        let page4 = super::select_paginated_dirty_targets(
+            &common_dir,
+            &candidates,
+            None,
+            super::MAX_DIRTY_SCANS,
+        );
+        assert_eq!(
+            page4.non_priority_targets[0], next_expected_idx,
+            "cursor must resume at first unfinished worktree after deadline cutoff"
+        );
+    }
+
+    #[test]
+    fn test_batch_diff_tree_paths_reads_multiple_heads_in_single_spawn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        crate::test_support::git_in(root, &["init", "-b", "main"]);
+        crate::test_support::git_in(root, &["config", "user.email", "t@example.com"]);
+        crate::test_support::git_in(root, &["config", "user.name", "T"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(root, &["add", "."]);
+        crate::test_support::git_in(root, &["commit", "-m", "base"]);
+        let base_oid = git_text(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut heads = Vec::new();
+        for i in 0..3 {
+            let branch = format!("feat-{i}");
+            crate::test_support::git_in(root, &["checkout", "-b", &branch, "main"]);
+            std::fs::write(root.join(format!("file-{i}.txt")), format!("v{i}\n")).unwrap();
+            crate::test_support::git_in(root, &["add", "."]);
+            crate::test_support::git_in(root, &["commit", "-m", &format!("add file-{i}")]);
+            let oid = git_text(root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            heads.push(oid);
+        }
+
+        let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
+        let mark = crate::engine::process::spawn_log::spawns_in(root).len();
+        let result = super::batch_diff_tree_paths(
+            root,
+            &head_refs,
+            Some(&base_oid),
+            64,
+            std::time::Duration::from_secs(10),
+        );
+        let diff_tree_spawns = crate::engine::process::spawn_log::spawns_in(root)
+            .into_iter()
+            .skip(mark)
+            .filter(|argv| argv.iter().any(|a| a == "diff-tree"))
+            .count();
+        assert_eq!(
+            diff_tree_spawns, 1,
+            "all 3 heads should be queried in a single batched `git diff-tree --stdin` spawn"
+        );
+        assert_eq!(result.len(), 3);
+        for (i, oid) in heads.iter().enumerate() {
+            let files = result.get(oid).expect("head present");
+            assert_eq!(files, &vec![format!("file-{i}.txt")]);
+        }
     }
 }

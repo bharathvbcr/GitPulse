@@ -453,6 +453,7 @@ mod stream_tests {
             main_divergence: None,
             active_routes: Vec::new(),
             scan_note: None,
+            last_scanned_at: None,
             status_read: worktree::StatusRead::NotRead,
         };
         let mut storage = vec![main_info];
@@ -492,6 +493,7 @@ mod stream_tests {
                 main_divergence: None,
                 active_routes: Vec::new(),
                 scan_note: None,
+                last_scanned_at: None,
                 status_read: worktree::StatusRead::NotRead,
             });
         }
@@ -560,6 +562,7 @@ mod stream_tests {
                 main_divergence: None,
                 active_routes: Vec::new(),
                 scan_note: None,
+                last_scanned_at: None,
                 status_read: worktree::StatusRead::NotRead,
             }
         };

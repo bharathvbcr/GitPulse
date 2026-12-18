@@ -39,6 +39,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 64;
+
+/// Host-tier-scaled active lane cap (falls back to `MAX_ACTIVE_LANES` on standard hosts,
+/// scales up on high/workstation hosts, and scales down under elevated memory pressure).
+pub fn effective_max_active_lanes() -> usize {
+    crate::sysload::host_tier::effective_caps().max_active_lanes
+}
 pub const MAX_PEER_RECORDS: usize = 256;
 pub const MAX_CLAIMED_ITEMS: usize = 128;
 pub const MAX_BUS_MESSAGES: usize = 256;
@@ -905,14 +911,49 @@ pub(crate) fn now_epoch_ms() -> u64 {
 }
 
 const BUS_LOCK_FILE: &str = ".bus.lock";
+const MESSAGES_LOCK_FILE: &str = ".messages.lock";
+const RECEIPTS_LOCK_FILE: &str = ".receipts.lock";
 const BUS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn bus_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+/// Coordination lock domain. Splitting high-frequency `messages.json` and
+/// `receipts.json` locks from `claims.json` (`Claims`) ensures message traffic
+/// does not block lane claim reads/writes.
+///
+/// Strict lock acquisition order when nesting is required:
+/// `Claims` -> `Messages` -> `Receipts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BusLockDomain {
+    Claims,
+    Messages,
+    Receipts,
+}
+
+impl BusLockDomain {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Claims => BUS_LOCK_FILE,
+            Self::Messages => MESSAGES_LOCK_FILE,
+            Self::Receipts => RECEIPTS_LOCK_FILE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Claims => "coordination bus",
+            Self::Messages => "coordination messages",
+            Self::Receipts => "coordination receipts",
+        }
+    }
+}
+
+type BusLockMap = HashMap<(PathBuf, BusLockDomain), Arc<Mutex<()>>>;
+
+fn bus_lock_for(common_dir: &Path, domain: BusLockDomain) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BusLockMap>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
-        map.entry(common_dir.to_path_buf())
+        map.entry((common_dir.to_path_buf(), domain))
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     )
 }
@@ -1125,21 +1166,23 @@ fn ensure_private_lanes_dir(lanes_dir: &Path, create: bool) -> Result<(), Comman
 
 fn acquire_bus_file_lock(
     lanes_dir: &Path,
+    domain: BusLockDomain,
     create_dir: bool,
 ) -> Result<Option<AdvisoryFileLock>, CommandError> {
     ensure_private_lanes_dir(lanes_dir, create_dir)?;
-    let lock_path = lanes_dir.join(BUS_LOCK_FILE);
+    let lock_path = lanes_dir.join(domain.file_name());
     let file = match open_lock_file(&lock_path, create_dir) {
         Ok(f) => f,
         Err(e) if !create_dir && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(CommandError::from(format!(
-                "cannot open coordination lock {}: {e}",
+                "cannot open {} lock {}: {e}",
+                domain.label(),
                 lock_path.display()
             )))
         }
     };
-    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, "coordination bus").map(Some)
+    lock_exclusive_within(file, &lock_path, BUS_LOCK_TIMEOUT, domain.label()).map(Some)
 }
 
 /// Takes an exclusive lock on the already-open `file`, retrying with backoff
@@ -1321,18 +1364,43 @@ fn write_atomic_0600_inner(path: &Path, bytes: &[u8], fsync: bool) -> std::io::R
     write_result
 }
 
+fn with_domain_lock<T>(
+    lanes_dir: &Path,
+    domain: BusLockDomain,
+    create_dir: bool,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let lock = bus_lock_for(lanes_dir, domain);
+    let _in_proc = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _cross_proc = acquire_bus_file_lock(lanes_dir, domain, create_dir)?;
+    if create_dir && domain == BusLockDomain::Claims {
+        sweep_stale_lane_temps(lanes_dir);
+    }
+    f()
+}
+
 fn with_bus_lock<T>(
     lanes_dir: &Path,
     create_dir: bool,
     f: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
-    let lock = bus_lock_for(lanes_dir);
-    let _in_proc = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let _cross_proc = acquire_bus_file_lock(lanes_dir, create_dir)?;
-    if create_dir {
-        sweep_stale_lane_temps(lanes_dir);
-    }
-    f()
+    with_domain_lock(lanes_dir, BusLockDomain::Claims, create_dir, f)
+}
+
+fn with_messages_lock<T>(
+    lanes_dir: &Path,
+    create_dir: bool,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    with_domain_lock(lanes_dir, BusLockDomain::Messages, create_dir, f)
+}
+
+fn with_receipts_lock<T>(
+    lanes_dir: &Path,
+    create_dir: bool,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    with_domain_lock(lanes_dir, BusLockDomain::Receipts, create_dir, f)
 }
 
 /// The lanes directory of a repository a person approved. The bus is Waylode
@@ -1878,9 +1946,10 @@ pub fn register_or_update_lane_with_owner(
         if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
             *existing = record.clone();
         } else {
-            if state.lanes.len() >= MAX_ACTIVE_LANES {
+            let max_lanes = effective_max_active_lanes();
+            if state.lanes.len() >= max_lanes {
                 return Err(CommandError::from(format!(
-                    "parallel agent lane cap ({MAX_ACTIVE_LANES}) reached; release finished lanes first"
+                    "parallel agent lane cap ({max_lanes}) reached; release finished lanes first"
                 )));
             }
             state.lanes.push(record.clone());
@@ -2420,9 +2489,10 @@ fn transfer_lanes_claims_locked(
         }
         lane.clone()
     } else {
-        if state.lanes.len() >= MAX_ACTIVE_LANES {
+        let max_lanes = effective_max_active_lanes();
+        if state.lanes.len() >= max_lanes {
             return Err(CommandError::from(format!(
-                "parallel agent lane cap ({MAX_ACTIVE_LANES}) reached; release finished lanes first"
+                "parallel agent lane cap ({max_lanes}) reached; release finished lanes first"
             )));
         }
         let lane = AgentLaneClaim {
@@ -3178,7 +3248,7 @@ fn post_message_locked(
     )?;
 
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, true, || {
+    with_messages_lock(&lanes_dir, true, || {
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
     .inspect(|persisted| {
@@ -3658,7 +3728,7 @@ pub fn get_message_by_id(
 ) -> Result<Option<AgentBusMessage>, CommandError> {
     let clean_id = sanitize_token("msg_id", msg_id, 64)?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let mut state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         Ok(message_index_by_id(&state.messages, &clean_id).map(|i| state.messages.swap_remove(i)))
     })
@@ -3748,7 +3818,7 @@ pub fn ack_messages(
         return Ok(0);
     }
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let messages_path = lanes_dir.join(MESSAGES_FILE);
         if !messages_path.is_file() {
             return Ok(0);
@@ -3791,43 +3861,50 @@ pub fn ack_messages(
         if !acked_msg_ids.is_empty() {
             let receipts_path = lanes_dir.join(RECEIPTS_FILE);
             if receipts_path.is_file() {
-                match read_json_bounded::<ReceiptsState>(&receipts_path, 4 * 1024 * 1024) {
-                    Ok(mut receipts_state) => {
-                        let now = now_epoch_ms();
-                        let mut receipts_changed = false;
-                        for receipt in &mut receipts_state.receipts {
-                            if acked_msg_ids.contains(&receipt.msg_id)
-                                && alias_matches_set(&receipt.recipient_peer, &reader_aliases)
-                                && receipt.read_at_ms.is_none()
-                            {
-                                receipt.read_at_ms = Some(now);
-                                receipt.read_by = Some(reader.clone());
-                                receipt.updated_at_ms = now;
-                                receipts_changed = true;
+                with_receipts_lock(&lanes_dir, false, || {
+                    match read_json_bounded::<ReceiptsState>(&receipts_path, 4 * 1024 * 1024) {
+                        Ok(mut receipts_state) => {
+                            let now = now_epoch_ms();
+                            let mut receipts_changed = false;
+                            for receipt in &mut receipts_state.receipts {
+                                if acked_msg_ids.contains(&receipt.msg_id)
+                                    && alias_matches_set(&receipt.recipient_peer, &reader_aliases)
+                                    && receipt.read_at_ms.is_none()
+                                {
+                                    receipt.read_at_ms = Some(now);
+                                    receipt.read_by = Some(reader.clone());
+                                    receipt.updated_at_ms = now;
+                                    receipts_changed = true;
+                                }
+                            }
+                            if receipts_changed {
+                                let rbytes =
+                                    serde_json::to_vec_pretty(&receipts_state).map_err(|e| {
+                                        CommandError::from(format!(
+                                            "cannot serialize receipts: {e}"
+                                        ))
+                                    })?;
+                                write_durable_atomic_0600(&receipts_path, &rbytes).map_err(
+                                    |e| {
+                                        CommandError::from(format!(
+                                            "cannot write {}: {e}",
+                                            receipts_path.display()
+                                        ))
+                                    },
+                                )?;
                             }
                         }
-                        if receipts_changed {
-                            let rbytes =
-                                serde_json::to_vec_pretty(&receipts_state).map_err(|e| {
-                                    CommandError::from(format!("cannot serialize receipts: {e}"))
-                                })?;
-                            write_durable_atomic_0600(&receipts_path, &rbytes).map_err(|e| {
-                                CommandError::from(format!(
-                                    "cannot write {}: {e}",
-                                    receipts_path.display()
-                                ))
-                            })?;
+                        Err(err) => {
+                            log::warn!(
+                                target: "agent_bus",
+                                "ack_messages skipped receipts update for {}: {}",
+                                receipts_path.display(),
+                                err.message()
+                            );
                         }
                     }
-                    Err(err) => {
-                        log::warn!(
-                            target: "agent_bus",
-                            "ack_messages skipped receipts update for {}: {}",
-                            receipts_path.display(),
-                            err.message()
-                        );
-                    }
-                }
+                    Ok(())
+                })?;
             }
         }
         // Nothing acknowledged and nothing over a cap: serializing and rewriting the whole
@@ -3859,7 +3936,7 @@ pub fn record_delivery_receipt(
     let recipient = sanitize_token("recipient_peer", &receipt.recipient_peer, 128)?;
     let outcome = sanitize_token("delivery_outcome", &receipt.delivery_outcome, 64)?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, true, || {
+    with_receipts_lock(&lanes_dir, true, || {
         let receipts_path = lanes_dir.join(RECEIPTS_FILE);
         let mut state: ReceiptsState = read_json_bounded(&receipts_path, 4 * 1024 * 1024)?;
         let now = now_epoch_ms();
@@ -3923,7 +4000,7 @@ pub fn get_delivery_receipts(
         .map(|s| sanitize_token("recipient_peer", s, 128))
         .transpose()?;
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_receipts_lock(&lanes_dir, false, || {
         let state: ReceiptsState =
             read_json_bounded(&lanes_dir.join(RECEIPTS_FILE), 4 * 1024 * 1024)?;
         let peers_state: PeersState =
@@ -3982,7 +4059,7 @@ pub fn read_messages_for_peer(
         .collect();
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
@@ -5662,7 +5739,7 @@ pub fn find_bus_sender(repo_path: &str, target: &str) -> Result<Option<String>, 
         return Ok(None);
     }
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         Ok(state
             .messages
@@ -5880,7 +5957,7 @@ pub fn read_thread_messages(
     };
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let latest_seq = state.next_seq;
         let filtered: Vec<AgentBusMessage> = state
@@ -6240,7 +6317,9 @@ pub fn create_work_handoff(
             false,
             false,
         )?;
-        let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
+        let msg = with_messages_lock(&lanes_dir, true, || {
+            append_bus_message_in_lock(&lanes_dir, prepared)
+        })?;
         handoff.seq = msg.seq;
         state.handoffs.push(handoff.clone());
         let bytes = serde_json::to_vec_pretty(&state)
@@ -6389,7 +6468,9 @@ pub fn transition_work_handoff(
             false,
             false,
         )?;
-        let msg = append_bus_message_in_lock(&lanes_dir, prepared)?;
+        let msg = with_messages_lock(&lanes_dir, true, || {
+            append_bus_message_in_lock(&lanes_dir, prepared)
+        })?;
         updated.seq = msg.seq;
         state.handoffs[idx] = updated.clone();
 
@@ -6707,7 +6788,7 @@ pub fn list_inbox_threads_filtered(
         .map(str::to_string);
 
     let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    with_bus_lock(&lanes_dir, false, || {
+    with_messages_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
             read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
@@ -12518,5 +12599,90 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn test_messages_and_receipts_do_not_block_when_claims_lock_is_held() {
+        assert_eq!(AGENT_BUS_SCHEMA_VERSION, 1);
+        assert!(effective_max_active_lanes() >= 32);
+
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        let (_r, lanes_dir) = lanes_dir_for_repo(&repo).unwrap();
+
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let lanes_dir_bg = lanes_dir.clone();
+
+        // Hold `.bus.lock` (Claims domain) on a background thread until we signal release.
+        let holder = std::thread::spawn(move || {
+            with_bus_lock(&lanes_dir_bg, true, || {
+                tx_locked.send(()).unwrap();
+                rx_release.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        rx_locked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("claims lock acquired");
+
+        // While `.bus.lock` is held, posting/reading messages (`.messages.lock`) and
+        // recording/reading delivery receipts (`.receipts.lock`) must succeed immediately.
+        let started = Instant::now();
+        let msg = post_message(
+            &repo,
+            MessageOrigin::Agent,
+            "claude:sender",
+            Some("codex:receiver"),
+            "note",
+            "hello while claims lock is held",
+            None,
+        )
+        .expect("post_message must not block on claims lock");
+        let page = read_messages(&repo, Some("codex:receiver"), 0)
+            .expect("read_messages must not block on claims lock");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].seq, msg.seq);
+
+        let receipt = record_delivery_receipt(
+            &repo,
+            PeerDeliveryReceipt {
+                msg_id: msg
+                    .msg_id
+                    .clone()
+                    .unwrap_or_else(|| format!("msg-{}", msg.seq)),
+                recipient_peer: "codex:receiver".to_string(),
+                delivery_outcome: "delivered".to_string(),
+                mailbox_deposited: true,
+                delivered_at_ms: Some(1234),
+                read_at_ms: None,
+                read_by: None,
+                updated_at_ms: 1234,
+            },
+        )
+        .expect("record_delivery_receipt must not block on claims lock");
+        let receipts = get_delivery_receipts(&repo, Some(&receipt.msg_id), None)
+            .expect("get_delivery_receipts must not block on claims lock");
+        assert_eq!(receipts.len(), 1);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "messages and receipts should complete without waiting for claims lock"
+        );
+        assert!(lanes_dir.join(MESSAGES_LOCK_FILE).exists());
+        assert!(lanes_dir.join(RECEIPTS_LOCK_FILE).exists());
+
+        // Schema version 1 preserved on disk for waylode-hook / waylode-mcp compatibility.
+        let msg_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(lanes_dir.join(MESSAGES_FILE)).unwrap()).unwrap();
+        assert_eq!(msg_json["version"], 1);
+        let rcpt_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(lanes_dir.join(RECEIPTS_FILE)).unwrap()).unwrap();
+        assert_eq!(rcpt_json["version"], 1);
+
+        tx_release.send(()).unwrap();
+        holder.join().unwrap();
     }
 }

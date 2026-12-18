@@ -42,6 +42,13 @@ use tauri::{AppHandle, Emitter};
 /// just opened. Open tabs are no longer bounded by it.
 pub const MAX_WATCHES: usize = 32;
 
+/// Dynamic watch cap scaled by the host hardware tier, bounded by Linux
+/// `fs.inotify.max_user_watches` headroom and downscaled under elevated
+/// memory pressure.
+pub fn effective_max_watches() -> usize {
+    crate::sysload::host_tier::effective_caps().max_watches
+}
+
 /// What a watch loop is woken with: a path-less event.
 type WakeSender = std::sync::mpsc::SyncSender<Result<Event, notify::Error>>;
 
@@ -351,8 +358,9 @@ fn insert_watch_session(
     if sessions.contains_key(key) {
         return Ok(None);
     }
-    if sessions.len() >= MAX_WATCHES {
-        return Err(format!("Too many watched repositories (max {MAX_WATCHES})"));
+    let max_watches = effective_max_watches();
+    if sessions.len() >= max_watches {
+        return Err(format!("Too many watched repositories (max {max_watches})"));
     }
     let mut aliases = vec![key.to_string()];
     for path in caller_paths {
@@ -1681,8 +1689,9 @@ where
         match guard.get(&key) {
             Some(session) => Some(session.registration.clone()),
             None => {
-                if guard.len() >= MAX_WATCHES {
-                    return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
+                let max_watches = effective_max_watches();
+                if guard.len() >= max_watches {
+                    return Err(format!("Too many watched repositories (max {max_watches})").into());
                 }
                 None
             }
@@ -2142,32 +2151,33 @@ mod tests {
     #[test]
     fn test_watch_cap_idempotent_and_unwatch_all() {
         let state = WatcherState::default();
-        for i in 0..MAX_WATCHES {
+        let cap = effective_max_watches();
+        for i in 0..cap {
             let inserted = state
                 .begin_watch_slot(&format!("/cap-repo-{i}"))
                 .expect("slot");
             assert!(inserted, "unique path {i} should take a slot");
         }
-        assert_eq!(state.watch_count().unwrap(), MAX_WATCHES);
+        assert_eq!(state.watch_count().unwrap(), cap);
 
         let err = state
             .begin_watch_slot("/cap-repo-overflow")
-            .expect_err("25th unique path must fail");
+            .expect_err("overflow unique path must fail");
         assert!(
-            err.contains("24") || err.to_lowercase().contains("too many"),
+            err.contains(&cap.to_string()) || err.to_lowercase().contains("too many"),
             "cap error should mention the limit, got: {err}"
         );
-        assert_eq!(state.watch_count().unwrap(), MAX_WATCHES);
+        assert_eq!(state.watch_count().unwrap(), cap);
 
         let inserted = state.begin_watch_slot("/cap-repo-0").unwrap();
         assert!(
             !inserted,
             "idempotent re-watch of an existing key must not consume a second slot"
         );
-        assert_eq!(state.watch_count().unwrap(), MAX_WATCHES);
+        assert_eq!(state.watch_count().unwrap(), cap);
 
         unwatch(&state, "/not-in-the-map".into()).unwrap();
-        assert_eq!(state.watch_count().unwrap(), MAX_WATCHES);
+        assert_eq!(state.watch_count().unwrap(), cap);
 
         unwatch_all(&state).unwrap();
         assert_eq!(state.watch_count().unwrap(), 0);
@@ -2491,19 +2501,20 @@ mod tests {
     #[test]
     fn test_start_watch_inner_fails_closed_at_cap_without_evicting() {
         let state = WatcherState::default();
-        for i in 0..MAX_WATCHES {
+        let cap = effective_max_watches();
+        for i in 0..cap {
             assert!(state.begin_watch_slot(&format!("/cap-live-{i}")).unwrap());
         }
         let dir = TempDir::new().unwrap();
         git_init(dir.path(), false);
         let err = start_watch_inner(&state, dir.path().to_string_lossy().into_owned(), |_| {})
-            .expect_err("25th live watch must fail closed");
+            .expect_err("overflow live watch must fail closed");
         assert!(
-            err.contains("24") || err.message().to_lowercase().contains("too many"),
+            err.contains(&cap.to_string()) || err.message().to_lowercase().contains("too many"),
             "cap error should mention the limit, got: {err}",
             err = err.message()
         );
-        assert_eq!(state.watch_count().unwrap(), MAX_WATCHES);
+        assert_eq!(state.watch_count().unwrap(), cap);
         let canonical = dir.path().canonicalize().unwrap();
         assert!(
             !state.is_watching(&canonical.to_string_lossy()).unwrap(),

@@ -46,10 +46,11 @@ impl StatusSemaphore {
     fn global() -> &'static Self {
         static SEM: OnceLock<StatusSemaphore> = OnceLock::new();
         SEM.get_or_init(|| {
+            let host_caps = crate::sysload::host_tier::startup_caps();
             let cap = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .clamp(2, 6);
+                .clamp(2, (host_caps.max_pooled_repos / 8).clamp(6, 16));
             StatusSemaphore {
                 state: Mutex::new(0),
                 cap,

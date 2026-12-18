@@ -113,6 +113,10 @@ pub struct WorktreeSummary {
     /// they were measured against whole history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divergence_note: Option<String>,
+    /// Epoch milliseconds when this worktree's status was last scanned during a
+    /// paginated sweep (`None` when never scanned yet in this process).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scanned_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,6 +861,7 @@ fn summarise_worktree(
         behind: None,
         commits_since_base: None,
         divergence_note: None,
+        last_scanned_at: info.last_scanned_at,
     }
 }
 
@@ -1350,10 +1355,11 @@ fn derive_facets(
     let (worktrees, agents) = match listed {
         Ok(list) => {
             let truncated = list.len() > max_worktrees;
-            let items: Vec<WorktreeSummary> = list
-                .iter()
-                .take(max_worktrees)
-                .map(|info| {
+            let page_indices = select_snapshot_page(repo_path, list, max_worktrees);
+            let items: Vec<WorktreeSummary> = page_indices
+                .into_iter()
+                .map(|idx| {
+                    let info = &list[idx];
                     // `detect_operation` reads a few control files and starts
                     // no process (about 0.3 ms a worktree in a debug build), so
                     // it runs whatever the clock says. Skipping it cost every
@@ -2141,22 +2147,22 @@ fn collision_from_list_reading(
         });
 
     type Read = PathsRead;
+    let repo_key = collision_repo_key_from_list(list);
     let mut scans: Vec<(&WorktreeInfo, Option<Read>)> = Vec::new();
     let mut pending: Vec<usize> = Vec::new();
     let mut fresh_reads_left = MAX_COLLISION_SCANS;
-    let mut over_the_cap = 0usize;
+    let mut over_the_cap_wts: Vec<&WorktreeInfo> = Vec::new();
     let mut cut_off = 0usize;
     let mut missing_worktrees: Vec<String> = Vec::new();
-    for wt in first.into_iter().chain(rest) {
+
+    // First handle priority worktrees (shared by live sessions or the caller's target).
+    let mut deferred_not_read: Vec<&WorktreeInfo> = Vec::new();
+    for wt in first {
         match &wt.status_read {
-            // A directory that is gone has no files to read: it is named, not
-            // read, not failed, and not cut off by the cap or the clock.
             StatusRead::Missing => missing_worktrees.push(wt.path.clone()),
             StatusRead::Read { paths, truncated } => {
                 scans.push((wt, Some(Ok((paths.clone(), *truncated)))));
             }
-            // Already tried inside this pass; trying again would repeat the
-            // refusal and spend the time twice.
             StatusRead::Failed(reason) => scans.push((wt, Some(Err(reason.clone())))),
             StatusRead::NotRead if deadline.is_some_and(worktree::ScanDeadline::expired) => {
                 cut_off += 1;
@@ -2166,10 +2172,39 @@ fn collision_from_list_reading(
                 pending.push(scans.len());
                 scans.push((wt, None));
             }
-            StatusRead::NotRead => over_the_cap += 1,
+            StatusRead::NotRead => over_the_cap_wts.push(wt),
         }
     }
-    let unscanned = over_the_cap + cut_off;
+
+    // Partition remaining worktrees: already-read/failed/missing are processed
+    // immediately, while unread ones rotate through a per-repo cursor so
+    // consecutive paginated sweeps cover every worktree past MAX_COLLISION_SCANS.
+    for wt in rest {
+        match &wt.status_read {
+            StatusRead::Missing => missing_worktrees.push(wt.path.clone()),
+            StatusRead::Read { paths, truncated } => {
+                scans.push((wt, Some(Ok((paths.clone(), *truncated)))));
+            }
+            StatusRead::Failed(reason) => scans.push((wt, Some(Err(reason.clone())))),
+            StatusRead::NotRead if deadline.is_some_and(worktree::ScanDeadline::expired) => {
+                cut_off += 1;
+            }
+            StatusRead::NotRead => deferred_not_read.push(wt),
+        }
+    }
+
+    if !deferred_not_read.is_empty() {
+        let take_count = fresh_reads_left.min(deferred_not_read.len());
+        let selected_mask = select_collision_page(&repo_key, deferred_not_read.len(), take_count);
+        for (idx, wt) in deferred_not_read.into_iter().enumerate() {
+            if selected_mask[idx] {
+                pending.push(scans.len());
+                scans.push((wt, None));
+            } else {
+                over_the_cap_wts.push(wt);
+            }
+        }
+    }
 
     // The pool's threads start in the default admission class and under no
     // cancel flag, so what the caller asked under travels in explicitly.
@@ -2182,6 +2217,40 @@ fn collision_from_list_reading(
     for (at, read) in pending.into_iter().zip(fresh) {
         scans[at].1 = Some(read);
     }
+
+    // Merge fresh page results into the per-repo cached collision snapshot and
+    // pull cached paths for deferred worktrees from earlier ticks in this sweep.
+    let now_ms = insights_now_epoch_ms();
+    let mut fresh_cache_updates: Vec<(String, Vec<String>, bool)> = Vec::new();
+    for (wt, result) in &scans {
+        if let Some(Ok((paths, truncated))) = result {
+            fresh_cache_updates.push((wt.path.clone(), paths.clone(), *truncated));
+        }
+    }
+    let active_paths: HashSet<&str> = list.iter().map(|w| w.path.as_str()).collect();
+    let cached_deferred = merge_collision_sweep_cache(
+        &repo_key,
+        &active_paths,
+        fresh_cache_updates,
+        &over_the_cap_wts,
+        now_ms,
+    );
+
+    let mut over_the_cap = 0usize;
+    let mut merged_cached_scans: Vec<(&WorktreeInfo, Vec<String>, bool)> = Vec::new();
+    for wt in over_the_cap_wts {
+        if let Some((paths, truncated)) = cached_deferred.get(&wt.path) {
+            merged_cached_scans.push((wt, paths.clone(), *truncated));
+            // Single-file pre-edit focus checks keep strict fresh-read
+            // accounting so a stale negative never silences an edit guard.
+            if scope.focus.is_some() {
+                over_the_cap += 1;
+            }
+        } else {
+            over_the_cap += 1;
+        }
+    }
+    let unscanned = over_the_cap + cut_off;
 
     let mut by_path: HashMap<String, Vec<CollisionParty>> = HashMap::new();
     let mut scan_error = String::new();
@@ -2229,6 +2298,26 @@ fn collision_from_list_reading(
                     scan_error = error.into_message();
                 }
             }
+        }
+    }
+    for (wt, paths, truncated) in merged_cached_scans {
+        if scope.focus.is_none() {
+            scanned += 1;
+        }
+        paths_truncated |= truncated;
+        if truncated {
+            truncated_worktrees.push(wt.path.clone());
+        }
+        if shared.contains(wt.path.as_str()) {
+            shared_scans.insert(wt.path.as_str(), (paths.clone(), truncated));
+        }
+        let party = CollisionParty {
+            path: wt.path.clone(),
+            branch: wt.branch.clone(),
+            agent_kind: agent_labels(&wt.path).0,
+        };
+        for path in paths {
+            by_path.entry(path).or_default().push(party.clone());
         }
     }
 
@@ -2427,11 +2516,10 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         .partition(|w| !matches!(w.status_read, StatusRead::Missing));
     let missing_worktrees: Vec<String> = gone.into_iter().map(|w| w.path.clone()).collect();
     let unscanned = others.len().saturating_sub(MAX_COLLISION_SCANS);
+    let page_indices = select_dirty_elsewhere_page(repo_path, others.len(), MAX_COLLISION_SCANS);
+    let page_worktrees: Vec<&WorktreeInfo> = page_indices.into_iter().map(|i| others[i]).collect();
     let caller = CallerScope::capture();
-    let worktrees: Vec<DirtyElsewhereWorktree> = others
-        .into_iter()
-        .take(MAX_COLLISION_SCANS)
-        .collect::<Vec<_>>()
+    let worktrees: Vec<DirtyElsewhereWorktree> = page_worktrees
         .into_par_iter()
         .map(|wt| {
             let read = caller.run(|| changed_paths_within(&wt.path, None));
@@ -2720,8 +2808,187 @@ fn unlisted_info(target: &str) -> WorktreeInfo {
         main_divergence: None,
         active_routes: Vec::new(),
         scan_note: None,
+        last_scanned_at: None,
         status_read: worktree::StatusRead::NotRead,
     }
+}
+
+/// Freshness TTL for cached worktree path entries merged across paginated
+/// collision sweep ticks.
+const COLLISION_SWEEP_CACHE_TTL_MS: u64 = 60_000;
+const MAX_COLLISION_SWEEP_REPOS: usize = 128;
+
+#[derive(Clone)]
+struct CachedWorktreePaths {
+    paths: Vec<String>,
+    truncated: bool,
+    scanned_at_ms: u64,
+}
+
+#[derive(Default)]
+struct RepoCollisionSweepState {
+    collision_cursor: usize,
+    dirty_elsewhere_cursor: usize,
+    snapshot_cursor: usize,
+    cached_worktrees: HashMap<String, CachedWorktreePaths>,
+}
+
+fn collision_sweep_cache(
+) -> &'static std::sync::Mutex<HashMap<std::path::PathBuf, RepoCollisionSweepState>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<std::path::PathBuf, RepoCollisionSweepState>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn insights_now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn collision_repo_key_from_list(list: &[WorktreeInfo]) -> std::path::PathBuf {
+    list.iter()
+        .find(|w| w.is_main)
+        .or_else(|| list.first())
+        .map(|w| std::path::PathBuf::from(&w.path))
+        .unwrap_or_default()
+}
+
+fn with_sweep_state<R>(repo_key: &Path, f: impl FnOnce(&mut RepoCollisionSweepState) -> R) -> R {
+    let mut map = collision_sweep_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= MAX_COLLISION_SWEEP_REPOS && !map.contains_key(repo_key) {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    let state = map.entry(repo_key.to_path_buf()).or_default();
+    f(state)
+}
+
+/// Selects a paginated slice of `list` indices for snapshot summaries.
+/// Keeps `is_main` first and rotates through the remaining worktrees across
+/// consecutive ticks when `list.len() > max_worktrees`.
+fn select_snapshot_page(
+    repo_path: &str,
+    list: &[WorktreeInfo],
+    max_worktrees: usize,
+) -> Vec<usize> {
+    if max_worktrees == 0 || list.is_empty() {
+        return Vec::new();
+    }
+    if list.len() <= max_worktrees {
+        return (0..list.len()).collect();
+    }
+    let repo_key = list
+        .iter()
+        .find(|w| w.is_main)
+        .map(|w| std::path::PathBuf::from(&w.path))
+        .unwrap_or_else(|| std::path::PathBuf::from(repo_path));
+    let mut main_indices: Vec<usize> = Vec::new();
+    let mut other_indices: Vec<usize> = Vec::new();
+    for (idx, wt) in list.iter().enumerate() {
+        if wt.is_main && main_indices.is_empty() {
+            main_indices.push(idx);
+        } else {
+            other_indices.push(idx);
+        }
+    }
+    let remaining_slots = max_worktrees.saturating_sub(main_indices.len());
+    let mut out = main_indices;
+    if remaining_slots == 0 || other_indices.is_empty() {
+        return out;
+    }
+    with_sweep_state(&repo_key, |state| {
+        let len = other_indices.len();
+        let start = state.snapshot_cursor % len;
+        let take = remaining_slots.min(len);
+        for offset in 0..take {
+            out.push(other_indices[(start + offset) % len]);
+        }
+        state.snapshot_cursor = (start + take) % len;
+    });
+    out
+}
+
+/// Selects `take_count` indices out of `total` unread worktrees using a
+/// round-robin cursor, advancing the cursor for the next tick.
+fn select_collision_page(repo_key: &Path, total: usize, take_count: usize) -> Vec<bool> {
+    let mut mask = vec![false; total];
+    if total == 0 || take_count == 0 {
+        return mask;
+    }
+    if take_count >= total {
+        mask.fill(true);
+        return mask;
+    }
+    with_sweep_state(repo_key, |state| {
+        let start = state.collision_cursor % total;
+        for offset in 0..take_count {
+            mask[(start + offset) % total] = true;
+        }
+        state.collision_cursor = (start + take_count) % total;
+    });
+    mask
+}
+
+/// Selects `page_size` indices out of `total` sibling worktrees for
+/// `dirty_elsewhere`, advancing its round-robin cursor.
+fn select_dirty_elsewhere_page(repo_path: &str, total: usize, page_size: usize) -> Vec<usize> {
+    if total == 0 || page_size == 0 {
+        return Vec::new();
+    }
+    if total <= page_size {
+        return (0..total).collect();
+    }
+    let repo_key = Path::new(repo_path);
+    with_sweep_state(repo_key, |state| {
+        let start = state.dirty_elsewhere_cursor % total;
+        let mut out = Vec::with_capacity(page_size);
+        for offset in 0..page_size {
+            out.push((start + offset) % total);
+        }
+        state.dirty_elsewhere_cursor = (start + page_size) % total;
+        out
+    })
+}
+
+/// Merges freshly scanned worktree paths into the per-repo collision sweep
+/// cache and returns fresh cached entries for deferred worktrees.
+fn merge_collision_sweep_cache(
+    repo_key: &Path,
+    active_paths: &HashSet<&str>,
+    fresh_updates: Vec<(String, Vec<String>, bool)>,
+    deferred: &[&WorktreeInfo],
+    now_ms: u64,
+) -> HashMap<String, (Vec<String>, bool)> {
+    with_sweep_state(repo_key, |state| {
+        state.cached_worktrees.retain(|path, entry| {
+            active_paths.contains(path.as_str())
+                && now_ms.saturating_sub(entry.scanned_at_ms) <= COLLISION_SWEEP_CACHE_TTL_MS
+        });
+        for (path, paths, truncated) in fresh_updates {
+            state.cached_worktrees.insert(
+                path,
+                CachedWorktreePaths {
+                    paths,
+                    truncated,
+                    scanned_at_ms: now_ms,
+                },
+            );
+        }
+        let mut out = HashMap::new();
+        for wt in deferred {
+            if let Some(entry) = state.cached_worktrees.get(&wt.path) {
+                if now_ms.saturating_sub(entry.scanned_at_ms) <= COLLISION_SWEEP_CACHE_TTL_MS {
+                    out.insert(wt.path.clone(), (entry.paths.clone(), entry.truncated));
+                }
+            }
+        }
+        out
+    })
 }
 
 /// A context for a worktree that could not be tied to the repository.
@@ -3539,6 +3806,7 @@ mod tests {
             main_divergence: None,
             active_routes: Vec::new(),
             scan_note: None,
+            last_scanned_at: None,
             status_read: worktree::StatusRead::NotRead,
         }
     }
@@ -5345,6 +5613,7 @@ mod tests {
             main_divergence: None,
             active_routes: Vec::new(),
             scan_note: None,
+            last_scanned_at: None,
             status_read: worktree::StatusRead::NotRead,
         };
         let items: Vec<WorktreeSummary> = [
@@ -6937,6 +7206,108 @@ mod tests {
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");
         assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
+    }
+
+    #[test]
+    fn test_paginated_snapshot_and_collision_sweep_covers_120_worktrees_across_two_ticks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root_str = dir.path().to_str().unwrap();
+
+        let make_wt = |i: usize| crate::engine::worktree::WorktreeInfo {
+            path: format!("/tmp/synthetic-insights-wt-{i:03}"),
+            name: format!("wt-{i:03}"),
+            head: format!("{i:040x}"),
+            branch: Some(format!("feat/{i:03}")),
+            is_bare: false,
+            is_detached: false,
+            is_main: i == 0,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: None,
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            last_scanned_at: None,
+            status_read: crate::engine::worktree::StatusRead::NotRead,
+        };
+        let worktrees: Vec<_> = (0..120).map(make_wt).collect();
+
+        // Snapshot pagination rotates through all 120 worktrees in 2 ticks.
+        let snap_page1 = select_snapshot_page(root_str, &worktrees, MAX_SNAPSHOT_WORKTREES);
+        let snap_page2 = select_snapshot_page(root_str, &worktrees, MAX_SNAPSHOT_WORKTREES);
+        assert_eq!(snap_page1.len(), MAX_SNAPSHOT_WORKTREES);
+        assert_eq!(snap_page2.len(), MAX_SNAPSHOT_WORKTREES);
+        let mut snap_covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for &idx in snap_page1.iter().chain(snap_page2.iter()) {
+            snap_covered.insert(idx);
+        }
+        assert_eq!(
+            snap_covered.len(),
+            120,
+            "two paginated snapshot sweeps of 64 must cover all 120 worktrees"
+        );
+
+        // Collision sweep: wt-005 (in tick 1) and wt-100 (in tick 2) both touch `src/shared.rs`.
+        // Tick 1 scans page 1; tick 2 scans page 2 and merges with cached page 1 to surface the
+        // cross-page collision with `unscanned_worktrees == 0`.
+        let live = LiveSessionFacet {
+            ok: true,
+            sessions: 0,
+            kinds: Vec::new(),
+            worktrees: Vec::new(),
+            attribution_error: String::new(),
+        };
+        let deadline =
+            crate::engine::worktree::ScanDeadline::after(Instant::now(), Duration::from_secs(30));
+        let reader = |path: &str, _deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+            if path.ends_with("005") || path.ends_with("100") {
+                Ok((vec!["src/shared.rs".to_string()], false))
+            } else {
+                Ok((Vec::new(), false))
+            }
+        };
+
+        let tick1 = collision_from_list_reading(
+            &worktrees,
+            &live,
+            Some(&deadline),
+            &reader,
+            CollisionScope {
+                focus: None,
+                involving: None,
+            },
+        );
+        assert!(tick1.ok);
+        assert_eq!(
+            tick1.unscanned_worktrees as usize,
+            120 - MAX_COLLISION_SCANS,
+            "tick 1 should report remaining unscanned worktrees before sweep completes"
+        );
+
+        let tick2 = collision_from_list_reading(
+            &worktrees,
+            &live,
+            Some(&deadline),
+            &reader,
+            CollisionScope {
+                focus: None,
+                involving: None,
+            },
+        );
+        assert!(tick2.ok);
+        assert_eq!(
+            tick2.unscanned_worktrees, 0,
+            "tick 2 should complete the 120-worktree sweep via cached page merge"
+        );
+        assert!(
+            tick2
+                .items
+                .iter()
+                .any(|f| f.path == "src/shared.rs" && f.worktrees.len() == 2),
+            "cross-page collision on src/shared.rs must be detected after merging tick 1 + tick 2: {:?}",
+            tick2.items
+        );
     }
 }
 
