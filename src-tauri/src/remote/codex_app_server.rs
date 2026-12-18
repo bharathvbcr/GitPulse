@@ -14,16 +14,17 @@
 //!      (never `updatedInput` or `updatedPermissions`, Opus P0-4).
 //!   3. Waylode never mutates Codex's trust store.
 
+use crate::acp::protocol::MAX_ACP_LINE_BYTES;
 use crate::procguard::{self, Registration};
 use crate::remote::pty_gate::sha256_hex;
 use crate::supervisor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -31,6 +32,8 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use waylode_protocol::canonical::canonical_json_string;
 use waylode_protocol::wire::ApprovalDecisionKind;
+
+const MAX_STDERR_LINES: usize = 200;
 
 /// Forbidden parameter keys that remote callers must NEVER supply or relax.
 const FORBIDDEN_REMOTE_POLICY_KEYS: &[&str] = &[
@@ -316,9 +319,12 @@ impl PendingApprovals {
 /// Active `codex app-server` JSON-RPC stdio client owned by `wayloded`.
 pub struct CodexAppServerClient {
     config: CodexLaunchConfig,
+    policy: Mutex<(CodexApprovalPolicy, CodexSandboxMode)>,
     child: Mutex<Option<(Child, Registration)>>,
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     pending_calls: PendingCalls,
     pending_approvals: Arc<Mutex<PendingApprovals>>,
     approvals_rx: tokio::sync::Mutex<mpsc::Receiver<CodexApprovalRequest>>,
@@ -330,11 +336,17 @@ impl CodexAppServerClient {
     /// and starts the background NDJSON JSON-RPC reader task.
     pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
+        cmd.args(&config.args).current_dir(&config.cwd);
+        Self::spawn_command(cmd, config)
+    }
+
+    /// Spawns `codex app-server` using a caller-built `Command` (for example,
+    /// an SSH stdio transport command) strictly via `procguard::spawn`, with
+    /// bounded `MAX_ACP_LINE_BYTES` NDJSON framing and bounded stderr capture.
+    pub fn spawn_command(mut cmd: Command, config: CodexLaunchConfig) -> Result<Self, CodexError> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.
@@ -352,6 +364,7 @@ impl CodexAppServerClient {
             reap(&mut child, &registration);
             return Err(CodexError::SpawnFailed("child stdout unavailable".into()));
         };
+        let stderr = child.stderr.take();
         let stdin = match ChildStdin::from_std(stdin) {
             Ok(stdin) => stdin,
             Err(e) => {
@@ -363,22 +376,23 @@ impl CodexAppServerClient {
         let pending_calls: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
         let pending_approvals: Arc<Mutex<PendingApprovals>> =
             Arc::new(Mutex::new(PendingApprovals::default()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let (approvals_tx, approvals_rx) = mpsc::channel(128);
         let (notifications_tx, notifications_rx) = mpsc::channel(256);
 
         let calls_reader = Arc::clone(&pending_calls);
         let approvals_reader = Arc::clone(&pending_approvals);
+        let closed_reader = Arc::clone(&closed);
 
         let reader = move || {
-            let lines = std::io::BufReader::new(stdout).lines();
-            for line in lines {
-                let Ok(line) = line else { break };
+            read_bounded_lines(stdout, MAX_ACP_LINE_BYTES, |line| {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
-                    continue;
+                    return;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
+                    return;
                 };
 
                 let has_method = msg.get("method").and_then(Value::as_str).is_some();
@@ -425,8 +439,9 @@ impl CodexAppServerClient {
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     let _ = notifications_tx.blocking_send(CodexNotification { method, params });
                 }
-            }
+            });
 
+            closed_reader.store(true, Ordering::Release);
             // Fail any remaining pending callers on EOF.
             let drained: Vec<_> = calls_reader
                 .lock()
@@ -446,11 +461,38 @@ impl CodexAppServerClient {
             return Err(CodexError::SpawnFailed(format!("reader thread: {e}")));
         }
 
+        if let Some(stderr) = stderr {
+            let tail_reader = Arc::clone(&stderr_tail);
+            let _ = supervisor::spawn_one_of_many(
+                "codex-app-server-stderr",
+                "codex app-server stderr",
+                move || {
+                    read_bounded_lines(stderr, 64 * 1024, |line| {
+                        let redacted: String = dc_redact::redact_secrets(&line)
+                            .chars()
+                            .take(2000)
+                            .collect();
+                        let mut tail = tail_reader
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if tail.len() >= MAX_STDERR_LINES {
+                            tail.pop_front();
+                        }
+                        tail.push_back(redacted);
+                    });
+                },
+            );
+        }
+
+        let initial_policy = (config.approval_policy, config.sandbox_mode);
         Ok(Self {
             config,
+            policy: Mutex::new(initial_policy),
             child: Mutex::new(Some((child, registration))),
             stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
             next_id: AtomicU64::new(1),
+            closed,
+            stderr_tail,
             pending_calls,
             pending_approvals,
             approvals_rx: tokio::sync::Mutex::new(approvals_rx),
@@ -459,11 +501,43 @@ impl CodexAppServerClient {
     }
 
     pub fn approval_policy(&self) -> CodexApprovalPolicy {
-        self.config.approval_policy
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
     }
 
     pub fn sandbox_mode(&self) -> CodexSandboxMode {
-        self.config.sandbox_mode
+        self.policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Recent redacted stderr tail lines (used to classify SSH disconnects).
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the child's exit code if it has already exited.
+    pub fn try_exit_code(&self) -> Option<i32> {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_mut()
+            .and_then(|(child, _)| child.try_wait().ok().flatten())
+            .and_then(|status| status.code())
     }
 
     /// Performs the JSON-RPC `initialize` handshake + `initialized` notification.
@@ -516,19 +590,42 @@ impl CodexAppServerClient {
     }
 
     /// Resumes an existing Codex thread by `thread_id` under the host's
-    /// immutable `approval_policy` and `sandbox_mode`.
+    /// current `approval_policy` and `sandbox_mode`.
     pub async fn thread_resume(&self, thread_id: &str) -> Result<String, CodexError> {
+        let (approval_policy, sandbox_mode) = *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.thread_resume_with_policy(thread_id, approval_policy, sandbox_mode)
+            .await
+    }
+
+    /// Host-only between-turns policy transition via `thread/resume`.
+    ///
+    /// This method is strictly host-owned (never reachable from remote JSON-RPC
+    /// callers, which remain governed by [`reject_remote_policy_overrides`] and
+    /// [`refuse_remote_policy_change`]).
+    pub async fn thread_resume_with_policy(
+        &self,
+        thread_id: &str,
+        approval_policy: CodexApprovalPolicy,
+        sandbox_mode: CodexSandboxMode,
+    ) -> Result<String, CodexError> {
         let result = self
             .call(
                 "thread/resume",
                 json!({
                     "threadId": thread_id,
                     "cwd": self.config.cwd.to_string_lossy(),
-                    "approvalPolicy": self.config.approval_policy.as_wire_str(),
-                    "sandbox": self.config.sandbox_mode.as_wire_str(),
+                    "approvalPolicy": approval_policy.as_wire_str(),
+                    "sandbox": sandbox_mode.as_wire_str(),
                 }),
             )
             .await?;
+        *self
+            .policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (approval_policy, sandbox_mode);
         Ok(extract_id(&result, &["threadId", "thread_id", "id"])
             .unwrap_or_else(|| thread_id.to_string()))
     }
@@ -544,6 +641,25 @@ impl CodexAppServerClient {
         prompt: &str,
         remote_extra_params: Option<&Value>,
     ) -> Result<String, CodexError> {
+        self.turn_start_with_input(
+            thread_id,
+            vec![json!({ "type": "text", "text": prompt })],
+            remote_extra_params,
+        )
+        .await
+    }
+
+    /// Starts a new multimodal turn on `thread_id` with structured input blocks
+    /// (e.g. `text` and `image` data URI blocks).
+    ///
+    /// Strictly refuses any `remote_extra_params` attempting to set or relax
+    /// `approval_policy` or `sandbox_mode`.
+    pub async fn turn_start_with_input(
+        &self,
+        thread_id: &str,
+        input: Vec<Value>,
+        remote_extra_params: Option<&Value>,
+    ) -> Result<String, CodexError> {
         let mut params = serde_json::Map::new();
         if let Some(extra) = remote_extra_params {
             reject_remote_policy_overrides(extra)?;
@@ -554,7 +670,7 @@ impl CodexAppServerClient {
             }
         }
         params.insert("threadId".into(), json!(thread_id));
-        params.insert("input".into(), json!([{ "type": "text", "text": prompt }]));
+        params.insert("input".into(), Value::Array(input));
 
         let result = self.call("turn/start", Value::Object(params)).await?;
         extract_id(&result, &["turnId", "turn_id", "id"])
@@ -631,6 +747,7 @@ impl CodexAppServerClient {
 
     /// Terminates the child `codex app-server` cleanly.
     pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         let child = self
             .child
             .lock()
@@ -749,4 +866,58 @@ fn extract_id(value: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// Reads newline-delimited frames up to `max_bytes`, discarding any oversized
+/// line to the next `\n` without buffering it into memory.
+fn read_bounded_lines<R: Read>(reader: R, max_bytes: usize, mut on_line: impl FnMut(String)) {
+    let mut br = BufReader::new(reader);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let mut oversized = false;
+        loop {
+            let chunk = match br.fill_buf() {
+                Ok([]) => {
+                    if !oversized && !buf.is_empty() {
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                        on_line(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    return;
+                }
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !oversized {
+                    if buf.len() + pos <= max_bytes {
+                        buf.extend_from_slice(&chunk[..pos]);
+                    } else {
+                        oversized = true;
+                        buf.clear();
+                    }
+                }
+                br.consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            if !oversized {
+                if buf.len() + len <= max_bytes {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    oversized = true;
+                    buf.clear();
+                }
+            }
+            br.consume(len);
+        }
+        if !oversized {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            on_line(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
 }

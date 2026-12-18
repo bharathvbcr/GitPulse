@@ -229,16 +229,25 @@ export function relativeStartDir(dir: string | null | undefined): string | null 
 }
 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STRUCTURED_SESSION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** The only session id shape Claude Code's `--resume` and `--session-id` take. */
 export function isSessionId(value: string): boolean { return CANONICAL_UUID.test(value); }
 
+/** Structured session/thread id accepted by `codex resume <id>`. */
+export function isCodexSessionId(value: string): boolean {
+  return !value.startsWith("-") && STRUCTURED_SESSION_ID.test(value);
+}
+
 /**
- * True for canonical UUIDs or the Antigravity `--continue` sentinel produced
- * when an `agy` session ends before reporting a UUID.
+ * True for canonical UUIDs, Codex structured thread IDs, or the Antigravity
+ * `--continue` sentinel produced when an `agy` session ends before reporting a UUID.
  */
 export function isResumableSessionRef(value: string, provider?: string): boolean {
-  return isSessionId(value) || (provider === "agy" && value === "__agy_continue__");
+  if (isSessionId(value)) return true;
+  if (provider === "agy" && value === "__agy_continue__") return true;
+  if (provider === "codex" && isCodexSessionId(value)) return true;
+  return false;
 }
 
 /** The tab already showing this launch, if one is. */

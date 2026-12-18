@@ -182,6 +182,12 @@ mod tests {
         MaviSummary {
             id: "mavi-1795890000000-3".into(),
             backend: Default::default(),
+            capabilities: super::super::driver::RuntimeCapabilities::for_backend(
+                Default::default(),
+                &MaviTarget::Local {
+                    root: "/Users/x/Code/GitPulse/.claude/worktrees/docs".into(),
+                },
+            ),
             target: MaviTarget::Local {
                 root: "/Users/x/Code/GitPulse/.claude/worktrees/docs".into(),
             },

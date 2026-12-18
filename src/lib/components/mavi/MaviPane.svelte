@@ -43,8 +43,13 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { MAX_MAVI_PANES, buildClientTranscript, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
+  import {
+    MAX_SHARED_CONTEXTS,
+    clipSharedText,
+    type SharedContext,
+  } from "../../mavi/sharedContext";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -52,7 +57,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import { defaultCapabilitiesFor, type MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -116,7 +121,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: "claude" | "codex" | "acp" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,9 +149,11 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<"claude" | "codex" | "acp" | "agy" | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
+  let handoffSharedContext = $state<readonly SharedContext[] | undefined>(undefined);
+  let handoffTarget = $state<{ kind: "local" } | { kind: "ssh"; host: string; dir: string } | undefined>(undefined);
   let composeId = $state(0);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
@@ -157,6 +164,8 @@
     initialAgent = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
+    handoffSharedContext = undefined;
+    handoffTarget = undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -168,6 +177,8 @@
     initialAgent = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
+    handoffSharedContext = undefined;
+    handoffTarget = undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -196,10 +207,11 @@
     // The thread is fixed now: the pane can change thread while the dialog is up.
     const key = record.key;
     const bypass = record.mode === "bypass";
+    const runtimeLabel = (summary?.backend ?? record.backend) === "codex" ? "Codex" : "Claude Code";
     const ok = await askConfirm({
       title: "Continue in a terminal",
       message:
-        `Moves this conversation to a Claude Code tab in the terminal dock, in ${targetLabel(record.target)}. ` +
+        `Moves this conversation to a ${runtimeLabel} tab in the terminal dock, in ${targetLabel(record.target)}. ` +
         "Mavi's agent for it ends first; the terminal resumes the same conversation with the same permission mode" +
         (bypass ? " (Bypass: the tab will ask you to acknowledge it again)." : ".") +
         " You can bring it back to Mavi once the terminal session ends.",
@@ -281,7 +293,7 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: "claude" | "codex" | "acp" | "agy", nextModel: string | null) {
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -289,12 +301,37 @@
     if (!pendingHandoff) return;
     const chosen = pendingHandoff;
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
+    const carried: SharedContext[] = [];
+    if (record) {
+      const existingShares = maviStore.sharedContext[record.key] ?? [];
+      for (const share of existingShares) {
+        if (carried.length < MAX_SHARED_CONTEXTS - 1) carried.push(share);
+      }
+      const summaryText = record.workSummary?.text.trim() ?? "";
+      const transcriptText = summaryText ? "" : buildClientTranscript(thread);
+      const snapshotText = summaryText || transcriptText;
+      if (snapshotText.trim()) {
+        carried.push({
+          id: `handoff:${record.key}:${Date.now()}`,
+          fromKey: record.key,
+          fromTitle: record.title,
+          kind: summaryText ? "summary" : "transcript",
+          text: clipSharedText(snapshotText),
+          createdAt: Date.now(),
+        });
+      }
+    }
     composeId += 1;
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
+    handoffSharedContext = carried.length > 0 ? carried : undefined;
+    handoffTarget =
+      record?.target.kind === "ssh" && chosen.agent !== "agy"
+        ? { kind: "ssh", host: record.target.host, dir: record.target.dir }
+        : undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -445,6 +482,9 @@
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
+  let capabilities = $derived(
+    summary?.capabilities ?? (record ? defaultCapabilitiesFor(record.backend ?? "claude", record.target) : null),
+  );
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
@@ -633,7 +673,9 @@
                 data-size="sm"
                 disabled={!movable.ok || moving}
                 aria-label="Continue in terminal"
-                title={movable.ok ? "Move this conversation to a Claude Code tab in the terminal dock" : movable.reason}
+                title={movable.ok
+                  ? `Move this conversation to a ${(summary?.backend ?? record.backend) === "codex" ? "Codex" : "Claude Code"} tab in the terminal dock`
+                  : movable.reason}
                 onclick={moveToTerminal}
               >
                 <ArrowRightLeft size={11} aria-hidden="true" /> <span class="mavi-head-label">Continue in terminal</span>
@@ -729,6 +771,8 @@
               {initialAgent}
               {initialModel}
               initialAttachments={handoffAttachments}
+              initialSharedContext={handoffSharedContext}
+              initialTarget={handoffTarget}
               dropActive={osDropActive || inAppDropActive}
               {onOpenCustomize}
               onStarted={(key) => open(key)}
@@ -792,7 +836,7 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeMode={capabilities?.supports_live_mode_switch === false ? undefined : (next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}

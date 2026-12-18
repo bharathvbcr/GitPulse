@@ -977,6 +977,20 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
             }
             Ok(vec!["--resume".into(), sid.to_ascii_lowercase()])
         }
+        "codex" => {
+            if sid.is_empty()
+                || sid.len() > 128
+                || sid.starts_with('-')
+                || !sid
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+            {
+                return Err(format!(
+                    "Codex resume requires a valid session id, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_owned()])
+        }
         "agy" => {
             if sid == AGY_CONTINUE_SENTINEL {
                 let mut argv = vec!["--continue".to_owned()];
@@ -4092,7 +4106,10 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
@@ -4491,5 +4508,16 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn codex_resume_builds_subcommand_args_and_rejects_flags() {
+        let checkout = Path::new("/repo");
+        assert_eq!(
+            super::resume("codex", "thr_01J9CODEX_42", checkout).unwrap(),
+            vec!["resume".to_owned(), "thr_01J9CODEX_42".to_owned()]
+        );
+        assert!(super::resume("codex", "--dangerously-bypass", checkout).is_err());
+        assert!(super::resume("codex", "bad id with spaces", checkout).is_err());
     }
 }

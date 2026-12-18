@@ -120,6 +120,44 @@ pub struct NewSessionResult {
     pub models: Option<Value>,
 }
 
+/// Parameters sent in `session/load`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionParams {
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServer>,
+}
+
+/// Response returned from `session/load`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResult {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub modes: Option<Value>,
+    #[serde(default)]
+    pub models: Option<Value>,
+}
+
+/// Parameters sent in `session/set_mode`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeParams {
+    pub session_id: String,
+    pub mode_id: String,
+}
+
+/// Response returned from `session/set_mode`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeResult {
+    #[serde(default)]
+    pub current_mode_id: Option<String>,
+}
+
 /// Structured content block in ACP prompts and updates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -128,8 +166,15 @@ pub enum ContentBlock {
         text: String,
     },
     Image {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "mimeType",
+            alias = "mime_type",
+            skip_serializing_if = "Option::is_none"
+        )]
         mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
     },
@@ -143,6 +188,29 @@ pub enum ContentBlock {
 impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
+    }
+
+    pub fn image_base64(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Image {
+            mime_type: Some(mime_type.into()),
+            data: Some(data.into()),
+            uri: None,
+        }
+    }
+
+    pub fn resource_uri(
+        uri: impl Into<String>,
+        name: impl Into<String>,
+        mime_type: Option<String>,
+    ) -> Self {
+        let mut obj = json!({
+            "uri": uri.into(),
+            "name": name.into(),
+        });
+        if let Some(mime) = mime_type {
+            obj["mimeType"] = json!(mime);
+        }
+        Self::Resource { resource: obj }
     }
 
     pub fn as_text(&self) -> Option<&str> {

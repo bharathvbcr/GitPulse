@@ -570,16 +570,60 @@ fn push_file_reference(
     });
 }
 
+/// Validated inline image ready for delivery to Claude, Codex, or ACP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedImage {
+    pub mime_type: String,
+    pub data_base64: String,
+    pub name: String,
+    pub path: Option<String>,
+}
+
+/// Validated file or directory reference ready for delivery to Codex or ACP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedFileRef {
+    pub path: Option<String>,
+    pub display_path: String,
+    pub name: String,
+    pub kind: String,
+    pub mime_type: Option<String>,
+}
+
+/// Prepared user turn shared by Claude (`wire_line`), Codex (`prompt_text` +
+/// `images`), and ACP (`prompt_text` + `images` + `file_refs`).
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedUserTurn {
+    pub wire_line: String,
+    pub prompt_text: String,
+    pub images: Vec<PreparedImage>,
+    pub file_refs: Vec<PreparedFileRef>,
+    pub timeline: Vec<MaviAttachmentInfo>,
+}
+
 /// A user turn with optional file/image attachments.
 ///
 /// Returns the serialized `stream-json` line to write to the agent's stdin and
 /// the lightweight [`MaviAttachmentInfo`] list for the `mavi_user` timeline
 /// line (with `preview_data_url` always `None`).
+#[allow(dead_code)]
 pub(crate) fn user_message_with_attachments(
     text: &str,
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
 ) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let prepared = prepare_user_turn(text, attachments, local_root)?;
+    Ok((prepared.wire_line, prepared.timeline))
+}
+
+/// Validates and prepares a user turn with optional file/image attachments,
+/// enforcing [`MAX_TEXT_BYTES`], [`MAX_ATTACHMENTS`], [`MAX_IMAGE_BYTES`], and
+/// [`MAX_TOTAL_IMAGE_BYTES`] uniformly across Claude, Codex, and ACP (local and
+/// SSH).
+pub(crate) fn prepare_user_turn(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<PreparedUserTurn, String> {
     let text = text.trim_end();
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("Write a message first.".into());
@@ -594,6 +638,8 @@ pub(crate) fn user_message_with_attachments(
     }
 
     let mut image_blocks: Vec<Value> = Vec::new();
+    let mut prepared_images: Vec<PreparedImage> = Vec::new();
+    let mut file_refs: Vec<PreparedFileRef> = Vec::new();
     let mut ref_lines: Vec<String> = Vec::new();
     let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
     let mut total_image_bytes: usize = 0;
@@ -607,6 +653,14 @@ pub(crate) fn user_message_with_attachments(
         }
         match att.kind.as_str() {
             "directory" => {
+                let shown = display_attachment_path(att, local_root);
+                file_refs.push(PreparedFileRef {
+                    path: att.path.clone(),
+                    display_path: shown,
+                    name: att.name.clone(),
+                    kind: "directory".into(),
+                    mime_type: None,
+                });
                 push_file_reference(
                     &mut ref_lines,
                     &mut timeline,
@@ -625,6 +679,14 @@ pub(crate) fn user_message_with_attachments(
                     .filter(|_| local_root.is_some())
                     .and_then(|p| std::fs::metadata(p).err())
                     .map(|_| "File not found or unreadable.".to_owned());
+                let shown = display_attachment_path(att, local_root);
+                file_refs.push(PreparedFileRef {
+                    path: att.path.clone(),
+                    display_path: shown,
+                    name: att.name.clone(),
+                    kind: "file".into(),
+                    mime_type: att.mime_type.clone(),
+                });
                 push_file_reference(
                     &mut ref_lines,
                     &mut timeline,
@@ -644,6 +706,14 @@ pub(crate) fn user_message_with_attachments(
                     let max_b64_len = (MAX_IMAGE_BYTES / 3 + 2) * 4;
                     if raw_b64.len() > max_b64_len {
                         if att.path.is_some() {
+                            let shown = display_attachment_path(att, local_root);
+                            file_refs.push(PreparedFileRef {
+                                path: att.path.clone(),
+                                display_path: shown,
+                                name: att.name.clone(),
+                                kind: "image".into(),
+                                mime_type: att.mime_type.clone(),
+                            });
                             push_file_reference(
                                 &mut ref_lines,
                                 &mut timeline,
@@ -666,6 +736,14 @@ pub(crate) fn user_message_with_attachments(
                         .map_err(|_| format!("Invalid base64 image data for {}.", att.name))?;
                     if bytes.len() > MAX_IMAGE_BYTES {
                         if att.path.is_some() {
+                            let shown = display_attachment_path(att, local_root);
+                            file_refs.push(PreparedFileRef {
+                                path: att.path.clone(),
+                                display_path: shown,
+                                name: att.name.clone(),
+                                kind: "image".into(),
+                                mime_type: att.mime_type.clone(),
+                            });
                             push_file_reference(
                                 &mut ref_lines,
                                 &mut timeline,
@@ -685,6 +763,14 @@ pub(crate) fn user_message_with_attachments(
                     }
                     let Some(mime) = detect_image_mime(&bytes) else {
                         if att.path.is_some() {
+                            let shown = display_attachment_path(att, local_root);
+                            file_refs.push(PreparedFileRef {
+                                path: att.path.clone(),
+                                display_path: shown,
+                                name: att.name.clone(),
+                                kind: "file".into(),
+                                mime_type: None,
+                            });
                             push_file_reference(
                                 &mut ref_lines,
                                 &mut timeline,
@@ -707,6 +793,14 @@ pub(crate) fn user_message_with_attachments(
                     };
                     if total_image_bytes + bytes.len() > MAX_TOTAL_IMAGE_BYTES {
                         if att.path.is_some() {
+                            let shown = display_attachment_path(att, local_root);
+                            file_refs.push(PreparedFileRef {
+                                path: att.path.clone(),
+                                display_path: shown,
+                                name: att.name.clone(),
+                                kind: "image".into(),
+                                mime_type: Some(mime.into()),
+                            });
                             push_file_reference(
                                 &mut ref_lines,
                                 &mut timeline,
@@ -728,6 +822,12 @@ pub(crate) fn user_message_with_attachments(
                     }
                     total_image_bytes += bytes.len();
                     let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    prepared_images.push(PreparedImage {
+                        mime_type: mime.to_owned(),
+                        data_base64: canonical_b64.clone(),
+                        name: att.name.clone(),
+                        path: att.path.clone(),
+                    });
                     image_blocks.push(json!({
                         "type": "image",
                         "source": {
@@ -767,6 +867,14 @@ pub(crate) fn user_message_with_attachments(
                         let mime = detect_image_mime(&head)
                             .map(str::to_owned)
                             .or_else(|| att.mime_type.clone());
+                        let shown = display_attachment_path(att, local_root);
+                        file_refs.push(PreparedFileRef {
+                            path: att.path.clone(),
+                            display_path: shown,
+                            name: att.name.clone(),
+                            kind: "image".into(),
+                            mime_type: mime.clone(),
+                        });
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -793,6 +901,14 @@ pub(crate) fn user_message_with_attachments(
                         let mime = detect_image_mime(&buf)
                             .map(str::to_owned)
                             .or_else(|| att.mime_type.clone());
+                        let shown = display_attachment_path(att, local_root);
+                        file_refs.push(PreparedFileRef {
+                            path: att.path.clone(),
+                            display_path: shown,
+                            name: att.name.clone(),
+                            kind: "image".into(),
+                            mime_type: mime.clone(),
+                        });
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -809,6 +925,14 @@ pub(crate) fn user_message_with_attachments(
                         continue;
                     }
                     let Some(mime) = detect_image_mime(&buf) else {
+                        let shown = display_attachment_path(att, local_root);
+                        file_refs.push(PreparedFileRef {
+                            path: att.path.clone(),
+                            display_path: shown,
+                            name: att.name.clone(),
+                            kind: "file".into(),
+                            mime_type: None,
+                        });
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -825,6 +949,14 @@ pub(crate) fn user_message_with_attachments(
                         continue;
                     };
                     if total_image_bytes + buf.len() > MAX_TOTAL_IMAGE_BYTES {
+                        let shown = display_attachment_path(att, local_root);
+                        file_refs.push(PreparedFileRef {
+                            path: att.path.clone(),
+                            display_path: shown,
+                            name: att.name.clone(),
+                            kind: "image".into(),
+                            mime_type: Some(mime.into()),
+                        });
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -842,6 +974,12 @@ pub(crate) fn user_message_with_attachments(
                     }
                     total_image_bytes += buf.len();
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+                    prepared_images.push(PreparedImage {
+                        mime_type: mime.to_owned(),
+                        data_base64: b64.clone(),
+                        name: att.name.clone(),
+                        path: att.path.clone(),
+                    });
                     image_blocks.push(json!({
                         "type": "image",
                         "source": {
@@ -896,7 +1034,13 @@ pub(crate) fn user_message_with_attachments(
         json!({"type":"user","message":{"role":"user","content":image_blocks}}).to_string()
     };
 
-    Ok((wire_line, timeline))
+    Ok(PreparedUserTurn {
+        wire_line,
+        prompt_text,
+        images: prepared_images,
+        file_refs,
+        timeline,
+    })
 }
 
 /// A user turn.

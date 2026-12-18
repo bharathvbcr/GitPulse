@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub mod driver;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -34,6 +35,7 @@ pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
+pub use driver::RuntimeCapabilities;
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
 use crate::commands::off_thread;
@@ -359,17 +361,40 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
+/// Enforces enterprise isolation posture floors before launching an SSH thread
+/// or an unsandboxed ACP binary.
+fn enforce_mavi_isolation_floor(
+    backend: MaviBackend,
+    target: &MaviTarget,
+) -> Result<crate::isolation::policy::IsolationPosture, CommandError> {
+    let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(|e| CommandError::plain(format!("Isolation policy check failed: {e}")))?;
+    let posture = enforced.policy.posture;
+    let is_enterprise =
+        enforced.trust_level == crate::isolation::effective::FloorTrustLevel::EnterpriseEnforced;
+    if is_enterprise && posture != crate::isolation::policy::IsolationPosture::Native {
+        if matches!(target, MaviTarget::Ssh { .. }) {
+            return Err(CommandError::plain(format!(
+                "SSH Mavi threads are blocked by the enterprise '{}' isolation floor.",
+                posture.as_str()
+            )));
+        }
+        if backend == MaviBackend::Acp {
+            return Err(CommandError::plain(format!(
+                "Unsandboxed ACP binaries are blocked by the enterprise '{}' isolation floor.",
+                posture.as_str()
+            )));
+        }
+    }
+    Ok(posture)
+}
+
 fn start(
     state: &MaviState,
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
-    if request.backend != MaviBackend::Claude && request.host.is_some() {
-        return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
-        ));
-    }
-    if request.host.is_some() {
+    if request.host.is_some() || request.backend == MaviBackend::Acp {
         refuse_unattended_remote(&request.mode)?;
     }
     let claude_command_args = if request.backend == MaviBackend::Claude {
@@ -399,9 +424,6 @@ fn start(
             (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -413,18 +435,23 @@ fn start(
                     "Give the remote directory as an absolute or ~/ path.",
                 ));
             }
-            let (program, path) = resolve("ssh")?;
-            let mut command = ssh_command(&program, path);
-            command.args(ssh::ssh_args(
-                host,
-                &ssh::remote_command(&dir, "claude", args),
-            ));
+            let cmd = if let Some(args) = claude_command_args.as_ref() {
+                let (program, path) = resolve("ssh")?;
+                let mut command = ssh_command(&program, path);
+                command.args(ssh::ssh_args(
+                    host,
+                    &ssh::remote_command(&dir, "claude", args),
+                ));
+                Some(command)
+            } else {
+                None
+            };
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
-                Some(command),
+                cmd,
             )
         }
         _ => {
@@ -433,12 +460,19 @@ fn start(
             ))
         }
     };
+    let effective_posture = enforce_mavi_isolation_floor(request.backend, &target)?;
     let resume_id = request
         .resume
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(|s| {
+            if request.backend == MaviBackend::Claude {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        });
     let mut keys = Vec::new();
     if let MaviTarget::Local { root } = &target {
         keys.push(format!("root:{root}"));
@@ -553,18 +587,66 @@ fn start(
             )?
         }
         MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
-                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("Codex requires a local worktree."));
+            let (approval_policy, sandbox_mode) = codex::codex_policy_for_mode_with_posture(
+                &mode,
+                request.acknowledged,
+                effective_posture,
+            )?;
+            let (cfg, ssh_cmd, reconnect) = match &target {
+                MaviTarget::Local { root } => {
+                    let (program, _) = resolve("codex")?;
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+                    cfg.program = PathBuf::from(program);
+                    cfg.approval_policy = approval_policy;
+                    cfg.sandbox_mode = sandbox_mode;
+                    (cfg, None, None)
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let (ssh_program, path) = resolve("ssh")?;
+                    let remote_args = vec!["app-server".to_owned()];
+                    let mut cmd = ssh_command(&ssh_program, path);
+                    cmd.args(ssh::ssh_args(
+                        host,
+                        &ssh::remote_command(dir, "codex", &remote_args),
+                    ));
+                    let mut cfg =
+                        crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(dir);
+                    cfg.program = PathBuf::from("codex");
+                    cfg.approval_policy = approval_policy;
+                    cfg.sandbox_mode = sandbox_mode;
+                    let host_c = host.clone();
+                    let dir_c = dir.clone();
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |_observed_conv_id, current_mode| {
+                            refuse_unattended_remote(current_mode)?;
+                            let (ssh_program, path) = resolve("ssh")?;
+                            let mut command = ssh_command(&ssh_program, path);
+                            command.args(ssh::ssh_args(
+                                &host_c,
+                                &ssh::remote_command(&dir_c, "codex", &["app-server".to_owned()]),
+                            ));
+                            Ok(command)
+                        });
+                    let policy = session::ReconnectPolicy {
+                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        factory,
+                    };
+                    (cfg, Some(cmd), Some(policy))
+                }
             };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
-            cfg.program = PathBuf::from(program);
-            cfg.approval_policy = approval_policy;
-            cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                ssh_cmd,
+                reconnect,
+                effective_posture,
+                emit,
+                resume_id,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -583,14 +665,59 @@ fn start(
                     "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
                 )));
             }
-            let MaviTarget::Local { root } = &target else {
-                return Err(CommandError::plain("ACP requires a local worktree."));
+            let (cwd, cfg, ssh_cmd, reconnect) = match &target {
+                MaviTarget::Local { root } => {
+                    let cwd = root.clone();
+                    let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+                    cfg.args = profile.args;
+                    cfg.env = profile.env;
+                    (cwd, cfg, None, None)
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let cwd = dir.clone();
+                    let binary = profile.binary.clone();
+                    let args = profile.args.clone();
+                    let (ssh_program, path) = resolve("ssh")?;
+                    let mut cmd = ssh_command(&ssh_program, path);
+                    cmd.args(ssh::ssh_args(
+                        host,
+                        &ssh::remote_command(dir, &binary, &args),
+                    ));
+                    let mut cfg = crate::acp::AcpLaunchConfig::new(binary.clone(), &cwd);
+                    cfg.args = args.clone();
+                    cfg.env = profile.env;
+                    let host_c = host.clone();
+                    let dir_c = dir.clone();
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |_observed_conv_id, current_mode| {
+                            refuse_unattended_remote(current_mode)?;
+                            let (ssh_program, path) = resolve("ssh")?;
+                            let mut command = ssh_command(&ssh_program, path);
+                            command.args(ssh::ssh_args(
+                                &host_c,
+                                &ssh::remote_command(&dir_c, &binary, &args),
+                            ));
+                            Ok(command)
+                        });
+                    let policy = session::ReconnectPolicy {
+                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        factory,
+                    };
+                    (cwd, cfg, Some(cmd), Some(policy))
+                }
             };
-            let cwd = root.clone();
-            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
-            cfg.args = profile.args;
-            cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                ssh_cmd,
+                reconnect,
+                cwd,
+                emit,
+                resume_id,
+            )?
         }
     };
     let summary = session.summary();
@@ -770,13 +897,19 @@ pub async fn cmd_mavi_set_mode(
     let state = state.inner().clone();
     off_thread(move || {
         let trimmed = mode.trim().to_owned();
+        let ack = acknowledged.unwrap_or(false);
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        if session.backend == MaviBackend::Acp {
+            refuse_unattended_remote(&trimmed)?;
+        }
+        let wire_mode = match session.backend {
+            MaviBackend::Claude => Some(
+                crate::workbench::terminal_command::claude_control_permission_mode(&trimmed, ack)?,
+            ),
+            MaviBackend::Codex | MaviBackend::Acp => None,
+        };
+        Ok(session.set_mode_with_ack(trimmed, wire_mode, ack)?)
     })
     .await
 }

@@ -18,8 +18,9 @@ use protocol::{
     encode_error_response, encode_notification, encode_request, encode_response,
     parse_incoming_frame, AcpClientCapabilities, AcpClientInfo, AcpMcpServer,
     AcpPermissionDecision, CancelSessionParams, ContentBlock, IncomingFrame, InitializeParams,
-    InitializeResult, NewSessionParams, NewSessionResult, PermissionOutcome, PromptParams,
-    PromptResult, RequestPermissionParams, SessionUpdateNotification, ACP_PROTOCOL_VERSION,
+    InitializeResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
+    PermissionOutcome, PromptParams, PromptResult, RequestPermissionParams,
+    SessionUpdateNotification, SetSessionModeParams, SetSessionModeResult, ACP_PROTOCOL_VERSION,
     MAX_ACP_LINE_BYTES, MAX_PENDING_PERMISSIONS,
 };
 use serde::{Deserialize, Serialize};
@@ -451,7 +452,7 @@ impl AcpClient {
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
-        let mut cmd = crate::engine::process::build_capture_command(
+        let cmd = crate::engine::process::build_capture_command(
             &config.program,
             &arg_refs,
             Some(&config.cwd),
@@ -459,6 +460,16 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        Self::spawn_command(cmd, config, permission_callback)
+    }
+
+    /// Spawns an ACP agent using a caller-built `Command` (for example, an SSH
+    /// stdio transport command) strictly via `procguard::spawn`.
+    pub fn spawn_command(
+        mut cmd: std::process::Command,
+        config: AcpLaunchConfig,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -571,6 +582,72 @@ impl AcpClient {
             .await?;
         serde_json::from_value::<NewSessionResult>(raw)
             .map_err(|e| AcpError::InvalidFrame(format!("session/new result: {e}")))
+    }
+
+    /// Resumes an existing ACP session (`session/load`).
+    pub async fn load_session(
+        &self,
+        session_id: impl Into<String>,
+        cwd: impl Into<String>,
+        mcp_servers: Vec<AcpMcpServer>,
+    ) -> Result<LoadSessionResult, AcpError> {
+        let params = LoadSessionParams {
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            mcp_servers,
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        let raw = self
+            .shared
+            .call("session/load", params_val, self.shared.config.rpc_timeout)
+            .await?;
+        serde_json::from_value::<LoadSessionResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/load result: {e}")))
+    }
+
+    /// Switches the active ACP session mode (`session/set_mode`).
+    pub async fn set_session_mode(
+        &self,
+        session_id: impl Into<String>,
+        mode_id: impl Into<String>,
+    ) -> Result<SetSessionModeResult, AcpError> {
+        let params = SetSessionModeParams {
+            session_id: session_id.into(),
+            mode_id: mode_id.into(),
+        };
+        let params_val =
+            serde_json::to_value(params).map_err(|e| AcpError::InvalidFrame(e.to_string()))?;
+        let raw = self
+            .shared
+            .call(
+                "session/set_mode",
+                params_val,
+                self.shared.config.rpc_timeout,
+            )
+            .await?;
+        if raw.is_null() {
+            return Ok(SetSessionModeResult::default());
+        }
+        serde_json::from_value::<SetSessionModeResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/set_mode result: {e}")))
+    }
+
+    /// Returns whether the ACP transport has closed.
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// Returns the child's exit code if it has already exited.
+    pub fn try_exit_code(&self) -> Option<i32> {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_mut()
+            .and_then(|(child, _)| child.try_wait().ok().flatten())
+            .and_then(|status| status.code())
     }
 
     /// Sends a structured `session/prompt` turn and awaits its completion.

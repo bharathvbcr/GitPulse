@@ -10,6 +10,13 @@ function mavi(overrides: Partial<MaviSummary>): MaviSummary {
   return {
     id: "m1",
     backend: "claude",
+    capabilities: {
+      supports_resume: true,
+      supports_attachments: true,
+      supports_live_mode_switch: true,
+      supports_terminal_handoff: true,
+      supports_ssh: true,
+    },
     target: { kind: "local", root: "/repo" },
     mode: "edit",
     model: null,

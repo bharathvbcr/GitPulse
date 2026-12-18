@@ -19,10 +19,12 @@
     Server,
     Slash,
     TriangleAlert,
+    X,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { composeWithSharedContext, sharedContextLabel, type SharedContext } from "../../mavi/sharedContext";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -80,6 +82,8 @@
     initialAgent,
     initialModel,
     initialAttachments,
+    initialSharedContext,
+    initialTarget,
     dropActive = false,
   }: {
     onStarted: (key: string) => void;
@@ -88,11 +92,15 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
-    initialAgent?: "claude" | "agy";
+    initialAgent?: "claude" | "codex" | "acp" | "agy";
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
+    initialSharedContext?: readonly SharedContext[];
+    initialTarget?: { kind: "local" } | { kind: "ssh"; host: string; dir: string };
     dropActive?: boolean;
   } = $props();
+
+  type StartAgent = "claude" | "codex" | "acp" | "agy";
 
   const uid = $props.id();
 
@@ -109,7 +117,8 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: "claude" | "agy"): string {
+  function seededModelFor(kind: StartAgent): string {
+    if (kind === "acp") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -118,10 +127,12 @@
   }
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
+  let defaultCodexModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "codex").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<StartAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let selectedAcpId = $state<string>("");
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -130,13 +141,17 @@
     }
   });
 
-  let where = $state<"local" | "ssh">("local");
-  let host = $state("");
-  let dir = $state("~/");
+  let where = $state<"local" | "ssh">(untrack(() => (initialTarget?.kind === "ssh" && (initialAgent ?? maviPrefs.defaultAgent) !== "agy" ? "ssh" : "local")));
+  let host = $state(untrack(() => (initialTarget?.kind === "ssh" ? initialTarget.host : "")));
+  let dir = $state(untrack(() => (initialTarget?.kind === "ssh" ? initialTarget.dir : "~/")));
   let hosts = $state<string[]>([]);
   let probe = $state<Probe | null>(null);
   let probing = $state(false);
-  let mode = $state<MaviModeId>(seededMode());
+  let mode = $state<MaviModeId>(untrack(() => {
+    const seeded = seededMode();
+    if (initialTarget?.kind === "ssh" && !MAVI_SSH_MODES.includes(seeded)) return "ask";
+    return seeded;
+  }));
   let acknowledged = $state(false);
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
@@ -156,6 +171,7 @@
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
   let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
+  let sharedContexts = $state<SharedContext[]>(untrack(() => [...(initialSharedContext ?? [])]));
   let caret = $state(untrack(() => prefill.length));
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
@@ -333,7 +349,9 @@
     }
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let defaultForAgent = $derived(
+    agent === "claude" ? defaultClaudeModel : agent === "codex" ? defaultCodexModel : agent === "agy" ? defaultAgyModel : "",
+  );
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -343,12 +361,32 @@
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
+  let sshRuntimeAvailable = $derived.by(() => {
+    if (!probe) return false;
+    if (agent === "claude") return probe.runtimes.claude;
+    if (agent === "codex") return probe.runtimes.codex;
+    if (agent === "acp") {
+      return probe.runtimes.acp.some((r) => r.available && (!selectedAcpId || r.id === selectedAcpId));
+    }
+    return false;
+  });
+  let agentDisplayLabel = $derived(
+    agent === "agy"
+      ? "Antigravity"
+      : agent === "codex"
+        ? "Codex"
+        : agent === "acp"
+          ? (probe?.runtimes.acp.find((r) => r.id === selectedAcpId)?.name ?? "ACP")
+          : "Claude Code",
+  );
   let ready = $derived(
-    (message.trim().length > 0 || attachments.length > 0) &&
+    (message.trim().length > 0 || attachments.length > 0 || sharedContexts.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+          (where === "local"
+            ? !!$currentRepoPath
+            : host.trim().length > 0 && dir.trim().length > 0 && probeOk && sshRuntimeAvailable)),
   );
 
   $effect(() => {
@@ -447,22 +485,54 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
+  function switchAgent(nextAgent: StartAgent) {
     if (agent === nextAgent) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
+    model =
+      nextAgent === "claude"
+        ? defaultClaudeModel
+        : nextAgent === "codex"
+          ? defaultCodexModel
+          : nextAgent === "agy"
+            ? defaultAgyModel
+            : "";
     if (nextAgent === "agy") {
       where = "local";
       acknowledged = false;
     }
   }
 
+  function removeSharedContext(id: string) {
+    sharedContexts = sharedContexts.filter((c) => c.id !== id);
+  }
+
   async function check() {
     probing = true;
     error = null;
     try {
-      probe = await maviClient.sshProbe(host.trim(), dir.trim());
+      const result = await maviClient.sshProbe(host.trim(), dir.trim());
+      probe = result;
+      // Auto-select an available runtime on the host if the current selection is absent.
+      if (result.kind === "ok" || result.kind === "not_a_repo") {
+        const currentOk =
+          (agent === "claude" && result.runtimes.claude) ||
+          (agent === "codex" && result.runtimes.codex) ||
+          (agent === "acp" && result.runtimes.acp.some((r) => r.available && (!selectedAcpId || r.id === selectedAcpId)));
+        if (!currentOk) {
+          if (result.runtimes.claude) {
+            agent = "claude";
+          } else if (result.runtimes.codex) {
+            agent = "codex";
+          } else {
+            const firstAcp = result.runtimes.acp.find((r) => r.available);
+            if (firstAcp) {
+              agent = "acp";
+              selectedAcpId = firstAcp.id;
+            }
+          }
+        }
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -637,12 +707,14 @@
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
-        const launchPrompt = formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath);
+        const messageWithContext = composeWithSharedContext(finalMessage, sharedContexts);
+        const launchPrompt = formatAttachmentsForPlainPrompt(messageWithContext, attachments, repoPath);
         const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
         message = "";
         attachments = [];
+        sharedContexts = [];
         caret = 0;
         onCancel?.();
         return;
@@ -658,11 +730,14 @@
           where === "local"
             ? { kind: "local", repoPath: repoPath! }
             : { kind: "ssh", host: host.trim(), dir: dir.trim() },
+        backend: agent,
+        launcherId: agent === "acp" && selectedAcpId ? selectedAcpId : undefined,
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
+        initialSharedContext: sharedContexts.length > 0 ? [...sharedContexts] : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -792,6 +867,25 @@
       </div>
     {/if}
 
+    {#if sharedContexts.length > 0}
+      <div class="flex flex-wrap items-center gap-1.5 pb-2">
+        {#each sharedContexts as ctx (ctx.id)}
+          <span class="gp-chip text-micro gap-1" data-tone="accent" title={`Carried ${sharedContextLabel(ctx.kind)} from ${ctx.fromTitle}`}>
+            <span class="truncate max-w-52">Context: {ctx.fromTitle} ({sharedContextLabel(ctx.kind)})</span>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label={`Remove shared context from ${ctx.fromTitle}`}
+              onclick={() => removeSharedContext(ctx.id)}
+            >
+              <X size={10} aria-hidden="true" />
+            </button>
+          </span>
+        {/each}
+      </div>
+    {/if}
+
     {#if attachments.length > 0}
       <div class="pb-2.5">
         <MaviAttachmentBar {attachments} root={$currentRepoPath} onRemove={removeAttachment} />
@@ -841,8 +935,8 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            <LauncherIcon kind={agent === "acp" ? "shell" : agent} size={13} />
+            <span class="font-medium text-textPrimary">{agentDisplayLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -863,42 +957,64 @@
                 <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
                   <button
                     type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1"
                     data-active={agent === "claude"}
                     aria-pressed={agent === "claude"}
                     onclick={() => switchAgent("claude")}
                   >
                     <LauncherIcon kind="claude" size={12} />
-                    <span>Claude Code</span>
+                    <span>Claude</span>
                   </button>
                   <button
                     type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1"
+                    data-active={agent === "codex"}
+                    aria-pressed={agent === "codex"}
+                    onclick={() => switchAgent("codex")}
+                  >
+                    <LauncherIcon kind="codex" size={12} />
+                    <span>Codex</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1"
+                    data-active={agent === "acp"}
+                    aria-pressed={agent === "acp"}
+                    onclick={() => switchAgent("acp")}
+                  >
+                    <Server size={12} aria-hidden="true" />
+                    <span>ACP</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1"
                     data-active={agent === "agy"}
                     aria-pressed={agent === "agy"}
                     onclick={() => switchAgent("agy")}
                   >
                     <LauncherIcon kind="agy" size={12} />
-                    <span>Antigravity</span>
+                    <span>Agy</span>
                   </button>
                 </div>
 
-                <div class="flex items-center justify-between gap-2 px-1">
-                  <span class="gp-label">Models</span>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="ghost"
-                    data-size="sm"
-                    disabled={activeCatalogLoading}
-                    aria-label="Refresh models"
-                    title="Refresh model list"
-                    onclick={() => void loadAgentModels(agent, true)}
-                  >
-                    <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
-                    <span>Refresh</span>
-                  </button>
-                </div>
+                {#if agent === "claude" || agent === "agy"}
+                  <div class="flex items-center justify-between gap-2 px-1">
+                    <span class="gp-label">Models</span>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      disabled={activeCatalogLoading}
+                      aria-label="Refresh models"
+                      title="Refresh model list"
+                      onclick={() => void loadAgentModels(agent === "agy" ? "agy" : "claude", true)}
+                    >
+                      <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                {/if}
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
                   <button
@@ -982,7 +1098,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && agent === "claude"}
+            {#if where === "ssh" && agent !== "agy"}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1060,8 +1176,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (native Mavi threads: Claude, Codex, ACP) -->
+        {#if agent !== "agy"}
           <MaviModePicker
             {mode}
             place="below"
@@ -1141,7 +1257,7 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && agent === "claude"}
+  {#if where === "ssh" && agent !== "agy"}
     <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
       {#if attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
@@ -1180,6 +1296,48 @@
           </span>
         {/if}
       </div>
+      {#if probe && probeOk}
+        <div class="flex flex-wrap items-center gap-1.5" aria-label="Available runtimes on SSH host">
+          <span class="text-micro text-textMuted">Host runtimes:</span>
+          <button
+            type="button"
+            class="gp-chip text-micro"
+            data-tone={probe.runtimes.claude ? (agent === "claude" ? "accent" : "ok") : "neutral"}
+            disabled={!probe.runtimes.claude}
+            onclick={() => switchAgent("claude")}
+          >
+            Claude {probe.runtimes.claude ? "ready" : "missing"}
+          </button>
+          <button
+            type="button"
+            class="gp-chip text-micro"
+            data-tone={probe.runtimes.codex ? (agent === "codex" ? "accent" : "ok") : "neutral"}
+            disabled={!probe.runtimes.codex}
+            onclick={() => switchAgent("codex")}
+          >
+            Codex {probe.runtimes.codex ? "ready" : "missing"}
+          </button>
+          {#each probe.runtimes.acp as acpRuntime (acpRuntime.id)}
+            <button
+              type="button"
+              class="gp-chip text-micro"
+              data-tone={acpRuntime.available ? (agent === "acp" && selectedAcpId === acpRuntime.id ? "accent" : "ok") : "neutral"}
+              disabled={!acpRuntime.available}
+              onclick={() => {
+                selectedAcpId = acpRuntime.id;
+                switchAgent("acp");
+              }}
+            >
+              {acpRuntime.name} {acpRuntime.available ? "ready" : "missing"}
+            </button>
+          {/each}
+        </div>
+        {#if !sshRuntimeAvailable}
+          <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
+            {agentDisplayLabel} was not found on this host's PATH. Pick an available runtime above.
+          </p>
+        {/if}
+      {/if}
       <p class="text-micro text-textMuted leading-relaxed">
         Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
       </p>
@@ -1217,7 +1375,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && agent !== "agy" && where === "local"}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."

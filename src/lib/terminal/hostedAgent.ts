@@ -1,18 +1,18 @@
 import { isPermissionMode, type PermissionMode } from "./agentDefaults";
 import type { TerminalExitPayload } from "./runResult";
 import type { TerminalResume } from "./sessionLedger";
-import { isSessionId } from "./tabs";
+import { isResumableSessionRef, isSessionId } from "./tabs";
 
 /**
- * The hosted agent conversation (Claude Code or Antigravity) behind every
- * managed agent tab GitPulse hosts.
+ * The hosted agent conversation (Claude Code, Codex, or Antigravity) behind
+ * every managed agent tab GitPulse hosts.
  *
  * A fresh launch carries a session id GitPulse chose (--session-id for Claude,
  * --conversation for Antigravity), recorded here and kept in the webview's
  * storage, so a tab ended by an external signal can be resumed.
  */
 
-export type AgentProvider = "claude" | "agy";
+export type AgentProvider = "claude" | "codex" | "agy";
 
 /** Flags that already say which conversation a launch is. */
 const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
@@ -80,7 +80,7 @@ export function withSessionId(
     const sessionId = namedSessionId(given, ["--resume", "-r", "--session-id", "--conversation"]);
     return { args: [...given], sessionId };
   }
-  if (provider === "agy") {
+  if (provider === "agy" || provider === "codex") {
     return { args: [...given], sessionId: null };
   }
   const sessionId = newId().toLowerCase();
@@ -167,7 +167,9 @@ export function conversationForStart(
         ? null
         : isSessionId(start.resumeId)
           ? start.resumeId.toLowerCase()
-          : null;
+          : provider === "codex" && isResumableSessionRef(start.resumeId, "codex")
+            ? start.resumeId
+            : null;
     if (sessionId) store.begin({ ...start.record, provider, sessionId });
     return {
       args: start.args,
@@ -204,10 +206,15 @@ function text(value: unknown, limit: number): string | null {
 export function readHostedAgent(raw: unknown): HostedAgent | null {
   if (typeof raw !== "object" || raw === null) return null;
   const r = raw as Record<string, unknown>;
-  const sessionId = typeof r.sessionId === "string" && isSessionId(r.sessionId) ? r.sessionId.toLowerCase() : null;
+  const provider: AgentProvider = r.provider === "agy" ? "agy" : r.provider === "codex" ? "codex" : "claude";
+  const sessionId =
+    typeof r.sessionId === "string" && isResumableSessionRef(r.sessionId, provider)
+      ? isSessionId(r.sessionId)
+        ? r.sessionId.toLowerCase()
+        : r.sessionId
+      : null;
   const repoPath = text(r.repoPath, 4096);
   if (!sessionId || !repoPath || typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt)) return null;
-  const provider: AgentProvider = r.provider === "agy" ? "agy" : "claude";
   return {
     sessionId,
     provider,
@@ -291,8 +298,8 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
       artifactDir?: string | null;
       startedAt?: number;
     }): HostedAgent | null {
-      if (!isSessionId(meta.sessionId)) return null;
-      const sessionId = meta.sessionId.toLowerCase();
+      if (!isResumableSessionRef(meta.sessionId, meta.provider)) return null;
+      const sessionId = isSessionId(meta.sessionId) ? meta.sessionId.toLowerCase() : meta.sessionId;
       const terminalId = text(meta.terminalId, 128);
       const repoPath = text(meta.repoPath, 4096);
       if (!terminalId || !repoPath) return null;
@@ -304,7 +311,7 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
       const existing = records.get(sessionId);
       const next: HostedAgent = {
         sessionId,
-        provider: meta.provider === "agy" ? "agy" : "claude",
+        provider: meta.provider === "agy" ? "agy" : meta.provider === "codex" ? "codex" : "claude",
         terminalId,
         repoPath,
         startDir: text(meta.startDir, 4096),

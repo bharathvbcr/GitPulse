@@ -13,6 +13,10 @@
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
 
+use super::driver::{
+    AsyncBackendDriver, ClaudeDriver, DriverModeSwitchOutcome, DriverModeSwitchRequest,
+    DriverTurnInput, MaviBackendDriver, RuntimeCapabilities,
+};
 use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -121,6 +125,8 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Runtime capabilities advertised by this thread's backend driver.
+    pub capabilities: RuntimeCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,8 +233,10 @@ pub(crate) struct Session {
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
+    /// Shared with `ClaudeDriver` so SSH reconnect can swap the active stdin
+    /// pipe without replacing the driver.
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
-    backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
+    driver: Arc<dyn MaviBackendDriver>,
     core: Mutex<Core>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
@@ -314,6 +322,9 @@ impl Session {
         let stderr = child.stderr.take();
         let now = now_ms();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let stdin_arc = Arc::new(Mutex::new(Some(stdin_tx)));
+        let driver: Arc<dyn MaviBackendDriver> =
+            Arc::new(ClaudeDriver::new(&target, Arc::clone(&stdin_arc)));
         let reg_arc = Arc::new(registration);
         let session = Arc::new(Session {
             id,
@@ -327,8 +338,8 @@ impl Session {
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
             events: Mutex::new(None),
-            stdin: Arc::new(Mutex::new(Some(stdin_tx))),
-            backend_ctrl: Mutex::new(None),
+            stdin: stdin_arc,
+            driver,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -391,7 +402,8 @@ impl Session {
         Ok(session)
     }
 
-    /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`).
+    /// Starts a Mavi session backed by `CodexAppServerClient` (`MaviBackend::Codex`),
+    /// either locally or over Waylode's SSH stdio transport.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_codex(
         id: String,
@@ -399,6 +411,9 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        ssh_command: Option<Command>,
+        reconnect: Option<ReconnectPolicy>,
+        posture: crate::isolation::policy::IsolationPosture,
         emit: Emit,
         resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
@@ -408,25 +423,40 @@ impl Session {
             id,
             MaviBackend::Codex,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
             resumed.clone(),
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(
+            config,
+            ssh_command,
+            reconnect,
+            posture,
+            mode,
+            model,
+            resumed,
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
-    /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`),
+    /// either locally or over Waylode's SSH stdio transport.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        ssh_command: Option<Command>,
+        reconnect: Option<ReconnectPolicy>,
         cwd: String,
         emit: Emit,
+        resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -434,13 +464,23 @@ impl Session {
             id,
             MaviBackend::Acp,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            None,
+            resumed.clone(),
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(
+            config,
+            ssh_command,
+            reconnect,
+            cwd,
+            mode,
+            model,
+            resumed,
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 
@@ -456,6 +496,8 @@ impl Session {
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let driver: Arc<dyn MaviBackendDriver> =
+            Arc::new(AsyncBackendDriver::new(backend, &target, ctrl_tx));
         let session = Arc::new(Session {
             id,
             backend,
@@ -469,7 +511,7 @@ impl Session {
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
-            backend_ctrl: Mutex::new(Some(ctrl_tx)),
+            driver,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -729,6 +771,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            capabilities: self.driver.capabilities(),
         }
     }
 
@@ -824,30 +867,6 @@ impl Session {
         self.emit_entries(vec![entry]);
     }
 
-    fn write(&self, line: String) -> Result<(), String> {
-        let guard = self.stdin.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(tx) => tx
-                .send(line)
-                .map_err(|_| "The agent is no longer reading input.".to_string()),
-            None => Err("The agent has ended.".into()),
-        }
-    }
-
-    fn has_backend_ctrl(&self) -> bool {
-        self.backend != MaviBackend::Claude
-    }
-
-    fn send_backend(&self, cmd: super::codex::BackendControl) -> Result<(), String> {
-        let guard = self.backend_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(tx) => tx
-                .send(cmd)
-                .map_err(|_| "The agent backend has ended.".to_string()),
-            None => Err("The agent has ended.".into()),
-        }
-    }
-
     /// Sends one user turn. The turn's baseline fingerprint is taken first, so
     /// it describes the worktree before the agent could touch it.
     #[allow(dead_code)]
@@ -861,20 +880,14 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
-            return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
-            );
+        if !attachments.is_empty() && !self.driver.capabilities().supports_attachments {
+            return Err("This thread's agent cannot receive file or image attachments.".into());
         }
         let local_root = match &self.target {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
+        let prepared = wire::prepare_user_turn(text, attachments, local_root)?;
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -908,6 +921,9 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
@@ -922,17 +938,16 @@ impl Session {
             "at": now_ms(),
             "baseline": baseline_note,
         });
-        if !timeline_attachments.is_empty() {
-            note["attachments"] = json!(timeline_attachments);
+        if !prepared.timeline.is_empty() {
+            note["attachments"] = json!(prepared.timeline);
         }
         self.note("mavi_user", note);
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::SendTurn {
-                text: text.trim_end().to_owned(),
-            })
-        } else {
-            self.write(line)
-        };
+        let deliver = self.driver.send_turn(DriverTurnInput {
+            wire_line: prepared.wire_line,
+            prompt_text: prepared.prompt_text,
+            images: prepared.images,
+            file_refs: prepared.file_refs,
+        });
         if let Err(e) = deliver {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             // Only a turn this call started goes back to idle; an exit that
@@ -970,14 +985,7 @@ impl Session {
             }
             (line, tool, input)
         };
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::Answer {
-                request_id: request_id.to_owned(),
-                decision,
-            })
-        } else {
-            self.write(line)
-        };
+        let deliver = self.driver.answer(request_id, decision, line);
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -1012,11 +1020,7 @@ impl Session {
             core.pending.clear();
             format!("mavi-interrupt-{}", core.interrupts)
         };
-        let deliver = if self.has_backend_ctrl() {
-            self.send_backend(super::codex::BackendControl::Interrupt)
-        } else {
-            self.write(wire::interrupt(&request_id))
-        };
+        let deliver = self.driver.interrupt(&request_id);
         if let Err(e) = deliver {
             self.core
                 .lock()
@@ -1028,26 +1032,36 @@ impl Session {
         Ok(())
     }
 
-    /// Changes the running agent's permission mode via `control_request`
-    /// `set_permission_mode`, waiting for the processor thread to apply Claude
-    /// Code's `control_response` before returning the updated `MaviSummary`.
+    /// Changes the running agent's permission mode (Claude `set_permission_mode`,
+    /// Codex between-turns `thread/resume`, or ACP `session/set_mode`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_mode(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
     ) -> Result<MaviSummary, String> {
-        self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT)
+        self.set_mode_with_ack(mavi_mode, Some(wire_mode), false)
+    }
+
+    /// Changes the running agent's permission mode with optional bypass
+    /// acknowledgement forwarded to the driver.
+    pub(crate) fn set_mode_with_ack(
+        &self,
+        mavi_mode: String,
+        wire_mode: Option<&'static str>,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        self.set_mode_with_timeout(mavi_mode, wire_mode, acknowledged, CONTROL_TIMEOUT)
     }
 
     fn set_mode_with_timeout(
         &self,
         mavi_mode: String,
-        wire_mode: &'static str,
+        wire_mode: Option<&'static str>,
+        acknowledged: bool,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
-        if self.has_backend_ctrl() {
+        if !self.driver.capabilities().supports_live_mode_switch {
             return Err(
                 "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
                     .into(),
@@ -1058,6 +1072,17 @@ impl Session {
             if core.phase == MaviPhase::Ended {
                 return Err("The agent has ended. Choose the mode and resume.".into());
             }
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
+            if self.driver.requires_idle_for_mode_switch()
+                && !matches!(core.phase, MaviPhase::Ready | MaviPhase::Idle)
+            {
+                return Err(
+                    "Wait for the current turn to finish before changing this thread's mode."
+                        .into(),
+                );
+            }
             if core.pending_mode_switch.is_some() {
                 return Err("A permission mode change is already in progress.".into());
             }
@@ -1067,12 +1092,14 @@ impl Session {
             core.mode_requests += 1;
             let request_id = format!("mavi-mode-{}", core.mode_requests);
             let (tx, rx) = mpsc::sync_channel(1);
-            core.pending_mode_switch = Some(PendingModeSwitch {
-                request_id: request_id.clone(),
-                requested_mode: mavi_mode,
-                requested_wire: wire_mode,
-                tx,
-            });
+            if let Some(wire_mode) = wire_mode {
+                core.pending_mode_switch = Some(PendingModeSwitch {
+                    request_id: request_id.clone(),
+                    requested_mode: mavi_mode.clone(),
+                    requested_wire: wire_mode,
+                    tx,
+                });
+            }
             (request_id, rx)
         };
         let clear_if_matching = || {
@@ -1085,19 +1112,46 @@ impl Session {
                 core.pending_mode_switch = None;
             }
         };
-        if let Err(e) = self.write(wire::set_permission_mode(&request_id, wire_mode)) {
-            clear_if_matching();
-            return Err(e);
-        }
-        match rx.recv_timeout(timeout) {
-            Ok(outcome) => outcome,
-            Err(RecvTimeoutError::Timeout) => {
+        match self.driver.set_mode(DriverModeSwitchRequest {
+            request_id: request_id.clone(),
+            mavi_mode: mavi_mode.clone(),
+            wire_mode,
+            acknowledged,
+            timeout,
+        }) {
+            Ok(DriverModeSwitchOutcome::PendingWireConfirm) => match rx.recv_timeout(timeout) {
+                Ok(outcome) => outcome,
+                Err(RecvTimeoutError::Timeout) => {
+                    clear_if_matching();
+                    Err("The agent did not confirm the permission mode change in time.".into())
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    clear_if_matching();
+                    Err("The agent ended before confirming the permission mode change.".into())
+                }
+            },
+            Ok(DriverModeSwitchOutcome::Confirmed { effective_mode }) => {
                 clear_if_matching();
-                Err("The agent did not confirm the permission mode change in time.".into())
+                let (previous_mode, summary) = {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    let prev = std::mem::replace(&mut core.mode, effective_mode.clone());
+                    core.last_activity_ms = now_ms();
+                    (prev, self.summary_of(&core))
+                };
+                self.note(
+                    "mavi_mode",
+                    json!({
+                        "from": previous_mode,
+                        "to": effective_mode,
+                        "at": now_ms(),
+                    }),
+                );
+                self.emit_status();
+                Ok(summary)
             }
-            Err(RecvTimeoutError::Disconnected) => {
+            Err(e) => {
                 clear_if_matching();
-                Err("The agent ended before confirming the permission mode change.".into())
+                Err(e)
             }
         }
     }
@@ -1107,20 +1161,12 @@ impl Session {
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
-        self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(tx) = self
-            .backend_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            let _ = tx.send(super::codex::BackendControl::Stop);
-        }
+        self.driver.stop();
         if self.has_exited() {
             return;
         }
         self.core.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
-        if self.has_backend_ctrl() {
+        if !self.driver.owns_host_process() {
             return;
         }
         self.ask_to_stop();
@@ -1159,15 +1205,8 @@ impl Session {
     /// Kills the process group now, unless the process has been reaped. For
     /// the app's exit, which cannot wait for [`Session::stop`]'s grace thread.
     pub(crate) fn kill_now(&self) {
-        if self.has_backend_ctrl() {
-            if let Some(tx) = self
-                .backend_ctrl
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take()
-            {
-                let _ = tx.send(super::codex::BackendControl::Stop);
-            }
+        if !self.driver.owns_host_process() {
+            self.driver.stop();
             return;
         }
         let mut held = self.child.lock().unwrap_or_else(|p| p.into_inner());
@@ -1344,10 +1383,7 @@ impl Session {
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    self.backend_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take();
+                    self.driver.stop();
                     // Nothing follows an exit: later notes (the unfinished
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -2833,7 +2869,8 @@ read never
         let timeout_err = session
             .set_mode_with_timeout(
                 "bypass".into(),
-                "bypassPermissions",
+                Some("bypassPermissions"),
+                false,
                 Duration::from_millis(120),
             )
             .unwrap_err();
@@ -3269,6 +3306,9 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            None,
+            None,
+            crate::isolation::policy::IsolationPosture::Native,
             emit,
             None,
         )

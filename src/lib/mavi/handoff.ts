@@ -27,11 +27,16 @@ import { repoStore } from "../stores/repoStore";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
 import type { ThreadRecord } from "./threads";
+import { defaultCapabilitiesFor, type MaviBackend } from "./types";
 
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
 export const MAX_LIVE_THREADS = 12;
 
 export type HandoffResult = { ok: true; note?: string } | { ok: false; reason: string };
+
+function isHandoffLauncher(launcher: string | undefined): launcher is "claude" | "codex" {
+  return launcher === "claude" || launcher === "codex";
+}
 
 /** The terminal tab running `conversationId`, if one is live. */
 export function terminalHolding(
@@ -41,7 +46,7 @@ export function terminalHolding(
 ): TerminalSessionRecord | null {
   const id = conversationId.toLowerCase();
   for (const record of runningAgents(records)) {
-    if (record.launcher !== "claude" || !record.sessionId) continue;
+    if (!isHandoffLauncher(record.launcher) || !record.sessionId) continue;
     // An ended tab keeps its record (and session id) until it is closed.
     if (record.status === "exited" || record.status === "error") continue;
     if (byTerminal(record.sessionId)?.sessionId?.toLowerCase() === id) return record;
@@ -51,10 +56,17 @@ export function terminalHolding(
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
-  if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
+  const summary = maviStore.summaryOf(record);
+  const backend: MaviBackend = summary?.backend ?? record.backend ?? "claude";
+  const capabilities = summary?.capabilities ?? defaultCapabilitiesFor(backend, record.target);
+  if (!capabilities.supports_terminal_handoff) {
+    if (record.target.kind !== "local") {
+      return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
+    }
+    return { ok: false, reason: "This runtime does not support moving conversations to the terminal dock." };
+  }
   if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };
   if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is already in a terminal tab." };
-  const summary = maviStore.summaryOf(record);
   if (summary && (summary.phase === "working" || summary.phase === "approval")) {
     return { ok: false, reason: "Wait for the turn to end (or stop it) before moving the conversation." };
   }
@@ -89,14 +101,18 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
   if (!allowed.ok) return allowed;
   const conversationId = record.conversationId!;
   const root = record.target.kind === "local" ? record.target.root : "";
+  const backend: MaviBackend = maviStore.summaryOf(record)?.backend ?? record.backend ?? "claude";
+  const launcher: "claude" | "codex" = backend === "codex" ? "codex" : "claude";
 
   // Preflight: nothing below stops anything.
-  const transcript = (await checkTranscripts([conversationId])).get(conversationId.toLowerCase());
-  if (transcript?.state === "absent") {
-    return { ok: false, reason: "Claude Code saved no conversation for this thread yet, so there is nothing to move." };
-  }
-  if (transcript?.state !== "found") {
-    return { ok: false, reason: `Couldn't confirm the conversation was saved: ${transcript?.reason ?? "no answer"}. Nothing was moved.` };
+  if (launcher === "claude") {
+    const transcript = (await checkTranscripts([conversationId])).get(conversationId.toLowerCase());
+    if (transcript?.state === "absent") {
+      return { ok: false, reason: "Claude Code saved no conversation for this thread yet, so there is nothing to move." };
+    }
+    if (transcript?.state !== "found") {
+      return { ok: false, reason: `Couldn't confirm the conversation was saved: ${transcript?.reason ?? "no answer"}. Nothing was moved.` };
+    }
   }
   const holder = terminalHolding(conversationId);
   if (holder) {
@@ -132,7 +148,7 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
   }
   const mode: PermissionMode | null = isPermissionMode(record.mode) ? record.mode : null;
   try {
-    const launched = terminalLaunchRequests.request(tabPath, "claude", undefined, undefined, {
+    const launched = terminalLaunchRequests.request(tabPath, launcher, undefined, undefined, {
       resume: { sessionId: conversationId, mode },
       name: `Mavi: ${record.title}`.slice(0, 80),
     });
@@ -189,9 +205,11 @@ export interface TerminalConversation {
   /** The tab's permission mode; null when it ran with the CLI's own default. */
   readonly mode: PermissionMode | null;
   readonly title: string;
+  /** Backend runtime when non-Claude (absent for Claude tabs for compatibility). */
+  readonly backend?: "claude" | "codex";
 }
 
-/** The conversation a Claude Code tab is running, or why it cannot be moved. */
+/** The conversation a Claude Code or Codex tab is running, or why it cannot be moved. */
 export function terminalConversation(
   tabKey: string,
   records: readonly TerminalSessionRecord[] = get(terminalSessions),
@@ -200,17 +218,23 @@ export function terminalConversation(
 ): TerminalConversation | { reason: string } {
   const record = records.find((r) => r.key === tabKey);
   if (!record) return { reason: "That terminal tab is gone." };
-  if (record.launcher !== "claude") return { reason: "Only a Claude Code tab's conversation can move to Mavi." };
+  if (!isHandoffLauncher(record.launcher)) {
+    return { reason: "Only a Claude Code or Codex tab's conversation can move to Mavi." };
+  }
   const hosted = record.sessionId ? byTerminal(record.sessionId) : undefined;
-  if (!hosted) return { reason: "GitPulse cannot tell which Claude Code conversation this tab is running." };
+  if (!hosted) {
+    const label = record.launcher === "codex" ? "Codex" : "Claude Code";
+    return { reason: `GitPulse cannot tell which ${label} conversation this tab is running.` };
+  }
   const sub = hosted.startDir?.trim();
   const cwd = !sub || sub === "." ? hosted.repoPath : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub) ? sub : `${hosted.repoPath}/${sub}`;
   return {
     tabKey,
-    conversationId: hosted.sessionId.toLowerCase(),
+    conversationId: record.launcher === "codex" ? hosted.sessionId : hosted.sessionId.toLowerCase(),
     cwd,
     mode: hosted.mode,
     title: record.title?.trim() || "Continued from a terminal",
+    ...(record.launcher === "codex" ? { backend: "codex" as const } : {}),
   };
 }
 
@@ -241,19 +265,25 @@ export async function continueInMavi(
 ): Promise<HandoffResult & { key?: string }> {
   const found = terminalConversation(tabKey);
   if ("reason" in found) return { ok: false, reason: found.reason };
-  const check = await maviClient.conversationCheck(found.cwd, found.conversationId).catch((error: unknown) => ({
-    state: "unknown" as const,
-    reason: error instanceof Error ? error.message : String(error),
-    root: null,
-  }));
-  if (check.state !== "found" || !check.root) {
-    const why =
-      check.state === "elsewhere"
-        ? "Claude Code saved this conversation for a subdirectory or another worktree, and resumes it only there. Keep it in the terminal."
-        : check.reason ?? "Couldn't find the conversation.";
-    return { ok: false, reason: `${why} Nothing was moved.` };
+  const backend: "claude" | "codex" = found.backend ?? "claude";
+  let root: string;
+  if (backend === "claude") {
+    const check = await maviClient.conversationCheck(found.cwd, found.conversationId).catch((error: unknown) => ({
+      state: "unknown" as const,
+      reason: error instanceof Error ? error.message : String(error),
+      root: null,
+    }));
+    if (check.state !== "found" || !check.root) {
+      const why =
+        check.state === "elsewhere"
+          ? "Claude Code saved this conversation for a subdirectory or another worktree, and resumes it only there. Keep it in the terminal."
+          : check.reason ?? "Couldn't find the conversation.";
+      return { ok: false, reason: `${why} Nothing was moved.` };
+    }
+    root = check.root;
+  } else {
+    root = found.cwd;
   }
-  const root = check.root;
   const busy = maviStore.records.some((r) => {
     const phase = maviStore.summaryOf(r)?.phase;
     return r.target.kind === "local" && r.target.root === root && !!phase && phase !== "ended";
@@ -286,15 +316,17 @@ export async function continueInMavi(
       root,
       conversationId: found.conversationId,
       mode,
+      backend,
       acknowledged: mode === "bypass",
       title: found.title === "Continued from a terminal" ? undefined : found.title,
     });
     return { ok: true, key };
   } catch (error) {
     const why = error instanceof Error ? error.message : String(error);
+    const runtimeLabel = backend === "codex" ? "Codex" : "Claude Code";
     return {
       ok: false,
-      reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,
+      reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a ${runtimeLabel} tab with its id ${found.conversationId}.`,
     };
   }
 }

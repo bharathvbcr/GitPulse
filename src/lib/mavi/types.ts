@@ -14,10 +14,41 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** Capability matrix advertised by a Mavi backend driver (`RuntimeCapabilities` in driver.rs). */
+export interface RuntimeCapabilities {
+  readonly supports_resume: boolean;
+  readonly supports_attachments: boolean;
+  readonly supports_live_mode_switch: boolean;
+  readonly supports_terminal_handoff: boolean;
+  readonly supports_ssh: boolean;
+}
+
+/** Default capabilities for a backend and target when no live summary is attached yet. */
+export function defaultCapabilitiesFor(backend: MaviBackend = "claude", target: MaviTarget): RuntimeCapabilities {
+  const isLocal = target.kind === "local";
+  if (backend === "acp") {
+    return {
+      supports_resume: true,
+      supports_attachments: true,
+      supports_live_mode_switch: true,
+      supports_terminal_handoff: false,
+      supports_ssh: true,
+    };
+  }
+  return {
+    supports_resume: true,
+    supports_attachments: true,
+    supports_live_mode_switch: true,
+    supports_terminal_handoff: isLocal,
+    supports_ssh: true,
+  };
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly capabilities: RuntimeCapabilities;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
@@ -70,12 +101,28 @@ export type MaviProbeKind =
   | "ssh_missing"
   | "failed";
 
+/** Availability of one configured ACP launcher on a probed SSH host (`MaviSshAcpRuntime` in ssh.rs). */
+export interface MaviSshAcpRuntime {
+  readonly id: string;
+  readonly name: string;
+  readonly binary: string;
+  readonly available: boolean;
+}
+
+/** Per-host runtime availability reported by `cmd_mavi_ssh_probe` (`MaviSshRuntimes` in ssh.rs). */
+export interface MaviSshRuntimes {
+  readonly claude: boolean;
+  readonly codex: boolean;
+  readonly acp: readonly MaviSshAcpRuntime[];
+}
+
 /** `MaviProbe` in ssh.rs (`cmd_mavi_ssh_probe`). */
 export interface MaviProbe {
   readonly kind: MaviProbeKind;
   readonly message: string;
   readonly root: string | null;
   readonly millis: number;
+  readonly runtimes: MaviSshRuntimes;
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */

@@ -422,6 +422,23 @@ pub enum MaviProbeKind {
     Failed,
 }
 
+/// Per-launcher remote ACP binary availability reported by [`probe`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MaviSshAcpRuntime {
+    pub id: String,
+    pub name: String,
+    pub binary: String,
+    pub available: bool,
+}
+
+/// Which Mavi agent runtimes are installed on the probed SSH host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MaviSshRuntimes {
+    pub claude: bool,
+    pub codex: bool,
+    pub acp: Vec<MaviSshAcpRuntime>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MaviProbe {
     pub kind: MaviProbeKind,
@@ -430,27 +447,74 @@ pub struct MaviProbe {
     /// The repository root on the host, when the directory is in one.
     pub root: Option<String>,
     pub millis: u64,
+    /// Which Mavi runtimes (`claude`, `codex`, configured ACP launchers) are
+    /// present on the host's PATH.
+    pub runtimes: MaviSshRuntimes,
 }
 
 const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
+const PROBE_SCRIPT_MARK_CODEX: &str = "MAVI_CODEX_OK";
+const PROBE_SCRIPT_MARK_ACP_PREFIX: &str = "MAVI_ACP_OK:";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
-    in_sh(&format!(
+pub(crate) fn probe_script_with_acp(
+    dir: &str,
+    acp_launchers: &[(String, String, String)],
+) -> String {
+    let mut script = format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
          command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
-         git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
+         command -v codex >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_CODEX}; ",
         quoted_dir(dir)
-    ))
+    );
+    for (idx, (_id, _name, binary)) in acp_launchers.iter().enumerate() {
+        let bin = binary.trim();
+        if bin.is_empty() || bin.chars().any(char::is_control) {
+            continue;
+        }
+        script.push_str(&format!(
+            "command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_ACP_PREFIX}{idx}; ",
+            quote(bin)
+        ));
+    }
+    script.push_str(&format!(
+        "git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}"
+    ));
+    in_sh(&script)
 }
 
 /// Turns what ssh printed into a typed answer. Pure, so every branch is tested.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
     stderr: &str,
 ) -> (MaviProbeKind, String, Option<String>) {
+    let (kind, message, root, _runtimes) = classify_probe_with_acp(exit, stdout, stderr, &[]);
+    (kind, message, root)
+}
+
+/// Turns what ssh printed into a typed answer plus per-runtime availability.
+pub(crate) fn classify_probe_with_acp(
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    acp_launchers: &[(String, String, String)],
+) -> (MaviProbeKind, String, Option<String>, MaviSshRuntimes) {
+    let empty_runtimes = || MaviSshRuntimes {
+        claude: false,
+        codex: false,
+        acp: acp_launchers
+            .iter()
+            .map(|(id, name, binary)| MaviSshAcpRuntime {
+                id: id.clone(),
+                name: name.clone(),
+                binary: binary.clone(),
+                available: false,
+            })
+            .collect(),
+    };
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
         if err.contains("host key verification failed")
@@ -460,6 +524,7 @@ pub(crate) fn classify_probe(
                 MaviProbeKind::HostKey,
                 "The host key is unknown or has changed. Connect once from a terminal to confirm it.".into(),
                 None,
+                empty_runtimes(),
             );
         }
         if err.contains("permission denied") || err.contains("too many authentication failures") {
@@ -467,6 +532,7 @@ pub(crate) fn classify_probe(
                 MaviProbeKind::AuthFailed,
                 "ssh could not sign in without a prompt. Add your key to ssh-agent or ~/.ssh/config.".into(),
                 None,
+                empty_runtimes(),
             );
         }
         if [
@@ -484,6 +550,7 @@ pub(crate) fn classify_probe(
                 MaviProbeKind::Unreachable,
                 "The host did not answer. Check the name and your network.".into(),
                 None,
+                empty_runtimes(),
             );
         }
         let first = stderr
@@ -494,6 +561,7 @@ pub(crate) fn classify_probe(
             MaviProbeKind::Failed,
             first.chars().take(300).collect(),
             None,
+            empty_runtimes(),
         );
     }
     if stdout.contains(PROBE_SCRIPT_MARK_DIR) {
@@ -501,13 +569,37 @@ pub(crate) fn classify_probe(
             MaviProbeKind::NoSuchDir,
             "That directory does not exist on the host.".into(),
             None,
+            empty_runtimes(),
         );
     }
-    if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
+    let has_claude = stdout.lines().any(|l| l.trim() == PROBE_SCRIPT_MARK_AGENT);
+    let has_codex = stdout.lines().any(|l| l.trim() == PROBE_SCRIPT_MARK_CODEX);
+    let acp: Vec<MaviSshAcpRuntime> = acp_launchers
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, name, binary))| {
+            let marker = format!("{PROBE_SCRIPT_MARK_ACP_PREFIX}{idx}");
+            let available = stdout.lines().any(|l| l.trim() == marker);
+            MaviSshAcpRuntime {
+                id: id.clone(),
+                name: name.clone(),
+                binary: binary.clone(),
+                available,
+            }
+        })
+        .collect();
+    let any_acp = acp.iter().any(|r| r.available);
+    let runtimes = MaviSshRuntimes {
+        claude: has_claude,
+        codex: has_codex,
+        acp,
+    };
+    if !has_claude && !has_codex && !any_acp {
         return (
             MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
+            "No supported Mavi agent (Claude Code, Codex, or configured ACP binary) was found on the host PATH.".into(),
             None,
+            runtimes,
         );
     }
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
@@ -515,6 +607,7 @@ pub(crate) fn classify_probe(
             MaviProbeKind::NotARepo,
             "The directory is not in a Git repository. Mavi can still run there, without change tracking.".into(),
             None,
+            runtimes,
         );
     }
     let root = stdout
@@ -522,23 +615,43 @@ pub(crate) fn classify_probe(
         .map(str::trim)
         .find(|l| l.starts_with('/'))
         .map(str::to_owned);
-    (MaviProbeKind::Ok, "Ready.".into(), root)
+    (MaviProbeKind::Ok, "Ready.".into(), root, runtimes)
 }
 
 /// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
 pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let started = Instant::now();
-    let done = |kind, message: String, root| MaviProbe {
+    let acp_launchers: Vec<(String, String, String)> = crate::tool_config::custom_launchers()
+        .into_iter()
+        .filter(|l| l.mode == crate::tool_config::CustomLauncherMode::Acp)
+        .map(|l| (l.id, l.label, l.binary))
+        .collect();
+    let empty_runtimes = || MaviSshRuntimes {
+        claude: false,
+        codex: false,
+        acp: acp_launchers
+            .iter()
+            .map(|(id, name, binary)| MaviSshAcpRuntime {
+                id: id.clone(),
+                name: name.clone(),
+                binary: binary.clone(),
+                available: false,
+            })
+            .collect(),
+    };
+    let done = |kind, message: String, root, runtimes| MaviProbe {
         kind,
         message,
         root,
         millis: started.elapsed().as_millis() as u64,
+        runtimes,
     };
     if !valid_host(host) {
         return done(
             MaviProbeKind::Failed,
             "That is not a host name ssh accepts here.".into(),
             None,
+            empty_runtimes(),
         );
     }
     if !valid_remote_dir(dir) {
@@ -546,6 +659,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Failed,
             "Give the directory as an absolute or ~/ path.".into(),
             None,
+            empty_runtimes(),
         );
     }
     use crate::engine::process::{self, Incomplete};
@@ -554,11 +668,12 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::SshMissing,
             "ssh is not installed on this computer.".into(),
             None,
+            empty_runtimes(),
         );
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script_with_acp(dir, &acp_launchers));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -579,6 +694,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
                 MaviProbeKind::Failed,
                 format!("Could not start ssh: {}", e.message()),
                 None,
+                empty_runtimes(),
             )
         }
     };
@@ -587,13 +703,15 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             MaviProbeKind::Timeout,
             "The host took too long to answer.".into(),
             None,
+            empty_runtimes(),
         );
     }
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
-    done(kind, message, root)
+    let (kind, message, root, runtimes) =
+        classify_probe_with_acp(code, &stdout, &stderr, &acp_launchers);
+    done(kind, message, root, runtimes)
 }
 
 /// The environment names an ssh child keeps; every other one is cleared
@@ -1400,5 +1518,45 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             resume.err().as_deref(),
             Some("Claude Code saved no conversation with this id on the host.")
         );
+    }
+
+    #[test]
+    fn probe_detects_codex_and_configured_acp_runtimes() {
+        let acp = vec![
+            (
+                "byo-1".to_string(),
+                "My ACP".to_string(),
+                "my-acp-bin".to_string(),
+            ),
+            (
+                "byo-2".to_string(),
+                "Other ACP".to_string(),
+                "missing-acp".to_string(),
+            ),
+        ];
+        let script = probe_script_with_acp("~/repo", &acp);
+        assert!(script.contains("command -v claude"));
+        assert!(script.contains("command -v codex"));
+        assert!(script.contains("my-acp-bin"));
+        assert!(script.contains("MAVI_ACP_OK:0"));
+        assert!(script.contains("MAVI_ACP_OK:1"));
+
+        // Host has Codex + first ACP binary, no Claude -> still Ok!
+        let stdout = "MAVI_CODEX_OK\nMAVI_ACP_OK:0\n/home/dev/repo\n";
+        let (kind, _msg, root, runtimes) = classify_probe_with_acp(Some(0), stdout, "", &acp);
+        assert_eq!(kind, MaviProbeKind::Ok);
+        assert_eq!(root.as_deref(), Some("/home/dev/repo"));
+        assert!(!runtimes.claude);
+        assert!(runtimes.codex);
+        assert_eq!(runtimes.acp.len(), 2);
+        assert!(runtimes.acp[0].available);
+        assert!(!runtimes.acp[1].available);
+
+        // Host has none of Claude, Codex, or ACP -> AgentMissing.
+        let (missing_kind, _, _, missing_rt) =
+            classify_probe_with_acp(Some(0), "/home/dev/repo\n", "", &acp);
+        assert_eq!(missing_kind, MaviProbeKind::AgentMissing);
+        assert!(!missing_rt.claude && !missing_rt.codex);
+        assert!(missing_rt.acp.iter().all(|r| !r.available));
     }
 }

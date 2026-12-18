@@ -78,6 +78,26 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("preserves non-UUID conversation ids for Codex and ACP backends while rejecting invalid ones", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        { key: "codex-1", backend: "codex", target: { kind: "ssh", host: "gpu", dir: "~/app" }, conversationId: "thr_01J9XYZ_abc" },
+        { key: "acp-1", backend: "acp", launcherId: "byo-acp", target: { kind: "local", root: "/r" }, conversationId: "ses:2026.01:abc" },
+        { key: "acp-bad", backend: "acp", target: { kind: "local", root: "/r" }, conversationId: "--flag-injection" },
+        { key: "claude-bad", backend: "claude", target: { kind: "local", root: "/r" }, conversationId: "thr_not_uuid" },
+      ]),
+    );
+    const parsed = readThreadRecords(storage);
+    expect(parsed.map((r) => [r.key, r.backend, r.launcherId ?? null, r.conversationId])).toEqual([
+      ["codex-1", "codex", null, "thr_01J9XYZ_abc"],
+      ["acp-1", "acp", "byo-acp", "ses:2026.01:abc"],
+      ["acp-bad", "acp", null, null],
+      ["claude-bad", "claude", null, null],
+    ]);
+  });
 });
 
 describe("labels", () => {

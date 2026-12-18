@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -187,11 +188,15 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
+  /** Shared-context snapshots carried into the first turn (e.g. from handoff). */
+  initialSharedContext?: readonly SharedContext[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
 }
@@ -436,6 +441,10 @@ class MaviStore {
         record.conversationId = summary.conversation_id;
         changed = true;
       }
+      if (summary.backend && record.backend !== summary.backend) {
+        record.backend = summary.backend;
+        changed = true;
+      }
       if (summary.phase !== "ended" && summary.mode && record.mode !== summary.mode) {
         record.mode = summary.mode;
         changed = true;
@@ -580,6 +589,8 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    if (options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -591,6 +602,8 @@ class MaviStore {
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend: summary.backend,
+      ...(options.launcherId ? { launcherId: options.launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -602,6 +615,9 @@ class MaviStore {
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
+    if (options.initialSharedContext && options.initialSharedContext.length > 0) {
+      this.sharedContext[record.key] = [...options.initialSharedContext];
+    }
     this.#persist();
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
@@ -630,6 +646,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
@@ -670,17 +688,25 @@ class MaviStore {
     root: string;
     conversationId: string;
     mode: MaviModeId;
+    backend?: MaviBackend;
     acknowledged?: boolean;
     title?: string;
   }): Promise<string> {
     const paneId = this.focusedPaneId;
-    const request: StartRequest = { repoPath: options.root, mode: options.mode, resume: options.conversationId };
+    const backend: MaviBackend = options.backend ?? "claude";
+    const normalizedId = backend === "claude" ? options.conversationId.toLowerCase() : options.conversationId;
+    const request: StartRequest = {
+      repoPath: options.root,
+      mode: options.mode,
+      resume: normalizedId,
+      backend,
+    };
     if (options.acknowledged) request.acknowledged = true;
     // A thread this conversation already had keeps its key (and its tabs);
     // otherwise the key minted here becomes the new thread's.
     const known = this.records.find(
       (r) =>
-        r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
+        r.conversationId?.toLowerCase() === normalizedId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === options.root,
     );
@@ -690,7 +716,7 @@ class MaviStore {
     const startedIn = summary.target.kind === "local" ? summary.target.root : null;
     const existing = this.records.find(
       (r) =>
-        r.conversationId?.toLowerCase() === options.conversationId.toLowerCase() &&
+        r.conversationId?.toLowerCase() === normalizedId.toLowerCase() &&
         r.target.kind === "local" &&
         r.target.root === startedIn,
     );
@@ -701,6 +727,7 @@ class MaviStore {
       // The conversation was a Mavi thread before it moved to the terminal.
       record = existing;
       record.sessionId = summary.id;
+      record.backend = summary.backend;
       record.mode = options.mode;
       record.movedToTerminalAt = null;
       record.lastActivityAt = now;
@@ -712,9 +739,10 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: summary.backend,
         mode: options.mode,
         model: null,
-        conversationId: options.conversationId.toLowerCase(),
+        conversationId: normalizedId,
         createdAt: now,
         lastActivityAt: now,
         seenAt: now,
@@ -1011,13 +1039,14 @@ class MaviStore {
     this.#persist();
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
+    const runtimeLabel = record.backend === "codex" ? "Codex" : "Claude Code";
     const timeline = this.timelines[key];
     timeline?.items.push({
       kind: "notice",
       id: `moved:${record.movedToTerminalAt ?? Date.now()}:${moved ? 1 : 0}`,
       turn: timeline.turn,
       tone: "info",
-      text: moved ? "Moved to a Claude Code tab in the terminal dock; the agent here ends." : "The move to the terminal did not happen; the conversation stays here.",
+      text: moved ? `Moved to a ${runtimeLabel} tab in the terminal dock; the agent here ends.` : "The move to the terminal did not happen; the conversation stays here.",
     });
   }
 

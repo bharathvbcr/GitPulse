@@ -84,6 +84,13 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
   return {
     id,
     backend: "claude",
+    capabilities: {
+      supports_resume: true,
+      supports_attachments: true,
+      supports_live_mode_switch: true,
+      supports_terminal_handoff: true,
+      supports_ssh: true,
+    },
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,

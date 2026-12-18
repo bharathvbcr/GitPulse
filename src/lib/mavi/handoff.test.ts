@@ -80,4 +80,23 @@ describe("terminalConversation", () => {
     const map = new Map([["pty-a", { sessionId: UUID }]]);
     expect(terminalHolding(UUID, [tab("a", { status: "exited" })], (id) => map.get(id))).toBeNull();
   });
+
+  it("supports Codex tabs in terminalHolding, canContinueInTerminal, and terminalConversation while refusing ACP", async () => {
+    const { terminalConversation } = await import("./handoff");
+    const codexId = "thr_01J9CODEX_42";
+    const codexTab = tab("cx", { launcher: "codex", label: "Codex", title: "Fix Codex" });
+    const hostedMap = new Map([["pty-cx", { sessionId: codexId, repoPath: "/r", startDir: null, mode: "ask" as const }]]);
+
+    expect(terminalHolding(codexId, [codexTab], (id) => hostedMap.get(id))?.key).toBe("cx");
+    expect(canContinueInTerminal(record({ backend: "codex", conversationId: codexId }))).toEqual({ ok: true });
+    expect(canContinueInTerminal(record({ backend: "acp", conversationId: "ses_1" })).ok).toBe(false);
+    expect(terminalConversation("cx", [codexTab], (id) => hostedMap.get(id))).toEqual({
+      tabKey: "cx",
+      conversationId: codexId,
+      cwd: "/r",
+      mode: "ask",
+      title: "Fix Codex",
+      backend: "codex",
+    });
+  });
 });
