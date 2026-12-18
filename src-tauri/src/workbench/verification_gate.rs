@@ -44,6 +44,7 @@ use crate::ipc_error::CommandError;
 use dc_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// The dc-store evidence type Manvi stores a verification record under.
@@ -85,6 +86,20 @@ pub(crate) struct Record {
     pub head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_oid: Option<String>,
+    /// Canonical SHA-256 aggregate input digest for this verification record,
+    /// when all target inputs were hashed deterministically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<String>,
+    /// Per-target canonical SHA-256 input digests (`target_id -> input_digest`)
+    /// enabling cross-task verdict reuse for unchanged targets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_digests: BTreeMap<String, String>,
+    /// Toolchain fingerprint captured when this verdict was produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain_fingerprint: Option<String>,
+    /// Repository identity (`local:<git-dir>`) this verdict belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_identity: Option<String>,
     #[serde(default)]
     pub criteria: Vec<Criterion>,
     #[serde(default)]
@@ -111,7 +126,15 @@ impl Record {
         .iter()
         .map(|text| text.len())
         .sum::<usize>()
-            + self.tree_oid.as_ref().map_or(0, String::len);
+            + self.tree_oid.as_ref().map_or(0, String::len)
+            + self.input_digest.as_ref().map_or(0, String::len)
+            + self.toolchain_fingerprint.as_ref().map_or(0, String::len)
+            + self.repository_identity.as_ref().map_or(0, String::len)
+            + self
+                .target_digests
+                .iter()
+                .map(|(k, v)| STRING * 2 + k.len() + v.len())
+                .sum::<usize>();
         let criteria: usize = self
             .criteria
             .iter()
@@ -182,6 +205,96 @@ pub(crate) fn check(
             claimant_head,
         ),
     }
+}
+
+/// Like [`check`], but when the task has no passing task-local verdict yet and
+/// `required_target_digests` is provided, checks whether every required target
+/// has an exact settled passing verdict in the shared cross-task memo index for
+/// `repository_identity`.
+///
+/// Fails closed: if `required_target_digests` is `None` or empty, if any
+/// digest is not a valid 64-char SHA-256 hex string, or if any single target
+/// lacks a matching settled `passed` verdict, returns `Gate::Held`.
+pub(crate) fn check_with_target_digests(
+    memo: &Memo,
+    store: &Store,
+    item_id: &str,
+    repository_identity: &str,
+    claimant_head: Option<&str>,
+    required_target_digests: Option<&BTreeMap<String, String>>,
+) -> Gate {
+    let direct = check(memo, store, item_id, repository_identity, claimant_head);
+    if matches!(direct, Gate::Passed(_)) {
+        return direct;
+    }
+    let Some(required) = required_target_digests else {
+        return direct;
+    };
+    if required.is_empty() || repository_identity.trim().is_empty() {
+        return direct;
+    }
+    if !required
+        .iter()
+        .all(|(t, d)| !t.trim().is_empty() && is_sha256_digest(d))
+    {
+        return Gate::Held(
+            "target input digests could not be hashed deterministically; running fresh verification"
+                .into(),
+        );
+    }
+    match memo.lookup_target_verdicts(store, repository_identity, required) {
+        Ok(matched) => judge_target_verdicts(required, &matched, direct),
+        Err(reason) => Gate::Held(reason),
+    }
+}
+
+/// Pure cross-task target verdict judge: accepts only when every required
+/// `(target_id, input_digest)` has a settled `passed` verdict with an exact
+/// digest match.
+pub(crate) fn judge_target_verdicts(
+    required: &BTreeMap<String, String>,
+    matched: &BTreeMap<String, Record>,
+    fallback_hold: Gate,
+) -> Gate {
+    if required.is_empty() {
+        return fallback_hold;
+    }
+    let mut sources = Vec::with_capacity(required.len());
+    for (target_id, digest) in required {
+        if !is_sha256_digest(digest) {
+            return Gate::Held(format!(
+                "target {target_id:?} has an invalid input digest; running fresh verification"
+            ));
+        }
+        let Some(rec) = matched.get(target_id) else {
+            return fallback_hold;
+        };
+        if rec.state != "settled" || rec.outcome != "passed" {
+            return fallback_hold;
+        }
+        let exact_match = rec.target_digests.get(target_id) == Some(digest)
+            || rec.input_digest.as_deref() == Some(digest.as_str());
+        if !exact_match {
+            return fallback_hold;
+        }
+        sources.push(format!(
+            "{target_id} (cached from {} / {})",
+            rec.item_id,
+            short(digest)
+        ));
+    }
+    Gate::Passed(format!(
+        "Verification passed via shared input-digest cache for {} target(s): {}.",
+        sources.len(),
+        sources.join(", ")
+    ))
+}
+
+fn is_sha256_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// What the spawn-gate report calls the launches [`current_head`] makes.
@@ -818,5 +931,94 @@ mod tests {
             Some(&sha_b),
         );
         assert!(matches!(gate, Gate::Held(_)), "{gate:?}");
+    }
+
+    #[test]
+    fn cross_task_verdict_cache_accepts_exact_digest_match_and_fails_closed_on_mismatch() {
+        let store = Store::open_in_memory().expect("open store");
+        let memo = Memo::new();
+        let repo_id = "local:/tmp/shared-repo/.git";
+        let digest_a = "1".repeat(64);
+        let digest_b = "2".repeat(64);
+        let digest_changed = "3".repeat(64);
+
+        let rec = Record {
+            request_id: "req-task-1".into(),
+            item_id: "task-1".into(),
+            state: "settled".into(),
+            outcome: "passed".into(),
+            worktree: "/tmp/shared-repo-lane-1".into(),
+            head: "a".repeat(40),
+            tree_oid: Some("b".repeat(40)),
+            input_digest: None,
+            target_digests: BTreeMap::from([
+                ("pkg-a".into(), digest_a.clone()),
+                ("pkg-b".into(), digest_b.clone()),
+            ]),
+            toolchain_fingerprint: Some("rustc 1.100.0".into()),
+            repository_identity: Some(repo_id.into()),
+            criteria: vec![],
+            degraded: vec![],
+            critic_summary: "all passed".into(),
+        };
+        store
+            .evidence_append(
+                EVIDENCE_TYPE,
+                Some("task-1"),
+                None,
+                None,
+                &serde_json::to_string(&rec).unwrap(),
+            )
+            .unwrap();
+
+        // Different task `task-2` with identical target digests hits shared cache.
+        let same_digests = BTreeMap::from([
+            ("pkg-a".into(), digest_a.clone()),
+            ("pkg-b".into(), digest_b.clone()),
+        ]);
+        let hit = check_with_target_digests(
+            &memo,
+            &store,
+            "task-2",
+            repo_id,
+            Some(&"c".repeat(40)),
+            Some(&same_digests),
+        );
+        assert!(
+            matches!(hit, Gate::Passed(_)),
+            "expected cache hit, got {hit:?}"
+        );
+
+        // Changing one target's digest fails closed.
+        let changed_digests = BTreeMap::from([
+            ("pkg-a".into(), digest_changed),
+            ("pkg-b".into(), digest_b.clone()),
+        ]);
+        let miss = check_with_target_digests(
+            &memo,
+            &store,
+            "task-2",
+            repo_id,
+            Some(&"c".repeat(40)),
+            Some(&changed_digests),
+        );
+        assert!(
+            matches!(miss, Gate::Held(_)),
+            "expected fail-closed hold, got {miss:?}"
+        );
+
+        // Different repository identity fails closed.
+        let wrong_repo = check_with_target_digests(
+            &memo,
+            &store,
+            "task-2",
+            "local:/tmp/other-repo/.git",
+            Some(&"c".repeat(40)),
+            Some(&same_digests),
+        );
+        assert!(
+            matches!(wrong_repo, Gate::Held(_)),
+            "wrong repo must hold: {wrong_repo:?}"
+        );
     }
 }

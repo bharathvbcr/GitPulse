@@ -84,6 +84,11 @@ pub struct CleanerConfig {
     /// the saved state while at its default.
     #[serde(default, skip_serializing_if = "CloneBudget::is_default")]
     pub clone_budget: CloneBudget,
+    /// Hard LRU disk cap for Waylode's local content-addressed build and test
+    /// cache daemon. Omitted from the saved state while at its default so
+    /// older builds continue to read the file cleanly.
+    #[serde(default, skip_serializing_if = "CacheBudget::is_default")]
+    pub cache_budget: CacheBudget,
     /// Absolute directories the person wants listed, with their size, in the
     /// preview's "long-lived data" section. Report-only: never a candidate and
     /// never removed. Left out of the saved state while empty, so a build from
@@ -283,6 +288,35 @@ impl CloneBudget {
         *self == Self::default()
     }
 }
+
+/// Hard LRU disk cap enforced by Waylode's local build and test cache daemon.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheBudget {
+    /// Maximum physical bytes retained by the local CAS before LRU eviction
+    /// reclaims oldest entries.
+    #[serde(default = "default_cache_max_bytes")]
+    pub max_bytes: u64,
+}
+
+fn default_cache_max_bytes() -> u64 {
+    crate::build_cache::DEFAULT_CACHE_MAX_BYTES
+}
+
+impl Default for CacheBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_cache_max_bytes(),
+        }
+    }
+}
+
+impl CacheBudget {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl Default for CleanerConfig {
     fn default() -> Self {
         Self {
@@ -299,6 +333,7 @@ impl Default for CleanerConfig {
             max_targets: 20,
             scopes: ReclaimScopes::default(),
             clone_budget: CloneBudget::default(),
+            cache_budget: CacheBudget::default(),
             long_lived_paths: vec![],
         }
     }
@@ -343,6 +378,11 @@ impl CleanerConfig {
             || self.clone_budget.max_private_bytes > 1024u64.pow(5)
         {
             return Err("Clone budget is outside its supported bounds".into());
+        }
+        if !(crate::build_cache::MIN_CACHE_MAX_BYTES..=crate::build_cache::MAX_CACHE_MAX_BYTES)
+            .contains(&self.cache_budget.max_bytes)
+        {
+            return Err("Local build cache byte cap is outside its supported bounds".into());
         }
         if self.enabled && (self.roots.is_empty() || self.next_run_at == 0) {
             return Err("A schedule needs selected roots and a next run time".into());
@@ -545,6 +585,10 @@ pub struct CleanerState {
     /// and idle: it drops the moment the run starts or is no longer due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_wait: Option<String>,
+    /// Health and disk-usage telemetry for Waylode's local content-addressed
+    /// build and test cache daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_health: Option<crate::build_cache::CacheHealthTelemetry>,
 }
 
 #[cfg(test)]
@@ -1005,6 +1049,12 @@ impl Cleaner {
             .filter(|_| {
                 saved.config.enabled && !running && super::now() >= saved.config.next_run_at
             });
+        let cache_health = self.dir.parent().map(|cfg_root| {
+            crate::build_cache::collect_health(
+                &cfg_root.join("build-cache"),
+                saved.config.cache_budget.max_bytes,
+            )
+        });
         Ok(CleanerState {
             config: saved.config,
             history: saved.history,
@@ -1012,9 +1062,10 @@ impl Cleaner {
             supported: cfg!(unix),
             background_supported: super::background::supported(),
             background_error: saved.background_error,
-            agent_rules: devmap_query::hygiene::AGENT_RULES.into(),
+            agent_rules: super::providers::waylode_agent_rules(),
             scopes_previewed,
             scheduled_wait,
+            cache_health,
         })
     }
     /// What one tick of the in-app scheduler does. `wait` is the governor's
@@ -2683,6 +2734,22 @@ pub fn clone_budget() -> CloneBudget {
                 error.message()
             );
             CloneBudget::default()
+        }
+    }
+}
+
+/// The local build/test CAS byte cap enforced by the cache daemon, read without
+/// a lock from the saved policy. Falls back to [`CacheBudget::default`] when
+/// the policy cannot be read.
+pub fn cache_budget() -> CacheBudget {
+    match service().and_then(|cleaner| cleaner.read()) {
+        Ok(saved) => saved.config.cache_budget,
+        Err(error) => {
+            log::warn!(
+                "Build cache budget unreadable, using the default: {}",
+                error.message()
+            );
+            CacheBudget::default()
         }
     }
 }

@@ -54,7 +54,7 @@ use super::{query, WorkbenchError, WorkbenchState};
 use crate::ipc_error::CommandError;
 use dc_store::Store;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,16 @@ pub(crate) trait Backend {
     /// gives its backend a memo of its own.
     fn memo(&self) -> &Memo {
         Memo::shared()
+    }
+    /// Optional per-target canonical SHA-256 input digests for `target` in
+    /// `repository_identity`. Returning `Ok(None)` or `Err(_)` fails closed so
+    /// the driver runs verification fresh.
+    fn target_digests(
+        &self,
+        _repository_identity: &str,
+        _target: &Target,
+    ) -> Result<Option<BTreeMap<String, String>>, String> {
+        Ok(None)
     }
 }
 
@@ -311,7 +321,7 @@ fn held_cards(store: &Store) -> Result<Vec<Value>, WorkbenchError> {
     Ok(cards)
 }
 
-fn repository_identity(store: &Store, item: &Value) -> Result<String, WorkbenchError> {
+pub(super) fn repository_identity(store: &Store, item: &Value) -> Result<String, WorkbenchError> {
     let id = item["primary_repository_id"].as_str().unwrap_or_default();
     let repository = query(store, "repositories.get", &json!({"id": id}).to_string())?;
     Ok(repository["item"]["identity_key"]
@@ -417,6 +427,70 @@ impl Driver {
                 });
             }
             Step::Start => {
+                // Before consuming a `MAX_ACTIVE` slot, check if all target
+                // input digests for this claim already have settled passing
+                // verdicts in the shared cross-task memo cache. Fails closed
+                // whenever digests are absent, unhashable, or any target misses.
+                if let Ok(identity) = repository_identity(store, card) {
+                    if let Ok(Some(digests)) = backend.target_digests(&identity, target) {
+                        if !digests.is_empty() {
+                            if let Gate::Passed(verdict) = gate::check_with_target_digests(
+                                backend.memo(),
+                                store,
+                                id,
+                                &identity,
+                                Some(&target.head),
+                                Some(&digests),
+                            ) {
+                                let cached_rec = Record {
+                                    request_id: format!("cache-{}", request_id(id, &target.head)),
+                                    item_id: id.to_owned(),
+                                    state: "settled".into(),
+                                    outcome: "passed".into(),
+                                    worktree: target.worktree.clone(),
+                                    head: target.head.clone(),
+                                    tree_oid: None,
+                                    input_digest: None,
+                                    target_digests: digests,
+                                    toolchain_fingerprint: None,
+                                    repository_identity: Some(identity),
+                                    criteria: vec![],
+                                    degraded: vec![],
+                                    critic_summary: verdict.clone(),
+                                };
+                                if let Ok(payload) = serde_json::to_string(&cached_rec) {
+                                    if store
+                                        .evidence_append(
+                                            EVIDENCE_TYPE,
+                                            Some(id),
+                                            None,
+                                            None,
+                                            &payload,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let block = format!(
+                                            "--- Verification passed (cached); moved to done ({}) ---\n{verdict}",
+                                            intake::timestamp(intake::now_millis())
+                                        );
+                                        if intake::annotate_task(
+                                            store,
+                                            id,
+                                            revision,
+                                            Some("done"),
+                                            &block,
+                                        )
+                                        .is_ok()
+                                        {
+                                            report.promoted += 1;
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.attempts.len() >= MAX_ACTIVE {
                     return;
                 }

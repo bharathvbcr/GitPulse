@@ -283,7 +283,7 @@ pub fn cache_inventory() -> Result<CacheInventory, CommandError> {
     let mut entries = Vec::new();
     let started = Instant::now();
     for (id, label, action, note) in [
-        ("cargo", "Cargo registry and Git downloads", None, providers::CACHE_ADVICE[0].2),
+        ("cargo", "Cargo registry and Git downloads", None, providers::WAYLODE_CARGO_CACHE_ADVICE),
         ("go", "Go build cache", Some("Clear build cache"), providers::CACHE_ADVICE[1].2),
         ("go-modules", "Go module downloads", None, "Preserved: deleting modules requires downloads and may remove installed toolchain downloads. Build-cache maintenance does not clear modules or fuzzing inputs."),
         ("npm", "npm package cache", Some("Verify and collect unused data"), "npm cache verify checks integrity and collects unneeded entries without clearing the entire cache."),

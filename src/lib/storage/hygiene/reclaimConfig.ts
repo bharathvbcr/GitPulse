@@ -1,4 +1,4 @@
-import type { CleanerConfig, CloneBudget, ReclaimScopes } from "./globalTypes";
+import type { CacheBudget, CleanerConfig, CloneBudget, ReclaimScopes } from "./globalTypes";
 
 /** The backend's defaults (policy version 2: worktree caches and agent scratch builds on, the rest off). The wire omits `scopes` and `clone_budget` while they sit at them, and omits `agent_scratch_builds` while it is on, so an explicit `false` is always present on the wire. A default is never a run's approval: no run uses a scope until a person has previewed the set. */
 export type ResolvedScopes = Required<ReclaimScopes>;
@@ -11,6 +11,7 @@ export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   agent_scratch_days: 7,
 });
 export const DEFAULT_CLONE_BUDGET: CloneBudget = Object.freeze({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3 });
+export const DEFAULT_CACHE_BUDGET: CacheBudget = Object.freeze({ max_bytes: 20 * 1024 ** 3 });
 
 /** A config's scopes, with a missing field read as the default rather than as undefined. */
 export function scopesOf(config: Pick<CleanerConfig, "scopes">): ResolvedScopes {
@@ -18,6 +19,9 @@ export function scopesOf(config: Pick<CleanerConfig, "scopes">): ResolvedScopes 
 }
 export function cloneBudgetOf(config: Pick<CleanerConfig, "clone_budget">): CloneBudget {
   return { ...DEFAULT_CLONE_BUDGET, ...(config.clone_budget ?? {}) };
+}
+export function cacheBudgetOf(config: Pick<CleanerConfig, "cache_budget">): CacheBudget {
+  return { ...DEFAULT_CACHE_BUDGET, ...(config.cache_budget ?? {}) };
 }
 /** Whether any scope that widens what the cleaner may delete is on. */
 export function anyScopeOn(scopes: ReclaimScopes): boolean {

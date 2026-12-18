@@ -4895,11 +4895,13 @@ pub fn session_brief(snapshot: &InsightsSnapshot, here: &str, source: &str) -> S
 /// because a relative `--target-dir` or `CARGO_TARGET_DIR` is invisible to the
 /// check that a build is still running in it. The line also carries the lane
 /// build rules: one target per lane, `CARGO_INCREMENTAL=0`, never shared by
-/// concurrent lanes, removed by its owner when the lane ends.
+/// concurrent lanes, removed by its owner when the lane ends, while permitting
+/// Waylode-managed compiler wrapping via `lease_wrapper` without editing global
+/// `~/.cargo/config.toml`.
 fn scratch_build_line(checkout: &str) -> String {
     let root = checkout.trim_end_matches('/');
     format!(
-        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir or CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; delete it when the lane ends once nothing holds it; never put build output directly inside a checkout's .claude/ folder: new worktrees are seeded with a copy of it"
+        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir or CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; Waylode-managed compiler caching via the build-lease wrapper is permitted (do not edit global ~/.cargo/config.toml); delete the lane target when the lane ends once nothing holds it; never put build output directly inside a checkout's .claude/ folder: new worktrees are seeded with a copy of it"
     )
 }
 

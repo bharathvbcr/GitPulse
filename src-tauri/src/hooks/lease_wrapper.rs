@@ -49,7 +49,11 @@ use crate::tool_config::LeaseMode;
 /// The subcommand: `waylode-hook lease -- cargo build`.
 pub const SUBCOMMAND: &str = "lease";
 
-pub use super::lease_env::{BIN_ENV, HELD_ENV, LEGACY_BIN_ENV, LEGACY_HELD_ENV, SHIM_HELD_ENV};
+pub use super::lease_env::{
+    BIN_ENV, CACHE_DISABLED_ENV, CACHE_ROOT_ENV, CACHE_SOCK_ENV, CCACHE_BIN_ENV, CCACHE_DIR_ENV,
+    HELD_ENV, LEGACY_BIN_ENV, LEGACY_HELD_ENV, NX_CACHE_DIRECTORY_ENV, RUSTC_WRAPPER_ENV,
+    SCCACHE_BIN_ENV, SCCACHE_CACHE_SIZE_ENV, SCCACHE_DIR_ENV, SHIM_HELD_ENV, TURBO_CACHE_DIR_ENV,
+};
 
 /// Test seams: the polling and announcing intervals, in milliseconds (clamped
 /// to a sane range). Real runs set neither. The directory and the program are
@@ -714,6 +718,161 @@ fn record_scratch_owner(target: &Path, cwd: &str, session_id: &str) {
     }
 }
 
+/// External filesystem/daemon checks needed to compute local cache env vars,
+/// abstracted behind a trait so unit tests never require a live daemon or PATH
+/// installation.
+pub trait CacheEnvProbe {
+    /// Checks whether the local cache daemon socket responds to `ping`.
+    fn daemon_reachable(&self, socket_path: &Path) -> Result<(), String>;
+    /// Ensures the cache directories under `layout` exist and are writable.
+    fn ensure_writable(&self, layout: &crate::build_cache::CacheLayout) -> Result<(), String>;
+    /// Locates an executable by name on `path` (e.g. `sccache`, `waylode-rustc`,
+    /// `ccache`).
+    fn find_binary(&self, name: &str, path: Option<&OsStr>) -> Option<PathBuf>;
+}
+
+struct LiveCacheEnvProbe<'a> {
+    skip: &'a [PathBuf],
+    own_exe: &'a Path,
+}
+
+impl CacheEnvProbe for LiveCacheEnvProbe<'_> {
+    fn daemon_reachable(&self, socket_path: &Path) -> Result<(), String> {
+        crate::build_cache::CacheClient::new(socket_path).ping()
+    }
+
+    fn ensure_writable(&self, layout: &crate::build_cache::CacheLayout) -> Result<(), String> {
+        layout.ensure_dirs()?;
+        let probe = layout
+            .tmp_dir
+            .join(format!("writable-{}", std::process::id()));
+        std::fs::write(&probe, b"ok").map_err(|e| {
+            format!(
+                "cache directory {} is not writable: {e}",
+                layout.root.display()
+            )
+        })?;
+        let _ = std::fs::remove_file(&probe);
+        Ok(())
+    }
+
+    fn find_binary(&self, name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+        let path = path?;
+        resolve_program(name, path, self.skip, self.own_exe)
+    }
+}
+
+/// Environment defaults and stderr warnings produced by
+/// [`cache_env_for_program`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CacheEnvPlan {
+    pub defaults: Vec<(&'static str, String)>,
+    pub warnings: Vec<String>,
+}
+
+fn env_lookup<'a>(base: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
+    base.iter()
+        .find(|(k, _)| k == OsStr::new(name))
+        .map(|(_, v)| v.as_os_str())
+}
+
+fn cache_disabled(base: &[(OsString, OsString)]) -> bool {
+    env_lookup(base, CACHE_DISABLED_ENV).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
+/// Computes Waylode-scoped local build cache environment defaults for `program`
+/// without altering global user Cargo configuration or per-lane
+/// `CARGO_TARGET_DIR` isolation.
+///
+/// Degrades gracefully: if the local cache daemon is unavailable or the cache
+/// directory is unwritable, returns empty `defaults` and a clear warning so the
+/// build runs uncached.
+pub fn cache_env_for_program(
+    program: &str,
+    base: &[(OsString, OsString)],
+    layout: &crate::build_cache::CacheLayout,
+    max_bytes: u64,
+    probe: &dyn CacheEnvProbe,
+) -> CacheEnvPlan {
+    let mut plan = CacheEnvPlan::default();
+    if cache_disabled(base) {
+        return plan;
+    }
+    let is_rust = program == "cargo";
+    let is_cpp = matches!(program, "cmake" | "xcodebuild");
+    let is_js = matches!(program, "bun" | "npm" | "pnpm" | "vitest" | "tsc");
+    if !is_rust && !is_cpp && !is_js {
+        return plan;
+    }
+
+    if let Err(err) = probe.daemon_reachable(&layout.socket_path) {
+        plan.warnings.push(format!(
+            "waylode: local build cache daemon unavailable ({err}); falling back to uncached local execution"
+        ));
+        return plan;
+    }
+    if let Err(err) = probe.ensure_writable(layout) {
+        plan.warnings.push(format!(
+            "waylode: local build cache directory unwritable ({err}); falling back to uncached local execution"
+        ));
+        return plan;
+    }
+
+    let path_var = env_lookup(base, "PATH");
+    plan.defaults
+        .push((CACHE_ROOT_ENV, layout.root.display().to_string()));
+    plan.defaults
+        .push((CACHE_SOCK_ENV, layout.socket_path.display().to_string()));
+
+    if is_rust {
+        let wrapper = env_lookup(base, SCCACHE_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| probe.find_binary("sccache", path_var))
+            .or_else(|| probe.find_binary("waylode-rustc", path_var));
+        if let Some(bin) = wrapper {
+            plan.defaults
+                .push((RUSTC_WRAPPER_ENV, bin.display().to_string()));
+        }
+        plan.defaults
+            .push((SCCACHE_DIR_ENV, layout.sccache_dir.display().to_string()));
+        plan.defaults
+            .push((SCCACHE_CACHE_SIZE_ENV, format!("{max_bytes}")));
+        plan.defaults
+            .push((CCACHE_DIR_ENV, layout.ccache_dir.display().to_string()));
+    } else if is_cpp {
+        plan.defaults
+            .push((CCACHE_DIR_ENV, layout.ccache_dir.display().to_string()));
+        plan.defaults
+            .push((SCCACHE_DIR_ENV, layout.sccache_dir.display().to_string()));
+        let ccache_bin = env_lookup(base, CCACHE_BIN_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| probe.find_binary("ccache", path_var))
+            .or_else(|| probe.find_binary("sccache", path_var));
+        if let Some(bin) = ccache_bin {
+            let bin_str = bin.display().to_string();
+            plan.defaults
+                .push(("CMAKE_C_COMPILER_LAUNCHER", bin_str.clone()));
+            plan.defaults.push(("CMAKE_CXX_COMPILER_LAUNCHER", bin_str));
+        }
+    } else if is_js {
+        plan.defaults.push((
+            TURBO_CACHE_DIR_ENV,
+            layout.turbo_cache_dir.display().to_string(),
+        ));
+        plan.defaults.push((
+            NX_CACHE_DIRECTORY_ENV,
+            layout.nx_cache_dir.display().to_string(),
+        ));
+    }
+
+    plan
+}
+
 /// The environment the build starts with: `base` with `set` overriding and
 /// `defaults` filling what is absent.
 pub fn exec_env(
@@ -1184,7 +1343,31 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             ));
         }
     }
-    let env = exec_env(base_env(), &set, &defaults);
+    let base = base_env();
+    let cache_layout = env_lookup(&base, CACHE_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|root| crate::build_cache::CacheLayout::under(PathBuf::from(root)))
+        .or_else(|| {
+            config
+                .as_ref()
+                .map(|c| crate::build_cache::CacheLayout::under(c.join("build-cache")))
+        });
+    if let Some(mut layout) = cache_layout {
+        if let Some(sock) = env_lookup(&base, CACHE_SOCK_ENV).filter(|v| !v.is_empty()) {
+            layout.socket_path = PathBuf::from(sock);
+        }
+        let max_bytes = crate::storage::hygiene::global::cache_budget().max_bytes;
+        let probe = LiveCacheEnvProbe {
+            skip: &skip,
+            own_exe: &own_exe,
+        };
+        let plan = cache_env_for_program(program, &base, &layout, max_bytes, &probe);
+        for warning in plan.warnings {
+            say_stderr(&warning);
+        }
+        defaults.extend(plan.defaults);
+    }
+    let env = exec_env(base, &set, &defaults);
     let error = exec(&real, program, &forwarded, env);
     finish(error, &real)
 }
@@ -1518,5 +1701,129 @@ mod universal_lease_tests {
                 "{prog} {args:?} should NOT be leased"
             );
         }
+    }
+
+    struct StubCacheProbe {
+        daemon_ok: Result<(), String>,
+        writable_ok: Result<(), String>,
+        bins: Vec<(&'static str, PathBuf)>,
+    }
+
+    impl CacheEnvProbe for StubCacheProbe {
+        fn daemon_reachable(&self, _socket_path: &Path) -> Result<(), String> {
+            self.daemon_ok.clone()
+        }
+
+        fn ensure_writable(&self, _layout: &crate::build_cache::CacheLayout) -> Result<(), String> {
+            self.writable_ok.clone()
+        }
+
+        fn find_binary(&self, name: &str, _path: Option<&OsStr>) -> Option<PathBuf> {
+            self.bins
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, p)| p.clone())
+        }
+    }
+
+    #[test]
+    fn cache_env_injects_rust_cpp_and_js_vars_without_clobbering_target_dir() {
+        let layout = crate::build_cache::CacheLayout::under("/tmp/waylode-test-cas");
+        let probe = StubCacheProbe {
+            daemon_ok: Ok(()),
+            writable_ok: Ok(()),
+            bins: vec![
+                ("sccache", PathBuf::from("/usr/local/bin/sccache")),
+                ("ccache", PathBuf::from("/usr/bin/ccache")),
+            ],
+        };
+        let base = vec![(
+            OsString::from("CARGO_TARGET_DIR"),
+            OsString::from("/repo/.gitpulse/scratch/target-lane-2"),
+        )];
+
+        // Rust build receives RUSTC_WRAPPER, SCCACHE_DIR, CCACHE_DIR, and keeps per-lane target dir.
+        let rust_plan = cache_env_for_program("cargo", &base, &layout, 10_000_000, &probe);
+        assert!(rust_plan.warnings.is_empty());
+        let env = exec_env(base.clone(), &[], &rust_plan.defaults);
+        assert_eq!(
+            env_lookup(&env, "CARGO_TARGET_DIR"),
+            Some(OsStr::new("/repo/.gitpulse/scratch/target-lane-2"))
+        );
+        assert_eq!(
+            env_lookup(&env, RUSTC_WRAPPER_ENV),
+            Some(OsStr::new("/usr/local/bin/sccache"))
+        );
+        assert_eq!(
+            env_lookup(&env, SCCACHE_DIR_ENV),
+            Some(OsStr::new("/tmp/waylode-test-cas/sccache"))
+        );
+        assert_eq!(
+            env_lookup(&env, CCACHE_DIR_ENV),
+            Some(OsStr::new("/tmp/waylode-test-cas/ccache"))
+        );
+
+        // CMake build receives CCACHE_DIR and compiler launchers.
+        let cpp_plan = cache_env_for_program("cmake", &[], &layout, 10_000_000, &probe);
+        assert!(cpp_plan.warnings.is_empty());
+        let cpp_env = exec_env(vec![], &[], &cpp_plan.defaults);
+        assert_eq!(
+            env_lookup(&cpp_env, CCACHE_DIR_ENV),
+            Some(OsStr::new("/tmp/waylode-test-cas/ccache"))
+        );
+        assert_eq!(
+            env_lookup(&cpp_env, "CMAKE_C_COMPILER_LAUNCHER"),
+            Some(OsStr::new("/usr/bin/ccache"))
+        );
+
+        // JS/TS tools receive shared local TURBO_CACHE_DIR and NX_CACHE_DIRECTORY.
+        for tool in ["bun", "npm", "pnpm", "vitest", "tsc"] {
+            let js_plan = cache_env_for_program(tool, &[], &layout, 10_000_000, &probe);
+            assert!(
+                js_plan.warnings.is_empty(),
+                "{tool} had unexpected warnings"
+            );
+            let js_env = exec_env(vec![], &[], &js_plan.defaults);
+            assert_eq!(
+                env_lookup(&js_env, TURBO_CACHE_DIR_ENV),
+                Some(OsStr::new("/tmp/waylode-test-cas/turbo")),
+                "{tool} missing TURBO_CACHE_DIR"
+            );
+            assert_eq!(
+                env_lookup(&js_env, NX_CACHE_DIRECTORY_ENV),
+                Some(OsStr::new("/tmp/waylode-test-cas/nx")),
+                "{tool} missing NX_CACHE_DIRECTORY"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_env_degrades_gracefully_when_daemon_stopped_or_unwritable() {
+        let layout = crate::build_cache::CacheLayout::under("/tmp/waylode-test-cas");
+        let stopped = StubCacheProbe {
+            daemon_ok: Err("connection refused".into()),
+            writable_ok: Ok(()),
+            bins: vec![("sccache", PathBuf::from("/usr/local/bin/sccache"))],
+        };
+        let plan = cache_env_for_program("cargo", &[], &layout, 10_000_000, &stopped);
+        assert!(plan.defaults.is_empty());
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].contains("falling back to uncached local execution"));
+
+        let unwritable = StubCacheProbe {
+            daemon_ok: Ok(()),
+            writable_ok: Err("permission denied".into()),
+            bins: vec![("sccache", PathBuf::from("/usr/local/bin/sccache"))],
+        };
+        let plan2 = cache_env_for_program("bun", &[], &layout, 10_000_000, &unwritable);
+        assert!(plan2.defaults.is_empty());
+        assert_eq!(plan2.warnings.len(), 1);
+        assert!(plan2.warnings[0].contains("unwritable"));
+
+        // Explicit opt-out stays silent and uncached.
+        let disabled = vec![(OsString::from(CACHE_DISABLED_ENV), OsString::from("1"))];
+        let plan3 = cache_env_for_program("cargo", &disabled, &layout, 10_000_000, &stopped);
+        assert!(plan3.defaults.is_empty());
+        assert!(plan3.warnings.is_empty());
     }
 }

@@ -55,7 +55,7 @@ use crate::workbench::store_probe::{ChangeProbe, FileId};
 use dc_store::Store;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -362,6 +362,57 @@ impl Memo {
         self.resolve(store, &wanted)?.remove(item_id).transpose()
     }
 
+    /// Looks up settled `passed` verification records across tasks in the same
+    /// `repository_identity` whose `target_digests` (or `input_digest`) match
+    /// each `(target_id, digest)` pair in `required`.
+    pub(crate) fn lookup_target_verdicts(
+        &self,
+        store: &Store,
+        repository_identity: &str,
+        required: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Record>, String> {
+        if required.is_empty() || repository_identity.trim().is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let unreadable =
+            |e: rusqlite::Error| format!("the verification evidence could not be read: {e}");
+        let mut statement = store.connection().prepare(WALK_SQL).map_err(unreadable)?;
+        let mut rows = statement
+            .query(rusqlite::params![super::EVIDENCE_TYPE])
+            .map_err(unreadable)?;
+        let mut matched: BTreeMap<String, Record> = BTreeMap::new();
+        while let Some(row) = rows.next().map_err(unreadable)? {
+            let data = row
+                .get_ref(1)
+                .map_err(unreadable)?
+                .as_str()
+                .map_err(|e| format!("the verification evidence could not be read: {e}"))?;
+            let Ok(record) = parse_record(data) else {
+                continue;
+            };
+            if record.state != "settled" || record.outcome != "passed" {
+                continue;
+            }
+            if !record_matches_repo(&record, repository_identity) {
+                continue;
+            }
+            for (target_id, digest) in required {
+                if matched.contains_key(target_id) {
+                    continue;
+                }
+                let hit = record.target_digests.get(target_id) == Some(digest)
+                    || record.input_digest.as_deref() == Some(digest.as_str());
+                if hit {
+                    matched.insert(target_id.clone(), record.clone());
+                }
+            }
+            if matched.len() == required.len() {
+                break;
+            }
+        }
+        Ok(matched)
+    }
+
     fn resolve(
         &self,
         store: &Store,
@@ -416,6 +467,20 @@ impl Memo {
         slots.push((path.to_path_buf(), Arc::clone(&slot)));
         slot
     }
+}
+
+/// Checks whether `record` belongs to `repository_identity` (either via its
+/// recorded `repository_identity` field or by resolving `record.worktree`).
+/// Fails closed if neither matches.
+fn record_matches_repo(record: &Record, repository_identity: &str) -> bool {
+    if let Some(id) = record.repository_identity.as_deref() {
+        return id == repository_identity;
+    }
+    if record.worktree.trim().is_empty() {
+        return false;
+    }
+    crate::workbench::intake::resolve(&record.worktree)
+        .is_ok_and(|local| local.identity == repository_identity)
 }
 
 /// The file a store was opened on, when it has one.

@@ -2309,3 +2309,85 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
 }
+
+struct WithDigests {
+    fake: Fake,
+    digests: std::collections::BTreeMap<String, String>,
+}
+
+impl Backend for WithDigests {
+    fn start(&self, params: Value) -> Result<Value, WorkbenchError> {
+        self.fake.start(params)
+    }
+    fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
+        self.fake.head_of(worktree)
+    }
+    fn base_of(&self, worktree: &str, head: &str) -> Result<String, CommandError> {
+        self.fake.base_of(worktree, head)
+    }
+    fn now(&self) -> Instant {
+        self.fake.now()
+    }
+    fn cancelled(&self) -> bool {
+        self.fake.cancelled()
+    }
+    fn memo(&self) -> &Memo {
+        self.fake.memo()
+    }
+    fn target_digests(
+        &self,
+        _repository_identity: &str,
+        _target: &Target,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+        Ok(Some(self.digests.clone()))
+    }
+}
+
+#[test]
+fn cached_target_digests_promote_second_task_without_consuming_active_slots() {
+    let (_d, store, repo, id_a) = setup();
+    let head_a = head_of(&repo);
+    let mut digests = std::collections::BTreeMap::new();
+    digests.insert("core".to_owned(), "a".repeat(64));
+    digests.insert("ui".to_owned(), "b".repeat(64));
+
+    // Task A already settled and passed with these exact target digests.
+    let mut rec_a = record(&id_a, "passed", "settled", &repo, &head_a);
+    rec_a["target_digests"] = json!(digests);
+    rec_a["repository_identity"] =
+        json!(crate::workbench::verification_driver::repository_identity(
+            &store,
+            &live(&store, &id_a).unwrap(),
+        )
+        .unwrap_or_default());
+    store_record(&store, &id_a, &rec_a);
+
+    // Task B is a different task in the same repo with a different commit SHA
+    // (e.g., another lane/branch) whose affected target input digests match.
+    let id_b = filed(
+        &store,
+        &repo,
+        "gp-drv-b",
+        "Second lane with identical targets",
+    );
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "second lane commit"],
+    );
+    claim(&store, &repo, &id_b);
+
+    let backend = WithDigests {
+        fake: Fake::new(),
+        digests,
+    };
+    let mut driver = Driver::default();
+    let report = driver.sweep(&store, &backend);
+
+    assert_eq!(report.promoted, 1, "task B should be promoted from cache");
+    assert_eq!(report.started, 0, "no verification run should be started");
+    assert!(
+        backend.fake.starts.borrow().is_empty(),
+        "backend.start must not be called on a cache hit"
+    );
+    assert_eq!(status_of(&store, &id_b), "done");
+}
