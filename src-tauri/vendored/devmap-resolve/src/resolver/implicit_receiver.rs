@@ -156,11 +156,137 @@ impl Resolver {
     /// language's own MRO might pick one; this resolver has no MRO, and a guess
     /// at DETERMINISTIC is the one answer it must not give. Returns `(file,
     /// symbol, declaring type)`.
+    /// Resolve an implicit receiver (`self.field`, `this.field`, or a bare
+    /// Swift member inside a type) against `type_fields` (and inherited fields).
+    pub(super) fn implicit_receiver_field_target(
+        &self,
+        file: &str,
+        family: LangFamily,
+        caller_symbol: &str,
+        field: &str,
+    ) -> Option<ImplicitReceiverAnswer> {
+        let enclosing = self.self_type_at(file, family, caller_symbol)?;
+        if let Some(hits) = self
+            .type_fields
+            .get(&(family, enclosing.clone(), field.to_string()))
+        {
+            let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+            if local.len() == 1 {
+                return Some(ImplicitReceiverAnswer::Unique {
+                    target_file: local[0].0.clone(),
+                    target_symbol: local[0].1.clone(),
+                    receiver_type: enclosing,
+                });
+            }
+            if local.len() > 1 {
+                return None;
+            }
+            // Cross-file field on the enclosing type (e.g. a Rust `impl` block
+            // in another file or a Swift extension in another file): accept
+            // when the type name uniquely identifies one field declaration.
+            if hits.len() == 1 && self.type_name_is_identifiable(family, &enclosing) {
+                return Some(ImplicitReceiverAnswer::Unique {
+                    target_file: hits[0].0.clone(),
+                    target_symbol: hits[0].1.clone(),
+                    receiver_type: enclosing,
+                });
+            }
+        }
+        // Rust `impl Deref for T`: `self.field` can reach a field on the deref
+        // target when `T` itself does not declare `field`.
+        if family == LangFamily::Rust {
+            let mut deref_ty = enclosing.clone();
+            for _ in 0..Self::RUST_DEREF_HOPS {
+                let Some(next) = self
+                    .rust_deref_targets
+                    .get(&deref_ty)
+                    .and_then(|t| t.clone())
+                else {
+                    break;
+                };
+                deref_ty = next;
+                if let Some(hits) =
+                    self.type_fields
+                        .get(&(family, deref_ty.clone(), field.to_string()))
+                {
+                    let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+                    if local.len() == 1 {
+                        return Some(ImplicitReceiverAnswer::Unique {
+                            target_file: local[0].0.clone(),
+                            target_symbol: local[0].1.clone(),
+                            receiver_type: deref_ty,
+                        });
+                    }
+                    if local.is_empty()
+                        && hits.len() == 1
+                        && self.type_name_is_identifiable(family, &deref_ty)
+                    {
+                        return Some(ImplicitReceiverAnswer::Unique {
+                            target_file: hits[0].0.clone(),
+                            target_symbol: hits[0].1.clone(),
+                            receiver_type: deref_ty,
+                        });
+                    }
+                    return None;
+                }
+            }
+        }
+        let flat = self.supertype_field(family, vec![enclosing.clone()], field);
+        if family == LangFamily::Python {
+            match self.python_mro_field(file, &enclosing, field, true) {
+                pytypes::MroAnswer::Found(found) => {
+                    if flat
+                        .as_ref()
+                        .is_some_and(|(f, s, _)| *f != found.file || *s != found.symbol)
+                    {
+                        return None;
+                    }
+                    return Some(ImplicitReceiverAnswer::Unique {
+                        target_file: found.file,
+                        target_symbol: found.symbol,
+                        receiver_type: found.declaring_type,
+                    });
+                }
+                pytypes::MroAnswer::Capped(reason) => {
+                    return Some(ImplicitReceiverAnswer::HeritageCap(reason));
+                }
+                pytypes::MroAnswer::NotScoped
+                    if self.python_flat_heritage_is_linear(file, &enclosing) => {}
+                _ => return None,
+            }
+        }
+        let (target_file, target_symbol, receiver_type) = flat?;
+        Some(ImplicitReceiverAnswer::Unique {
+            target_file,
+            target_symbol,
+            receiver_type,
+        })
+    }
+
     pub(super) fn supertype_method(
         &self,
         family: LangFamily,
-        mut frontier: Vec<String>,
+        frontier: Vec<String>,
         method: &str,
+    ) -> Option<(String, String, String)> {
+        self.supertype_member(&self.type_methods, family, frontier, method)
+    }
+
+    pub(super) fn supertype_field(
+        &self,
+        family: LangFamily,
+        frontier: Vec<String>,
+        field: &str,
+    ) -> Option<(String, String, String)> {
+        self.supertype_member(&self.type_fields, family, frontier, field)
+    }
+
+    fn supertype_member(
+        &self,
+        table: &TypeMemberIndex,
+        family: LangFamily,
+        mut frontier: Vec<String>,
+        member: &str,
     ) -> Option<(String, String, String)> {
         let mut visited: BTreeSet<String> = BTreeSet::new();
         for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
@@ -173,11 +299,8 @@ impl Resolver {
                 if !self.type_name_is_identifiable(family, type_name) {
                     return None;
                 }
-                if let Some(hits) =
-                    self.type_methods
-                        .get(&(family, type_name.clone(), method.to_string()))
-                {
-                    // One type declaring the same method twice is an ambiguity
+                if let Some(hits) = table.get(&(family, type_name.clone(), member.to_string())) {
+                    // One type declaring the same member twice is an ambiguity
                     // inside that type, and nothing here can choose.
                     if hits.len() != 1 {
                         return None;
