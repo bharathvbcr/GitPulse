@@ -1,0 +1,44 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { compile } from "svelte/compiler";
+import { render } from "svelte/server";
+import CommitActionsMenu from "./CommitActionsMenu.svelte";
+
+const source = readFileSync(new URL("./CommitActionsMenu.svelte", import.meta.url), "utf8");
+
+describe("CommitActionsMenu", () => {
+  it("has no accessibility compiler warnings", () => {
+    const { warnings } = compile(source, { generate: "client" });
+    expect(warnings.filter(({ code }) => code.startsWith("a11y_"))).toEqual([]);
+  });
+
+  it("delegates recovery actions to shared store and commitActions owners", () => {
+    expect(source).toContain("await createBranchAt(id, actionLabel)");
+    expect(source).toContain("await resetKeepTo(id, actionLabel)");
+    expect(source).toContain("await repoStore.checkoutDetached(id)");
+    expect(source).toContain("void repoStore.cherryPick([id])");
+    expect(source).toContain("void repoStore.revertCommits([id])");
+  });
+
+  it("disables author filtering when author_name is empty while keeping recovery actions enabled", () => {
+    const { body } = render(CommitActionsMenu, {
+      props: {
+        open: true,
+        anchor: { x: 10, y: 20 },
+        row: {
+          id: "0123456789abcdef0123456789abcdef01234567",
+          summary: "commit: recover work",
+          author_name: "",
+        },
+        label: "HEAD@{1}",
+        onClose: () => {},
+      },
+    });
+    expect(body).toContain("Check out commit");
+    expect(body).toContain("Cherry-pick onto current branch");
+    expect(body).toContain("Revert this commit");
+    expect(body).toContain("Create branch here…");
+    expect(body).toContain("Reset Branch Here (keep changes)…");
+    expect(body).toMatch(/disabled[^>]*>[\s\S]*?Filter by this author/);
+  });
+});
