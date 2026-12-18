@@ -33,6 +33,9 @@ export function codeGraphThemeFromTokens(read: TokenReader): CodeGraphTheme {
     dead: tone(read, "--c-status-red", 1, d.dead),
     unwired: tone(read, "--c-status-amber", 1, d.unwired),
     entry: tone(read, "--c-status-emerald", 1, d.entry),
+    // No app token names a boundary-hub colour, so it keeps the renderer's own
+    // default. Leaving it out made the renderer paint hubs in `selection`.
+    boundary: d.boundary,
   };
 }
 
