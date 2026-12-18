@@ -39,7 +39,6 @@
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
     type SlashCommandItem,
