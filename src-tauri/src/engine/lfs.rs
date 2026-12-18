@@ -287,6 +287,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use std::fs;
     use std::process::Command;
 
@@ -296,7 +297,7 @@ mod tests {
         let status = Command::new("git")
             .args(["init", "-q"])
             .current_dir(dir)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(status.success());
     }
