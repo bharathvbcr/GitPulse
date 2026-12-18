@@ -56,7 +56,8 @@
   let selectedSelector = $state<string | null>(null);
   let menuState = $state<{ entry: ReflogEntry; x: number; y: number } | null>(null);
 
-  let localBranches = $derived($repoStore.branches.filter((b) => !b.is_remote));
+  const branchesStore = repoStore.branches;
+  let localBranches = $derived($branchesStore.filter((b) => !b.is_remote));
   let activeRefLabel = $derived(
     selectedRef.startsWith("refs/heads/") ? selectedRef.slice("refs/heads/".length) : selectedRef,
   );
@@ -321,7 +322,7 @@
   let seenBranchTip: { repo: string; ref: string; tip: string } | null = null;
   $effect(() => {
     const repo = $currentRepoPath;
-    const branches = $repoStore.branches;
+    const branches = $branchesStore;
     const ref = selectedRef;
     untrack(() => {
       if (!repo || ref === "HEAD" || !ref.startsWith("refs/heads/")) {
@@ -668,7 +669,7 @@
   <CommitActionsMenu
     open={true}
     anchor={{ x: menuState.x, y: menuState.y }}
-    row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, author_name: "" }}
+    row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, authorName: "" }}
     label={menuState.entry.selector}
     onClose={closeRowMenu}
   />

@@ -20,7 +20,7 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain("void repoStore.revertCommits([id])");
   });
 
-  it("disables author filtering when author_name is empty while keeping recovery actions enabled", () => {
+  it("disables author filtering when authorName is empty while keeping recovery actions enabled", () => {
     const { body } = render(CommitActionsMenu, {
       props: {
         open: true,
@@ -28,7 +28,7 @@ describe("CommitActionsMenu", () => {
         row: {
           id: "0123456789abcdef0123456789abcdef01234567",
           summary: "commit: recover work",
-          author_name: "",
+          authorName: "",
         },
         label: "HEAD@{1}",
         onClose: () => {},

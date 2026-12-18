@@ -21,7 +21,7 @@
   export interface CommitActionRow {
     id: string;
     summary: string;
-    author_name: string;
+    authorName: string;
   }
 
   let {
@@ -41,7 +41,7 @@
 
   let menuEl = $state<HTMLDivElement | undefined>();
 
-  const hasAuthor = $derived(row.author_name.trim().length > 0);
+  const hasAuthor = $derived(row.authorName.trim().length > 0);
 
   const dismissal = $derived({
     anchor: { kind: "point" as const, x: anchor.x, y: anchor.y },
@@ -112,7 +112,7 @@
   }
 
   function filterByAuthor() {
-    const author = row.author_name.trim();
+    const author = row.authorName.trim();
     onClose();
     if (author) {
       filterStore.setSearch(`author:${author}`);

@@ -80,7 +80,8 @@ describe("ReflogViewer interaction contract", () => {
 
   it("exposes a per-branch ref selector over local branches and forwards refName to cmd_get_reflog", () => {
     expect(source).toContain('let selectedRef = $state("HEAD");');
-    expect(source).toContain("let localBranches = $derived($repoStore.branches.filter((b) => !b.is_remote));");
+    expect(source).toContain("const branchesStore = repoStore.branches;");
+    expect(source).toContain("let localBranches = $derived($branchesStore.filter((b) => !b.is_remote));");
     expect(source).toContain('class="gp-select');
     expect(source).toContain('<option value="HEAD">HEAD</option>');
     expect(source).toContain('<option value={`refs/heads/${branch.name}`}>{branch.name}</option>');
@@ -100,6 +101,6 @@ describe("ReflogViewer interaction contract", () => {
     expect(row).toContain("aria-label={`Actions for ${entry.selector}`}");
     expect(row).toContain("onclick={(e) => openRowMenuFromButton(e, entry)}");
     expect(source).toContain("<CommitActionsMenu");
-    expect(source).toContain('row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, author_name: "" }}');
+    expect(source).toContain('row={{ id: menuState.entry.commit_id, summary: menuState.entry.message, authorName: "" }}');
   });
 });
