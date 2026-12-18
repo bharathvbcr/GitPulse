@@ -165,6 +165,10 @@ function collectRegularElements(node: unknown, out: SvelteElementNode[]): void {
  * containers with forced-colors overrides are excluded to avoid false positives.
  */
 function findUnwrappedFocusOutlineNoneViolations(source: string, fileLabel: string): string[] {
+  // Fast pre-filter: avoid invoking svelte/compiler on templates that never
+  // mention `focus:outline-none` so scanning the full src tree stays well
+  // within Vitest's default timeout even under v8 coverage instrumentation.
+  if (!source.includes("focus:outline-none")) return [];
   const ast = parse(source, { modern: true, filename: fileLabel });
   const elements: SvelteElementNode[] = [];
   collectRegularElements(ast.fragment, elements);
