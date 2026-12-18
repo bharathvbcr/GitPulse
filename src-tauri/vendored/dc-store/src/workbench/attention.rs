@@ -124,6 +124,21 @@ pub(super) fn record_event(
             "run_ci_cancelled",
             "Coding agent branch CI was cancelled",
         ),
+        ("signals.record", "ci_autofix_dispatched") => (
+            "run",
+            "run_ci_autofix_dispatched",
+            "Autonomous CI fix lane dispatched",
+        ),
+        ("signals.record", "ci_autofix_skipped") => (
+            "run",
+            "run_ci_autofix_skipped",
+            "CI auto-fix playbook skipped",
+        ),
+        ("signals.record", "ci_autofix_exhausted") => (
+            "run",
+            "run_ci_autofix_exhausted",
+            "CI auto-fix retry budget exhausted",
+        ),
         ("enhancements.complete", "ready") => (
             "enhancement",
             "enhancement_ready",

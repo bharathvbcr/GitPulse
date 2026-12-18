@@ -82,7 +82,7 @@ use crate::engine::git_cli::{
     validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
-    absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
+    absent_oid_for_len, is_full_oid, validate_oid, validate_ref_name, worktree_mutation_lock,
     GitWriter, MAX_OPS, MAX_REFERENCE_NAME_LENGTH, OP_EXPIRY_SECS, SNAPSHOT_IDENTITY_ARGS,
 };
 use crate::engine::process::BoundedRun;
@@ -1641,7 +1641,7 @@ pub fn restore_turn_checkpoint(
     )
     .map_err(|e| e.message().to_string())?;
 
-    let lock = repo_mutation_lock(&repo_canon);
+    let lock = worktree_mutation_lock(&wt_canon);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

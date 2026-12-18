@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `diagnostics` combines dead symbols, dead clusters, unwired candidates,
+    /// clones, and graph intelligence in one diff-scoped envelope.
+    pub const DIAGNOSTICS: u32 = 4000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +57,37 @@ pub struct Neighbors {
     pub callers: Response<ResolvedEdge>,
     /// Outbound edges — what this target reaches.
     pub callees: Response<ResolvedEdge>,
+}
+
+pub use devmap_store::{IndexError, IndexState, RecoveryAction};
+/// Classification of a built-index miss or zero-result query for structured
+/// recovery hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    SymbolNotFound,
+    EndpointNotFound,
+    PathExhausted,
+    FileNotInIndex,
+    NoLiteralMatches,
+    NoSearchMatches,
+    RouteNotFound,
+    CypherSyntaxError,
+}
+
+/// Structured, additive recovery guidance attached to built-index misses,
+/// zero-result queries, and Cypher syntax refusals.
+///
+/// Carries only metadata names, paths, routes, or query templates — never file
+/// body text listed in [`CONTENT_BEARING_KEYS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryHint {
+    pub kind: RecoveryKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_tool: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +210,13 @@ impl SourceFreshness {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response<T> {
+    /// Machine-readable health state of the index backing this answer.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     /// Last verified whole-tree freshness for the generation behind this
     /// answer, or an explicit unverified reason. Never infer freshness from an
     /// empty result or from `walk_incomplete` being absent.
@@ -195,6 +238,13 @@ pub struct Response<T> {
     /// form, so nothing changes for a query that ran to completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats backing `walk_incomplete`. Empty and omitted from
+    /// JSON on clean queries so existing envelopes are unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     /// Something a reader of a *complete* answer should know, as distinct from
     /// `walk_incomplete`, which says the answer is partial.
     ///
@@ -269,6 +319,28 @@ pub struct Response<T> {
     /// them would report a complete dead-symbol list as partial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_clusters_incomplete: Option<String>,
+    /// Files whose every declared symbol sits in an abandoned cycle.
+    ///
+    /// Populated by `dead_symbols` alongside `dead_clusters` when the component
+    /// pass ran. `None` when the pass did not run, refused an oversized graph,
+    /// or was dropped by a dirty stacked worktree — never `Some([])` in those
+    /// cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files: Option<Vec<String>>,
+    /// Production code files with no inbound production wiring evidence.
+    ///
+    /// Populated by `dead_symbols` from the persisted `UnwiredScan`. `None`
+    /// means not measured or dropped by a dirty stacked worktree, never empty;
+    /// see [`Self::unwired_incomplete`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates: Option<Vec<String>>,
+    /// Coverage / exclusion counts for [`Self::unwired_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
+    /// Why [`Self::unwired_candidates`] is absent (not recorded for an older
+    /// generation, or dropped by a dirty stacked worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_incomplete: Option<String>,
     /// The symbols a dead-code answer never examined. Set by `dead_symbols`
     /// alone, as `dead_clusters` is.
     ///
@@ -305,6 +377,50 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+    /// Structured recovery guidance for built-index misses and zero-result
+    /// queries. Absent when not applicable so existing consumers are unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter was applied; omitted when `None` so existing callers receive
+    /// byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
+}
+
+impl<T> Response<T> {
+    /// Attach one structured caveat and keep `walk_incomplete` in sync.
+    pub fn add_honesty_caveat(&mut self, caveat: crate::honesty::HonestyCaveat) {
+        let message = caveat.message().to_string();
+        self.honesty.push(caveat);
+        self.walk_incomplete =
+            devmap_analyze::combine_reasons(self.walk_incomplete.take(), Some(message));
+    }
+
+    /// Merge a [`crate::honesty::HonestySummary`] into this response and keep
+    /// `walk_incomplete` in sync.
+    pub fn merge_honesty(&mut self, summary: crate::honesty::HonestySummary) {
+        if summary.is_empty() {
+            return;
+        }
+        let legacy = summary.legacy_walk_incomplete();
+        self.honesty.extend(summary);
+        self.walk_incomplete = devmap_analyze::combine_reasons(self.walk_incomplete.take(), legacy);
+    }
+
+    /// Returns the structured [`crate::honesty::HonestySummary`], falling back
+    /// to wrapping `walk_incomplete` if a producer only populated the legacy
+    /// string.
+    pub fn effective_honesty(&self) -> crate::honesty::HonestySummary {
+        if !self.honesty.is_empty() {
+            return self.honesty.clone();
+        }
+        match &self.walk_incomplete {
+            Some(reason) => crate::honesty::HonestySummary::from_legacy_reason(reason),
+            None => crate::honesty::HonestySummary::default(),
+        }
+    }
 }
 
 /// The unresolved call sites that name an `impact` target. See
@@ -376,7 +492,17 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     // `impact` `unresolved_namesakes.sites`: the expression a call was made on,
     // up to 64 characters of the file. Never repeated in prose.
     "receiver",
+    // `preview`: the on-disk declaration text being diffed against.
+    "was",
 ];
+
+/// JSON keys under which a content-bearing object names its repository-relative
+/// file path.
+///
+/// Every object carrying a key from [`CONTENT_BEARING_KEYS`] carries one of
+/// these keys locally so a host read gate can attribute and judge the item
+/// without walking parent objects.
+pub const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
 
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
 /// elided, e.g. `$.definitions.items.callers.items.evidence.source`) is file
@@ -477,16 +603,22 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: String,
     pub change: PreviewChange,
-    /// The indexed declaration, when there was one.
+    /// The indexed declaration, when there was one (withheld on secret paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
     /// The buffer's declaration, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<String>,
+    /// `"secret_path"` when the file is one of `policy.SecretPathPatterns` and
+    /// on-disk declaration text (`was`) was withheld. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +705,100 @@ pub struct CloneReport {
     pub unsigned_symbols: usize,
 }
 
+/// A bloat-diagnostics report (oversized symbols and god files) with explicit
+/// measurement denominators so unmeasured files never read as clean.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatReport {
+    pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
+    pub god_files: Response<devmap_analyze::GodFile>,
+    pub total_symbols: usize,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub total_files: usize,
+    pub unmeasured_files: usize,
+}
+
+/// Which section of [`GraphIntelReport`] a caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphIntelKind {
+    GodNodes,
+    CircularImports,
+    Hotspots,
+}
+
+/// Interactive graph-intelligence report: god nodes, circular imports, and
+/// churn hotspots, each in a budgeted envelope with explicit provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Response<devmap_analyze::GodNode>,
+    pub circular_imports: Response<devmap_analyze::ImportCycle>,
+    pub hotspots: Response<devmap_analyze::Hotspot>,
+    pub hotspots_computed: bool,
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+}
+
+/// Version of the unified `devmap diagnostics` JSON envelope.
+pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Unwired-file candidates with exclusion and completeness metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwiredReport {
+    pub paths: Vec<String>,
+    /// Total unwired candidates in the generation before any path scope filter.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_coverage_loss: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_import_blind: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_not_code: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_exempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) inside
+/// [`DiagnosticsReport`], with explicit truncation and availability flags.
+/// Distinct from [`GraphIntelReport`], the budgeted `devmap intel` answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticsGraphIntel {
+    pub god_nodes: Vec<devmap_analyze::GodNode>,
+    pub god_nodes_total: usize,
+    pub god_nodes_truncated: bool,
+    pub circular_imports: Vec<devmap_analyze::ImportCycle>,
+    pub circular_imports_total: usize,
+    pub circular_imports_truncated: bool,
+    pub hotspots: Vec<devmap_analyze::Hotspot>,
+    pub hotspots_total: usize,
+    pub hotspots_truncated: bool,
+    pub hotspots_computed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Unified, diff-scoped structural diagnostics envelope over a single index
+/// generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    pub source_freshness: SourceFreshness,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_paths: Vec<String>,
+    pub dead: Response<devmap_analyze::DeadSymbolReport>,
+    pub unwired: UnwiredReport,
+    pub clones: CloneReport,
+    pub graph_intel: DiagnosticsGraphIntel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolHit {
     pub symbol_name: String,
@@ -632,6 +858,9 @@ pub struct BlastLayer {
     /// the band is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowest_confidence: Option<f32>,
+    /// Per-node path confidence for sampled nodes in this band, in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_confidences: BTreeMap<String, f32>,
     /// Sampled nodes first reached by an edge that is not interface dispatch.
     /// Empty, and omitted, when this radius contains no dispatch edge — a
     /// direct-only answer keeps the wire form it had before these fields.
@@ -809,6 +1038,10 @@ pub struct LiteralSite {
 /// never loaded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiteralReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub query: String,
     pub exact: bool,
     pub items: Vec<LiteralSite>,
@@ -819,6 +1052,8 @@ pub struct LiteralReport {
     pub tokens_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }
 
 /// A test file the inbound walk reached, and how far away it was.
@@ -855,6 +1090,8 @@ pub struct Manifest {
 pub struct SubsystemEntry {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub entry_points: Vec<String>,
 }
 
@@ -949,6 +1186,8 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub qualified_name: String,
     pub kind: String,
     /// One-based inclusive lines in the on-disk file when it could be read;
@@ -981,12 +1220,22 @@ pub struct SkeletonSymbol {
 /// File signatures without bodies, budgeted like every other query envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkeletonReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub file: String,
     pub presence: SkeletonPresence,
     pub items: Vec<SkeletonSymbol>,
     pub shown: u32,
+    #[serde(default)]
+    pub hidden: u32,
     pub total: u32,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryHint>,
 }

@@ -285,6 +285,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut blankets = BTreeSet::new();
     let mut complete = true;
     let mut stack = vec![root];
+    let mut walk_cursor = root.walk();
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
             complete = false;
@@ -542,7 +543,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                 }
             }
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut walk_cursor, &mut stack);
     }
     for (names, start) in pending_derives {
         if names.iter().any(|name| foreign_derive_names.contains(name)) {
@@ -1590,7 +1591,7 @@ pub(super) fn c_param_name(node: Node, source: &str, depth: usize) -> Option<Str
 
 /// Bare type name for a C-family parameter type, unwrapping pointers and
 /// references so `S *` / `S&` / `const S` dispatch on `S`.
-pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
+pub(crate) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -1600,8 +1601,10 @@ pub(super) fn c_type_name(node: Node, source: &str, depth: usize) -> Option<Stri
             (!text.is_empty()).then_some(text)
         }
         "type_descriptor" | "qualified_identifier" | "scoped_type_identifier" => {
-            if let Some(name) = get_child_text(node, "name", source).filter(|n| !n.is_empty()) {
-                return Some(name);
+            if let Some(name_node) = node.child_by_field_name("name") {
+                if let Some(name) = c_type_name(name_node, source, depth + 1) {
+                    return Some(name);
+                }
             }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
@@ -1702,7 +1705,11 @@ pub(crate) fn go_type_qualifier(node: Node, source: &str, depth: usize) -> Optio
 /// what an import can be matched against. `crate::`, `self::` and `super::`
 /// roots are returned as written and simply never match an external import,
 /// which is the correct outcome for an in-corpus path.
-pub(super) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Option<String> {
+/// The qualifying module path a written Rust type carries, or `None` for a
+/// bare type (`&std::sync::mpsc::Receiver<()>` -> `Some("std::sync::mpsc")`,
+/// `crate::foo::Bar` -> `Some("crate::foo")`, `&reqwest::Client` ->
+/// `Some("reqwest")`).
+pub(crate) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;
     }
@@ -1717,10 +1724,28 @@ pub(super) fn rust_type_qualifier(node: Node, source: &str, depth: usize) -> Opt
         // `std`.
         "generic_type" => rust_generic_identity_node(node, source)
             .and_then(|inner| rust_type_qualifier(inner, source, depth + 1)),
+        "dynamic_type" | "abstract_type" => node
+            .child_by_field_name("trait")
+            .filter(|bound| {
+                matches!(
+                    bound.kind(),
+                    "type_identifier" | "scoped_type_identifier" | "generic_type"
+                )
+            })
+            .and_then(|bound| rust_type_qualifier(bound, source, depth + 1)),
         "scoped_type_identifier" => {
-            let text = get_node_text(node, source);
-            let root = text.split("::").next().unwrap_or_default().trim();
-            (!root.is_empty()).then(|| root.to_string())
+            if let Some(path) = node.child_by_field_name("path") {
+                let raw = get_node_text(path, source);
+                let normalized: String = raw
+                    .split("::")
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("::");
+                (!normalized.is_empty()).then_some(normalized)
+            } else {
+                let raw = get_node_text(node, source);
+                raw.trim_start().starts_with("::").then(|| "::".to_string())
+            }
         }
         _ => None,
     }

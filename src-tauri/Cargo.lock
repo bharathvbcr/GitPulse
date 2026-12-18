@@ -1116,10 +1116,12 @@ name = "devmap-analyze"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "dc-glob",
  "devmap-extract",
  "devmap-resolve",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -1153,6 +1155,7 @@ dependencies = [
  "devmap-store",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1182,6 +1185,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "zstd",
 ]
 

@@ -9,8 +9,10 @@
 //! answering from nothing.
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
-use super::scope::receiver_from;
-use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use super::scope::{clamp_receiver, receiver_from};
+use crate::model::{
+    ExtractedCall, ExtractedReference, ReceiverChain, ReceiverChainKind, ReferenceKind,
+};
 use crate::treesitter::get_node_text;
 use tree_sitter::Node;
 
@@ -34,7 +36,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
         // way SC26's turbofish did.
         "method_invocation" => {
             let name = node.child_by_field_name("name")?;
-            let receiver = match node.child_by_field_name("object") {
+            let (receiver, receiver_chain) = match node.child_by_field_name("object") {
                 // `super.m()` names the *superclass's* `m`, and nothing at the
                 // call site says which class that is. Recording callee `m`
                 // would let same-file resolution bind it to the override in
@@ -45,12 +47,13 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 // one.
                 Some(object) if object.kind() == "super" => return None,
                 Some(object) => java_receiver(object, source),
-                None => None,
+                None => (None, None),
             };
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
+                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -61,6 +64,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: scope.and_then(|scope| receiver_from(scope, source)),
+                receiver_chain: None,
                 kind: ReferenceKind::Constructor,
             })
         }
@@ -80,14 +84,17 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
     }
 }
 
-/// The receiver of a Java method invocation.
+/// The receiver of a Java method invocation, paired with structured chain
+/// metadata when the object is a dotted `field_access` chain.
 ///
-/// A `field_access` object contributes its *last* segment:
-/// `java.util.Collections.emptyList()` is reached through `Collections`, and
-/// recording `java.util.Collections` would name a receiver no binding carries.
-/// This is the reduction `split_call_target` already performs for C++ through
-/// `qualified_identifier` and for Go through `qualified_type`.
-fn java_receiver(object: Node, source: &str) -> Option<String> {
+/// A `field_access` ending in a capitalized type (`java.util.Collections`,
+/// `Outer.Inner`) is tagged `ReceiverChainKind::TypeQualifier` while keeping
+/// its last segment as `receiver_expr` (`Collections`) for direct target
+/// lookup. A `field_access` rooted at `this` or ending in a lowercase field
+/// (`ctx.engine`, `this.engine.clock`) is tagged `ReceiverChainKind::ValueChain`
+/// with the full dotted chain preserved so cross-file `field_type_through` can
+/// walk every segment.
+fn java_receiver(object: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
     match object.kind() {
         // A Kotlin `object` is reached from Java as `pkg.Type.INSTANCE` (or
         // `.Companion`): the qualified path is the only evidence of which
@@ -100,14 +107,80 @@ fn java_receiver(object: Node, source: &str) -> Option<String> {
                 )
             }) =>
         {
-            receiver_from(object, source)
+            (receiver_from(object, source), None)
         }
-        "field_access" => object
-            .child_by_field_name("field")
-            .and_then(|field| receiver_from(field, source))
-            .or_else(|| receiver_from(object, source)),
-        _ => receiver_of(object, source, "this"),
+        "field_access" => {
+            if let Some(segments) = collect_java_field_chain(object, source) {
+                let is_type_qualifier = segments[0] != "this"
+                    && segments
+                        .last()
+                        .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()));
+                if is_type_qualifier {
+                    let receiver = segments.last().cloned();
+                    return (
+                        receiver,
+                        Some(ReceiverChain {
+                            kind: ReceiverChainKind::TypeQualifier,
+                            segments,
+                        }),
+                    );
+                }
+                let receiver = clamp_receiver(&segments.join("."));
+                return (
+                    receiver,
+                    Some(ReceiverChain {
+                        kind: ReceiverChainKind::ValueChain,
+                        segments,
+                    }),
+                );
+            }
+            let receiver = object
+                .child_by_field_name("field")
+                .and_then(|field| receiver_from(field, source))
+                .or_else(|| receiver_from(object, source));
+            (receiver, None)
+        }
+        _ => (receiver_of(object, source, "this"), None),
     }
+}
+
+/// Collects plain identifier (or leading `this`) segments of a nested Java
+/// `field_access` chain, outermost to innermost, returned in root-to-leaf order.
+fn collect_java_field_chain(mut node: Node, source: &str) -> Option<Vec<String>> {
+    const MAX_CHAIN_SEGMENTS: usize = 16;
+    let mut reversed = Vec::new();
+    for _ in 0..MAX_CHAIN_SEGMENTS {
+        match node.kind() {
+            "field_access" => {
+                let field = node.child_by_field_name("field")?;
+                if field.kind() != "identifier" {
+                    return None;
+                }
+                let name = get_node_text(field, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(name);
+                node = node.child_by_field_name("object")?;
+            }
+            "identifier" => {
+                let name = get_node_text(node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(name);
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            "this" => {
+                reversed.push("this".to_string());
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// `(constructor name node, qualifying node)` for the type a `new` expression
@@ -121,7 +194,7 @@ fn java_type_target(type_node: Node) -> Option<(Node, Option<Node>)> {
         // left, so the constructed type is the last segment — the mirror image
         // of C++'s right-nested `qualified_identifier`.
         "scoped_type_identifier" => {
-            let count = type_node.named_child_count();
+            let count = u32::try_from(type_node.named_child_count()).ok()?;
             let last = type_node.named_child(count.checked_sub(1)?)?;
             let scope = count
                 .checked_sub(2)
@@ -141,7 +214,9 @@ fn java_type_target(type_node: Node) -> Option<(Node, Option<Node>)> {
 /// `split_call_target` applies to C++'s `qualified_identifier`.
 fn scope_tail(scope: Node) -> Option<Node> {
     match scope.kind() {
-        "scoped_type_identifier" => scope.named_child(scope.named_child_count().checked_sub(1)?),
+        "scoped_type_identifier" => {
+            scope.named_child(u32::try_from(scope.named_child_count().checked_sub(1)?).ok()?)
+        }
         _ => Some(scope),
     }
 }

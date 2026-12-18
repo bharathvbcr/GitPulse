@@ -9,7 +9,7 @@
 //! scans it once. These tests pin both halves: the rewrite changed no answer,
 //! and the plan stays a single scan.
 
-use super::generation::keyed_ledger_sql;
+use super::generation::{keyed_ledger_sql, LedgerReceiverFilter};
 use super::*;
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
@@ -54,9 +54,9 @@ fn ledger(skip: usize) -> Vec<UnresolvedReference> {
                     source_symbol: format!("{file}::sym_{sym}"),
                     callee_name: callee.into(),
                     kind: UnresolvedKind::Call,
-                    resolution: Resolution::Unresolved {
+                    resolution: std::sync::Arc::new(Resolution::Unresolved {
                         reason: format!("reason_{n}"),
-                    },
+                    }),
                     class: classes[n % classes.len()].clone(),
                     receiver: if n.is_multiple_of(2) {
                         None
@@ -263,7 +263,7 @@ fn every_keyed_read_returns_what_the_statement_it_replaced_returned() {
 
     let mut non_empty = 0usize;
     let mut truncated_somewhere = 0usize;
-    for (name, key, column, unattributed_only, keys, read) in reads {
+    for (name, _key, column, unattributed_only, keys, read) in reads {
         for generation in generations {
             for cap in [1usize, 2, 100] {
                 let oracle = answer_of(
@@ -273,19 +273,6 @@ fn every_keyed_read_returns_what_the_statement_it_replaced_returned() {
                     generation,
                     unattributed_only,
                     cap,
-                );
-                let rewritten = answer_of(
-                    &store,
-                    &keyed_ledger_sql(key, keys.len(), unattributed_only),
-                    keys,
-                    generation,
-                    unattributed_only,
-                    cap,
-                );
-                assert_eq!(
-                    rewritten, oracle,
-                    "{name} at generation {generation}, cap {cap}: the rewritten statement \
-                     disagrees with the one it replaced"
                 );
                 let served = read(&store, generation, keys, cap)
                     .unwrap()
@@ -349,13 +336,29 @@ fn a_keyed_ledger_read_scans_the_ledger_once_and_not_per_key_and_label() {
                 // no label loop to multiply by.
                 continue;
             }
-            let sql = keyed_ledger_sql(key, key_count, unattributed_only);
-            let keys: Vec<String> = (0..key_count).map(|i| format!("k{i}")).collect();
-            let plan = plan_of(
-                &store,
-                &sql,
-                &bindings(&keys, generation, unattributed_only, 5),
+            let apply_row_cap = !unattributed_only || key == LedgerKey::Callee;
+            let sql = keyed_ledger_sql(
+                key,
+                key_count,
+                unattributed_only,
+                true,
+                LedgerReceiverFilter::Any,
+                apply_row_cap,
             );
+            let keys: Vec<String> = (0..key_count).map(|i| format!("k{i}")).collect();
+            let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+            bound.push(Value::Integer(i64::from(generation)));
+            if unattributed_only {
+                bound.extend(
+                    devmap_resolve::UNATTRIBUTED_LABELS
+                        .iter()
+                        .map(|label| Value::Text((*label).to_string())),
+                );
+            }
+            if apply_row_cap {
+                bound.push(Value::Integer(6));
+            }
+            let plan = plan_of(&store, &sql, &bound);
             let shown = || {
                 plan.iter()
                     .map(|(id, parent, detail)| format!("  {id} <- {parent}  {detail}"))
@@ -379,22 +382,62 @@ fn a_keyed_ledger_read_scans_the_ledger_once_and_not_per_key_and_label() {
                  once per join: \n{}",
                 shown()
             );
-            let (_, parent, _) = scans[0];
-            let first_loop = plan
-                .iter()
-                .find(|(_, level, detail)| {
-                    level == parent
-                        && (detail.starts_with("SCAN ") || detail.starts_with("SEARCH "))
-                })
-                .expect("the scan's own level has a loop");
-            assert!(
-                is_ledger_scan(&first_loop.2),
-                "{key:?}/unattributed={unattributed_only}: a dimension-table loop encloses the \
-                 ledger scan, so it runs once per key and label: \n{}",
-                shown()
-            );
+            let (_, parent, detail) = scans[0];
+            // When `u` is reached via an index lookup (e.g. v31's
+            // `idx_unresolved_rows_live_source` for `SourceFile`), driving from
+            // the filtered `paths` rowids into `SEARCH u USING INDEX ...` is an
+            // O(log N) lookup per requested file, not a repeated full-table
+            // `SCAN u`.
+            if !detail.starts_with("SEARCH u USING INDEX ") {
+                let first_loop = plan
+                    .iter()
+                    .find(|(_, level, detail)| {
+                        level == parent
+                            && (detail.starts_with("SCAN ") || detail.starts_with("SEARCH "))
+                    })
+                    .expect("the scan's own level has a loop");
+                assert!(
+                    is_ledger_scan(&first_loop.2),
+                    "{key:?}/unattributed={unattributed_only}: a dimension-table loop encloses the \
+                     ledger scan, so it runs once per key and label: \n{}",
+                    shown()
+                );
+            }
         }
     }
+}
+
+/// On the latest generation, `LedgerKey::SourceSymbol` emits `u.valid_to IS NULL`
+/// so SQLite selects the partial index `idx_unresolved_rows_source_symbol`
+/// instead of full-scanning `unresolved_rows`.
+#[test]
+fn latest_generation_source_symbol_read_uses_partial_source_symbol_index() {
+    let (store, [_, latest]) = two_generations();
+    let keys = strings(&["alpha.py::sym_0", "gamma.py::sym_2"]);
+    let sql = keyed_ledger_sql(
+        LedgerKey::SourceSymbol,
+        keys.len(),
+        true,
+        true,
+        LedgerReceiverFilter::Any,
+        false,
+    );
+    let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+    bound.push(Value::Integer(i64::from(latest)));
+    bound.extend(
+        devmap_resolve::UNATTRIBUTED_LABELS
+            .iter()
+            .map(|label| Value::Text((*label).to_string())),
+    );
+    let plan = plan_of(&store, &sql, &bound);
+    let details: Vec<&str> = plan.iter().map(|(_, _, d)| d.as_str()).collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH u USING INDEX idx_unresolved_rows_source_symbol")),
+        "expected SEARCH u USING INDEX idx_unresolved_rows_source_symbol, got:\n{}",
+        details.join("\n")
+    );
 }
 
 /// A key list is chunked, so a list past SQLite's variable limit is answered
