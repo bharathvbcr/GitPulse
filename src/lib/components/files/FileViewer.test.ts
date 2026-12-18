@@ -405,7 +405,8 @@ describe("FileViewer", () => {
     expect(source).toContain("explorerBrowseFolder");
     expect(source).toContain("syncBrowseFolderWithRepo(repo)");
     expect(source).toContain("repoPath={activeRoot}");
-    expect(source).toContain("readOnly={isBrowseFolder}");
+    expect(source).toContain("isReadOnlyWorkspace = $derived(isBrowseFolder || (isLocalFolder && !$repoStore.folderTrusted))");
+    expect(source).toContain("readOnly={isReadOnlyWorkspace}");
     expect(source).toContain('data-testid="file-viewer-readonly-badge"');
     expect(source).toContain('throw new Error("Browsed folders are read-only")');
     expect(source).toContain("onOpenRepo={openOtherRepo}");

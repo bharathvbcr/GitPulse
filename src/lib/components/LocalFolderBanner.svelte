@@ -1,38 +1,39 @@
 <script lang="ts">
   import { FolderOpen, GitBranchPlus, ShieldCheck } from "@lucide/svelte";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
   import { displayName } from "../repos/paths";
 
   let trusting = $state(false);
   let initializing = $state(false);
 
-  const folderPath = $derived($repoStore.currentPath);
   const trusted = $derived($repoStore.folderTrusted);
-  const folderName = $derived(folderPath ? displayName(folderPath) : "this folder");
 
   async function handleTrust() {
-    if (!folderPath || trusting) return;
+    const targetPath = $currentRepoPath;
+    if (!targetPath || trusting) return;
     trusting = true;
     try {
-      await repoStore.trustLocalFolder(folderPath);
+      await repoStore.trustLocalFolder(targetPath);
     } finally {
       trusting = false;
     }
   }
 
   async function handleInitGit() {
-    if (!folderPath || initializing) return;
+    const targetPath = $currentRepoPath;
+    if (!targetPath || initializing) return;
+    const targetName = displayName(targetPath);
     const confirmed = await askConfirm({
       title: "Initialize Git Repository?",
-      message: `Initialize a new Git repository inside "${folderName}"? This creates a .git directory in ${folderPath} and unlocks Git views for this tab.`,
+      message: `Initialize a new Git repository inside "${targetName}"? This creates a .git directory in ${targetPath} and unlocks Git views for this tab.`,
       confirmLabel: "Initialize Git repository",
       cancelLabel: "Cancel",
     });
     if (!confirmed) return;
     initializing = true;
     try {
-      await repoStore.promoteLocalFolderToGit(folderPath);
+      await repoStore.promoteLocalFolderToGit(targetPath);
     } finally {
       initializing = false;
     }

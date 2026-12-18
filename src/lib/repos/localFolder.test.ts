@@ -23,7 +23,7 @@ describe("LocalFolder workspace lifecycle", () => {
     let isGit = false;
     const calls: string[] = [];
 
-    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    const invoke = vi.fn(async (cmd: string, _args?: Record<string, unknown>) => {
       calls.push(cmd);
       switch (cmd) {
         case "cmd_resolve_repo":

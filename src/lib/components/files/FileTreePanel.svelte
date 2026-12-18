@@ -310,7 +310,9 @@
   // the same array does not notify, so everything below recomputes on a status
   // change and not on a file click, a loading flag or a background tab.
   const statuses = $derived($repoStore.statuses);
-  const effectiveStatuses = $derived(isOverrideRepo || isFolderMode ? EMPTY_STATUSES : statuses);
+  const effectiveStatuses = $derived(
+    isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES : isLocalFolder ? EMPTY_STATUSES : statuses,
+  );
 
   let statusMap = $derived.by(() => {
     const map = new Map<string, FileStatus>();

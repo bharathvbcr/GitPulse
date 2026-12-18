@@ -245,13 +245,10 @@ export function createHydrationController(deps: HydrationDeps) {
           { path },
         );
       } catch (folderErr: unknown) {
-        if (
-          folderErr instanceof Error &&
-          folderErr.message.includes("unexpected command")
-        ) {
-          throw repoErr;
+        if (ipcErrorKind(folderErr) !== null) {
+          throw folderErr;
         }
-        throw folderErr;
+        throw repoErr;
       }
     }
   }

@@ -448,12 +448,16 @@
     // The draft is gone and the editor must close on the disk version, which a
     // viewer kept mounted across an in-place reload would not do; dropping the
     // blob (`remount`) brings the placeholder back and remounts it.
-    await loadDocument(repo, path, {
-      force: true,
-      remount: true,
-      folderMode: isBrowseFolder || isLocalFolder,
-      writable: isLocalFolderTrusted,
-    });
+    if (isBrowseFolder || isLocalFolder) {
+      await loadDocument(repo, path, {
+        force: true,
+        remount: true,
+        folderMode: true,
+        writable: isLocalFolderTrusted,
+      });
+    } else {
+      await loadDocument(repo, path, { force: true, remount: true });
+    }
   }
 
   async function requestDiscardDraft(path: string): Promise<boolean> {
@@ -827,7 +831,11 @@
     if (!repo || !path) return;
     // Forced: the open file is read again on every activation and status
     // change, kept on screen meanwhile. Held above, so the store keeps it.
-    void loadDocument(repo, path, { force: true, folderMode, writable });
+    if (folderMode) {
+      void loadDocument(repo, path, { force: true, folderMode: true, writable });
+    } else {
+      void loadDocument(repo, path, { force: true });
+    }
   });
 
   $effect(() => {

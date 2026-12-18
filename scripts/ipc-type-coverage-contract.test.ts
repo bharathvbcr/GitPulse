@@ -117,6 +117,10 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["WorkspaceLinksResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSearchResult", { reason: "workspace registry IPC; pending CONTRACTS row" }],
   ["WorkspaceSnapshot", { reason: "workspace registry IPC; pending CONTRACTS row" }],
+  [
+    "WorkspaceTarget",
+    { reason: "internally tagged enum (`kind`: `git_repo` | `local_folder`) the struct checker does not model; mirrored as WorkspaceTarget in src/lib/repos/storeTypes.ts and read by resolveWorkspaceTarget in src/lib/repos/hydration.ts" },
+  ],
   ["WorktreeRouteInfo", { reason: "worktree route scanner result; mirrored in src/lib/branches/types.ts" }],
 ]);
 

@@ -840,7 +840,7 @@ export function parseRustStructs(rustSource, checked = CHECKED_STRUCTS, { requir
  * @param {string} name interface name, for diagnostics
  * @param {Array<{ interface: string, segment: string }>} unparseable sink
  */
-function parseInterfaceBody(body, name, unparseable) {
+function parseInterfaceBody(body, name, unparseable, isClass = false) {
   /** @type {Map<string, { type: string, optional: boolean }>} */
   const props = new Map();
   let depth = 0;
@@ -849,6 +849,7 @@ function parseInterfaceBody(body, name, unparseable) {
     const segment = current.trim();
     current = "";
     if (segment === "") return;
+    if (isClass && /^(?:constructor|\w+)\s*\(/.test(segment)) return;
     const prop = /^(?:readonly\s+)?(\w+)\s*(\?)?:\s*([\s\S]+)$/.exec(segment);
     if (!prop) {
       unparseable.push({ interface: name, segment: segment.replace(/\s+/g, " ").slice(0, 80) });
@@ -867,7 +868,8 @@ function parseInterfaceBody(body, name, unparseable) {
 }
 
 /**
- * Parse `export interface Name { ... }` bodies from the TS source.
+ * Parse `export interface Name { ... }` (and `export class Name extends Error { ... }`)
+ * bodies from the TS source.
  *
  * @param {string} tsSource raw types.ts contents
  * @returns {{
@@ -887,8 +889,10 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const violations = [];
 
   for (const name of checked) {
-    const declRe = new RegExp(`export interface ${name}\\b`);
-    const decl = declRe.exec(stripped);
+    const ifaceDecl = new RegExp(`export interface ${name}\\b`).exec(stripped);
+    const classDecl = ifaceDecl ? null : new RegExp(`export class ${name}\\b`).exec(stripped);
+    const decl = ifaceDecl ?? classDecl;
+    const isClass = classDecl !== null;
     if (!decl) {
       violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
       continue;
@@ -911,6 +915,10 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       for (const raw of bases[1].split(",")) {
         const base = raw.trim();
         if (base === "") continue;
+        if (isClass && base === "Error") {
+          inherited.set("message", { type: "string", optional: false });
+          continue;
+        }
         const baseDecl = new RegExp(`(?:export\\s+)?interface ${base}\\b`).exec(stripped);
         const baseBrace = baseDecl ? stripped.indexOf("{", baseDecl.index) : -1;
         if (!baseDecl || baseBrace === -1) {
@@ -934,7 +942,7 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       // as TypeScript resolves it.
       const props = new Map([
         ...inherited,
-        ...parseInterfaceBody(body, name, unparseable),
+        ...parseInterfaceBody(body, name, unparseable, isClass),
       ]);
       interfaces.set(name, { props, line: lineOf(tsSource, decl.index) });
     } catch (err) {

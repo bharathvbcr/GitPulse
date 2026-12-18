@@ -230,10 +230,11 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain('data-testid="explorer-browse-back"');
     expect(source).toContain("exitBrowseFolder");
     expect(source).toContain("clearExplorerBrowseFolder()");
+    expect(source).toContain("isFolderMode = $derived(isBrowseFolder || isLocalFolder)");
     expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");
-    expect(source).toContain("disabled={isBrowseFolder}");
-    // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isBrowseFolder.
-    const browseGateStart = source.indexOf("{#if !isBrowseFolder}\n        <button type=\"button\" role=\"menuitem\" class=\"gp-menu-item\" onclick={() => openInExternalEditor(row.path)}>");
+    expect(source).toContain("disabled={isFolderMode}");
+    // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isFolderMode.
+    const browseGateStart = source.indexOf("{#if !isFolderMode}\n        <button type=\"button\" role=\"menuitem\" class=\"gp-menu-item\" onclick={() => openInExternalEditor(row.path)}>");
     expect(browseGateStart).toBeGreaterThan(-1);
   });
 
