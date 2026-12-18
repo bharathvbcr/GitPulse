@@ -3,36 +3,22 @@
 
 use std::fs::{self, File};
 use std::path::Path;
-use std::process::Command;
 use std::time::Instant;
 use waylode_lib::engine::budget;
 use waylode_lib::engine::lfs::{
     read_lfs_object_preview, resolve_lfs_object_path, validate_lfs_oid,
 };
 
+mod common;
+
 const VALID_OID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-fn init_inert_repo(dir: &Path) {
-    git(dir, &["init", "-q"]);
-    git(dir, &["config", "user.name", "Test User"]);
-    git(dir, &["config", "user.email", "test@example.com"]);
+fn init_trusted_repo(dir: &Path) {
+    common::unmetered_spawns();
+    common::run_git(dir, &["init", "-q"]);
     fs::write(dir.join("README.md"), "hello\n").unwrap();
-    git(dir, &["add", "README.md"]);
-    git(dir, &["commit", "-q", "-m", "init"]);
+    common::run_git(dir, &["add", "README.md"]);
+    common::run_git(dir, &["commit", "-q", "-m", "init"]);
 }
 
 #[test]
@@ -57,8 +43,8 @@ fn lfs_preview_handles_missing_valid_image_oversize_and_worktree_common_dir() {
     let main_repo = tmp.path().join("main");
     let wt_repo = tmp.path().join("wt");
     fs::create_dir_all(&main_repo).unwrap();
-    init_inert_repo(&main_repo);
-    git(
+    init_trusted_repo(&main_repo);
+    common::run_git(
         &main_repo,
         &[
             "worktree",
@@ -69,6 +55,7 @@ fn lfs_preview_handles_missing_valid_image_oversize_and_worktree_common_dir() {
             wt_repo.to_str().unwrap(),
         ],
     );
+    common::trust_repo(&wt_repo);
 
     let main_str = main_repo.to_str().unwrap();
     let wt_str = wt_repo.to_str().unwrap();

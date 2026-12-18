@@ -5,7 +5,7 @@
  * Structs here mirror `src-tauri/src/engine/lfs.rs` field-for-field and are
  * verified by `bun run check:types`.
  */
-import type { FileBlob } from "../files/svgPreview";
+import type { FileBlob } from "../files/types";
 
 export const REPO_TASK_PROGRESS_EVENT = "repo-task-progress";
 

@@ -6,7 +6,7 @@
 
 use crate::engine::budget;
 use crate::engine::git_cli::{
-    git_text, resolve_git_common_dir, validate_repo, validate_repo_git_safe,
+    git_text_network, resolve_git_common_dir, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_reader::{build_file_blob, FileBlob};
 use crate::engine::git_writer::repo_mutation_lock;
@@ -216,7 +216,11 @@ where
     F: FnMut(&RepoTaskProgressEvent),
 {
     let repo = validate_repo(repo_path)?;
-    let policy = guard_fn(&["git", "lfs", "pull"])?;
+    let argv = pull_argv();
+    let mut judged_argv = Vec::with_capacity(argv.len() + 1);
+    judged_argv.push("git");
+    judged_argv.extend(argv.iter().map(String::as_str));
+    let policy = guard_fn(&judged_argv)?;
     let op_id = operation_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -237,10 +241,12 @@ where
         cancelled: false,
     });
 
-    let _repo_lock = repo_mutation_lock(&repo);
-    let argv = pull_argv();
+    let repo_lock = repo_mutation_lock(&repo);
+    let _guard = repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let result = git_text(&repo, &refs);
+    let result = git_text_network(&repo, &refs);
 
     match result {
         Ok(output) => {
