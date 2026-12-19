@@ -310,6 +310,33 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:headless-tests
 
+      - name: Checkout DevCouncil for MCP Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Setup Go for MCP Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          cache: false
+
+      - name: MCP Negotiation Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd third_party/DevCouncil/tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript third_party/DevCouncil/protocols/mcp/negotiation.v1.json \
+            -- src-tauri/target/debug/waylode-mcp
+
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
       # with src-tauri/target. Nothing else builds it: before these steps the
