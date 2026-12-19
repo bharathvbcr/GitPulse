@@ -2462,14 +2462,21 @@ pub fn verify_connected(tool: ExternalTool) -> VerifyReport {
 ///
 /// Contract (DevCouncil `doctor_report`): `schema_version` (on disk, may be
 /// null), `expected_schema_version` (what the binary speaks),
-/// `code_graph_schema_version`, plus `linked_grammar_count` / `store_path` /
-/// `version` which hosts may ignore.
+/// `code_graph_schema_version`, plus the full `protocols/schema-versions/v1.json`
+/// format vector (`extraction_schema_version`, `resolution_reuse_epoch`,
+/// `stack_lease_format`, `csr_graph_version`, `dc_store`, `workbench_schema`).
 struct DoctorSchemas {
     /// Binary's declared store schema — primary handshake value.
     expected_schema_version: Option<i32>,
     /// On-disk store schema when a sqlite exists; null otherwise.
     schema_version: Option<i32>,
     code_graph_schema_version: Option<u32>,
+    extraction_schema_version: Option<String>,
+    resolution_reuse_epoch: Option<String>,
+    stack_lease_format: Option<u32>,
+    csr_graph_version: Option<u32>,
+    dc_store: Option<u32>,
+    workbench_schema: Option<i64>,
 }
 
 fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
@@ -2484,6 +2491,12 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
             })
         })
     };
+    let i64_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k)
+                .and_then(|x| if x.is_null() { None } else { x.as_i64() })
+        })
+    };
     let u32_field = |keys: &[&str]| {
         keys.iter().find_map(|k| {
             v.get(*k).and_then(|x| {
@@ -2491,6 +2504,19 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
                     None
                 } else {
                     x.as_u64().and_then(|n| u32::try_from(n).ok())
+                }
+            })
+        })
+    };
+    let str_or_int_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k).and_then(|x| {
+                if x.is_null() {
+                    None
+                } else if let Some(s) = x.as_str() {
+                    Some(s.to_owned())
+                } else {
+                    x.as_u64().map(|n| n.to_string())
                 }
             })
         })
@@ -2505,7 +2531,79 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
         ]),
         schema_version: i32_field(&["schema_version"]),
         code_graph_schema_version: u32_field(&["code_graph_schema_version", "code_graph_schema"]),
+        extraction_schema_version: str_or_int_field(&["extraction_schema_version"]),
+        resolution_reuse_epoch: str_or_int_field(&["resolution_reuse_epoch"]),
+        stack_lease_format: u32_field(&["stack_lease_format"]),
+        csr_graph_version: u32_field(&["csr_graph_version"]),
+        dc_store: u32_field(&["dc_store"]),
+        workbench_schema: i64_field(&["workbench_schema"]),
     }
+}
+
+/// Verifies every required format field from `devmap doctor --json` against
+/// Waylode's vendored DevCouncil crate constants. Fails closed on any mismatch
+/// or missing field so an out-of-sync `devmap` cannot slip past store-only
+/// verification.
+fn check_doctor_format_vector(parsed: &DoctorSchemas) -> Vec<String> {
+    let expected_store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+    let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+    let expected_extract = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    let expected_reuse = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+    let expected_lease = devmap_query::stacked::STACK_FORMAT_VERSION;
+    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
+    let expected_dc_store = dc_store::SCHEMA_VERSION;
+    let expected_workbench = dc_store::workbench::WORKBENCH_SCHEMA;
+
+    let mut mismatches = Vec::new();
+    if parsed.expected_schema_version != Some(expected_store) {
+        mismatches.push(format!(
+            "expected_schema_version {:?} ≠ vendored {expected_store}",
+            parsed.expected_schema_version
+        ));
+    }
+    if parsed.code_graph_schema_version != Some(expected_cg) {
+        mismatches.push(format!(
+            "code_graph_schema_version {:?} ≠ vendored {expected_cg}",
+            parsed.code_graph_schema_version
+        ));
+    }
+    if parsed.extraction_schema_version.as_deref() != Some(expected_extract) {
+        mismatches.push(format!(
+            "extraction_schema_version {:?} ≠ vendored {expected_extract:?}",
+            parsed.extraction_schema_version
+        ));
+    }
+    if parsed.resolution_reuse_epoch.as_deref() != Some(expected_reuse) {
+        mismatches.push(format!(
+            "resolution_reuse_epoch {:?} ≠ vendored {expected_reuse:?}",
+            parsed.resolution_reuse_epoch
+        ));
+    }
+    if parsed.stack_lease_format != Some(expected_lease) {
+        mismatches.push(format!(
+            "stack_lease_format {:?} ≠ vendored {expected_lease}",
+            parsed.stack_lease_format
+        ));
+    }
+    if parsed.csr_graph_version != Some(expected_csr) {
+        mismatches.push(format!(
+            "csr_graph_version {:?} ≠ vendored {expected_csr}",
+            parsed.csr_graph_version
+        ));
+    }
+    if parsed.dc_store != Some(expected_dc_store) {
+        mismatches.push(format!(
+            "dc_store {:?} ≠ vendored {expected_dc_store}",
+            parsed.dc_store
+        ));
+    }
+    if parsed.workbench_schema != Some(expected_workbench) {
+        mismatches.push(format!(
+            "workbench_schema {:?} ≠ vendored {expected_workbench}",
+            parsed.workbench_schema
+        ));
+    }
+    mismatches
 }
 
 /// `Some("too old for this Waylode: writes schema N, needs ≥ M")` when a
@@ -2553,11 +2651,12 @@ fn verify_devmap() -> VerifyReport {
         if run.success && run.incomplete.is_none() && run.stderr_incomplete.is_none() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout) {
                 let parsed = parse_doctor_json(&v);
-                // Handshake the binary's declared schema against the vendored
-                // constant — not on-disk `schema_version`, which is null with
-                // no store and can belong to a different repo's cwd.
+                // Handshake the binary's declared format vector against the
+                // vendored constants — not on-disk `schema_version`, which is
+                // null with no store and can belong to a different repo's cwd.
                 let spoken = parsed.expected_schema_version;
-                let ok = spoken == Some(expected_store);
+                let mismatches = check_doctor_format_vector(&parsed);
+                let ok = mismatches.is_empty();
                 let cg = parsed.code_graph_schema_version;
                 return VerifyReport {
                     tool: ExternalTool::Devmap,
@@ -2571,10 +2670,7 @@ fn verify_devmap() -> VerifyReport {
                     } else if let Some(reason) = devmap_too_old(spoken) {
                         reason
                     } else {
-                        format!(
-                            "doctor expected_schema_version {:?} ≠ vendored {expected_store}",
-                            spoken
-                        )
+                        format!("doctor format mismatch: {}", mismatches.join("; "))
                     },
                     store_schema: spoken.or(parsed.schema_version),
                     expected_store_schema: Some(expected_store),
@@ -2669,23 +2765,48 @@ fn scrape_schema_u32(text: &str, label: &str) -> Option<u32> {
 
 fn verify_manvi() -> VerifyReport {
     match crate::harness::sidecar::handshake() {
-        Ok((binary, hello)) => VerifyReport {
-            tool: ExternalTool::Manvi,
-            ok: true,
-            binary: Some(binary),
-            detail: format!(
-                "hello ok — protocol {}, posture {}, {} ops",
-                hello.protocol,
-                hello.posture,
-                hello.ops.len()
-            ),
-            store_schema: None,
-            expected_store_schema: None,
-            code_graph_schema: None,
-            expected_code_graph_schema: None,
-            manvi_protocol: Some(hello.protocol),
-            manvi_posture: Some(hello.posture),
-        },
+        Ok((binary, hello)) => {
+            use crate::harness::protocol::{ContractDigestStatus, COMPILED_CONTRACT_DIGEST};
+            let (ok, detail) = match hello.contract_digest_status(COMPILED_CONTRACT_DIGEST) {
+                ContractDigestStatus::Matched => (
+                    true,
+                    format!(
+                        "hello ok — protocol {}, posture {}, {} ops, contract_digest {}",
+                        hello.protocol,
+                        hello.posture,
+                        hello.ops.len(),
+                        &COMPILED_CONTRACT_DIGEST[..12]
+                    ),
+                ),
+                ContractDigestStatus::Missing => (
+                    true,
+                    format!(
+                        "hello ok — protocol {}, posture {}, {} ops (warning: older manvi omitted contract_digest; upgrade manvi)",
+                        hello.protocol,
+                        hello.posture,
+                        hello.ops.len()
+                    ),
+                ),
+                ContractDigestStatus::Mismatch { expected, actual } => (
+                    false,
+                    format!(
+                        "contract digest mismatch: manvi advertised {actual}, Waylode expects {expected}; upgrade manvi or rebuild Waylode"
+                    ),
+                ),
+            };
+            VerifyReport {
+                tool: ExternalTool::Manvi,
+                ok,
+                binary: Some(binary),
+                detail,
+                store_schema: None,
+                expected_store_schema: None,
+                code_graph_schema: None,
+                expected_code_graph_schema: None,
+                manvi_protocol: Some(hello.protocol),
+                manvi_posture: Some(hello.posture),
+            }
+        }
         Err(e) => VerifyReport {
             tool: ExternalTool::Manvi,
             ok: false,
@@ -3024,6 +3145,46 @@ mod tests {
         let parsed = parse_doctor_json(&with_disk);
         assert_eq!(parsed.schema_version, Some(19));
         assert_eq!(parsed.expected_schema_version, Some(19));
+    }
+
+    #[test]
+    fn doctor_format_vector_passes_when_all_fields_match_and_fails_closed_on_any_drift() {
+        let matching = serde_json::json!({
+            "schema_version": null,
+            "expected_schema_version": crate::codeintel::SUPPORTED_STORE_SCHEMA,
+            "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+            "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+            "stack_lease_format": devmap_query::stacked::STACK_FORMAT_VERSION,
+            "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
+            "dc_store": dc_store::SCHEMA_VERSION,
+            "workbench_schema": dc_store::workbench::WORKBENCH_SCHEMA,
+        });
+        assert!(
+            check_doctor_format_vector(&parse_doctor_json(&matching)).is_empty(),
+            "matching full format vector should pass"
+        );
+
+        let mut csr_drift = matching.clone();
+        csr_drift["csr_graph_version"] = serde_json::json!(999);
+        let csr_errs = check_doctor_format_vector(&parse_doctor_json(&csr_drift));
+        assert!(
+            csr_errs.iter().any(|e| e.contains("csr_graph_version")),
+            "expected csr_graph_version mismatch, got {csr_errs:?}"
+        );
+
+        let mut missing_epoch = matching.clone();
+        missing_epoch
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_reuse_epoch");
+        let epoch_errs = check_doctor_format_vector(&parse_doctor_json(&missing_epoch));
+        assert!(
+            epoch_errs
+                .iter()
+                .any(|e| e.contains("resolution_reuse_epoch")),
+            "missing resolution_reuse_epoch must fail closed, got {epoch_errs:?}"
+        );
     }
 
     #[test]
