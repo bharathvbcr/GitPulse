@@ -312,8 +312,7 @@
     if (
       (e.key === "?" || (shortcutsHit?.kind === "action" && shortcutsHit.action === "shortcuts.open")) &&
       !isInput &&
-      !isOpen &&
-      !isModalOccupied()
+      !isOpen && !isModalOccupied()
     ) {
       e.preventDefault();
       isOpen = true;

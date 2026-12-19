@@ -35,7 +35,7 @@
   } = $props();
 
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
-  let activeScope = $state<EditableScope>("global");
+  let selectedScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
 
@@ -71,13 +71,11 @@
     ALL_SCOPE_OPTIONS.filter((sc) => scopeHasActions(sc.value, $keymapStore.keys)),
   );
 
-  $effect(() => {
-    if (!visibleScopeOptions.some((sc) => sc.value === activeScope)) {
-      activeScope = visibleScopeOptions[0]?.value ?? "global";
-      recordingAction = null;
-      recordError = null;
-    }
-  });
+  const activeScope = $derived<EditableScope>(
+    visibleScopeOptions.some((sc) => sc.value === selectedScope)
+      ? selectedScope
+      : (visibleScopeOptions[0]?.value ?? "global"),
+  );
 
   const conflicts = $derived(keymapStore.conflicts(isMacOS()));
 
@@ -208,7 +206,11 @@
           class="gp-btn"
           data-size="sm"
           data-testid="keybindings-reset-all"
-          onclick={() => keymapStore.resetToDefaults()}
+          onclick={() => {
+            keymapStore.resetToDefaults();
+            recordingAction = null;
+            recordError = null;
+          }}
         >
           <RotateCcw size={11} />
           <span>Reset keymap</span>
@@ -222,7 +224,11 @@
             ariaLabel="Keymap preset"
             options={PRESET_OPTIONS}
             value={$keymapStore.preset}
-            onselect={(preset) => keymapStore.applyPreset(preset)}
+            onselect={(preset) => {
+              keymapStore.applyPreset(preset);
+              recordingAction = null;
+              recordError = null;
+            }}
           />
         </div>
         <label class="flex flex-col gap-1 text-meta text-textMuted">
@@ -267,7 +273,7 @@
             class="gp-btn {activeScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
             data-size="sm"
             onclick={() => {
-              activeScope = sc.value;
+              selectedScope = sc.value;
               recordingAction = null;
               recordError = null;
             }}
