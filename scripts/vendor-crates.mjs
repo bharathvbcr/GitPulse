@@ -275,6 +275,10 @@ export function sources(env = process.env, from = REPO) {
         "devmap-query",
         "devmap-resolve",
         "devmap-store",
+        // Transport-agnostic dual-era MCP protocol negotiation shared with
+        // devmap-serve so waylode-mcp and devmap mcp satisfy the same
+        // negotiation.v1.json conformance contract.
+        "mcp-negotiation",
       ],
       crateDir: (/** @type {string} */ name) => path.posix.join("rust", name),
       contracts: path.posix.join("backend", "contracts"),
@@ -767,8 +771,9 @@ export const LOCAL_OWNED_CONTRACTS = new Set([
 
 /**
  * Strips lines belonging to `LOCAL_OWNED_CONTRACTS` or `MANVI_OWNED_CONTRACTS`
- * from `contracts/CHECKSUMS` so the upstream-vendored portion still hashes
- * identically to DevCouncil's copy.
+ * from `contracts/CHECKSUMS` so the DevCouncil-vendored portion still hashes
+ * identically to DevCouncil's copy while every contract file on disk stays
+ * listed in `contracts/CHECKSUMS`.
  * @param {string} text
  */
 function stripLocalChecksumEntries(text) {

@@ -59,6 +59,18 @@ describe("RepoPanel remotes", () => {
     expect(source).toContain("Confirm prune");
     expect(source).toContain("Confirm remove");
     expect(source).toContain("Confirm URL");
+    expect(source).toContain("Confirm clear push URL");
+  });
+
+  it("supports independent Fetch/Push URL editing and clearing custom push URLs", () => {
+    expect(source).toContain('kind: "clearpushurl"');
+    expect(source).toContain("push: editPush");
+    expect(source).not.toMatch(/kind:\s*"seturl"[\s\S]{0,80}push:\s*false/);
+    expect(source).toContain("Fetch URL");
+    expect(source).toContain("Push URL");
+    expect(source).toContain('editUrl = remote.push_url ?? remote.fetch_url ?? "";');
+    expect(source).toContain("`remote-seturl-${change.push ? \"push\" : \"fetch\"}-${change.name}`");
+    expect(source).toContain("Clear push URL");
   });
 });
 

@@ -36,8 +36,7 @@
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
-          "sha256": "0aa7b02867eddc4af9a70e7de5d2fbd633407be004942849f80d7542da4aa1a4",
-          "consumer_path": "contracts/lease.schema.md"
+          "sha256": "0aa7b02867eddc4af9a70e7de5d2fbd633407be004942849f80d7542da4aa1a4"
         },
         "contracts/verdict.cases.json": {
           "sha256": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",

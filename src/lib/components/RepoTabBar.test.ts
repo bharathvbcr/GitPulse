@@ -620,5 +620,68 @@ describe("RepoTabBar", () => {
       expect(stripMenu).toContain("Group all by parent folder");
       expect(stripMenu).toContain("Open repository…");
     });
+
+    it("reveals the inactive tab close button on keyboard focus-within and focus-visible", async () => {
+      await repoStore.openRepo("/repo/focus-close-a", { allowBroken: true, activate: true });
+      await repoStore.openRepo("/repo/focus-close-b", { allowBroken: true, activate: false });
+      try {
+        const { body } = render(RepoTabBar);
+        const closeButtons = [...body.matchAll(/<button\b[^>]*data-tab-close[^>]*>/g)].map((m) => m[0]);
+        expect(closeButtons.length).toBeGreaterThanOrEqual(2);
+        for (const button of closeButtons) {
+          expect(button).toContain("group-hover:opacity-100");
+          expect(button).toContain("group-focus-within:opacity-100");
+          expect(button).toContain("focus-visible:opacity-100");
+        }
+      } finally {
+        await repoStore.closeActiveTab();
+        await repoStore.closeActiveTab();
+      }
+    });
+
+    it("opens all four context menus via ContextMenu and Shift+F10 without intercepting bare F10", () => {
+      const shortcutFn = source.slice(
+        source.indexOf("function isContextMenuShortcut"),
+        source.indexOf("function resolveContextMenuPoint"),
+      );
+      expect(shortcutFn).toContain("if (e.ctrlKey || e.altKey || e.metaKey) return false;");
+      expect(shortcutFn).toContain('e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)');
+      // Bare F10 opens the Work view (viewShortcuts.ts) and must not be matched.
+      expect(shortcutFn).not.toMatch(/e\.key === "F10"\s*(?:\|\||\))/);
+
+      // Anchors keyboard menus to the focused opener element's bounds.
+      const pointFn = source.slice(
+        source.indexOf("function resolveContextMenuPoint"),
+        source.indexOf("function openStackMenu"),
+      );
+      expect(pointFn).toContain("fallbackEl?.getBoundingClientRect()");
+
+      // All four menu openers accept MouseEvent | KeyboardEvent.
+      expect(source).toContain("function openStackMenu(e: MouseEvent | KeyboardEvent");
+      expect(source).toContain("function onContext(e: MouseEvent | KeyboardEvent");
+      expect(source).toContain("function onGroupContext(e: MouseEvent | KeyboardEvent");
+      expect(source).toContain("function onStripContext(e: MouseEvent | KeyboardEvent");
+
+      // Wired into group header, repo tab, stack header, and tablist keydown handlers.
+      const groupKd = source.slice(source.indexOf("function onGroupKeydown"), source.indexOf("function focusTabById"));
+      expect(groupKd).toContain("if (isContextMenuShortcut(e))");
+      expect(groupKd).toContain("onGroupContext(e, info.group)");
+
+      const stackKd = source.slice(source.indexOf("function onStackKeydown"), source.indexOf("function onTablistKeydown"));
+      expect(stackKd).toContain("if (isContextMenuShortcut(e))");
+      expect(stackKd).toContain("openStackMenu(e, info)");
+
+      const tablistKd = source.slice(source.indexOf("function onTablistKeydown"), source.indexOf("async function closeTabFromKeyboard"));
+      expect(tablistKd).toContain("if (isContextMenuShortcut(e))");
+      expect(tablistKd).toContain("onStripContext(e)");
+
+      const repoTabSnippet = source.slice(source.indexOf("{#snippet repoTab"), source.indexOf("{#snippet stackHead"));
+      expect(repoTabSnippet).toContain("if (isContextMenuShortcut(e))");
+      expect(repoTabSnippet).toContain("onContext(e, tab.id)");
+      expect(repoTabSnippet).toContain("ContextMenu Shift+F10");
+
+      // Escape restores focus to the recorded opener.
+      expect(source).toContain("closeMenu({ restoreFocus: true })");
+    });
   });
 });

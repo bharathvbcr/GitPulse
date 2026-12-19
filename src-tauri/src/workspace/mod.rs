@@ -1,3 +1,4 @@
-//! Read-only workspace and MCP importers for migrating from external tools.
+//! Workspace importers and offline VM migration/rebinding.
 
 pub mod importers;
+pub mod migrate;
