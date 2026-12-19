@@ -211,6 +211,7 @@
     "allow-cmd-inbox-withdraw",
     "allow-cmd-insights-snapshot",
     "allow-cmd-last-fetch-at",
+    "allow-cmd-launch-preflight",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-tail",
     "allow-cmd-list-branches",

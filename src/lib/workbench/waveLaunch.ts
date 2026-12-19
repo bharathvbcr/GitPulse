@@ -160,11 +160,15 @@ export interface WaveDeps {
   /** Writes the record durably; a failure stops the wave. */
   persist(record: WaveRecord): Promise<void>;
   /**
-   * Paths already claimed by a run or a session, for a notice. Absent means
-   * none were read. A claim never holds a member back and is not called a
-   * collision; `unreadable` and `partial` say what the claim store could not give.
+   * Paths already claimed by another active run or session. Candidates whose
+   * scopes overlap these paths are excluded from the batch instead of launched.
    */
   heldPaths?(signal: AbortSignal): Promise<HeldRead>;
+  /**
+   * Per-candidate 3-layer preflight conflict verdicts (dirty worktree paths,
+   * active claims, 1-hop semantic dependencies, and ODB merge conflicts).
+   */
+  preflight?(candidates: readonly { id: string; files: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
   /** DAG dependency readiness by task id (`items.readiness`). Fail-closed when provided. */
   readiness?(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, ReadinessCheck>>;
   now(): number;
@@ -228,23 +232,36 @@ export interface Held { path: string; holder: string }
  * newest rows, lines skipped, a claim with no holder).
  */
 export interface HeldRead { held: readonly Held[]; unreadable?: string; partial?: string }
+/** Pre-execution 3-layer radar verdict for one candidate in a Wave Launch batch. */
+export interface CandidatePreflight {
+  blocked: boolean;
+  reason: string;
+  degraded?: string;
+}
 export interface BatchPlan {
   chosen: Candidate[];
   skipped: { id: string; title: string; reason: string }[];
-  /** Chosen candidates whose files another run or session has claimed. Told, never held back. */
+  /** Non-blocking notices for chosen candidates (e.g. degraded preflight coverage). */
   notices: { id: string; title: string; reason: string }[];
 }
 
 /**
  * The first `n` candidates, in rank order, whose scopes do not collide with
- * each other. A candidate with no readable scope is admitted only first, and
- * then nothing else is admitted beside it, so unknown never reads as disjoint.
- * Overlap between two members names the path. A path in `held` is "claimed by"
- * its holder: that is a notice on the candidate, not a collision and not a
- * reason to leave it out. Whether a claim from another run or batch should hold
- * a candidate back is an owner decision, and until it is made nothing does.
+ * each other, with active external claims (`held`), or with 3-layer preflight
+ * radar findings (`preflight`). A candidate with no readable scope is admitted
+ * only first, and then nothing else is admitted beside it, so unknown never
+ * reads as disjoint.
  */
-export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<string, readonly string[]>, n: number, excluded: ReadonlySet<string>, options: PathIdentityOptions = hostOptions(), held: readonly Held[] = [], readiness?: ReadonlyMap<string, ReadinessCheck>): BatchPlan {
+export function planBatch(
+  candidates: readonly Candidate[],
+  scopes: ReadonlyMap<string, readonly string[]>,
+  n: number,
+  excluded: ReadonlySet<string>,
+  options: PathIdentityOptions = hostOptions(),
+  held: readonly Held[] = [],
+  readiness?: ReadonlyMap<string, ReadinessCheck>,
+  preflight?: ReadonlyMap<string, CandidatePreflight>,
+): BatchPlan {
   const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
   // A scope with any entry that cannot be read is an unknown scope, which runs alone.
   const known = (id: string) => {
@@ -268,6 +285,16 @@ export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<
       }
     }
     const mine = known(candidate.id);
+    const claim = held.find((row) => scopesOverlap(mine, [row.path], options));
+    if (claim) {
+      skipped.push({ id: candidate.id, title: candidate.title, reason: `${claim.path} is claimed by ${claim.holder}` });
+      continue;
+    }
+    const verdict = preflight?.get(candidate.id);
+    if (verdict?.blocked) {
+      skipped.push({ id: candidate.id, title: candidate.title, reason: verdict.reason || "blocked by preflight conflict check" });
+      continue;
+    }
     const clash = chosen.find((other) => {
       const theirs = known(other.id);
       return mine.length === 0 || theirs.length === 0 || scopesOverlap(mine, theirs, options);
@@ -278,8 +305,9 @@ export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<
       skipped.push({ id: candidate.id, title: candidate.title, reason: unknown ? `its file scope is unknown next to "${clash.title}"` : path ? `its files overlap "${clash.title}" on ${path}` : `its files overlap "${clash.title}"` });
       continue;
     }
-    const claim = held.find((row) => scopesOverlap(mine, [row.path], options));
-    if (claim) notices.push({ id: candidate.id, title: candidate.title, reason: `${claim.path} is claimed by ${claim.holder}` });
+    if (verdict?.degraded) {
+      notices.push({ id: candidate.id, title: candidate.title, reason: verdict.degraded });
+    }
     chosen.push(candidate);
   }
   return { chosen, skipped, notices };
@@ -412,11 +440,14 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     const scopes = await deps.scopes(openIds, abort.signal);
     const readiness = deps.readiness ? await deps.readiness(openIds, abort.signal) : undefined;
     const claimed = deps.heldPaths ? await deps.heldPaths(abort.signal) : { held: [] };
-    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness);
+    const preflight = deps.preflight
+      ? await deps.preflight(open.map((c) => ({ id: c.id, files: scopes.get(c.id) ?? [] })), abort.signal)
+      : undefined;
+    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight);
     const members = plan.chosen.map((c) => member(c, deps));
     const base = caveat + (plan.skipped.length ? `Held back from this batch: ${plan.skipped.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "");
     const extras = [
-      plan.notices.length ? `Launched although another run or session has claimed a file: ${plan.notices.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "",
+      plan.notices.length ? `Preflight notices: ${plan.notices.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "",
       claimed.unreadable ? `File claims were not read (${claimed.unreadable}), so none were checked.` : "",
       claimed.partial ? `File claims were read in part (${claimed.partial}).` : "",
     ].filter(Boolean).join(" ");

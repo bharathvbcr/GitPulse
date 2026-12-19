@@ -251,6 +251,7 @@
     "allow-cmd-isolation-reconcile-lanes",
     "allow-cmd-isolation-set-policy",
     "allow-cmd-last-fetch-at",
+    "allow-cmd-launch-preflight",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-tail",
     "allow-cmd-list-branches",
