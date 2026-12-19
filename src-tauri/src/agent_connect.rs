@@ -129,6 +129,18 @@ pub struct CliRun {
 /// Runs an agent CLI. A trait so tests assert the exact argv without a binary.
 pub trait CliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String>;
+
+    /// Runs an agent CLI with additional environment variables (for example
+    /// `CLAUDE_CONFIG_DIR` when targeting a specific Claude Code profile).
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        envs: &[(&str, &str)],
+    ) -> Result<CliRun, String> {
+        let _ = envs;
+        self.run(program, args)
+    }
 }
 
 /// The real runner: bounded by a deadline and an output cap.
@@ -136,8 +148,20 @@ pub struct BoundedCliRunner;
 
 impl CliRunner for BoundedCliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+        self.run_with_env(program, args, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        envs: &[(&str, &str)],
+    ) -> Result<CliRun, String> {
         let mut cmd = Command::new(program);
         cmd.args(args);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
         // Run outside any repository, so a project-scoped `.mcp.json` in the
         // app's working directory cannot change what `mcp get` reports.
         cmd.current_dir(std::env::temp_dir());
@@ -276,7 +300,7 @@ impl AgentCliExt for IntegrationHost {
 const CLAUDE_PROFILE_NOTE: &str = "Connect runs `claude` with its default profile; if you start \
      Claude Code with CLAUDE_CONFIG_DIR, use Copy setup prompt from that session instead.";
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
@@ -299,7 +323,7 @@ fn shell_words(program: &str, args: &[String]) -> String {
     line
 }
 
-fn cap(text: &str) -> String {
+pub(crate) fn cap(text: &str) -> String {
     let text = text.trim();
     if text.chars().count() <= MESSAGE_CAP {
         return text.to_string();
@@ -329,11 +353,11 @@ fn link_dest_name(name: &str) -> String {
     }
 }
 
-fn link_path(home: &Path, name: &str) -> PathBuf {
+pub(crate) fn link_path(home: &Path, name: &str) -> PathBuf {
     home.join(".local").join("bin").join(link_dest_name(name))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
@@ -343,7 +367,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// What a link at `dest` to `source` is now, without touching anything, plus
 /// the line that would repoint a link Connect leaves alone.
-fn inspect_link(dest: &Path, source: &Path) -> (ConnectActionState, String, Vec<String>) {
+pub(crate) fn inspect_link(
+    dest: &Path,
+    source: &Path,
+) -> (ConnectActionState, String, Vec<String>) {
     let (state, detail) = inspect_link_state(dest, source);
     let repoint = state == ConnectActionState::Blocked
         && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
@@ -452,7 +479,7 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
     }
 }
 
-enum Registration {
+pub(crate) enum Registration {
     Absent,
     /// Registered with this app's command; `scope` as for `Different`.
     Current {
@@ -926,7 +953,7 @@ fn claude_command(output: &str) -> Option<String> {
 /// print a notice before it (a shell function around `claude` does here) and
 /// a hook can print a line after it, so the value is found at the first line
 /// that starts one and read alone, ignoring what follows.
-fn json_value(output: &str) -> Option<serde_json::Value> {
+pub(crate) fn json_value(output: &str) -> Option<serde_json::Value> {
     let mut offset = 0;
     for line in output.split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -953,14 +980,15 @@ fn codex_command(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn registration_for(
-    agent: Agent,
+pub(crate) fn registration_for_with_env(
+    agent: IntegrationHost,
     server_name: &str,
     program: &str,
     runner: &dyn CliRunner,
     command: &str,
+    envs: &[(&str, &str)],
 ) -> Registration {
-    let run = match runner.run(program, &agent.get_args_for(server_name)) {
+    let run = match runner.run_with_env(program, &agent.get_args_for(server_name), envs) {
         Ok(run) => run,
         Err(e) => return Registration::Unknown(e),
     };
@@ -997,7 +1025,17 @@ fn registration_for(
     }
 }
 
-fn is_legacy_mcp_command(command: &str) -> bool {
+fn registration_for(
+    agent: Agent,
+    server_name: &str,
+    program: &str,
+    runner: &dyn CliRunner,
+    command: &str,
+) -> Registration {
+    registration_for_with_env(agent, server_name, program, runner, command, &[])
+}
+
+pub(crate) fn is_legacy_mcp_command(command: &str) -> bool {
     let name = Path::new(command)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1008,7 +1046,7 @@ fn is_legacy_mcp_command(command: &str) -> bool {
     )
 }
 
-fn inspect_mcp_servers_json(
+pub(crate) fn inspect_mcp_servers_json(
     path: &Path,
     server_name: &str,
     expected_command: &str,
@@ -1192,7 +1230,7 @@ fn upsert_mcp_server_in_json(
     write_json_atomic(path, &root)
 }
 
-fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
+pub(crate) fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
     let mut root = read_json_object_for_write(path)?;
     let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
         return Ok(());
@@ -1333,7 +1371,7 @@ fn agy_plugin_entry_serves(entry: &serde_json::Value, server_name: &str) -> bool
     }
 }
 
-fn agy_validate_plugin(
+pub(crate) fn agy_validate_plugin(
     program: &str,
     plugin_dir: &Path,
     runner: &dyn CliRunner,
@@ -2336,7 +2374,7 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
     }
 }
 
-fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
+pub(crate) fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -2582,6 +2620,55 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
                 Err(format!("{} refused: {}", agent.label(), run.output.trim()))
             }
         }
+    }
+}
+
+/// Removes a duplicate bare `waylode` MCP registration in Claude Code (scoped
+/// to `claude_config_dir` when provided) so it does not duplicate the server
+/// already provided by the Waylode plugin. Only removes entries whose command
+/// resolves to `waylode-mcp` / `gitpulse-mcp`; foreign entries are left alone.
+pub(crate) fn apply_cleanup_duplicate(
+    program: &str,
+    runner: &dyn CliRunner,
+    claude_config_dir: Option<&Path>,
+) -> Result<bool, String> {
+    let dir_str = claude_config_dir.map(|p| p.to_string_lossy().into_owned());
+    let envs: Vec<(&str, &str)> = dir_str
+        .as_deref()
+        .map(|v| vec![("CLAUDE_CONFIG_DIR", v)])
+        .unwrap_or_default();
+    let reg = registration_for_with_env(
+        IntegrationHost::Claude,
+        SERVER_NAME,
+        program,
+        runner,
+        "waylode-mcp",
+        &envs,
+    );
+    let scope = match reg {
+        Registration::Current { scope } => scope,
+        Registration::Different { scope, command } if is_legacy_mcp_command(&command) => scope,
+        Registration::Absent => return Ok(false),
+        Registration::Different { command, .. } => {
+            return Err(format!(
+                "refusing to remove non-Waylode `{SERVER_NAME}` MCP entry (`{command}`)"
+            ));
+        }
+        Registration::Unknown(why) => {
+            return Err(format!(
+                "could not inspect Claude Code `{SERVER_NAME}` MCP entry: {why}"
+            ));
+        }
+    };
+    let remove_args = IntegrationHost::Claude.remove_args_for(SERVER_NAME, scope);
+    let run = runner.run_with_env(program, &remove_args, &envs)?;
+    if run.success {
+        Ok(true)
+    } else {
+        Err(format!(
+            "Claude Code refused to remove duplicate `{SERVER_NAME}` MCP entry: {}",
+            cap(&run.output)
+        ))
     }
 }
 

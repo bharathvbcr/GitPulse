@@ -48,6 +48,7 @@ pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
+pub mod plugin_bundle;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
