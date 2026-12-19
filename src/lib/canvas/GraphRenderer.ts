@@ -11,6 +11,7 @@ import {
   connectionTargetIndex,
 } from "./graphEdges";
 import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
+import { getLaneSegmentTable, upperBound } from "../graph/binaryGraph";
 
 export interface LaneConnection {
   from_lane: number;
@@ -756,43 +757,86 @@ export class GraphRenderer {
     // extends downward at one x; it breaks when the lane's colour changes (a
     // recycled column's next occupant) or its rows stop being contiguous.
     if (!options.emphasisOnly) {
-      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yCenter = calcY(i);
-        const yTop = yCenter - rowHeight / 2;
-        const yBottom = yCenter + rowHeight / 2;
-        scratchSeenLanes.length = 0;
+      const segTable = getLaneSegmentTable(rows);
+      if (segTable !== null) {
+        const endSeg = upperBound(segTable.startRow, renderEnd);
+        for (let s = endSeg - 1; s >= 0; s--) {
+          if (segTable.prefixMaxEnd[s] <= startIndex) break;
+          const segEnd = segTable.endRowExcl[s];
+          if (segEnd <= startIndex) continue;
+          const clampedStart = Math.max(startIndex, segTable.startRow[s]);
+          const clampedEnd = Math.min(renderEnd, segEnd, rows.length);
+          const lane = segTable.column[s];
+          const colorIndex = segTable.color[s];
+          const x = this.getLaneX(lane);
+          let runStart = -1;
+          for (let i = clampedStart; i < clampedEnd; i++) {
+            if (segTable.laneOfRow(i) === lane) {
+              if (runStart !== -1) {
+                scratchRuns.push(
+                  acquireRun(
+                    colorIndex,
+                    x,
+                    calcY(runStart) - rowHeight / 2,
+                    calcY(i - 1) + rowHeight / 2,
+                  ),
+                );
+                runStart = -1;
+              }
+            } else if (runStart === -1) {
+              runStart = i;
+            }
+          }
+          if (runStart !== -1) {
+            scratchRuns.push(
+              acquireRun(
+                colorIndex,
+                x,
+                calcY(runStart) - rowHeight / 2,
+                calcY(clampedEnd - 1) + rowHeight / 2,
+              ),
+            );
+          }
+        }
+      } else {
+        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+          const row = rows[i];
+          const yCenter = calcY(i);
+          const yTop = yCenter - rowHeight / 2;
+          const yBottom = yCenter + rowHeight / 2;
+          scratchSeenLanes.length = 0;
 
-        for (let l = 0; l < row.active_lanes.length; l++) {
-          const lane = row.active_lanes[l];
-          if (lane === row.lane) continue;
-          if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
-          const colorIndex = row.active_lane_colors[l] ?? lane;
-          const open = scratchOpenRuns.get(lane);
-          if (
-            open &&
-            open.colorIndex === colorIndex &&
-            Math.abs(open.yBottom - yTop) < 0.5
-          ) {
-            open.yBottom = yBottom;
-          } else {
-            if (open) scratchRuns.push(open);
-            scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+          for (let l = 0; l < row.active_lanes.length; l++) {
+            const lane = row.active_lanes[l];
+            if (lane === row.lane) continue;
+            if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
+            const colorIndex = row.active_lane_colors[l] ?? lane;
+            const open = scratchOpenRuns.get(lane);
+            if (
+              open &&
+              open.colorIndex === colorIndex &&
+              Math.abs(open.yBottom - yTop) < 0.5
+            ) {
+              open.yBottom = yBottom;
+            } else {
+              if (open) scratchRuns.push(open);
+              scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+            }
+          }
+          for (const [lane, run] of scratchOpenRuns) {
+            if (!scratchSeenLanes.includes(lane)) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
           }
         }
+        // Flush surviving runs and drain the map in the same pass: leaving
+        // entries here made releaseLaneScratch pool each of them twice, which
+        // aliased two lanes onto one recycled object on the next paint.
         for (const [lane, run] of scratchOpenRuns) {
-          if (!scratchSeenLanes.includes(lane)) {
-            scratchRuns.push(run);
-            scratchOpenRuns.delete(lane);
-          }
+          scratchRuns.push(run);
+          scratchOpenRuns.delete(lane);
         }
-      }
-      // Flush surviving runs and drain the map in the same pass: leaving
-      // entries here made releaseLaneScratch pool each of them twice, which
-      // aliased two lanes onto one recycled object on the next paint.
-      for (const [lane, run] of scratchOpenRuns) {
-        scratchRuns.push(run);
-        scratchOpenRuns.delete(lane);
       }
 
       const appearance = theme.appearance ?? "dark";

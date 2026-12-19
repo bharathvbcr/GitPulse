@@ -227,7 +227,8 @@ fn a_commit_graph_walk_shed_on_its_helper_thread_reaches_the_frontend_as_a_defer
     let error = tauri::async_runtime::block_on(cmd_get_commit_graph(
         root, 100, None, None, None, None, None, None,
     ))
-    .expect_err("the history walk is shed");
+    .err()
+    .expect("the history walk is shed");
     assert_eq!(
         error.kind,
         crate::ipc_error::IpcErrorKind::DeferredUnderLoad,
@@ -821,20 +822,34 @@ fn many_task_scopes_authenticate_the_repository_once() {
     );
 }
 
+fn decode_graph_response(response: tauri::ipc::Response) -> CommitGraphPayload {
+    use tauri::ipc::IpcResponse;
+    match response.body().expect("commit graph response body") {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+            decode_commit_graph_payload(&bytes).expect("decode binary commit graph response")
+        }
+        tauri::ipc::InvokeResponseBody::Json(text) => {
+            decode_commit_graph_payload(text.as_bytes()).expect("decode commit graph response")
+        }
+    }
+}
+
 #[test]
 fn an_empty_repository_graph_is_a_notice_not_a_fault() {
     let repo = crate::test_support::git_repo();
-    let payload = tauri::async_runtime::block_on(cmd_get_commit_graph(
-        repo.path().to_string_lossy().into_owned(),
-        100,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ))
-    .expect("empty repository graph must load");
+    let payload = decode_graph_response(
+        tauri::async_runtime::block_on(cmd_get_commit_graph(
+            repo.path().to_string_lossy().into_owned(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("empty repository graph must load"),
+    );
     assert!(payload.rows.is_empty(), "no commits to draw");
     assert!(payload.head_id.is_none());
     assert!(
@@ -866,17 +881,19 @@ fn an_unreadable_head_in_a_repository_with_commits_is_a_warning_not_no_commits()
         "not an object id\n",
     )
     .expect("corrupt the branch ref");
-    let payload = tauri::async_runtime::block_on(cmd_get_commit_graph(
-        repo.path().to_string_lossy().into_owned(),
-        100,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ))
-    .expect("a degraded HEAD must not fail the load");
+    let payload = decode_graph_response(
+        tauri::async_runtime::block_on(cmd_get_commit_graph(
+            repo.path().to_string_lossy().into_owned(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("a degraded HEAD must not fail the load"),
+    );
     assert!(
         payload
             .notices
@@ -902,17 +919,19 @@ fn an_orphan_branch_in_a_repository_with_commits_is_still_unborn() {
     let repo = crate::test_support::git_repo();
     crate::test_support::git_in(repo.path(), &["commit", "--allow-empty", "-m", "seed"]);
     crate::test_support::git_in(repo.path(), &["checkout", "--orphan", "fresh"]);
-    let payload = tauri::async_runtime::block_on(cmd_get_commit_graph(
-        repo.path().to_string_lossy().into_owned(),
-        100,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ))
-    .expect("orphan graph must load");
+    let payload = decode_graph_response(
+        tauri::async_runtime::block_on(cmd_get_commit_graph(
+            repo.path().to_string_lossy().into_owned(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("orphan graph must load"),
+    );
     assert!(
         payload.notices.iter().any(|n| n.contains("no commits yet")),
         "{:?}",

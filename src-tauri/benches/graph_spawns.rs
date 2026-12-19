@@ -35,7 +35,7 @@ const STACK_BRANCHES: usize = 20;
 const DEFAULT_PAGE: usize = 5_000;
 
 fn graph_page(path: &str) -> (u64, bool) {
-    let payload = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+    let response = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
         path.to_string(),
         DEFAULT_PAGE,
         None,
@@ -46,13 +46,20 @@ fn graph_page(path: &str) -> (u64, bool) {
         None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
+    let body = tauri::ipc::IpcResponse::body(response)
+        .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
+    let raw_bytes = match &body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+    };
+    let decoded = waylode_lib::graph::decode_graph_binary(raw_bytes)
+        .unwrap_or_else(|error| panic!("decode_graph_binary failed: {error}"));
     assert_eq!(
-        payload.rows.len(),
-        DEFAULT_PAGE,
+        decoded.row_count, DEFAULT_PAGE,
         "the default page came back short, so this run would time a partial answer"
     );
-    assert!(payload.has_more, "6,000 commits must report has_more");
-    (payload.rows.len() as u64, payload.has_more)
+    assert!(decoded.meta.has_more, "6,000 commits must report has_more");
+    (decoded.row_count as u64, decoded.meta.has_more)
 }
 
 fn stack_refresh(path: &str) -> (u64, u64) {

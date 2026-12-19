@@ -665,7 +665,7 @@ fn path_walk_rewrites_parents_to_the_nearest_surviving_ancestor() {
         rows[0].parent_ids
     );
 
-    let solved = LaneSolver::new(12).solve(&rows);
+    let solved = LaneSolver::new(12).solve(rows.to_vec());
     assert_eq!(solved.len(), 2);
     assert_eq!(
         solved[0].connections.len(),
@@ -737,7 +737,7 @@ fn path_walk_relinks_across_a_simplified_merge() {
         }
     }
 
-    let solved = LaneSolver::new(12).solve(&rows);
+    let solved = LaneSolver::new(12).solve(rows.to_vec());
     for row in &solved {
         if row.parent_ids.is_empty() {
             continue;

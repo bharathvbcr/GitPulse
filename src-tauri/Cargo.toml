@@ -106,6 +106,9 @@ serde_json = "1.0"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+# Fast non-cryptographic hashing for lane_solver lookup tables.
+# Pinned to the exact version already resolved in Cargo.lock (2.1.3), adding zero crates.
+rustc-hash = "2.1.3"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }

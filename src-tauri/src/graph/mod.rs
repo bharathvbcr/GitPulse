@@ -1,8 +1,13 @@
+pub mod binary;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
+pub use binary::{
+    decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
+    GraphPayloadMeta, LaneSegment,
+};
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
     MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
