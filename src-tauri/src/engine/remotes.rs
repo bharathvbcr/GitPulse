@@ -356,33 +356,57 @@ pub enum RemoteChange {
     Prune {
         name: String,
     },
+    /// Removes any custom push URL so future pushes follow the fetch URL.
+    ClearPushUrl {
+        name: String,
+    },
 }
 
 impl RemoteChange {
     /// The argv this change would execute, for the gate and the executor.
     ///
-    /// Borrowed from `self`. The executor runs `argv()` of the change as
-    /// resolved; the judge is shown `redacted().argv()`, which differs only in
-    /// carrying display URLs (see [`apply_with`]).
-    pub fn argv(&self) -> Vec<&str> {
+    /// The executor runs `argv()` of the change as resolved; the judge is shown
+    /// `redacted().argv()`, which differs only in carrying display URLs (see
+    /// [`apply_with`]).
+    pub fn argv(&self) -> Vec<String> {
         match self {
-            RemoteChange::Add { name, url } => vec!["git", "remote", "add", name, url],
-            RemoteChange::Remove { name } => vec!["git", "remote", "remove", name],
-            RemoteChange::Rename { name, new_name } => {
-                vec!["git", "remote", "rename", name, new_name]
+            RemoteChange::Add { name, url } => vec![
+                "git".into(),
+                "remote".into(),
+                "add".into(),
+                name.clone(),
+                url.clone(),
+            ],
+            RemoteChange::Remove { name } => {
+                vec!["git".into(), "remote".into(), "remove".into(), name.clone()]
             }
+            RemoteChange::Rename { name, new_name } => vec![
+                "git".into(),
+                "remote".into(),
+                "rename".into(),
+                name.clone(),
+                new_name.clone(),
+            ],
             RemoteChange::SetUrl {
                 name, url, push, ..
             } => {
-                let mut argv = vec!["git", "remote", "set-url"];
+                let mut argv = vec!["git".into(), "remote".into(), "set-url".into()];
                 if *push {
-                    argv.push("--push");
+                    argv.push("--push".into());
                 }
-                argv.push(name);
-                argv.push(url);
+                argv.push(name.clone());
+                argv.push(url.clone());
                 argv
             }
-            RemoteChange::Prune { name } => vec!["git", "remote", "prune", name],
+            RemoteChange::Prune { name } => {
+                vec!["git".into(), "remote".into(), "prune".into(), name.clone()]
+            }
+            RemoteChange::ClearPushUrl { name } => vec![
+                "git".into(),
+                "config".into(),
+                "--unset-all".into(),
+                format!("remote.{name}.pushurl"),
+            ],
         }
     }
 
@@ -437,7 +461,9 @@ impl RemoteChange {
                 validate_ref_name(name)?;
                 validate_clone_url(url)
             }
-            RemoteChange::Remove { name } | RemoteChange::Prune { name } => validate_ref_name(name),
+            RemoteChange::Remove { name }
+            | RemoteChange::Prune { name }
+            | RemoteChange::ClearPushUrl { name } => validate_ref_name(name),
             RemoteChange::Rename { name, new_name } => {
                 validate_ref_name(name)?;
                 validate_ref_name(new_name)?;
@@ -490,7 +516,8 @@ where
         }
         RemoteChange::Remove { name }
         | RemoteChange::SetUrl { name, .. }
-        | RemoteChange::Prune { name } => {
+        | RemoteChange::Prune { name }
+        | RemoteChange::ClearPushUrl { name } => {
             if !existing.iter().any(|e| e == name) {
                 return Err(format!("No remote named '{name}'").into());
             }
@@ -509,16 +536,36 @@ where
     // and the ledger row see the display form: scheme, host and path, never a
     // password or token. Only the argv that runs carries the credentialed URL.
     let judged = executed.redacted();
-    let verdict = judge(&judged.argv())?;
+    let judged_argv = judged.argv();
+    let judged_refs: Vec<&str> = judged_argv.iter().map(String::as_str).collect();
+    let verdict = judge(&judged_refs)?;
     let argv = executed.argv();
-    let output = if executed.is_network() {
-        git_text_network(repo.as_path(), &argv[1..])
+    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let output = if matches!(executed, RemoteChange::ClearPushUrl { .. }) {
+        let run = git_captured(repo.as_path(), &argv_refs[1..])
+            .map_err(|e| crate::ledger::redact::text(e.message()))?;
+        if run.success && run.incomplete.is_none() {
+            String::from_utf8_lossy(&run.stdout).into_owned()
+        } else if run.status_code == 5 && run.incomplete.is_none() && run.stderr.is_empty() {
+            // `git config --unset-all` exits 5 when the key is already absent;
+            // treating that as a clean no-op keeps clearing idempotent.
+            String::new()
+        } else {
+            let reason = match &run.incomplete {
+                Some(reason) => format!("git config {}", reason.describe()),
+                None => String::from_utf8_lossy(&run.stderr).trim().to_string(),
+            };
+            return Err(crate::ledger::redact::text(&reason).into());
+        }
+    } else if executed.is_network() {
+        git_text_network(repo.as_path(), &argv_refs[1..])
+            // git can echo the URL in a failure; the caller's error text is not a
+            // place for the credentialed form.
+            .map_err(|e| crate::ledger::redact::text(e.message()))?
     } else {
-        git_text(repo.as_path(), &argv[1..])
-    }
-    // git can echo the URL in a failure; the caller's error text is not a
-    // place for the credentialed form.
-    .map_err(|e| crate::ledger::redact::text(e.message()))?;
+        git_text(repo.as_path(), &argv_refs[1..])
+            .map_err(|e| crate::ledger::redact::text(e.message()))?
+    };
     let output = match warning {
         Some(warning) if output.trim().is_empty() => warning.to_string(),
         Some(warning) => format!("{output}\n{warning}"),
@@ -1080,6 +1127,253 @@ mod tests {
         assert!(warned.contains("credential helper"), "{warned}");
         let clean = add("b", "ssh://git@host/r.git");
         assert!(clean.is_empty(), "{clean}");
+    }
+
+    #[test]
+    fn clear_push_url_argv_validate_and_wire_shape() {
+        let change = RemoteChange::ClearPushUrl {
+            name: "origin".into(),
+        };
+        assert_eq!(
+            change.argv(),
+            vec!["git", "config", "--unset-all", "remote.origin.pushurl"]
+        );
+        assert!(change.validate().is_ok());
+        assert!(!change.is_network());
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({ "kind": "clearpushurl", "name": "origin" })
+        );
+        for bad in ["--exec=sh", "", "a..b", "with\0nul", "ends/", ".hidden"] {
+            let hostile = RemoteChange::ClearPushUrl { name: bad.into() };
+            assert!(
+                hostile.validate().is_err(),
+                "remote name {bad:?} must be refused before argv"
+            );
+        }
+    }
+
+    #[test]
+    fn set_url_push_updates_pushurl_independently_and_respects_drop_credentials() {
+        let dir = repo();
+        let path = dir.path().to_str().unwrap();
+        crate::test_support::git_in(
+            dir.path(),
+            &["remote", "add", "origin", "https://upstream.test/o/r.git"],
+        );
+
+        // Set a credentialed push URL without touching the fetch URL.
+        let set_push = RemoteChange::SetUrl {
+            name: "origin".into(),
+            url: "https://me:secret-tok@fork.test/me/r.git".into(),
+            push: true,
+            drop_credentials: false,
+        };
+        let output = apply_with(path, &set_push, |_| Ok(())).unwrap().1;
+        assert!(output.contains("credential helper"), "{output}");
+        assert_eq!(stored_url(&dir), "https://upstream.test/o/r.git");
+        let stored_push = git_text(dir.path(), &["config", "--get", "remote.origin.pushurl"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(stored_push, "https://me:secret-tok@fork.test/me/r.git");
+
+        let info = list(path).unwrap().remotes.remove(0);
+        assert_eq!(
+            info.fetch_url.as_deref(),
+            Some("https://upstream.test/o/r.git")
+        );
+        assert_eq!(
+            info.push_url.as_deref(),
+            Some("https://me@fork.test/me/r.git")
+        );
+        assert!(info.has_credentials);
+
+        // Submitting the redacted push display URL with drop_credentials: false keeps the secret
+        // and never shows the secret to the judge.
+        let judged = std::cell::RefCell::new(Vec::<String>::new());
+        let keep_push = RemoteChange::SetUrl {
+            name: "origin".into(),
+            url: "https://me@fork.test/me/r.git".into(),
+            push: true,
+            drop_credentials: false,
+        };
+        let output = apply_with(path, &keep_push, |argv| {
+            *judged.borrow_mut() = argv.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        })
+        .unwrap()
+        .1;
+        assert!(
+            output.is_empty(),
+            "unchanged display URL should not warn: {output}"
+        );
+        assert!(
+            judged.borrow().iter().all(|a| !a.contains("secret-tok")),
+            "judge must never see stored push credentials: {:?}",
+            judged.borrow()
+        );
+        let stored_push = git_text(dir.path(), &["config", "--get", "remote.origin.pushurl"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(stored_push, "https://me:secret-tok@fork.test/me/r.git");
+
+        // Submitting the redacted push display URL with drop_credentials: true strips the secret.
+        let drop_push = RemoteChange::SetUrl {
+            name: "origin".into(),
+            url: "https://me@fork.test/me/r.git".into(),
+            push: true,
+            drop_credentials: true,
+        };
+        apply_with(path, &drop_push, |_| Ok(())).unwrap();
+        let stored_push = git_text(dir.path(), &["config", "--get", "remote.origin.pushurl"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(stored_push, "https://me@fork.test/me/r.git");
+        assert!(!list(path).unwrap().remotes[0].has_credentials);
+    }
+
+    #[test]
+    fn clear_push_url_unsets_pushurl_handles_already_unset_and_rejects_missing_remote() {
+        let dir = repo();
+        let path = dir.path().to_str().unwrap();
+        crate::test_support::git_in(
+            dir.path(),
+            &["remote", "add", "origin", "https://upstream.test/o/r.git"],
+        );
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "ssh://git@fork.test/me/r.git",
+            ],
+        );
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                "ssh://git@mirror.test/me/r.git",
+            ],
+        );
+        assert!(list(path).unwrap().remotes[0].push_url.is_some());
+
+        // Clearing removes all pushurl entries while keeping the fetch URL intact.
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let clear = RemoteChange::ClearPushUrl {
+            name: "origin".into(),
+        };
+        apply_with(path, &clear, |argv| {
+            *seen.borrow_mut() = argv.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            vec!["git", "config", "--unset-all", "remote.origin.pushurl"]
+        );
+        let after = list(path).unwrap().remotes.remove(0);
+        assert_eq!(
+            after.fetch_url.as_deref(),
+            Some("https://upstream.test/o/r.git")
+        );
+        assert_eq!(after.push_url, None);
+
+        // Clearing again when no pushurl key exists (git exit status 5) succeeds cleanly.
+        let (_, output) = apply_with(path, &clear, |_| Ok(())).unwrap();
+        assert!(output.is_empty(), "{output}");
+
+        // Missing remote is still rejected under the repo lock.
+        let missing = RemoteChange::ClearPushUrl {
+            name: "ghost".into(),
+        };
+        let err = apply_with(path, &missing, |_| Ok(())).unwrap_err();
+        assert!(
+            err.message().contains("No remote named 'ghost'"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn apply_with_url_mutations_latency_across_ten_warm_runs() {
+        let dir = repo();
+        let path = dir.path().to_str().unwrap();
+        crate::test_support::git_in(
+            dir.path(),
+            &["remote", "add", "origin", "https://upstream.test/o/r.git"],
+        );
+
+        let measure = |label: &str, mut run_once: Box<dyn FnMut(usize)>| {
+            // 2 warmup runs
+            for i in 0..2 {
+                run_once(i);
+            }
+            let mut samples_us = Vec::with_capacity(10);
+            for i in 0..10 {
+                let start = std::time::Instant::now();
+                run_once(i + 2);
+                samples_us.push(start.elapsed().as_micros());
+            }
+            samples_us.sort_unstable();
+            let median_ms = (samples_us[4] + samples_us[5]) as f64 / 2000.0;
+            let min_ms = samples_us[0] as f64 / 1000.0;
+            let max_ms = samples_us[9] as f64 / 1000.0;
+            println!(
+                "BENCH {label}: median={median_ms:.2}ms min={min_ms:.2}ms max={max_ms:.2}ms spread={:.2}ms",
+                max_ms - min_ms
+            );
+        };
+
+        measure(
+            "SetUrl(push=false)",
+            Box::new(|i| {
+                let change = RemoteChange::SetUrl {
+                    name: "origin".into(),
+                    url: format!("https://upstream.test/o/r-{i}.git"),
+                    push: false,
+                    drop_credentials: false,
+                };
+                apply_with(path, &change, |_| Ok(())).unwrap();
+            }),
+        );
+
+        measure(
+            "SetUrl(push=true)",
+            Box::new(|i| {
+                let change = RemoteChange::SetUrl {
+                    name: "origin".into(),
+                    url: format!("ssh://git@fork.test/me/r-{i}.git"),
+                    push: true,
+                    drop_credentials: false,
+                };
+                apply_with(path, &change, |_| Ok(())).unwrap();
+            }),
+        );
+
+        measure(
+            "ClearPushUrl",
+            Box::new(|i| {
+                // Ensure a pushurl is set before each timed clear.
+                crate::test_support::git_in(
+                    dir.path(),
+                    &[
+                        "config",
+                        "remote.origin.pushurl",
+                        &format!("ssh://git@fork.test/me/clear-{i}.git"),
+                    ],
+                );
+                let change = RemoteChange::ClearPushUrl {
+                    name: "origin".into(),
+                };
+                apply_with(path, &change, |_| Ok(())).unwrap();
+            }),
+        );
     }
 
     /// No remote is an answer; a read that failed is not.
