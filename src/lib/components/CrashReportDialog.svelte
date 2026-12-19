@@ -241,7 +241,7 @@
     role="status"
     data-testid="crash-safe-mode-banner"
   >
-    <AlertTriangle size={16} class="text-warning shrink-0" />
+    <AlertTriangle size={16} class="text-warn shrink-0" />
     <span class="text-textMuted">{safeMode.reason ?? "Waylode started in safe mode after repeated crashes."}</span>
     <button type="button" class="gp-btn" data-size="sm" onclick={startNormally}>Start normally</button>
   </div>
@@ -338,7 +338,7 @@
             {:else if preflight.identity}
               Will post as <strong>@{preflight.identity}</strong>
             {:else}
-              <span class="text-warning">Couldn't tell which GitHub account will post{preflight.identity_error ? ": " + preflight.identity_error : ""}.</span>
+              <span class="text-warn">Couldn't tell which GitHub account will post{preflight.identity_error ? ": " + preflight.identity_error : ""}.</span>
             {/if}
           </div>
           {#if preflight}
@@ -360,12 +360,12 @@
               {:else if preflight.duplicates.status === "none"}
                 <span class="text-textMuted">No similar report was found.</span>
               {:else}
-                <span class="text-warning">Couldn't check for duplicates{preflight.duplicates.reason ? ": " + preflight.duplicates.reason : ""}.</span>
+                <span class="text-warn">Couldn't check for duplicates{preflight.duplicates.reason ? ": " + preflight.duplicates.reason : ""}.</span>
               {/if}
             </div>
           {/if}
           {#if blocked}
-            <p class="text-warning" role="status" data-testid="crash-report-blocked">{blocked} Use Open in browser instead.</p>
+            <p class="text-warn" role="status" data-testid="crash-report-blocked">{blocked} Use Open in browser instead.</p>
           {/if}
           <div>
             <div class="font-medium">Title</div>
@@ -377,7 +377,7 @@
           </div>
         {/if}
         {#if problem && step === "review"}
-          <p class="text-warning" role="status">A post would be refused: {problem}</p>
+          <p class="text-warn" role="status">A post would be refused: {problem}</p>
         {/if}
         {#if error}
           <p class="text-danger" role="alert" data-testid="crash-report-error">{error}</p>

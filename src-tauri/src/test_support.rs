@@ -1500,6 +1500,12 @@ mod hermetic_canary {
             "tool_config::default_config_dir",
             crate::tool_config::default_config_dir(),
         );
+        assert_under_root("path_layout::config_dir", crate::path_layout::config_dir());
+        assert_under_root("path_layout::state_dir", crate::path_layout::state_dir());
+        assert_under_root(
+            "path_layout::runtime_dir",
+            crate::path_layout::runtime_dir(),
+        );
         assert_under_root(
             "tool_config::default_cache_dir",
             crate::tool_config::default_cache_dir(),

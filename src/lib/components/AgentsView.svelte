@@ -1072,7 +1072,7 @@
         </div>
         <ul class="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto">
           {#each noteGroups as group (group.key)}
-            <li class="text-meta text-textSecondary min-w-0" role="status" data-gap-kind={group.kind}>
+            <li class="text-meta text-textMuted min-w-0" role="status" data-gap-kind={group.kind}>
               <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
               {#if group.labels.length > 1}
                 <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
@@ -1485,7 +1485,7 @@
                 </span>
               </th>
               {#if columnVisible("checkout")}
-                <td class="px-3 py-2 align-top text-textSecondary">{row.checkout}</td>
+                <td class="px-3 py-2 align-top text-textMuted">{row.checkout}</td>
               {/if}
               {#if columnVisible("presence")}
                 <td class="px-3 py-2 align-top" title={row.presenceDetail}>

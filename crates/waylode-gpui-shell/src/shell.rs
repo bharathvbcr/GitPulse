@@ -11,15 +11,19 @@
 //! wire protocol without requiring X11, Wayland, or WebKit2GTK.
 
 use crate::bridge::{
-    format_event_push_script, init_script, AccessibilityDisplay, BridgeCommand, BridgeEvent,
-    BridgeResponse, DirectBridge, FrontendLogEntry, HostLoadPulseEvent, IdleMemoryMode,
-    IdleMemorySettings, Transparency, BRIDGED_COMMANDS, BRIDGED_EVENTS,
+    format_event_push_script, format_ipc_reply_script, init_script, AccessibilityDisplay,
+    BridgeCommand, BridgeEvent, BridgeResponse, DirectBridge, FrontendLogEntry, HostLoadPulseEvent,
+    IdleMemoryMode, IdleMemorySettings, Transparency, BRIDGED_COMMANDS, BRIDGED_EVENTS,
 };
 use crate::handle::{extract_from_gpui_window, HostHandle, NativeHandleKind};
 use gpui::{div, Context, IntoElement, ParentElement, Render, Styled, Window};
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 /// Configuration for launching or testing the Stage 2 GPUI + `wry` shell.
 #[derive(Debug, Clone)]
@@ -73,12 +77,258 @@ impl std::fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
+/// Parses `--live-window` CLI arguments into a [`ShellConfig`].
+///
+/// Accepts `--live-window` plus an optional `--url <URL>` override (defaulting
+/// to [`ShellConfig::default`]'s `frontend_url`).
+pub fn parse_live_window_args(args: &[String]) -> Result<ShellConfig, String> {
+    let mut config = ShellConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--live-window" => {}
+            "--url" => {
+                i += 1;
+                let Some(url) = args.get(i) else {
+                    return Err("--url expects a non-empty URL".to_owned());
+                };
+                if url.trim().is_empty() {
+                    return Err("--url expects a non-empty URL".to_owned());
+                }
+                config.frontend_url = url.clone();
+            }
+            other => {
+                return Err(format!("unknown argument for --live-window: {other}"));
+            }
+        }
+        i += 1;
+    }
+    Ok(config)
+}
+
+struct ScriptQueueInner {
+    pending: VecDeque<String>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+/// Thread-safe producer handle for queueing JavaScript snippets (formatted IPC
+/// replies and pushed bridge events) to be evaluated on the UI thread.
+#[derive(Clone)]
+pub struct BridgeScriptSender {
+    inner: Arc<Mutex<ScriptQueueInner>>,
+}
+
+impl BridgeScriptSender {
+    /// Pushes a pre-formatted JavaScript snippet onto the queue and wakes any
+    /// UI-thread drainer without holding the queue lock across the wake.
+    ///
+    /// Returns `false` if the owning [`BridgeScriptQueue`] has already dropped.
+    pub fn push_script(&self, script: String) -> bool {
+        let waker = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed {
+                return false;
+            }
+            guard.pending.push_back(script);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    /// Formats a raw JSON reply envelope from [`DirectBridge::dispatch_wry_ipc`]
+    /// via [`format_ipc_reply_script`] and queues it for UI-thread evaluation.
+    ///
+    /// Malformed JSON payloads are logged and ignored rather than panicking.
+    pub fn enqueue_ipc_reply(&self, reply_json: &str) -> bool {
+        match format_ipc_reply_script(reply_json) {
+            Ok(script) => self.push_script(script),
+            Err(err) => {
+                eprintln!("waylode-gpui-shell: ignoring malformed IPC reply JSON: {err}");
+                false
+            }
+        }
+    }
+
+    /// Formats a typed [`BridgeEvent`] via [`format_event_push_script`] and
+    /// queues it for UI-thread evaluation.
+    pub fn enqueue_event(&self, event: &BridgeEvent) -> bool {
+        match format_event_push_script(event) {
+            Ok(script) => self.push_script(script),
+            Err(err) => {
+                eprintln!(
+                    "waylode-gpui-shell: failed to format event push script for {}: {err}",
+                    event.channel()
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Async wakeup handle paired with [`BridgeScriptQueue`] so GPUI's foreground
+/// executor can await new scripts without busy-polling.
+#[derive(Clone)]
+pub struct ScriptQueueSignal {
+    inner: Arc<Mutex<ScriptQueueInner>>,
+}
+
+impl ScriptQueueSignal {
+    /// Resolves to `true` when at least one script is queued, or `false` once
+    /// the owning [`BridgeScriptQueue`] has dropped.
+    #[must_use]
+    pub fn wait_for_scripts(&self) -> WaitForScripts {
+        WaitForScripts {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// Future returned by [`ScriptQueueSignal::wait_for_scripts`].
+pub struct WaitForScripts {
+    inner: Arc<Mutex<ScriptQueueInner>>,
+}
+
+impl Future for WaitForScripts {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.pending.is_empty() {
+            return Poll::Ready(true);
+        }
+        if guard.closed {
+            return Poll::Ready(false);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// UI-thread script queue subscribed to a [`DirectBridge`].
+///
+/// Both `wry` IPC handler replies and pushed [`BridgeEvent`] notifications are
+/// enqueued into this queue from arbitrary threads and drained on the main UI
+/// thread via [`Self::drain_with`] without holding any mutex lock during script
+/// evaluation. Dropping the queue unsubscribes its [`DirectBridge`] listener
+/// and signals any waiting foreground task to exit.
+pub struct BridgeScriptQueue {
+    bridge: DirectBridge,
+    sub_id: u64,
+    inner: Arc<Mutex<ScriptQueueInner>>,
+}
+
+impl BridgeScriptQueue {
+    /// Creates a new script queue subscribed to `bridge` for typed event pushes.
+    #[must_use]
+    pub fn new(bridge: DirectBridge) -> Self {
+        let inner = Arc::new(Mutex::new(ScriptQueueInner {
+            pending: VecDeque::new(),
+            closed: false,
+            waker: None,
+        }));
+        let event_sender = BridgeScriptSender {
+            inner: Arc::clone(&inner),
+        };
+        let sub_id = bridge.subscribe(Arc::new(move |event| {
+            let _ = event_sender.enqueue_event(event);
+        }));
+        Self {
+            bridge,
+            sub_id,
+            inner,
+        }
+    }
+
+    /// Returns a cloneable, thread-safe producer handle for `wry` IPC callbacks.
+    #[must_use]
+    pub fn sender(&self) -> BridgeScriptSender {
+        BridgeScriptSender {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns an async wakeup handle for the UI-thread drain loop.
+    #[must_use]
+    pub fn signal(&self) -> ScriptQueueSignal {
+        ScriptQueueSignal {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Returns the number of scripts currently queued.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .len()
+    }
+
+    /// Drains all currently queued scripts in FIFO order and invokes `eval` on
+    /// each script **after** releasing the internal queue mutex.
+    pub fn drain_with<F: FnMut(&str)>(&self, mut eval: F) -> usize {
+        let scripts = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.pending)
+        };
+        let count = scripts.len();
+        for script in scripts {
+            eval(&script);
+        }
+        count
+    }
+}
+
+impl Drop for BridgeScriptQueue {
+    fn drop(&mut self) {
+        self.bridge.unsubscribe(self.sub_id);
+        let waker = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            guard.pending.clear();
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
 /// GPUI root view that owns the [`DirectBridge`] handle and provides the host
 /// chrome container into which the `wry` child webview is embedded.
 pub struct ShellRoot {
     config: ShellConfig,
     bridge: DirectBridge,
     attached_handle: Option<NativeHandleKind>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "native-webview")
+    ))]
+    webview: Option<WryWebviewHandle>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "native-webview")
+    ))]
+    _script_pump: Option<gpui::Task<()>>,
 }
 
 impl ShellRoot {
@@ -89,6 +339,18 @@ impl ShellRoot {
             config,
             bridge,
             attached_handle: None,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", feature = "native-webview")
+            ))]
+            webview: None,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "windows",
+                all(target_os = "linux", feature = "native-webview")
+            ))]
+            _script_pump: None,
         }
     }
 
@@ -117,15 +379,112 @@ impl ShellRoot {
     pub const fn attached_handle(&self) -> Option<NativeHandleKind> {
         self.attached_handle
     }
+
+    /// Attaches a live `wry` child webview to `window` and spawns the UI-thread
+    /// script drain task so IPC replies and bridge events are evaluated on the
+    /// main thread without holding locks.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "native-webview")
+    ))]
+    pub fn attach_live_webview(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ShellError> {
+        let _ = self.bind_window_handle(window)?;
+        let handle = attach_wry_webview(window, &self.config, self.bridge.clone())?;
+        let signal = handle.script_signal();
+        self.webview = Some(handle);
+        self._script_pump = Some(cx.spawn(async move |this, cx| {
+            while signal.wait_for_scripts().await {
+                if this
+                    .update(cx, |root, _cx| {
+                        root.drain_webview_scripts();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    /// Drains any queued IPC reply and event scripts on the UI thread.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", feature = "native-webview")
+    ))]
+    pub fn drain_webview_scripts(&self) -> usize {
+        self.webview
+            .as_ref()
+            .map_or(0, WryWebviewHandle::drain_scripts)
+    }
 }
 
 impl Render for ShellRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", feature = "native-webview")
+        ))]
+        {
+            let _ = self.drain_webview_scripts();
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.config.title.clone())
+    }
+}
+
+/// Owned handle to a live `wry::WebView` child paired with its UI-thread
+/// [`BridgeScriptQueue`].
+///
+/// Dropping this handle drops the `wry::WebView` on the UI thread and
+/// unsubscribes the [`DirectBridge`] event listener.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", feature = "native-webview")
+))]
+pub struct WryWebviewHandle {
+    webview: wry::WebView,
+    queue: BridgeScriptQueue,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", feature = "native-webview")
+))]
+impl WryWebviewHandle {
+    /// Drains all queued IPC reply and event push scripts on the UI thread via
+    /// `wry::WebView::evaluate_script` without holding any mutex lock.
+    pub fn drain_scripts(&self) -> usize {
+        self.queue.drain_with(|script| {
+            if let Err(err) = self.webview.evaluate_script(script) {
+                eprintln!("waylode-gpui-shell: evaluate_script failed: {err}");
+            }
+        })
+    }
+
+    /// Returns an async wakeup handle for driving [`Self::drain_scripts`] on
+    /// GPUI's foreground executor.
+    #[must_use]
+    pub fn script_signal(&self) -> ScriptQueueSignal {
+        self.queue.signal()
+    }
+
+    /// Returns a reference to the underlying `wry::WebView`.
+    #[must_use]
+    pub fn webview(&self) -> &wry::WebView {
+        &self.webview
     }
 }
 
@@ -143,7 +502,7 @@ pub fn attach_wry_webview(
     window: &Window,
     config: &ShellConfig,
     bridge: DirectBridge,
-) -> Result<wry::WebView, ShellError> {
+) -> Result<WryWebviewHandle, ShellError> {
     let host_handle = extract_from_gpui_window(window)
         .map_err(|err| ShellError::WindowHandleUnavailable(err.to_string()))?;
     if !host_handle.supports_live_wry_child() {
@@ -151,16 +510,19 @@ pub fn attach_wry_webview(
             host_handle.attachment_note(),
         ));
     }
-    let ipc_bridge = bridge.clone();
+    let queue = BridgeScriptQueue::new(bridge.clone());
+    let ipc_sender = queue.sender();
+    let ipc_bridge = bridge;
     let webview = wry::WebViewBuilder::new()
         .with_url(&config.frontend_url)
         .with_initialization_script(init_script())
         .with_ipc_handler(move |request| {
-            let _reply = ipc_bridge.dispatch_wry_ipc(request.body());
+            let reply = ipc_bridge.dispatch_wry_ipc(request.body());
+            let _ = ipc_sender.enqueue_ipc_reply(&reply);
         })
         .build_as_child(&host_handle)
         .map_err(|err| ShellError::WebviewBuildFailed(err.to_string()))?;
-    Ok(webview)
+    Ok(WryWebviewHandle { webview, queue })
 }
 
 /// Headless fallback when built on Linux without `--features native-webview`
@@ -175,6 +537,70 @@ pub fn attach_wry_webview(
         .map_err(|err| ShellError::WindowHandleUnavailable(err.to_string()))?;
     Err(ShellError::NativeWebviewDisabled(
         host_handle.attachment_note(),
+    ))
+}
+
+/// Launches a live GPUI window hosting [`ShellRoot`] with an attached `wry`
+/// child webview pointing at `config.frontend_url`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", feature = "native-webview")
+))]
+pub fn launch_live_window(config: ShellConfig) -> Result<(), ShellError> {
+    use gpui::{px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+
+    let bridge = DirectBridge::default();
+    let launch_error: Arc<Mutex<Option<ShellError>>> = Arc::new(Mutex::new(None));
+    let launch_error_cb = Arc::clone(&launch_error);
+
+    gpui_platform::application().run(move |cx: &mut gpui::App| {
+        let bounds = Bounds::centered(None, size(px(config.width), px(config.height)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(config.title.clone().into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let window_config = config.clone();
+        let window_bridge = bridge.clone();
+        let err_slot = Arc::clone(&launch_error_cb);
+
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut root = ShellRoot::new(window_config.clone(), window_bridge.clone());
+                if let Err(err) = root.attach_live_webview(window, cx) {
+                    eprintln!("waylode-gpui-shell: failed to attach wry webview: {err}");
+                    *err_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+                }
+                root
+            })
+        })
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+
+    if let Some(err) = launch_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Headless Linux build cannot open a live native webview window without
+/// `--features native-webview`.
+#[cfg(all(target_os = "linux", not(feature = "native-webview")))]
+pub fn launch_live_window(_config: ShellConfig) -> Result<(), ShellError> {
+    Err(ShellError::NativeWebviewDisabled(
+        "Linux live-window mode requires building with `--features native-webview` (libwebkit2gtk-4.1-dev + GTK3 + display server)",
     ))
 }
 
@@ -371,5 +797,99 @@ mod tests {
         let root = ShellRoot::new(ShellConfig::default(), DirectBridge::default());
         assert_eq!(root.attached_handle(), None);
         assert!(root.config().title.contains("GPUI"));
+    }
+
+    #[test]
+    fn script_queue_drains_ipc_replies_and_events_and_unsubscribes_on_drop() {
+        let bridge = DirectBridge::default();
+        let queue = BridgeScriptQueue::new(bridge.clone());
+        let sender = queue.sender();
+
+        let reply = bridge.dispatch_wry_ipc(r#"{"id":42,"cmd":"cmd_host_platform","args":null}"#);
+        assert!(sender.enqueue_ipc_reply(&reply));
+
+        let pulse = BridgeEvent::HostLoadPulse(HostLoadPulseEvent {
+            state: "fresh".to_owned(),
+            pressure: "warn".to_owned(),
+            level: Some("warn".to_owned()),
+            age_ms: Some(10),
+            enabled: true,
+            compressor_thrash: false,
+            cpu_pct: Some(25.0),
+            mem_used_bytes: Some(8_000_000_000),
+            mem_total_bytes: Some(16_000_000_000),
+            seq: 7,
+        });
+        assert_eq!(bridge.emit(&pulse), 1);
+
+        let a11y = BridgeEvent::AccessibilityDisplayChanged(AccessibilityDisplay {
+            reduce_transparency: Transparency::Reduced,
+            reason: None,
+            seq: 8,
+        });
+        assert_eq!(bridge.emit(&a11y), 1);
+
+        // Malformed reply JSON is ignored without panicking.
+        assert!(!sender.enqueue_ipc_reply("{malformed"));
+        assert_eq!(queue.pending_len(), 3);
+
+        // Verify drain_with releases the queue lock before calling eval by
+        // re-entrantly pushing a follow-up script inside the callback.
+        let mut evaluated = Vec::new();
+        let drained = queue.drain_with(|script| {
+            evaluated.push(script.to_owned());
+            if evaluated.len() == 1 {
+                assert!(sender.enqueue_ipc_reply(r#"{"id":43,"ok":true,"data":null}"#));
+            }
+        });
+        assert_eq!(drained, 3);
+        assert!(evaluated[0].contains("__resolve("));
+        assert!(evaluated[0].contains(r#""id":42"#));
+        assert!(evaluated[1].contains("__emit(\"host-load-pulse\""));
+        assert!(evaluated[2].contains("__emit(\"gitpulse-accessibility-display\""));
+
+        let mut follow_up = Vec::new();
+        assert_eq!(queue.drain_with(|s| follow_up.push(s.to_owned())), 1);
+        assert!(follow_up[0].contains(r#""id":43"#));
+
+        // Dropping the queue unsubscribes its DirectBridge listener and closes the sender.
+        drop(queue);
+        assert_eq!(bridge.emit(&pulse), 0);
+        assert!(!sender.enqueue_ipc_reply(&reply));
+    }
+
+    #[test]
+    fn parses_live_window_cli_arguments_and_rejects_invalid_flags() {
+        let default_cfg = parse_live_window_args(&["--live-window".to_owned()])
+            .expect("default live-window config");
+        assert_eq!(default_cfg.frontend_url, "http://127.0.0.1:1420");
+
+        let custom_cfg = parse_live_window_args(&[
+            "--live-window".to_owned(),
+            "--url".to_owned(),
+            "http://127.0.0.1:5173".to_owned(),
+        ])
+        .expect("custom url live-window config");
+        assert_eq!(custom_cfg.frontend_url, "http://127.0.0.1:5173");
+
+        assert!(parse_live_window_args(&["--live-window".to_owned(), "--url".to_owned()]).is_err());
+        assert!(parse_live_window_args(&[
+            "--live-window".to_owned(),
+            "--url".to_owned(),
+            "   ".to_owned(),
+        ])
+        .is_err());
+        assert!(
+            parse_live_window_args(&["--live-window".to_owned(), "--bogus".to_owned(),]).is_err()
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "native-webview")))]
+    #[test]
+    fn launch_live_window_reports_native_webview_disabled_on_headless_linux() {
+        let err = launch_live_window(ShellConfig::default())
+            .expect_err("headless linux must return NativeWebviewDisabled");
+        assert!(matches!(err, ShellError::NativeWebviewDisabled(_)));
+        assert!(err.to_string().contains("native-webview"));
     }
 }

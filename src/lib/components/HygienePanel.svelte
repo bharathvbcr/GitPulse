@@ -153,7 +153,7 @@
     <button class="gp-btn shrink-0" data-size="sm" onclick={scanCaches} disabled={scanning || executing || busy}><RefreshCw size={12} class={scanning ? "animate-spin" : ""} />{scanning ? "Inspecting…" : "Inspect shared caches"}</button>
   </div>
 
-  <div class="space-y-2 rounded-xl bg-surface/50 p-3 text-xs text-textSecondary">
+  <div class="space-y-2 rounded-xl bg-surface/50 p-3 text-xs text-textMuted">
     <label class="flex flex-wrap items-center gap-2"><Clock size={12} /> Previews in this repository keep output modified within
       <select aria-label="Retention for this repository" class="gp-select" bind:value={override.retentionDays} onchange={persistOverride} disabled={busy || executing}>
         <option value={null}>Use the default · {defaults.retentionDays} days</option>
@@ -191,7 +191,7 @@
   <p class="text-xs text-textMuted">Cleanup checks ignore rules, tracked files, producer markers, modification times and open files. Stop builds first. Recent output, environments and persistent state are preserved.</p>
 
   {#if error}<p role="alert" class="gp-notice" data-tone="danger">{error}</p>{/if}
-  {#if notice}<p role="status" class="text-xs text-textSecondary">{notice}</p>{/if}
+  {#if notice}<p role="status" class="text-xs text-textMuted">{notice}</p>{/if}
   {#if result}
     <div role="status" class="rounded-xl bg-surface p-3 text-xs space-y-1">
       <strong class={result.success ? "text-ok" : "text-warn"}>{result.success ? "Maintenance completed" : "Maintenance incomplete"}</strong>
@@ -214,7 +214,7 @@
   {/if}
 
   <details open>
-    <summary class="cursor-pointer text-xs font-semibold text-textSecondary">Repository output ({report.artifacts.length} shown)</summary>
+    <summary class="cursor-pointer text-xs font-semibold text-textMuted">Repository output ({report.artifacts.length} shown)</summary>
     {#if report.scan.truncated}<p class="mt-2 text-xs text-warn">Inventory is partial. Every selected directory must pass a separate complete inspection.</p>{/if}
     <div class="mt-2 space-y-2">
       {#each previewSlice(report.artifacts, expandedLists.artifacts, LIST_PREVIEW_ROWS) as artifact (artifact.path)}
@@ -235,13 +235,13 @@
   </details>
   {#if inventory}
     <div class="space-y-3">
-      <h4 class="text-xs font-semibold text-textSecondary">Shared caches and profile backups · measured {new Date(inventory.measured_at * 1000).toLocaleString()}</h4>
+      <h4 class="text-xs font-semibold text-textMuted">Shared caches and profile backups · measured {new Date(inventory.measured_at * 1000).toLocaleString()}</h4>
       {#each previewSlice(inventory.entries, expandedLists.entries, LIST_PREVIEW_ROWS) as entry (entry.id)}
         <div class="rounded-xl bg-surface/60 p-3 text-xs space-y-1">
           <div class="flex items-center justify-between gap-2"><strong>{entry.label}</strong><span class="font-mono">{entry.bytes === null ? "Not measured" : humanBytes(entry.bytes)}</span></div>
           {#if entry.path}<p class="break-all font-mono text-textMuted">{entry.path}</p>{/if}
           {#if entry.modified_at !== null}<p class="text-textMuted">Modified {new Date(entry.modified_at * 1000).toLocaleString()} · {Math.max(0, Math.floor((Date.now() / 1000 - entry.modified_at) / 86400))} days old</p>{/if}
-          <p class="text-textSecondary">{entry.note}</p>
+          <p class="text-textMuted">{entry.note}</p>
           {#if entry.error}<p class="text-warn">Unavailable: {entry.error}</p>{/if}
           {#if entry.action}<button class="gp-btn mt-2" disabled={busy || executing || scanning} onclick={() => preview(`${entry.confirm_only ? "backup" : "cache"}:${entry.id}`)}>{entry.action}…</button>{/if}
         </div>

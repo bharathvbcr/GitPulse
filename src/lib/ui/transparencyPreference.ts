@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import { isGpuiShell, listenBridgeEvent } from "../ipc/gpuiEvents";
 import { isTauri } from "../platform";
 
 /**
@@ -94,7 +95,11 @@ function nativeSource(): TransparencySource {
   return {
     read: () => invoke<AccessibilityDisplay>(ACCESSIBILITY_COMMAND),
     subscribe: (receive) =>
-      listen<AccessibilityDisplay>(ACCESSIBILITY_EVENT, ({ payload }) => receive(payload)),
+      listenBridgeEvent<AccessibilityDisplay>(
+        ACCESSIBILITY_EVENT,
+        ({ payload }) => receive(payload),
+        listen,
+      ),
     onRecheck: (recheck) => {
       if (typeof window === "undefined") return () => {};
       window.addEventListener("focus", recheck);
@@ -123,7 +128,7 @@ function isDisplay(value: unknown): value is AccessibilityDisplay {
  * attribute is left alone for a harness or test to set.
  */
 export async function installTransparencyPreference(
-  source: TransparencySource | null = isTauri() ? nativeSource() : null,
+  source: TransparencySource | null = isTauri() || isGpuiShell() ? nativeSource() : null,
 ): Promise<() => void> {
   if (!source) return () => {};
   let applied = -1;

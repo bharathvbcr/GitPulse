@@ -1,0 +1,394 @@
+//! Bridge release migration handoff for core `GitPulse`.
+//!
+//! Writes an atomic `0600` receipt at `~/.config/waylode/migration-state.json`
+//! (refusing symlinks via `O_NOFOLLOW`) recording:
+//! - read-only SHA-256 checksums of existing `~/.config/waylode` config files
+//!   (never deleting or overwriting user data);
+//! - non-interactive inventory of OS keychain services (`dev.vbcr.waylode.*`
+//!   and `com.gitpulse.remote.signing`);
+//! - source signing mode (`ad-hoc` vs `developer-id`) and a handoff notice
+//!   directing users to the Developer ID signed unified `Waylode` release.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Migration receipt filename inside `~/.config/waylode/`.
+pub const MIGRATION_STATE_FILE: &str = "migration-state.json";
+
+/// Schema version for [`MigrationReceipt`].
+pub const MIGRATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
+
+/// Canonical download URL for the Developer ID signed unified Waylode release.
+pub const UNIFIED_WAYLODE_DOWNLOAD_URL: &str = "https://github.com/bharathvbcr/GitPulse/releases";
+
+/// Keychain services inventoried by the bridge release for first-launch health
+/// verification in the unified signed build.
+pub const KNOWN_KEYCHAIN_SERVICES: &[&str] = &[
+    "dev.vbcr.waylode.account-session",
+    "dev.vbcr.waylode.device-keys",
+    "dev.vbcr.waylode.team-secrets",
+    "dev.vbcr.waylode.connectors",
+    "dev.vbcr.waylode.email-sync",
+    "com.gitpulse.remote.signing",
+];
+
+/// Non-interactive probe result for a single OS keychain service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeychainProbeOutcome {
+    Readable,
+    NotFound,
+    AclMismatch { detail: String },
+    Unavailable { detail: String },
+}
+
+impl KeychainProbeOutcome {
+    fn status_label(&self) -> &'static str {
+        match self {
+            Self::Readable => "readable",
+            Self::NotFound => "not_found",
+            Self::AclMismatch { .. } => "acl_mismatch",
+            Self::Unavailable { .. } => "unavailable",
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Readable | Self::NotFound => None,
+            Self::AclMismatch { detail } | Self::Unavailable { detail } => Some(detail.clone()),
+        }
+    }
+}
+
+/// Recorded state of one keychain service in the migration receipt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeychainServiceRecord {
+    pub service: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Atomic receipt written by the bridge release under
+/// `~/.config/waylode/migration-state.json` (`0600`, `O_NOFOLLOW`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MigrationReceipt {
+    pub schema_version: u32,
+    pub created_at_unix: u64,
+    pub source_app_version: String,
+    pub source_signing_mode: String,
+    pub target_download_url: String,
+    pub handoff_notice: String,
+    pub config_checksums: BTreeMap<String, String>,
+    pub keychain_services: Vec<KeychainServiceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_app_version: Option<String>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn refuse_if_symlink(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink at '{}' (O_NOFOLLOW)",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to stat '{}': {err}", path.display())),
+    }
+}
+
+/// Reads a regular file into a UTF-8 string, refusing symlinks with `O_NOFOLLOW`
+/// on Unix.
+fn read_regular_file_string(path: &Path) -> Result<String, String> {
+    refuse_if_symlink(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    Ok(buf)
+}
+
+/// Writes `bytes` atomically to `path` with `0600` permissions on Unix and
+/// `O_NOFOLLOW` symlink refusal.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    refuse_if_symlink(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid target path '{}'", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("migration-state"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("failed to write temp file '{}': {e}", tmp_path.display())
+        })?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to chmod temp file '{}': {e}", tmp_path.display())
+            },
+        )?;
+    }
+
+    // Re-check destination for symlink right before atomic rename.
+    refuse_if_symlink(path)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed to atomically replace '{}': {e}", path.display())
+    })
+}
+
+/// Classifies `codesign -dv --verbose=2` output into `"ad-hoc"`,
+/// `"developer-id"`, or `"unknown"`.
+pub fn classify_codesign_authority(codesign_output: &str) -> &'static str {
+    let lower = codesign_output.to_ascii_lowercase();
+    if lower.contains("signature=adhoc") || lower.contains("ad-hoc") {
+        "ad-hoc"
+    } else if lower.contains("authority=developer id application:") {
+        "developer-id"
+    } else {
+        "unknown"
+    }
+}
+
+/// Detects whether the running binary is ad-hoc signed or Developer ID signed.
+pub fn detect_signing_mode() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(out) = std::process::Command::new("/usr/bin/codesign")
+                .args(["-dv", "--verbose=2"])
+                .arg(&exe)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return classify_codesign_authority(&combined);
+            }
+        }
+        "unknown"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "non-macos"
+    }
+}
+
+/// Computes read-only SHA-256 digests of regular files directly under
+/// `config_dir` (excluding `migration-state.json`). Never modifies or deletes
+/// any file and skips symlinks.
+fn snapshot_config_checksums(config_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut checksums = BTreeMap::new();
+    let entries = match std::fs::read_dir(config_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(checksums),
+        Err(err) => {
+            return Err(format!(
+                "failed to list config dir '{}': {err}",
+                config_dir.display()
+            ));
+        }
+    };
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read config dir entry: {e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == MIGRATION_STATE_FILE || name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let content = read_regular_file_string(&path)?;
+        checksums.insert(name, sha256_hex(content.as_bytes()));
+    }
+
+    Ok(checksums)
+}
+
+fn inventory_keychain_services(
+    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
+) -> Vec<KeychainServiceRecord> {
+    KNOWN_KEYCHAIN_SERVICES
+        .iter()
+        .map(|service| {
+            let outcome = probe(service);
+            KeychainServiceRecord {
+                service: (*service).to_string(),
+                status: outcome.status_label().to_string(),
+                detail: outcome.detail(),
+            }
+        })
+        .collect()
+}
+
+/// Writes `~/.config/waylode/migration-state.json` atomically (`0600`,
+/// `O_NOFOLLOW`) on behalf of the bridge release.
+///
+/// Replay-safe: if a valid receipt already exists at `config_dir`, it is
+/// returned unchanged without clobbering the original baseline checksums or
+/// timestamp.
+pub fn write_bridge_receipt(
+    config_dir: &Path,
+    app_version: &str,
+    signing_mode: &str,
+    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
+) -> Result<MigrationReceipt, String> {
+    let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
+    if refuse_if_symlink(&receipt_path)? {
+        let existing_raw = read_regular_file_string(&receipt_path)?;
+        let existing: MigrationReceipt = serde_json::from_str(&existing_raw)
+            .map_err(|e| format!("malformed existing migration-state.json: {e}"))?;
+        return Ok(existing);
+    }
+
+    let config_checksums = snapshot_config_checksums(config_dir)?;
+    let keychain_services = inventory_keychain_services(probe);
+
+    let receipt = MigrationReceipt {
+        schema_version: MIGRATION_RECEIPT_SCHEMA_VERSION,
+        created_at_unix: now_unix_secs(),
+        source_app_version: app_version.trim().to_string(),
+        source_signing_mode: signing_mode.trim().to_string(),
+        target_download_url: UNIFIED_WAYLODE_DOWNLOAD_URL.to_string(),
+        handoff_notice: format!(
+            "Install the Developer ID signed Waylode release from {UNIFIED_WAYLODE_DOWNLOAD_URL}. \
+             Your configuration under ~/.config/waylode and OS keychain items have been preserved."
+        ),
+        config_checksums,
+        keychain_services,
+        completed_at_unix: None,
+        completed_app_version: None,
+    };
+
+    let payload = serde_json::to_string_pretty(&receipt)
+        .map_err(|e| format!("failed to serialize migration-state.json: {e}"))?;
+    write_private_atomic(&receipt_path, format!("{payload}\n").as_bytes())?;
+    Ok(receipt)
+}
+
+/// Non-interactive OS keychain probe used during bridge inventory.
+fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", service])
+            .stdin(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(output) if output.status.success() => KeychainProbeOutcome::Readable,
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let code = output.status.code().unwrap_or(-1);
+                if code == 44 || stderr.contains("could not be found") {
+                    KeychainProbeOutcome::NotFound
+                } else if stderr.contains("-25293")
+                    || stderr.contains("-25308")
+                    || stderr.to_ascii_lowercase().contains("authorization")
+                    || stderr
+                        .to_ascii_lowercase()
+                        .contains("interaction is not allowed")
+                {
+                    KeychainProbeOutcome::AclMismatch { detail: stderr }
+                } else {
+                    KeychainProbeOutcome::Unavailable { detail: stderr }
+                }
+            }
+            Err(err) => KeychainProbeOutcome::Unavailable {
+                detail: err.to_string(),
+            },
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = service;
+        KeychainProbeOutcome::NotFound
+    }
+}
+
+/// Startup entrypoint called from `lib.rs` in the core `GitPulse` bridge
+/// release. Writes the replay-safe migration receipt when running on an
+/// ad-hoc signed build (or records the baseline inventory once).
+pub fn run_bridge_handoff_default() -> Result<MigrationReceipt, String> {
+    let config_dir = crate::tool_config::default_config_dir()
+        .ok_or_else(|| "cannot resolve ~/.config/waylode directory".to_string())?;
+    let signing_mode = detect_signing_mode();
+    write_bridge_receipt(
+        &config_dir,
+        env!("CARGO_PKG_VERSION"),
+        signing_mode,
+        &default_keychain_probe,
+    )
+}

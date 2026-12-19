@@ -105,7 +105,7 @@ pub fn default_socket_path() -> Option<PathBuf> {
     if let Some(explicit) = crate::env_compat::var_os_compat(SOCKET_ENV, LEGACY_SOCKET_ENV) {
         return Some(PathBuf::from(explicit));
     }
-    Some(crate::tool_config::default_config_dir()?.join(SOCKET_NAME))
+    crate::path_layout::runtime_socket_path(SOCKET_NAME)
 }
 
 /* ── Canonical input hashing (delegated to src-tauri/crates/waylode-protocol) ─────── */

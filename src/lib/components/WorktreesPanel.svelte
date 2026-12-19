@@ -62,7 +62,6 @@
   import { squashesByDefault } from "../workbench/attemptBranch";
   import { MERGE_MODES } from "../branches/mergeSelection";
   import { runStateLabel } from "../workbench/taskHandoff";
-  import { openTaskForRun } from "../workbench/taskOpen";
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -371,6 +370,7 @@
 
   async function showLaneTask(run: TaskRun) {
     try {
+      const { openTaskForRun } = await import("../workbench/taskOpen");
       await openTaskForRun(run.id);
     } catch (err: unknown) {
       error = `That worktree's task couldn't be opened: ${reportPanelError("worktrees", err)}`;
@@ -1106,7 +1106,7 @@
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
-    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
+    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edgeSoft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
       {#if dirtyQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
@@ -1539,7 +1539,7 @@
                 <button
                   onclick={() => void unbindTask(wt)}
                   title="Clear this worktree's task binding"
-                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100"
+                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                   data-variant="ghost"
                   data-size="sm"
                 >unbind</button>
