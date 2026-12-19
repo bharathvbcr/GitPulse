@@ -1,8 +1,13 @@
+pub mod assemble;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
+pub use assemble::{
+    assemble_commit_graph, resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
+    MAINLINE_NAME_FALLBACKS,
+};
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
     MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,

@@ -184,7 +184,7 @@ fn main() {
     // capability work added, and it has to stay invisible next to a git spawn.
     let trace = mcp::tools()
         .into_iter()
-        .find(|t| t["name"] == "gitpulse_codeintel_trace")
+        .find(|t| t["name"] == "waylode_codeintel_trace")
         .expect("tool");
     let schema = trace["inputSchema"].clone();
     let good = json!({ "repo_path": "/tmp/x", "from": "a", "to": "b", "budget": 2000 });
@@ -202,13 +202,13 @@ fn main() {
         protocol_case(
             "resources/read server/manifest",
             "resources/read",
-            json!({ "uri": "gitpulse://server/manifest" }),
+            json!({ "uri": "waylode://server/manifest" }),
         ),
         protocol_case(
             "completion/complete",
             "completion/complete",
             json!({
-                "ref": { "type": "ref/prompt", "name": "gitpulse_preflight" },
+                "ref": { "type": "ref/prompt", "name": "waylode_preflight" },
                 "argument": { "name": "repo_path", "value": "" }
             }),
         ),
@@ -232,7 +232,7 @@ fn main() {
             "tools/call rejected argument",
             "tools/call",
             json!({
-                "name": "gitpulse_active_changes",
+                "name": "waylode_active_changes",
                 "arguments": { "repo_path": "/tmp", "limit": "500" }
             }),
         ),
@@ -240,7 +240,7 @@ fn main() {
     let warmup = report.opts.warmup(20);
     let mut rows = interleave(cheap, protocol_rounds, warmup);
 
-    // Start the alerts worker on the hermetic config root so `gitpulse_sessions`
+    // Start the alerts worker on the hermetic config root so `waylode_sessions`
     // sees a live `app_state` facet (`ok: true`) rather than failing the gate.
     waylode_lib::alerts::start(std::sync::Arc::new(BenchSnapshotHost));
     assert!(
@@ -254,23 +254,23 @@ fn main() {
     // ---- Real work. These dominate; the rows above exist to show by how much.
     let work = vec![
         Case::new("codeintel status", || {
-            checked_tool_call("gitpulse_status", &repo)
+            checked_tool_call("waylode_status", &repo)
         }),
         Case::new("tools/call sessions", || {
-            checked_tool_call("gitpulse_sessions", &repo)
+            checked_tool_call("waylode_sessions", &repo)
         }),
         Case::new("tools/call collision_risk", || {
-            checked_tool_call("gitpulse_collision_risk", &repo)
+            checked_tool_call("waylode_collision_risk", &repo)
         }),
         Case::new("tools/call insights", || {
-            checked_tool_call("gitpulse_insights", &repo)
+            checked_tool_call("waylode_insights", &repo)
         }),
     ];
     rows.extend(interleave(work, work_rounds, report.opts.warmup(3)));
 
     // The spawn gate is lifted, so its report is not the evidence; git's own
     // trace2 is. One insights call, counted in its own untimed pass.
-    let (_, processes) = count_git_processes(|| checked_tool_call("gitpulse_insights", &repo));
+    let (_, processes) = count_git_processes(|| checked_tool_call("waylode_insights", &repo));
     if let Some(row) = rows.iter_mut().find(|r| r.name == "tools/call insights") {
         row.counters.insert("git_processes", processes);
     }
@@ -279,10 +279,10 @@ fn main() {
     ));
 
     let (_, sessions_processes) =
-        count_git_processes(|| checked_tool_call("gitpulse_sessions", &repo));
+        count_git_processes(|| checked_tool_call("waylode_sessions", &repo));
     assert_eq!(
         sessions_processes, 0,
-        "gitpulse_sessions must spawn zero git processes"
+        "waylode_sessions must spawn zero git processes"
     );
     if let Some(row) = rows.iter_mut().find(|r| r.name == "tools/call sessions") {
         row.counters.insert("git_processes", sessions_processes);

@@ -1042,6 +1042,18 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
             log::warn!(target: "desktop", "could not replay pending main events: {error}");
         }
     }
+    if let Some(ready_path) = std::env::var_os("WAYLODE_STARTUP_READY_FILE") {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let marker = format!(
+            "{{\"ready\":true,\"pid\":{},\"epoch_ms\":{}}}\n",
+            std::process::id(),
+            now_ms
+        );
+        let _ = fs::write(ready_path, marker);
+    }
     payload
 }
 
