@@ -417,8 +417,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 471 after Stage 3 native GPUI view migration deleted cmd_lappi_settings
     // and cmd_lappi_settings_save (replaced by crates/waylode-gpui-views).
     // 473 with DiffViewer Git LFS commands: cmd_lfs_read_object_preview and cmd_lfs_pull.
+    // 475 after restoring cmd_lappi_settings and cmd_lappi_settings_save while
+    // crates/waylode-gpui-views stays isolated pending Stages 1 & 2 sign-off.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(475);
+    expect(found.has("cmd_lappi_settings")).toBe(true);
+    expect(found.has("cmd_lappi_settings_save")).toBe(true);
     expect(found.has("cmd_lfs_read_object_preview")).toBe(true);
     expect(found.has("cmd_lfs_pull")).toBe(true);
     for (const isoCmd of [
