@@ -24,12 +24,19 @@ use crate::isolation::policy::{EgressMode, EgressPolicy};
 use base64::Engine as _;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use url::Url;
+
+#[cfg(unix)]
+static UNIX_PROXY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
@@ -448,12 +455,53 @@ impl Drop for EgressProxyHandle {
     }
 }
 
+/// Running Tokio Unix-socket egress proxy handle for Linux `bwrap --unshare-net`
+/// sessions. Shuts down cleanly and removes its per-session `0700` host runtime
+/// directory on [`EgressProxyUnixHandle::shutdown`] or drop.
+#[cfg(unix)]
+pub struct EgressProxyUnixHandle {
+    pub socket_path: PathBuf,
+    pub socket_dir: PathBuf,
+    pub audit: EgressAuditLog,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(unix)]
+impl EgressProxyUnixHandle {
+    /// Signals the Unix proxy accept loop to stop and removes the host socket
+    /// file and its per-session `0700` directory.
+    pub fn shutdown(mut self) {
+        self.stop_and_cleanup();
+    }
+
+    fn stop_and_cleanup(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir_all(&self.socket_dir);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EgressProxyUnixHandle {
+    fn drop(&mut self) {
+        self.stop_and_cleanup();
+    }
+}
+
+enum ProxyListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
 /// The accept loop of a bound proxy, returned beside its handle. It runs only
 /// while its owner drives [`EgressProxyServer::serve`], so no task is left
 /// detached on a runtime: a panic in the loop reaches the owner's thread, and
 /// the loop joins every connection it starts and logs one that panicked.
 pub struct EgressProxyServer {
-    listener: TcpListener,
+    listener: ProxyListener,
     policy: Arc<EgressPolicy>,
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
@@ -478,34 +526,160 @@ impl EgressProxyServer {
             allow_loopback_for_test,
         } = self;
         let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                _ = &mut shutdown_rx => break,
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                    if let Err(error) = joined {
-                        if error.is_panic() {
-                            log::error!(target: "isolation", "an egress proxy connection panicked: {error}");
+        match listener {
+            ProxyListener::Tcp(tcp_listener) => loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                        if let Err(error) = joined {
+                            if error.is_panic() {
+                                log::error!(target: "isolation", "an egress proxy connection panicked: {error}");
+                            }
                         }
                     }
+                    accepted = tcp_listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else { break };
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let policy = Arc::clone(&policy);
+                        let secrets = Arc::clone(&secrets);
+                        let audit = audit.clone();
+                        let auth = auth_token.clone();
+                        connections.spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
+                        });
+                    }
                 }
-                accepted = listener.accept() => {
-                    let Ok((stream, _peer)) = accepted else { break };
-                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let policy = Arc::clone(&policy);
-                    let secrets = Arc::clone(&secrets);
-                    let audit = audit.clone();
-                    let auth = auth_token.clone();
-                    connections.spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
-                    });
+            },
+            #[cfg(unix)]
+            ProxyListener::Unix(unix_listener) => {
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                let expected_uid = unsafe { libc::geteuid() };
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                            if let Err(error) = joined {
+                                if error.is_panic() {
+                                    log::error!(target: "isolation", "an egress proxy unix connection panicked: {error}");
+                                }
+                            }
+                        }
+                        accepted = unix_listener.accept() => {
+                            let Ok((stream, _peer)) = accepted else { break };
+                            let same_user = stream
+                                .peer_cred()
+                                .map(|cred| cred.uid() == expected_uid)
+                                .unwrap_or(false);
+                            if !same_user {
+                                drop(stream);
+                                continue;
+                            }
+                            let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            let policy = Arc::clone(&policy);
+                            let secrets = Arc::clone(&secrets);
+                            let audit = audit.clone();
+                            let auth = auth_token.clone();
+                            connections.spawn(async move {
+                                let _permit = permit;
+                                let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
+                            });
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// Allocates a unique per-session host runtime directory path short enough to
+/// stay well within `sun_path` limits for `egress.sock`.
+#[cfg(unix)]
+fn allocate_unix_proxy_dir() -> PathBuf {
+    let seq = UNIX_PROXY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 6];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let mut rand_hex = String::with_capacity(12);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut rand_hex, "{b:02x}");
+    }
+    let dir_name = format!("wl-ep-{}-{seq}-{rand_hex}", std::process::id());
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let candidate = base.join(&dir_name);
+    let candidate_sock = candidate.join("egress.sock");
+    if candidate_sock.as_os_str().len() <= crate::local_socket::max_path_bytes() {
+        candidate
+    } else {
+        let fallback_base = PathBuf::from("/tmp")
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+        fallback_base.join(&dir_name)
+    }
+}
+
+/// Binds the async HTTP/CONNECT egress proxy on a per-session `0700` host
+/// runtime directory Unix domain socket (`egress.sock`), sharing `audit` and
+/// optional per-session `auth_token`. Reuses the exact same `Proxy-Authorization`,
+/// domain allowlist, resolved-IP SSRF guard, credential injection, and
+/// `EgressAuditLog` pipeline as the TCP listener.
+#[cfg(unix)]
+pub async fn start_egress_proxy_unix_with_audit(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+) -> Result<(EgressProxyUnixHandle, EgressProxyServer), String> {
+    start_egress_proxy_unix_inner(policy, secrets, audit, auth_token, None, false).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn start_egress_proxy_unix_inner(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+    socket_dir: Option<PathBuf>,
+    allow_loopback_for_test: bool,
+) -> Result<(EgressProxyUnixHandle, EgressProxyServer), String> {
+    let dir = match socket_dir {
+        Some(d) => d,
+        None => allocate_unix_proxy_dir(),
+    };
+    let socket_path = dir.join("egress.sock");
+    let std_listener =
+        crate::local_socket::bind_private(&socket_path, "egress proxy bridge socket")?;
+    let listener = tokio::net::UnixListener::from_std(std_listener).map_err(|e| {
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        format!("failed to adopt Unix egress proxy listener: {e}")
+    })?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = EgressProxyServer {
+        listener: ProxyListener::Unix(listener),
+        policy: Arc::new(policy),
+        secrets: Arc::new(secrets),
+        audit: audit.clone(),
+        auth_token: auth_token.map(Arc::new),
+        semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
+        shutdown_rx,
+        allow_loopback_for_test,
+    };
+    let handle = EgressProxyUnixHandle {
+        socket_path,
+        socket_dir: dir,
+        audit,
+        shutdown_tx: Some(shutdown_tx),
+    };
+    Ok((handle, server))
 }
 
 /// Binds the async HTTP/CONNECT egress proxy on `127.0.0.1:0` with a fresh audit
@@ -544,7 +718,7 @@ async fn start_egress_proxy_inner(
         .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server = EgressProxyServer {
-        listener,
+        listener: ProxyListener::Tcp(listener),
         policy: Arc::new(policy),
         secrets: Arc::new(secrets),
         audit: audit.clone(),
@@ -568,8 +742,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_error_response(
-    stream: &mut TcpStream,
+async fn write_error_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     body: &str,
@@ -583,8 +757,8 @@ async fn write_error_response(
 }
 
 /// Reads a single `\n`-terminated header line without ever allocating more than `remaining_cap` bytes.
-async fn read_bounded_line(
-    reader: &mut BufReader<TcpStream>,
+async fn read_bounded_line<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
     remaining_cap: usize,
 ) -> Result<Option<(String, usize)>, String> {
     let mut line = Vec::new();
@@ -662,8 +836,8 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
     false
 }
 
-async fn handle_client(
-    stream: TcpStream,
+async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     policy: Arc<EgressPolicy>,
     secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,

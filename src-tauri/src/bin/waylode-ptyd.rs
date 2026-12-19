@@ -16,6 +16,7 @@ waylode-ptyd — Waylode terminal host
 
 USAGE:
     waylode-ptyd [--dir <PATH>] [--idle-exit-ms <MS>]
+    waylode-ptyd egress-bridge --socket <PATH> -- <PROGRAM> [ARGS...]
 
 OPTIONS:
     --dir <PATH>          The host directory (default: Waylode's config directory, pty-host)
@@ -85,6 +86,15 @@ fn parse(argv: &[String]) -> Parsed {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Run the in-sandbox egress bridge BEFORE touching host logs, spawn budget
+    // state, or daemon signal handlers so it executes cleanly inside a
+    // read-only `bwrap --unshare-net` sandbox.
+    if argv.first().map(String::as_str)
+        == Some(waylode_lib::isolation::egress_bridge::EGRESS_BRIDGE_SUBCOMMAND)
+    {
+        std::process::exit(waylode_lib::isolation::egress_bridge::run_cli(&argv[1..]));
+    }
     // From the per-user spawn budget every GitPulse process shares, before any
     // spawn builds the gate.
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
@@ -96,7 +106,6 @@ fn main() {
     // exit (the shutdown hook `serve` registers), then exits.
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let code = match parse(&argv) {
         Parsed::Help => {
             print!("{USAGE}");

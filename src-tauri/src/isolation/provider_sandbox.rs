@@ -494,6 +494,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_bridge_socket: None,
                     degraded_reason: degraded,
                 },
             })
@@ -535,6 +536,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_bridge_socket: None,
                     degraded_reason: degraded,
                 },
             })
@@ -576,6 +578,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_bridge_socket: None,
                     degraded_reason: None,
                 },
             })
@@ -610,6 +613,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_bridge_socket: None,
                     degraded_reason: None,
                 },
             })

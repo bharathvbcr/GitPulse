@@ -6,8 +6,12 @@
 //! - Provider-owned sandboxes (`ProviderCodex`, `ProviderClaude`, `ProviderAgy`): REFUSED
 //!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
 
+use crate::isolation::egress_bridge::{
+    EGRESS_BRIDGE_SUBCOMMAND, SANDBOX_EGRESS_BRIDGE_DIR, SANDBOX_EGRESS_BRIDGE_SOCKET,
+};
 use crate::isolation::policy::{
-    expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
+    expand_protected_git_paths, resolve_git_toplevel, valid_bridge_socket_path, EgressMode,
+    IsolationSpawnSpec, SandboxOwner,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -50,6 +54,15 @@ pub fn sanitized_os_sandbox_env(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
     let mut env = Vec::new();
+    // On Linux `WaylodeBwrap` with a Unix bridge socket, the in-sandbox
+    // `egress-bridge` binds `127.0.0.1:<port>` inside the private netns and
+    // exports `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` itself.
+    if spec.owner == SandboxOwner::WaylodeBwrap
+        && spec.egress.mode == EgressMode::Allowlist
+        && spec.egress_proxy_bridge_socket.is_some()
+    {
+        return env;
+    }
     if spec.egress.mode == EgressMode::Allowlist {
         if let Some(proxy_addr) = &spec.egress_proxy_addr {
             let proxy_url =
@@ -312,12 +325,86 @@ fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
     args
 }
 
+/// Resolves the `waylode-ptyd` executable used to run the in-sandbox
+/// `egress-bridge` inside Linux `bwrap --unshare-net`.
+fn resolve_egress_bridge_binary() -> Result<PathBuf, String> {
+    if let Ok(path) = crate::insights::bundled_binary_compat(
+        crate::terminal::host::BINARY_ENV,
+        crate::terminal::host::LEGACY_BINARY_ENV,
+        crate::terminal::host::BINARY,
+    ) {
+        return Ok(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == crate::terminal::host::BINARY)
+            && exe.is_file()
+        {
+            return Ok(exe);
+        }
+    }
+    Err(format!(
+        "Fail-closed: required egress bridge binary '{}' could not be located",
+        crate::terminal::host::BINARY
+    ))
+}
+
+/// Validates that `spec.egress_proxy_bridge_socket` names an existing Unix
+/// domain socket on the host and returns its canonical path.
+fn verify_host_bridge_socket(spec: &IsolationSpawnSpec) -> Result<PathBuf, String> {
+    let raw = spec
+        .egress_proxy_bridge_socket
+        .as_deref()
+        .and_then(valid_bridge_socket_path)
+        .ok_or_else(|| {
+            "Fail-closed: Linux bwrap Allowlist sandbox requires a valid egress proxy bridge socket"
+                .to_owned()
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let meta = std::fs::symlink_metadata(raw).map_err(|e| {
+            format!(
+                "Fail-closed: egress proxy bridge socket '{}' is unavailable: {e}",
+                raw.display()
+            )
+        })?;
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "Fail-closed: egress proxy bridge path '{}' is not a Unix domain socket",
+                raw.display()
+            ));
+        }
+    }
+    Ok(canonicalize_for_sandbox(raw))
+}
+
 /// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc`).
+///
+/// Under `EgressMode::DenyAll` and `EgressMode::Allowlist`, always passes
+/// `--unshare-net`. Under `EgressMode::Allowlist`, fails closed unless a host
+/// Unix bridge socket and `waylode-ptyd` bridge binary are present, bind-mounts
+/// only that socket at [`SANDBOX_EGRESS_BRIDGE_SOCKET`], and wraps the command
+/// in `waylode-ptyd egress-bridge`.
 pub fn build_linux_bwrap_args(
     program: &str,
     args: &[String],
     spec: &IsolationSpawnSpec,
 ) -> Result<Vec<String>, String> {
+    build_linux_bwrap_args_with_bridge(program, args, spec, resolve_egress_bridge_binary)
+}
+
+pub(crate) fn build_linux_bwrap_args_with_bridge<F>(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    resolve_bridge: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce() -> Result<PathBuf, String>,
+{
     let mut bwrap = vec![
         "--die-with-parent".to_owned(),
         "--new-session".to_owned(),
@@ -373,13 +460,41 @@ pub fn build_linux_bwrap_args(
         }
     }
 
-    if spec.egress.mode == EgressMode::DenyAll {
-        bwrap.push("--unshare-net".to_owned());
+    match spec.egress.mode {
+        EgressMode::DenyAll => {
+            bwrap.push("--unshare-net".to_owned());
+            bwrap.push("--".to_owned());
+            bwrap.push(program.to_owned());
+            bwrap.extend(args.iter().cloned());
+        }
+        EgressMode::Allowlist => {
+            let host_sock = verify_host_bridge_socket(spec)?;
+            let bridge_bin = resolve_bridge()?;
+            let bridge_canon = canonicalize_for_sandbox(&bridge_bin);
+            bwrap.push("--unshare-net".to_owned());
+            bwrap.extend([
+                "--dir".to_owned(),
+                SANDBOX_EGRESS_BRIDGE_DIR.to_owned(),
+                "--bind".to_owned(),
+                host_sock.to_string_lossy().into_owned(),
+                SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned(),
+            ]);
+            bwrap.push("--".to_owned());
+            bwrap.push(bridge_canon.to_string_lossy().into_owned());
+            bwrap.push(EGRESS_BRIDGE_SUBCOMMAND.to_owned());
+            bwrap.push("--socket".to_owned());
+            bwrap.push(SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned());
+            bwrap.push("--".to_owned());
+            bwrap.push(program.to_owned());
+            bwrap.extend(args.iter().cloned());
+        }
+        EgressMode::Open => {
+            bwrap.push("--".to_owned());
+            bwrap.push(program.to_owned());
+            bwrap.extend(args.iter().cloned());
+        }
     }
 
-    bwrap.push("--".to_owned());
-    bwrap.push(program.to_owned());
-    bwrap.extend(args.iter().cloned());
     Ok(bwrap)
 }
 
@@ -483,7 +598,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {
@@ -512,6 +627,7 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: None,
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
         }
     }
@@ -563,6 +679,7 @@ mod tests {
                 lane_id: None,
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
+                egress_proxy_bridge_socket: None,
                 degraded_reason: None,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
@@ -605,18 +722,9 @@ mod tests {
         );
         spec.egress.mode = EgressMode::Allowlist;
         spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
-        let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true);
-        // Seatbelt and bubblewrap are the only OS sandboxes Waylode drives; on
-        // any other host the wrap fails closed rather than running the child
-        // unconfined, and there is no wrapped environment to inspect.
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!(
-            wrapped.unwrap_err(),
-            "Fail-closed: OS-level sandbox is unsupported on this platform"
-        );
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let wrapped = wrapped.unwrap();
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
             assert_eq!(
                 wrapped.env_remove,
                 [
@@ -634,6 +742,45 @@ mod tests {
             assert!(wrapped
                 .env
                 .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Linux WaylodeBwrap Allowlist fails closed without a Unix bridge socket.
+            let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap_err();
+            assert!(err.contains("Fail-closed"), "{err}");
+
+            let sock_path = tmp.path().join("egress.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+            let fake_ptyd = tmp.path().join("waylode-ptyd");
+            std::fs::write(&fake_ptyd, "#!/bin/sh\n").unwrap();
+            spec.egress_proxy_bridge_socket = Some(sock_path.to_string_lossy().into_owned());
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::terminal::host::BINARY_ENV, fake_ptyd.as_os_str());
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
+            assert_eq!(
+                wrapped.env_remove,
+                [
+                    "SSH_AUTH_SOCK",
+                    "DOCKER_HOST",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "DBUS_SYSTEM_BUS_ADDRESS",
+                    "XDG_RUNTIME_DIR",
+                    "GNOME_KEYRING_CONTROL",
+                    "GPG_AGENT_INFO",
+                    "KRB5CCNAME",
+                    "SESSION_MANAGER",
+                ]
+            );
+            assert!(wrapped.env.is_empty());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true);
+            assert_eq!(
+                wrapped.unwrap_err(),
+                "Fail-closed: OS-level sandbox is unsupported on this platform"
+            );
         }
     }
 
@@ -958,5 +1105,253 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_bwrap_allowlist_unshares_net_binds_bridge_socket_and_fails_closed_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_bridge_socket = None;
+
+        // Missing bridge socket must fail closed.
+        let err = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+
+        // Regular file at bridge socket path must also fail closed.
+        let not_a_sock = tmp.path().join("not-a-sock");
+        std::fs::write(&not_a_sock, "nope").unwrap();
+        spec.egress_proxy_bridge_socket = Some(not_a_sock.to_string_lossy().into_owned());
+        let err_file = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap_err();
+        assert!(err_file.contains("Fail-closed"), "{err_file}");
+
+        // Real Unix socket emits `--unshare-net`, `--bind <host_sock> <sandbox_sock>`,
+        // and launches `egress-bridge` before the user command.
+        let sock_path = tmp.path().join("egress.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let fake_ptyd = tmp.path().join("waylode-ptyd");
+        std::fs::write(&fake_ptyd, "#!/bin/sh\n").unwrap();
+        spec.egress_proxy_bridge_socket = Some(sock_path.to_string_lossy().into_owned());
+
+        let args = build_linux_bwrap_args_with_bridge(
+            "/bin/sh",
+            &["-c".into(), "echo hi".into()],
+            &spec,
+            || Ok(fake_ptyd.clone()),
+        )
+        .unwrap();
+        let sock_canon = canonicalize_for_sandbox(&sock_path)
+            .to_string_lossy()
+            .into_owned();
+        let ptyd_canon = canonicalize_for_sandbox(&fake_ptyd)
+            .to_string_lossy()
+            .into_owned();
+        assert!(args.contains(&"--unshare-net".to_owned()), "{args:?}");
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--bind", sock_canon.as_str(), SANDBOX_EGRESS_BRIDGE_SOCKET]),
+            "missing socket --bind in {args:?}"
+        );
+        assert!(
+            args.windows(6).any(|w| {
+                w == [
+                    "--",
+                    ptyd_canon.as_str(),
+                    EGRESS_BRIDGE_SUBCOMMAND,
+                    "--socket",
+                    SANDBOX_EGRESS_BRIDGE_SOCKET,
+                    "--",
+                ]
+            }),
+            "missing egress-bridge wrapper in {args:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_bwrap_allowlist_blocks_direct_tcp_and_abstract_unix_and_logs_proxied_http() {
+        use crate::isolation::egress_bridge::EGRESS_BRIDGE_TOKEN_ENV;
+        use crate::isolation::egress_proxy::{
+            start_egress_proxy_unix_inner, EgressAuditLog, EgressDecision, ProxySecretStore,
+        };
+        use std::io::{Read as _, Write as _};
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixListener as StdUnixListener};
+
+        if !Path::new(LINUX_BWRAP).is_file() {
+            return;
+        }
+        let bridge_bin = resolve_egress_bridge_binary()
+            .ok()
+            .or_else(|| {
+                std::env::var_os("WAYLODE_TEST_PTYD")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                exe.ancestors()
+                    .skip(1)
+                    .take(5)
+                    .map(|dir| dir.join(crate::terminal::host::BINARY))
+                    .find(|p| p.is_file())
+            })
+            .or_else(|| {
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/debug")
+                    .join(crate::terminal::host::BINARY);
+                p.is_file().then_some(p)
+            });
+        let Some(bridge_bin) = bridge_bin else {
+            if std::env::var_os("WAYLODE_TEST_REQUIRE_LIVE_BWRAP").is_some() {
+                panic!(
+                    "waylode-ptyd must be built (or WAYLODE_TEST_PTYD set) to run live bwrap integration test"
+                );
+            }
+            return;
+        };
+
+        // 1. Host TCP server on 127.0.0.1: serves HTTP 200 OK when reached via the host proxy.
+        let host_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = host_tcp.local_addr().unwrap().port();
+        let tcp_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tcp_stop_bg = std::sync::Arc::clone(&tcp_stop);
+        let tcp_thread = std::thread::spawn(move || {
+            let _ = host_tcp.set_nonblocking(true);
+            while !tcp_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((mut stream, _)) = host_tcp.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    );
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+
+        // 2. Host abstract AF_UNIX socket that must be unreachable from `--unshare-net`.
+        let abstract_name = format!("waylode-bwrap-test-{}", std::process::id());
+        let abstract_addr = UnixSocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+        let _host_abstract = StdUnixListener::bind_addr(&abstract_addr).unwrap();
+
+        // 3. Host Unix-socket egress proxy allowing `localhost` with Proxy-Authorization.
+        let audit = EgressAuditLog::default();
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            inject_credential_origins: Vec::new(),
+            credential_bindings: Vec::new(),
+        };
+        let auth_token = "test-bwrap-bridge-token-123".to_owned();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (handle, server) = rt
+            .block_on(start_egress_proxy_unix_inner(
+                policy.clone(),
+                ProxySecretStore::default(),
+                audit.clone(),
+                Some(auth_token.clone()),
+                None,
+                true,
+            ))
+            .unwrap();
+        let socket_path = handle.socket_path.clone();
+        let server_task = rt.spawn(server.serve());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress = policy;
+        spec.egress_proxy_bridge_socket = Some(socket_path.to_string_lossy().into_owned());
+
+        let py_script = format!(
+            r#"
+import os, socket, urllib.request
+
+# 1) Direct unproxied TCP to host loopback must fail inside --unshare-net.
+direct_tcp_failed = False
+try:
+    s = socket.create_connection(("127.0.0.1", {host_port}), timeout=1.0)
+    s.close()
+except OSError:
+    direct_tcp_failed = True
+assert direct_tcp_failed, "direct unproxied TCP to host loopback unexpectedly succeeded"
+
+# 2) Host abstract AF_UNIX socket must be unreachable inside --unshare-net.
+abstract_unix_failed = False
+try:
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(1.0)
+    u.connect("\0{abstract_name}")
+    u.close()
+except OSError:
+    abstract_unix_failed = True
+assert abstract_unix_failed, "host abstract AF_UNIX socket unexpectedly succeeded"
+
+# 3) HTTP request through sandbox-local HTTP_PROXY must succeed.
+assert "HTTP_PROXY" in os.environ and os.environ["HTTP_PROXY"].startswith("http://waylode:"), os.environ.get("HTTP_PROXY")
+assert "WAYLODE_EGRESS_BRIDGE_TOKEN" not in os.environ
+req = urllib.request.Request("http://127.0.0.1:{host_port}/ok")
+with urllib.request.urlopen(req, timeout=5.0) as resp:
+    body = resp.read().decode()
+    assert resp.status == 200 and body == "OK", f"unexpected proxy response: {{resp.status}} {{body!r}}"
+print("ALL_BWRAP_ASSERTIONS_PASSED")
+"#
+        );
+
+        let args = build_linux_bwrap_args_with_bridge(
+            "/usr/bin/python3",
+            &["-c".into(), py_script],
+            &spec,
+            || Ok(bridge_bin),
+        )
+        .unwrap();
+        let out = std::process::Command::new(LINUX_BWRAP)
+            .args(&args)
+            .env(EGRESS_BRIDGE_TOKEN_ENV, &auth_token)
+            .output_locked()
+            .unwrap();
+
+        tcp_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.shutdown();
+        let _ = rt.block_on(server_task);
+        let _ = tcp_thread.join();
+
+        assert!(
+            out.status.success(),
+            "bwrap allowlist integration test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("ALL_BWRAP_ASSERTIONS_PASSED"),
+            "stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+
+        let entries = audit.snapshot(16);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.decision == EgressDecision::Allowed && e.target_host == "127.0.0.1"),
+            "expected Allowed 127.0.0.1 entry in EgressAuditLog, got: {entries:?}"
+        );
     }
 }
