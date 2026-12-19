@@ -264,6 +264,34 @@ pub async fn cmd_session_alerts_save(
     .await
 }
 
+/// The Lappi switches, socket availability, and what recording has done this process.
+///
+/// Backed by [`crate::lappi::backend::ProductionLappiBackend`] so desktop settings
+/// read/write `tool_config.rs` and live `lappi::view()` store status directly.
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings() -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(|| {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .load()
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings_save(
+    settings: crate::tool_config::LappiSettings,
+) -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(move || {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .save(settings)
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
 /// Host load as this app sees it: the sensor state with the last-known
 /// pressure and its age, the readings, and — when this process writes the
 /// snapshot — its sessions, launched trees, memguard and orphans
@@ -300,7 +328,7 @@ pub async fn cmd_host_load_leases(
         #[cfg(not(unix))]
         let misses = Err("build leases are not supported on this platform".to_string());
         Ok(crate::sysload::lease::status(
-            crate::tool_config::default_config_dir().as_deref(),
+            crate::path_layout::state_dir().as_deref(),
             &crate::tool_config::host_load_leases(),
             &load,
             misses,

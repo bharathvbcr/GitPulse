@@ -181,12 +181,12 @@ fn main() {
     // Interleaved null A/A pair to establish the host noise floor in nanoseconds.
     let null_cases = vec![
         Case::new("noise_floor null A (gitpulse lane_solve)", || {
-            let solved = LaneSolver::new(12).solve_with_mainline(&gp_commits, &gp_hint);
+            let solved = LaneSolver::new(12).solve_with_mainline(gp_commits.clone(), &gp_hint);
             std::hint::black_box(&solved);
             Sample::default().counter("rows", solved.len() as u64)
         }),
         Case::new("noise_floor null B (gitpulse lane_solve)", || {
-            let solved = LaneSolver::new(12).solve_with_mainline(&gp_commits, &gp_hint);
+            let solved = LaneSolver::new(12).solve_with_mainline(gp_commits.clone(), &gp_hint);
             std::hint::black_box(&solved);
             Sample::default().counter("rows", solved.len() as u64)
         }),
@@ -246,7 +246,7 @@ fn main() {
     }));
 
     cases.push(Case::new("gitpulse lane_solve", || {
-        let rows = LaneSolver::new(12).solve_with_mainline(&gp_commits, &gp_hint);
+        let rows = LaneSolver::new(12).solve_with_mainline(gp_commits.clone(), &gp_hint);
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         std::hint::black_box(&rows);
         Sample::default()
@@ -256,7 +256,7 @@ fn main() {
             .metric("ab_interleaved", 1.0)
     }));
     cases.push(Case::new("oss_100k lane_solve", || {
-        let rows = LaneSolver::new(12).solve_with_mainline(&oss_commits, &oss_hint);
+        let rows = LaneSolver::new(12).solve_with_mainline(oss_commits.clone(), &oss_hint);
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         std::hint::black_box(&rows);
         Sample::default()

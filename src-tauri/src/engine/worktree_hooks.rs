@@ -302,8 +302,7 @@ fn approval_store() -> Result<PathBuf, CommandError> {
     }
     #[cfg(not(test))]
     {
-        crate::tool_config::default_config_dir()
-            .map(|dir| dir.join(APPROVAL_DIR))
+        crate::path_layout::resolve_state_entry(APPROVAL_DIR)
             .ok_or_else(|| "Cannot resolve Waylode hook approval storage".to_string())
             .map_err(CommandError::from)
     }

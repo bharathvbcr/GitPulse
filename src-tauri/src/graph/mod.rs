@@ -1,12 +1,23 @@
 pub mod assemble;
+pub mod binary;
+pub mod coarsen;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
 pub use assemble::{
-    assemble_commit_graph, resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
-    MAINLINE_NAME_FALLBACKS,
+    assemble_commit_graph, assemble_commit_graph_with_coarsening, decode_commit_graph_payload,
+    encode_commit_graph_payload, resolve_mainline_hint, CommitGraphPayload, GraphNotes,
+    ResolvedMainline, MAINLINE_NAME_FALLBACKS,
+};
+pub use binary::{
+    decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
+    GraphPayloadMeta, LaneSegment,
+};
+pub use coarsen::{
+    coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
+    SupernodeMetadata, DEFAULT_COARSEN_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
 };
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,

@@ -561,7 +561,7 @@
           </div>
 
           <!-- Content preview -->
-          <pre class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
+          <pre class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textMuted leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
         </div>
       {/if}
     </div>

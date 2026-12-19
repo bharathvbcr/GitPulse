@@ -1,8 +1,8 @@
 export function coverageBarColor(percentage: number): string {
   const pct = Number.isFinite(percentage) && percentage >= 0 ? percentage : 0;
-  if (pct >= 80) return "#34d399";
-  if (pct >= 50) return "#fbbf24";
-  return "#f87171";
+  if (pct >= 80) return "rgb(var(--c-ok))";
+  if (pct >= 50) return "rgb(var(--c-warn))";
+  return "rgb(var(--c-danger))";
 }
 
 export function coverageHitClass(hits: number | undefined): string {

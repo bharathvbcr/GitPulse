@@ -419,6 +419,16 @@ it("keeps a contract Manvi owns through a refresh and does not call it a local e
     expect(f.contractsOf(check.stdout)).toMatchObject({ edited: [], upstream: "matches" });
     expect(f.run("--contracts").status).toBe(0);
     expect(readFileSync(path.join(f.contracts, "serve.ops.schema.json"), "utf8")).toBe("{}\n");
+
+    // Recording serve.ops.schema.json in contracts/CHECKSUMS must also pass --check
+    // and survive a --contracts refresh.
+    const serveLine = `${"a".repeat(64)}  serve.ops.schema.json`;
+    writeFileSync(path.join(f.contracts, "CHECKSUMS"), `recorded\n${serveLine}\n`);
+    const checkWithEntry = f.run("--check");
+    expect(checkWithEntry.status, checkWithEntry.stderr).toBe(0);
+    expect(f.contractsOf(checkWithEntry.stdout)).toMatchObject({ edited: [], upstream: "matches" });
+    expect(f.run("--contracts").status).toBe(0);
+    expect(readFileSync(path.join(f.contracts, "CHECKSUMS"), "utf8")).toContain(serveLine);
   } finally { f.cleanup(); }
 });
 

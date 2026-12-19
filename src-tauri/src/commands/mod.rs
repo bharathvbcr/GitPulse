@@ -33,7 +33,9 @@ use crate::github::{
     load_workflow_runs_report, pr_checkout_argv, validate_issue_payload, CodeScanningReport,
     DependabotReport, GitHubContext, IssueBody,
 };
-use crate::graph::{RawCommitNode, RefDecoration, RefScope};
+use crate::graph::{
+    CoarsenMode, CoarsenOptions, RawCommitNode, RefDecoration, RefScope, DEFAULT_COARSEN_THRESHOLD,
+};
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
 use crate::stack::StackTreeEngine;

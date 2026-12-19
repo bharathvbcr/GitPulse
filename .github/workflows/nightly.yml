@@ -1,0 +1,312 @@
+# The nightly channel: a prerelease of main, cut daily when main has moved.
+#
+#   plan      decide (scripts/nightly-plan.mjs): main moved since the last
+#             nightly, ci.yml green for its HEAD, no tag for today yet
+#   tag       in the CI checkout only, bump EVERY version manifest and lockfile
+#             (scripts/bump-release-version.mjs --nightly), commit that DETACHED
+#             (never on main) and push the tag nightly-YYYYMMDD. A tag pushed
+#             with GITHUB_TOKEN triggers no workflow, and nightly-* is not v*,
+#             so release.yml never sees it.
+#   build     the same builds as a release (build-installers.yml): a four-runner
+#             matrix and the three macOS jobs
+#   sign      the updater payloads (sign-installers.yml; the only key holder)
+#   publish   upload to a draft prerelease, require the exact asset set, publish
+#   manifests nightly.json, via channel-manifests.yml (a release made with
+#             GITHUB_TOKEN fires no release event, so it is called directly)
+#   prune     keep the last 7 nightly releases and tags; drop orphan nightly tags
+#   cleanup   on failure, delete this run's tag and draft (never a published one)
+#
+# A nightly ships what the updater applies (.app/.dmg, NSIS, AppImage): no .msi
+# (WiX needs a numeric version), no .rpm or .deb. It skips release.yml's
+# tests job, changelog gate, SBOMs and bundle inspection: main's own CI
+# run is its provenance, and it is labelled unreviewed. To cut one by hand, see
+# docs/RELEASE_CHANNELS.md.
+name: Nightly
+
+on:
+  schedule:
+    # 08:23 UTC, off the hour and clear of the other crons: benches 05:37,
+    # e2e-desktop 04:37, test-parallel and stale 03:17, fuzz Wed 03:17,
+    # deep-checks Tue 04:41, scorecard Tue 06:30, bun-audit Mon 06:00.
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Cut a nightly even though main has not moved since the last one'
+        required: false
+        default: false
+        type: boolean
+
+# One nightly at a time; never cancel one in flight (a cancellation between two
+# uploads leaves a draft holding a partial asset set).
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+jobs:
+  plan:
+    name: Plan
+    # A fork has neither the signing key nor the right to publish: skip it, quietly.
+    if: github.repository == 'bharathvbcr/GitPulse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      reason: ${{ steps.plan.outputs.reason }}
+      date: ${{ steps.plan.outputs.date }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      head: ${{ steps.plan.outputs.head }}
+    steps:
+      # Always the default branch: a dispatch from another ref must not ship it.
+      - name: Checkout Default Branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.DEFAULT_BRANCH }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Decide Whether To Cut A Nightly
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$FORCE" = "true" ]; then args+=(--force); fi
+          node scripts/nightly-plan.mjs "${args[@]}"
+
+      - name: Report The Decision
+        shell: bash
+        env:
+          SKIP: ${{ steps.plan.outputs.skip }}
+          REASON: ${{ steps.plan.outputs.reason }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          if [ "$SKIP" = "true" ]; then
+            echo "::notice title=No nightly::$REASON"
+            echo "### No nightly tonight — $REASON" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Cutting $TAG ($VERSION) — $REASON" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  tag:
+    name: Bump And Tag
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # contents: write only to push one new tag; nothing is pushed to a branch.
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    env:
+      NIGHTLY_DATE: ${{ needs.plan.outputs.date }}
+      NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+      NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout The Planned Main Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      # Every version manifest, plugin manifest and Cargo.lock, in the checkout
+      # only. The script verifies them all agree on the nightly version before
+      # it returns.
+      - name: Bump Every Version Manifest
+        run: |
+          set -euo pipefail
+          node scripts/bump-release-version.mjs --nightly "$NIGHTLY_DATE"
+          node scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"
+
+      - name: Commit Detached And Push The Tag
+        id: commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --all --quiet --message "nightly: $NIGHTLY_VERSION"
+          commit=$(git rev-parse HEAD)
+          git tag "$NIGHTLY_TAG" "$commit"
+          # The token reaches git through an askpass helper, never argv or .git/config.
+          askpass="$RUNNER_TEMP/askpass.sh"
+          # shellcheck disable=SC2016  # $GH_TOKEN must expand when git runs the helper, not now
+          printf '#!/bin/sh\necho "$GH_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git push "https://x-access-token@github.com/$GITHUB_REPOSITORY.git" "refs/tags/$NIGHTLY_TAG"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: [plan, tag]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-installers.yml
+    with:
+      commit: ${{ needs.tag.outputs.commit }}
+
+  sign:
+    name: Sign Updater Payloads
+    needs: [plan, tag, build]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sign-installers.yml
+    with:
+      commit: ${{ needs.tag.outputs.commit }}
+      version: ${{ needs.plan.outputs.version }}
+      tag: ${{ needs.plan.outputs.tag }}
+
+  publish:
+    name: Publish Prerelease
+    needs: [plan, tag, build, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # A write token and no signing key.
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout Built Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.tag.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      # Exactly the five build artifacts, each by name: no glob.
+      - name: Download Built Installers
+        uses: ./.github/actions/download-release-assets
+        with:
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download Signed OS Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signed-installers
+          path: ${{ runner.temp }}/signed-installers
+
+      - name: Overlay Signed OS Installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -f "$RUNNER_TEMP/signed-installers/"* "$RUNNER_TEMP/release-assets/"
+
+      - name: Download Updater Signatures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify OS Signatures Before Upload
+        env:
+          NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$NIGHTLY_TAG" --require-authenticode
+
+      - name: Publish The Nightly Prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+          NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+          NIGHTLY_COMMIT: ${{ needs.tag.outputs.commit }}
+        run: node scripts/nightly-release.mjs publish --tag "$NIGHTLY_TAG" --version "$NIGHTLY_VERSION" --commit "$NIGHTLY_COMMIT" --dir "$RUNNER_TEMP/release-assets"
+
+  manifests:
+    name: Publish Channel Manifest
+    needs: [plan, publish]
+    # The callee's job writes the rolling release, so this caller grants it.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/channel-manifests.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      version: ${{ needs.plan.outputs.version }}
+
+  # A failed run leaves its tag (pushed before the build) and maybe a draft. Left
+  # alone, plan would see a tag and skip every later day green with nothing
+  # shipped. This removes THIS run's exact tag and draft; a nightly that already
+  # published is never touched (scripts/nightly-release.mjs cleanup).
+  cleanup:
+    name: Remove A Failed Nightly
+    needs: [plan, tag, build, sign, publish, manifests]
+    if: ${{ always() && github.repository == 'bharathvbcr/GitPulse' && needs.plan.outputs.skip == 'false' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Checkout Default Branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.DEFAULT_BRANCH }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Delete This Run's Tag And Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"
+
+  prune:
+    name: Prune Old Nightlies
+    needs: [manifests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Keep The Last Seven Nightlies
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/nightly-release.mjs prune --keep 7

@@ -1,0 +1,555 @@
+//! Per-VM ephemeral in-memory credential broker client (Unix domain socket or
+//! inherited `socketpair` FD).
+//!
+//! Strictly Unix-only (zero Windows Named Pipes, zero third-party secret-store
+//! crates). When configured via `WAYLODE_CRED_BROKER_SOCKET` or
+//! `WAYLODE_CRED_BROKER_FD`, authorized binaries (`wayloded`, `waylode-mcp`, and
+//! the desktop `waylode` app) retrieve scoped trust anchors, Claude keys, and
+//! forge tokens from the in-memory broker without touching disk, `secret-tool`,
+//! D-Bus, or macOS `SecItems`.
+//!
+//! Agent-lane binaries (`waylode-hook`, `waylode-ptyd`) NEVER call
+//! [`declare_broker_reader`] and are additionally rejected by the broker's
+//! `SO_PEERCRED` + executable allowlist policy.
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroizing;
+
+/// Environment variable naming the `0600` Unix domain socket path of the broker.
+pub const BROKER_SOCKET_ENV: &str = "WAYLODE_CRED_BROKER_SOCKET";
+/// Environment variable naming an inherited pre-connected `socketpair` FD (>= 3).
+pub const BROKER_FD_ENV: &str = "WAYLODE_CRED_BROKER_FD";
+/// Optional scoped role token presented to the broker alongside `SO_PEERCRED`.
+pub const BROKER_TOKEN_ENV: &str = "WAYLODE_CRED_BROKER_TOKEN";
+
+/// Maximum serialized JSON frame size accepted from the broker (64 KiB).
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// Whether this process is an authorized headless broker reader (`wayloded` or
+/// `waylode-mcp`). Never set by `waylode-hook` or `waylode-ptyd`.
+static BROKER_READER: AtomicBool = AtomicBool::new(false);
+
+/// Declares this process authorized to read scoped credentials from the
+/// per-VM ephemeral credential broker. Called ONLY by `wayloded` and
+/// `waylode-mcp` (pinned by contract test).
+pub fn declare_broker_reader() {
+    BROKER_READER.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`declare_broker_reader`] ran in this process.
+pub fn is_broker_reader() -> bool {
+    BROKER_READER.load(Ordering::SeqCst)
+}
+
+/// Whether this process may read from the broker: either the desktop app
+/// (`declare_key_owner`) or an explicitly authorized headless daemon
+/// (`wayloded` / `waylode-mcp`).
+pub(crate) fn is_authorized_reader() -> bool {
+    crate::harness::claude_key::is_key_owner() || is_broker_reader()
+}
+
+/// Result of a non-blocking sub-millisecond broker liveness probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerHealth {
+    /// No broker socket or inherited FD is configured in the environment.
+    Unconfigured,
+    /// Broker socket/FD passed ownership/mode checks and answered `ping`.
+    Ready,
+    /// Broker is configured but unreachable, misconfigured, or rejected `ping`.
+    Unavailable(String),
+}
+
+/// Returns `true` when a broker socket path or inherited FD is configured.
+pub fn is_configured() -> bool {
+    #[cfg(unix)]
+    {
+        env_non_empty(BROKER_SOCKET_ENV).is_some() || env_non_empty(BROKER_FD_ENV).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum BrokerRequest<'a> {
+    Ping,
+    Get {
+        scope: &'a str,
+        key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role_token: Option<&'a str>,
+    },
+    Exists {
+        scope: &'a str,
+        key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role_token: Option<&'a str>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct BrokerResponse {
+    ok: bool,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    present: Option<bool>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Client bound to a specific Unix domain socket path (or the environment's
+/// configured socket / inherited FD).
+#[derive(Debug, Clone)]
+pub struct BrokerClient {
+    socket_path: Option<PathBuf>,
+    role_token: Option<String>,
+}
+
+impl BrokerClient {
+    /// Constructs a client targeting the environment's configured broker.
+    pub fn from_env() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                socket_path: env_non_empty(BROKER_SOCKET_ENV).map(PathBuf::from),
+                role_token: env_non_empty(BROKER_TOKEN_ENV),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                socket_path: None,
+                role_token: None,
+            }
+        }
+    }
+
+    /// Constructs a client targeting an explicit Unix domain socket path.
+    pub fn for_socket(socket_path: PathBuf, role_token: Option<String>) -> Self {
+        Self {
+            socket_path: Some(socket_path),
+            role_token,
+        }
+    }
+
+    /// Sub-millisecond non-blocking health probe (`op: "ping"`).
+    pub fn probe(&self) -> BrokerHealth {
+        #[cfg(unix)]
+        {
+            if self.socket_path.is_none() && env_non_empty(BROKER_FD_ENV).is_none() {
+                return BrokerHealth::Unconfigured;
+            }
+            match self.send_request(&BrokerRequest::Ping, std::time::Duration::from_millis(50)) {
+                Ok(resp) if resp.ok => BrokerHealth::Ready,
+                Ok(resp) => BrokerHealth::Unavailable(
+                    resp.error
+                        .unwrap_or_else(|| "credential broker rejected health probe".into()),
+                ),
+                Err(reason) => BrokerHealth::Unavailable(reason),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            BrokerHealth::Unconfigured
+        }
+    }
+
+    /// Fetches a 32-byte trust anchor key from the `trust_anchor` scope.
+    pub fn fetch_trust_anchor_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+        let resp = self.send_request(
+            &BrokerRequest::Get {
+                scope: "trust_anchor",
+                key: account,
+                role_token: self.role_token.as_deref(),
+            },
+            std::time::Duration::from_millis(250),
+        )?;
+        if !resp.ok {
+            return Err(resp.error.unwrap_or_else(|| {
+                format!(
+                    "credential broker denied trust_anchor '{account}' ({})",
+                    resp.code.as_deref().unwrap_or("error")
+                )
+            }));
+        }
+        let raw =
+            Zeroizing::new(resp.value.ok_or_else(|| {
+                format!("credential broker returned empty trust_anchor '{account}'")
+            })?);
+        decode_32_bytes(&raw, account)
+    }
+
+    /// Fetches a Claude API key or setup token from the `claude_key` scope.
+    /// Returns `Ok(None)` only when the broker explicitly reports `not_found`.
+    pub fn fetch_claude_key(&self, key: &str) -> Result<Option<Zeroizing<String>>, String> {
+        let resp = self.send_request(
+            &BrokerRequest::Get {
+                scope: "claude_key",
+                key,
+                role_token: self.role_token.as_deref(),
+            },
+            std::time::Duration::from_millis(250),
+        )?;
+        if !resp.ok {
+            if resp.code.as_deref() == Some("not_found") {
+                return Ok(None);
+            }
+            return Err(resp
+                .error
+                .unwrap_or_else(|| format!("credential broker refused claude_key '{key}'")));
+        }
+        Ok(resp.value.map(Zeroizing::new))
+    }
+
+    /// Checks whether a Claude key or setup token is provisioned without fetching secret bytes.
+    pub fn exists_claude_key(&self, key: &str) -> Result<bool, String> {
+        let resp = self.send_request(
+            &BrokerRequest::Exists {
+                scope: "claude_key",
+                key,
+                role_token: self.role_token.as_deref(),
+            },
+            std::time::Duration::from_millis(250),
+        )?;
+        if !resp.ok {
+            return Err(resp.error.unwrap_or_else(|| {
+                format!("credential broker refused exists claude_key '{key}'")
+            }));
+        }
+        Ok(resp.present.unwrap_or(false))
+    }
+
+    /// Fetches a forge or tracker token from the `forge_token` scope.
+    /// Returns `Ok(None)` only when the broker explicitly reports `not_found`.
+    pub fn fetch_forge_token(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<String>>, String> {
+        let key = format!("{service}/{account}");
+        let resp = self.send_request(
+            &BrokerRequest::Get {
+                scope: "forge_token",
+                key: &key,
+                role_token: self.role_token.as_deref(),
+            },
+            std::time::Duration::from_millis(250),
+        )?;
+        if !resp.ok {
+            if resp.code.as_deref() == Some("not_found") {
+                return Ok(None);
+            }
+            return Err(resp
+                .error
+                .unwrap_or_else(|| format!("credential broker refused forge_token '{key}'")));
+        }
+        Ok(resp.value.map(Zeroizing::new))
+    }
+
+    #[cfg(unix)]
+    fn send_request(
+        &self,
+        req: &BrokerRequest<'_>,
+        timeout: std::time::Duration,
+    ) -> Result<BrokerResponse, String> {
+        if let Some(path) = &self.socket_path {
+            return unix_transport::send_over_socket(path, req, timeout);
+        }
+        if let Some(fd_raw) = env_non_empty(BROKER_FD_ENV) {
+            return unix_transport::send_over_inherited_fd(&fd_raw, req, timeout);
+        }
+        Err("credential broker is not configured".into())
+    }
+
+    #[cfg(not(unix))]
+    fn send_request(
+        &self,
+        _req: &BrokerRequest<'_>,
+        _timeout: std::time::Duration,
+    ) -> Result<BrokerResponse, String> {
+        Err("credential broker is supported only on Unix hosts".into())
+    }
+}
+
+/// Probes the environment-configured broker.
+pub fn probe_broker() -> BrokerHealth {
+    BrokerClient::from_env().probe()
+}
+
+/// Fetches a forge token from the environment-configured broker.
+pub fn fetch_forge_token(
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    BrokerClient::from_env().fetch_forge_token(service, account)
+}
+
+fn decode_32_bytes(raw: &str, account: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = Zeroizing::new([0u8; 32]);
+        for i in 0..32 {
+            out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                .map_err(|_| format!("trust anchor '{account}' has invalid hex encoding"))?;
+        }
+        return Ok(out);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| format!("trust anchor '{account}' has invalid base64 encoding"))?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "trust anchor '{account}' expected 32 bytes, got {}",
+            decoded.len()
+        ));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+#[cfg(unix)]
+mod unix_transport {
+    use super::{BrokerRequest, BrokerResponse, MAX_FRAME_BYTES};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::io::FromRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use zeroize::Zeroizing;
+
+    /// Verifies that `path` is a real Unix socket owned by the current effective
+    /// UID with mode `0600`, inside a `0700` directory owned by the same UID.
+    /// Fails closed on symlinks, wrong ownership, or overly permissive modes.
+    pub(super) fn verify_socket_security(path: &Path) -> Result<(), String> {
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let my_uid = unsafe { libc::geteuid() };
+
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            format!(
+                "credential broker socket unreachable ({}): {e}",
+                path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(format!(
+                "credential broker path {} is not a Unix domain socket",
+                path.display()
+            ));
+        }
+        if meta.uid() != my_uid {
+            return Err(format!(
+                "credential broker socket {} is owned by uid {}, expected {my_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "credential broker socket {} has mode {:04o}, required 0600",
+                path.display(),
+                mode
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            let pmeta = std::fs::symlink_metadata(parent).map_err(|e| {
+                format!(
+                    "credential broker runtime directory unreadable ({}): {e}",
+                    parent.display()
+                )
+            })?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(format!(
+                    "credential broker runtime directory {} must not be a symlink",
+                    parent.display()
+                ));
+            }
+            if pmeta.uid() != my_uid {
+                return Err(format!(
+                    "credential broker runtime directory {} is owned by uid {}, expected {my_uid}",
+                    parent.display(),
+                    pmeta.uid()
+                ));
+            }
+            let pmode = pmeta.permissions().mode() & 0o777;
+            if pmode != 0o700 {
+                return Err(format!(
+                    "credential broker runtime directory {} has mode {:04o}, required 0700",
+                    parent.display(),
+                    pmode
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_over_socket(
+        path: &Path,
+        req: &BrokerRequest<'_>,
+        timeout: Duration,
+    ) -> Result<BrokerResponse, String> {
+        verify_socket_security(path)?;
+        let mut stream = UnixStream::connect(path).map_err(|e| {
+            format!(
+                "failed connecting to credential broker {}: {e}",
+                path.display()
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        round_trip(&mut stream, req)
+    }
+
+    pub(super) fn send_over_inherited_fd(
+        fd_raw: &str,
+        req: &BrokerRequest<'_>,
+        timeout: Duration,
+    ) -> Result<BrokerResponse, String> {
+        static INHERITED: OnceLock<Mutex<Option<(i32, UnixStream)>>> = OnceLock::new();
+        let fd: i32 = fd_raw
+            .parse()
+            .ok()
+            .filter(|&n| n >= 3)
+            .ok_or_else(|| "invalid WAYLODE_CRED_BROKER_FD descriptor number".to_string())?;
+
+        let lock = INHERITED.get_or_init(|| Mutex::new(None));
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "credential broker FD lock poisoned".to_string())?;
+
+        if guard.as_ref().is_none_or(|(existing, _)| *existing != fd) {
+            // SAFETY: caller/supervisor passed an inherited connected socketpair FD >= 3.
+            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            *guard = Some((fd, stream));
+        }
+
+        let (_, stream) = guard.as_mut().expect("populated above");
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        round_trip(stream, req)
+    }
+
+    fn round_trip(
+        stream: &mut UnixStream,
+        req: &BrokerRequest<'_>,
+    ) -> Result<BrokerResponse, String> {
+        let payload = Zeroizing::new(
+            serde_json::to_vec(req).map_err(|e| format!("serialize broker request: {e}"))?,
+        );
+        if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
+            return Err("credential broker request exceeds maximum frame size".into());
+        }
+        let len_be = (payload.len() as u32).to_be_bytes();
+        stream
+            .write_all(&len_be)
+            .and_then(|()| stream.write_all(&payload))
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("write to credential broker failed: {e}"))?;
+
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("read from credential broker failed: {e}"))?;
+        let resp_len = u32::from_be_bytes(hdr) as usize;
+        if resp_len == 0 || resp_len > MAX_FRAME_BYTES {
+            return Err(format!(
+                "credential broker response length {resp_len} outside 1..={MAX_FRAME_BYTES}"
+            ));
+        }
+        let mut buf = Zeroizing::new(vec![0u8; resp_len]);
+        stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read credential broker body failed: {e}"))?;
+        serde_json::from_slice::<BrokerResponse>(&buf)
+            .map_err(|_| "credential broker returned malformed JSON".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Contract test: ONLY `wayloded` and `waylode-mcp` may declare themselves
+    /// headless broker readers. `waylode-hook` and `waylode-ptyd` MUST NEVER
+    /// call `declare_broker_reader()`.
+    #[test]
+    fn only_wayloded_and_waylode_mcp_declare_broker_reader() {
+        let call = ["declare_broker_", "reader("].concat();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src, &mut files);
+        let mut holders: Vec<String> = files
+            .iter()
+            .filter(|p| p.file_name().is_some_and(|n| n != "cred_broker.rs"))
+            .filter(|p| std::fs::read_to_string(p).unwrap().contains(&call))
+            .map(|p| p.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        holders.sort();
+        assert_eq!(
+            holders,
+            ["bin/waylode-mcp.rs", "bin/wayloded.rs"],
+            "only wayloded and waylode-mcp may declare_broker_reader()"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_security_rejects_permissive_mode_and_missing_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("nope.sock");
+        let client = BrokerClient::for_socket(missing, None);
+        assert!(matches!(client.probe(), BrokerHealth::Unavailable(_)));
+
+        let runtime_dir = dir.path().join("run");
+        std::fs::create_dir(&runtime_dir).unwrap();
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = runtime_dir.join("broker.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        // Overly permissive 0644 socket MUST fail closed.
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let client = BrokerClient::for_socket(sock, None);
+        match client.probe() {
+            BrokerHealth::Unavailable(reason) => {
+                assert!(reason.contains("0600"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Unavailable for 0644 socket, got {other:?}"),
+        }
+    }
+}
