@@ -2,7 +2,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-19. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -219,6 +219,15 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 undefined color token: a Tailwind color utility (`text-*`, `bg-*`, `border-*`,
+ *      `ring-*`, `outline-*`, `from-*`, `via-*`, `to-*`, `fill-*`, `stroke-*`,
+ *      `divide-*`, `decoration-*`, `placeholder-*`, `caret-*`, `accent-*`) in `.svelte`,
+ *      `.ts` or `.css` whose color name is neither declared as `--color-*` in `@theme`
+ *      of `src/app.css`, nor a built-in CSS color keyword (`transparent`, `current`,
+ *      `inherit`, `white`, `black`), nor a class defined in a stylesheet or the
+ *      component's `<style>` block. Excludes non-color Tailwind utilities (font sizes,
+ *      alignment, border widths, arbitrary values) and Tailwind palette utilities
+ *      (owned by rule 3). Fails closed when an undeclared semantic color utility is used.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -1122,16 +1131,16 @@ const PALETTE_UTIL = new RegExp(`^(?:text|bg|border(?:-[xytblrse])?|ring|ring-of
 const COLOR_PREFIX = /^(text|bg|border|ring|outline|from|via|to|fill|stroke|divide|decoration|placeholder|caret|accent)-(.+)$/;
 /** @type {Record<string, RegExp>} */
 const NON_COLOR_REST = {
-  text: /^(?:xs|sm|base|lg|[2-9]?xl|micro|meta|left|right|center|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|\[.*)$/,
-  bg: /^(?:none|cover|contain|center|top|bottom|left|right|fixed|local|scroll|repeat.*|no-repeat|clip-.*|origin-.*|blend-.*|gradient-.*|linear-.*|radial.*|conic.*|auto|\[.*)$/,
+  text: /^(?:xs|sm|base|lg|[2-9]?xl|micro|meta|display|left|right|center|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip|\[.*)$/,
+  bg: /^(?:none|cover|contain|center|top|bottom|left|right|left-top|left-bottom|right-top|right-bottom|fixed|local|scroll|repeat.*|no-repeat|clip-.*|origin-.*|blend-.*|gradient-.*|linear-.*|radial.*|conic.*|size-\[.*|position-\[.*|auto|\[.*)$/,
   border: /^(?:\d+|[xytblrse](?:-\d+)?|solid|dashed|dotted|double|none|hidden|collapse|separate|spacing.*|\[.*)$/,
   ring: /^(?:\d+|inset|offset-\d+|\[.*)$/,
-  outline: /^(?:\d+|none|dashed|dotted|double|hidden|offset-\d+|\[.*)$/,
+  outline: /^(?:\d+|none|solid|dashed|dotted|double|hidden|offset-\d+|\[.*)$/,
   from: /^(?:\d+%|\[.*)$/,
   via: /^(?:\d+%|\[.*)$/,
   to: /^(?:\d+%|\[.*)$/,
-  fill: /^\[.*$/,
-  stroke: /^(?:\d+|\[.*)$/,
+  fill: /^(?:none|\[.*)$/,
+  stroke: /^(?:\d+|none|\[.*)$/,
   divide: /^(?:[xy](?:-\d+|-reverse)?|solid|dashed|dotted|double|none|\[.*)$/,
   decoration: /^(?:solid|double|dotted|dashed|wavy|auto|from-font|\d+|\[.*)$/,
   placeholder: /^\[.*$/,
@@ -1960,7 +1969,140 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "undefined-color-token",
+    summary: "a semantic Tailwind color utility not declared in src/app.css @theme",
+    svelte: true,
+    ts: true,
+    css: true,
+    runRepo(models, report) {
+      const declared = themeColorTokens(models);
+      const cssClasses = definedCssClasses(models);
+      for (const m of models) {
+        const localClasses = cssClasses.perFile.get(m.file);
+        for (const cs of m.classSources) {
+          const isScriptString = m.kind === "ts" || (m.kind === "svelte" && cs.tag < 0);
+          for (const t of cs.tokens) {
+            if (cssClasses.global.has(t.util) || localClasses?.has(t.util)) continue;
+            const color = semanticColorToken(t.util);
+            if (!color) continue;
+            if (declared.has(color) || BUILTIN_COLOR_KEYWORDS.has(color)) continue;
+            if (isScriptString && isNonClassScriptToken(m, t)) continue;
+            report(
+              m.file,
+              t.start,
+              `${t.raw}: undeclared color token "${color}"; use a canonical --color-* token from src/app.css @theme`,
+              t.util,
+            );
+          }
+        }
+      }
+    },
+  },
 ];
+
+// ---------------------------------------------------------------------------
+// Rule 20: Tailwind @theme --color-* token vocabulary.
+// ---------------------------------------------------------------------------
+
+const BUILTIN_COLOR_KEYWORDS = new Set(["transparent", "current", "inherit", "white", "black"]);
+const CSS_SVG_NON_COLOR_TOKENS = new Set([
+  "border-box", "border-radius", "border-color", "border-width", "border-style", "border-collapse", "border-spacing",
+  "text-align", "text-decoration", "text-transform", "text-overflow", "text-indent", "text-shadow", "text-direction", "text-anchor",
+  "fill-opacity", "fill-rule",
+  "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset",
+]);
+const NON_CLASS_SCRIPT_KEY = /(?:^|[{,\s])(?:id|box|note|key|kind|type|event|name|description|message|hint|label|title|reason)["']?\s*:\s*["'`]\s*$/;
+
+/**
+ * Parse every `--color-*` custom property declared in `@theme` blocks of `src/app.css`.
+ * Reads `m.src` (comment-stripped) because `m.clean` blanks custom property declarations.
+ * @param {Model[]} models @returns {Set<string>}
+ */
+export function themeColorTokens(models) {
+  /** @type {Set<string>} */
+  const colors = new Set();
+  const appCss = models.find((m) => m.file === "src/app.css");
+  if (!appCss) return colors;
+  const commentFree = blank(appCss.src, cssCommentRanges(appCss.src));
+  const parsed = parseCss(commentFree, 0);
+  for (const r of parsed.rules) {
+    if (!/^@theme(?:\s+(?:static|inline))?$/.test(r.selector.trim())) continue;
+    for (const d of r.decls) {
+      if (!d.prop.startsWith("--color-")) continue;
+      // parseCss lowercases d.prop, but CSS custom properties (and Tailwind v4
+      // camelCase color tokens like --color-textPrimary) are case-sensitive.
+      const raw = /^--color-([\w-]+)\s*:/.exec(commentFree.slice(d.start, d.end));
+      if (raw) colors.add(raw[1]);
+    }
+  }
+  return colors;
+}
+
+/**
+ * Collect CSS class names explicitly defined in stylesheets (global) and component `<style>`
+ * blocks (per-file, or global when inside `:global(...)`), excluding `:not(...)`.
+ * @param {Model[]} models @returns {{ global: Set<string>, perFile: Map<string, Set<string>> }}
+ */
+function definedCssClasses(models) {
+  /** @type {Set<string>} */
+  const global = new Set();
+  /** @type {Map<string, Set<string>>} */
+  const perFile = new Map();
+  for (const m of models) {
+    /** @type {Set<string>} */
+    const target = m.kind === "css" ? global : new Set();
+    for (const r of m.cssRules) {
+      const util = utilityName(r);
+      if (util) global.add(util);
+      if (r.at) continue;
+      const sel = r.selector.replace(/:not\((?:[^()]|\([^)]*\))*\)/g, (hit) => " ".repeat(hit.length));
+      for (const hit of sel.matchAll(/:global\(\s*\.(-?[_a-zA-Z][\w-]*)\s*\)/g)) global.add(hit[1]);
+      for (const hit of sel.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) target.add(hit[1]);
+    }
+    if (m.kind !== "css" && target.size > 0) perFile.set(m.file, target);
+  }
+  return { global, perFile };
+}
+
+/**
+ * Extract the semantic color token name from a Tailwind color utility, or `null` if the
+ * utility is a non-color utility, an arbitrary value, or a Tailwind palette color (rule 3).
+ * @param {string} util @returns {string | null}
+ */
+function semanticColorToken(util) {
+  if (PALETTE_UTIL.test(util)) return null;
+  const hit = COLOR_PREFIX.exec(util);
+  if (!hit) return null;
+  const prefix = hit[1];
+  let rest = hit[2];
+  if (NON_COLOR_REST[prefix].test(rest)) return null;
+  if (prefix === "border" && /^[xytblrse]-(.+)$/.test(rest)) {
+    rest = rest.slice(2);
+    if (NON_COLOR_REST.border.test(rest)) return null;
+  }
+  if (prefix === "ring" && /^offset-(.+)$/.test(rest)) {
+    rest = rest.slice(7);
+    if (NON_COLOR_REST.ring.test(rest)) return null;
+  }
+  if (!rest || rest.endsWith("-") || rest.startsWith("[")) return null;
+  return rest;
+}
+
+/**
+ * Filter non-class tokens inside `.ts` and `<script>` string literals (SVG attributes like
+ * `stroke-width="2"`, CSS properties like `border-color:`, CSS/SVG keywords, and non-class
+ * identifier keys like `id: "accent-adjusted"`).
+ * @param {Model} m @param {Token} t
+ */
+function isNonClassScriptToken(m, t) {
+  const after = m.src[t.start + t.raw.length] ?? "";
+  if (after === "=" || after === ":") return true;
+  if (CSS_SVG_NON_COLOR_TOKENS.has(t.util)) return true;
+  const before = m.src.slice(Math.max(0, t.start - 40), t.start);
+  return NON_CLASS_SCRIPT_KEY.test(before);
+}
 
 // ---------------------------------------------------------------------------
 // Rules 17 and 18: the gp-* class vocabulary, which only the whole tree can see.
@@ -2427,7 +2569,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-19) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },

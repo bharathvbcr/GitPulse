@@ -118,19 +118,31 @@ pub(crate) fn claude_home() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".claude"))
 }
 
-/// Waylode's user configuration directory (`WAYLODE_CONFIG_DIR`, or the
-/// hermetic test config dir under `#[cfg(test)]`, else platform default).
+/// Waylode's durable state directory for `agy-workspaces/` (resolved via
+/// [`crate::path_layout::state_dir`], with hermetic test fallback under `#[cfg(test)]`).
 pub(crate) fn waylode_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("WAYLODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
     #[cfg(test)]
     {
+        if std::env::var_os(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os(crate::path_layout::WAYLODE_HOME_ENV).is_some_and(|v| !v.is_empty())
+        {
+            return crate::path_layout::state_dir();
+        }
+        if std::env::var_os(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return crate::path_layout::config_dir();
+        }
         Some(crate::test_support::hermetic_config_dir())
     }
     #[cfg(not(test))]
     {
-        crate::tool_config::default_config_dir()
+        let migrated = crate::path_layout::resolve_state_entry("agy-workspaces")?;
+        migrated
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(crate::path_layout::state_dir)
     }
 }
 

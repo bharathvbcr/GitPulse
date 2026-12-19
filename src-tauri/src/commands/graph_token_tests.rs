@@ -29,6 +29,8 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
+        None,
     )
 }
 
@@ -91,6 +93,8 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -102,12 +106,42 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
+            None,
         )
         .unwrap();
         assert!(
             !revision.unchanged && revision.graph_token.is_none(),
             "revision"
         );
+
+        let toggled_coarsen = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            Some(token.clone()),
+            Some(CoarsenMode::Off),
+            None,
+        )
+        .unwrap();
+        assert!(!toggled_coarsen.unchanged, "coarsen_mode change");
+
+        let expanded_span = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            Some(token.clone()),
+            None,
+            Some(vec!["span:lin:0000000000000001".to_string()]),
+        )
+        .unwrap();
+        assert!(!expanded_span.unchanged, "expanded_span_ids change");
 
         crate::test_support::git_in(repo.path(), &["commit", "--allow-empty", "-m", "feat: 3"]);
         let moved = page(&root, 100, Some(&token)).unwrap();
@@ -230,7 +264,7 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         let holder = graph_token_repo();
         let root = holder.path().to_string_lossy().into_owned();
         let token = page(&root, 100, None).unwrap().graph_token.unwrap();
-        let view = view_key(&root, 100, None, RefScope::Named);
+        let view = view_key(&root, 100, None, RefScope::Named, CoarsenMode::Auto, &[]);
         let stamp = graph_stamp(&root, RefScope::Named).expect("a settled stamp");
 
         assert!(token_may_hold(&token, view, stamp), "the state it names");
@@ -580,6 +614,8 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
+                None,
             )
             .unwrap()
         };

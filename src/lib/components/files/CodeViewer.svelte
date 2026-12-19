@@ -577,6 +577,7 @@
     estimate: { width: 220, height: 120 },
     inset: 8,
     dismiss: { inside: "[data-agent-recipient-picker], [data-agent-recipient-trigger]", pointer: "pointerdown", escape: "capture" },
+    menuKeyboard: { restoreFocusTo: () => pickerAnchor },
     onDismiss: () => (pickerOpen = false),
   });
 
@@ -1065,6 +1066,7 @@
             style="z-index: {LAYERS.MENU}"
             role="menu"
             aria-label="Session that receives sends"
+            tabindex="-1"
             data-testid="code-send-recipient-menu"
           >
             {#each recipients.options as option (option.id)}

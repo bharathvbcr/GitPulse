@@ -230,6 +230,29 @@ fn main() {
     rows.push(measure("scan (warm)", SAMPLES, || {
         std::hint::black_box(warm.scan(&ScanContext::here()));
     }));
+    // Short-lived child churn: a warm scanner seeing newly spawned low-CPU
+    // children on each tick. Uses `LockedSpawn` per clippy.toml.
+    let mut churn = ProcessScanner::os();
+    churn.scan(&ctx);
+    rows.push(measure("scan (churn)", SAMPLES / 2, || {
+        use waylode_lib::procguard::LockedSpawn;
+        let mut children: Vec<std::process::Child> = (0..4)
+            .filter_map(|_| {
+                std::process::Command::new("/bin/sleep")
+                    .arg("5")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn_locked()
+                    .ok()
+            })
+            .collect();
+        std::hint::black_box(churn.scan(&ScanContext::here()));
+        for child in &mut children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }));
     let dir = tempfile::tempdir().expect("temp dir");
     let mut sensor = OsSensor::new(dir.path());
     rows.push(measure("host probe", SAMPLES, || {
@@ -258,7 +281,7 @@ fn main() {
             row.name, row.min, row.p50, row.p95, row.worst
         );
     }
-    let tick = rows[1].p95 + rows[2].p95 + rows[3].p95;
+    let tick = rows[1].p95 + rows[3].p95 + rows[4].p95;
     println!(
         "steady-state tick (warm scan + probe + publish, p95 sum): {tick:.2?} of the 2 s cadence"
     );
