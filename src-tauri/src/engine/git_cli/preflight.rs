@@ -318,7 +318,7 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
         hard: false,
     },
     GitFeature {
-        name: "git worktree --relative-paths",
+        name: "git worktree add --relative-paths",
         min: WORKTREE_RELATIVE_PATHS,
         hard: false,
     },

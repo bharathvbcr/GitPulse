@@ -600,3 +600,71 @@ describe("checkoutHolder (ft-038e6ba5): unknown is held, never free", () => {
     expect(checkoutHolder([], null, { path: "/work/repo" }, opts)).toEqual({ kind: "free" });
   });
 });
+
+describe("handoffGate preflight conflicts", () => {
+  const baseInput = {
+    checkout: "/work/GitPulse",
+    settings: defaultHandoff(),
+    acknowledgedBypass: false,
+    dirty: false,
+    busy: false,
+  };
+
+  const blockedVerdict = {
+    ok: false,
+    blocked: true,
+    degraded: false,
+    summary: "1 active file claim overlap",
+    offending_paths: ["src/a.ts"],
+    holding_lanes: ["run-1"],
+    claim_hits: [{ holder: "run-1", branch: "feat/x", overlapping_files: ["src/a.ts"], overlapping_symbols: [] }],
+    dirty_hits: [],
+    semantic_hits: [],
+    odb_hits: [],
+    branch_divergence: null,
+    csr_graph_available: true,
+    worktrees_scanned: 2,
+    worktrees_unscanned: 0,
+    truncated: false,
+    scan_errors: [],
+  };
+
+  it("blocks launch when preflight reports conflicts and override is not confirmed", () => {
+    const gate = handoffGate({
+      ...baseInput,
+      preflight: { status: "ready", verdict: blockedVerdict },
+      overrideConflicts: false,
+    });
+    expect(gate.ok).toBe(false);
+    expect(gate.reason).toBe("1 active file claim overlap");
+    const fallback = handoffGate({
+      ...baseInput,
+      preflight: { status: "ready", verdict: { ...blockedVerdict, summary: "" } },
+      overrideConflicts: false,
+    });
+    expect(fallback.ok).toBe(false);
+    expect(fallback.reason).toMatch(/confirm override/i);
+  });
+
+  it("allows launch when preflight conflicts are explicitly overridden", () => {
+    const gate = handoffGate({
+      ...baseInput,
+      preflight: { status: "ready", verdict: blockedVerdict },
+      overrideConflicts: true,
+    });
+    expect(gate.ok).toBe(true);
+  });
+
+  it("allows launch when preflight is clear or not yet loaded", () => {
+    expect(handoffGate({
+      ...baseInput,
+      preflight: { status: "ready", verdict: { ...blockedVerdict, blocked: false, summary: "", claim_hits: [] } },
+      overrideConflicts: false,
+    }).ok).toBe(true);
+    expect(handoffGate({
+      ...baseInput,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: false,
+    }).ok).toBe(true);
+  });
+});

@@ -30,6 +30,45 @@ pub struct IsolatedGitLane {
     pub clone_dir: PathBuf,
     pub lane_branch: String,
     pub base_commit: String,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
+}
+
+impl IsolatedGitLane {
+    /// Returns non-secret Git author/committer environment variables for the
+    /// isolated container lane (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`,
+    /// `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL`).
+    pub fn git_identity_env(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(name) = self.git_user_name.as_deref() {
+            out.push(("GIT_AUTHOR_NAME".to_owned(), name.to_owned()));
+            out.push(("GIT_COMMITTER_NAME".to_owned(), name.to_owned()));
+        }
+        if let Some(email) = self.git_user_email.as_deref() {
+            out.push(("GIT_AUTHOR_EMAIL".to_owned(), email.to_owned()));
+            out.push(("GIT_COMMITTER_EMAIL".to_owned(), email.to_owned()));
+        }
+        out
+    }
+}
+
+fn sanitize_lane_leaf(lane_id: &str) -> String {
+    let clean: String = lane_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "default".to_owned()
+    } else {
+        clean
+    }
 }
 
 /// Pure resolver for [`default_container_lane_root`] so precedence and
@@ -50,22 +89,7 @@ pub(crate) fn resolve_container_lane_root(
     xdg_data_home: Option<OsString>,
     home: Option<OsString>,
 ) -> PathBuf {
-    let clean: String = lane_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(64)
-        .collect();
-    let leaf = if clean.is_empty() {
-        "default".to_owned()
-    } else {
-        clean
-    };
+    let leaf = sanitize_lane_leaf(lane_id);
 
     if let Some(root) = env_compat::absolute_base(explicit_override) {
         return root.join(leaf);
@@ -81,6 +105,30 @@ pub(crate) fn resolve_container_lane_root(
     }
     if let Some(base) = env_compat::xdg_base(None, home, ".waylode") {
         return base.join("container-lanes").join(leaf);
+    }
+    PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
+}
+
+/// Pure resolution of a container lane directory from explicit environment
+/// values so tests do not need to mutate process-global env.
+///
+/// Precedence:
+/// 1. `WAYLODE_CONFIG_DIR` (when non-empty and absolute) -> `<dir>/container-lanes/<leaf>`
+/// 2. `XDG_STATE_HOME` / `HOME` via [`crate::env_compat::xdg_base`] (`.local/state`)
+///    -> `<state>/waylode/container-lanes/<leaf>`
+/// 3. Fallback `/tmp/waylode-container-lanes/<leaf>`
+pub fn container_lane_root_from_env(
+    lane_id: &str,
+    waylode_config_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    let leaf = sanitize_lane_leaf(lane_id);
+    if let Some(cfg_dir) = crate::env_compat::absolute_base(waylode_config_dir) {
+        return cfg_dir.join("container-lanes").join(leaf);
+    }
+    if let Some(state_dir) = crate::env_compat::xdg_base(xdg_state_home, home, ".local/state") {
+        return state_dir.join("waylode").join("container-lanes").join(leaf);
     }
     PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
 }
@@ -217,24 +265,6 @@ const BOUNDARY_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE),
     ("GIT_NO_LAZY_FETCH", "1"),
 ];
-
-/// Reads ONLY non-secret `user.name` and `user.email` from the host repository
-/// context (including the user's host Git config). Never reads signing keys,
-/// credentials, or tokens; rejects values containing control characters.
-pub fn read_host_git_identity(host_repo_root: &Path) -> (Option<String>, Option<String>) {
-    let read_key = |key: &str| -> Option<String> {
-        let run = git_cli::git_captured(host_repo_root, &["config", "--get", key]).ok()?;
-        if !run.success || run.cancelled {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&run.stdout).trim().to_owned();
-        if text.is_empty() || text.chars().any(char::is_control) {
-            return None;
-        }
-        Some(text)
-    };
-    (read_key("user.name"), read_key("user.email"))
-}
 
 /// One finished boundary git command as text, or why it is not an answer: a
 /// spawn the seam refused, output cut at a cap, a cancel, or a non-zero exit.
@@ -433,23 +463,23 @@ pub fn prepare_isolated_shallow_clone(
     )?;
 
     // Propagate ONLY non-secret user.name and user.email from the host repo context.
-    let (user_name, user_email) = read_host_git_identity(&host_canon);
-    if let Some(name) = user_name {
+    let (git_user_name, git_user_email) = read_host_git_identity(&host_canon);
+    if let Some(ref name) = git_user_name {
         finished(
             git_in_clone(
                 clone_dir,
-                &["config", "--local", "user.name", &name],
+                &["config", "--local", "user.name", name],
                 DEFAULT_TIMEOUT,
             ),
             "git config user.name",
             |err| format!("failed to write isolated lane user.name: {err}"),
         )?;
     }
-    if let Some(email) = user_email {
+    if let Some(ref email) = git_user_email {
         finished(
             git_in_clone(
                 clone_dir,
-                &["config", "--local", "user.email", &email],
+                &["config", "--local", "user.email", email],
                 DEFAULT_TIMEOUT,
             ),
             "git config user.email",
@@ -462,7 +492,37 @@ pub fn prepare_isolated_shallow_clone(
         clone_dir: clone_dir.to_path_buf(),
         lane_branch: lane_branch.to_owned(),
         base_commit,
+        git_user_name,
+        git_user_email,
     })
+}
+
+const MAX_GIT_IDENTITY_LEN: usize = 256;
+
+fn sanitize_git_identity_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_IDENTITY_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Reads non-secret `user.name` and `user.email` from the host repository's
+/// effective Git config (including the user's host Git config; never reading
+/// credentials or signing keys).
+pub fn read_host_git_identity(host_repo_root: &Path) -> (Option<String>, Option<String>) {
+    let read_key = |key: &str| -> Option<String> {
+        let run = git_cli::git_captured(host_repo_root, &["config", "--get", key]).ok()?;
+        if !run.success || run.cancelled {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&run.stdout);
+        sanitize_git_identity_value(&text)
+    };
+    (read_key("user.name"), read_key("user.email"))
 }
 
 /// Host-side fetch of `lane.lane_branch` from the container's isolated clone back to
@@ -1566,6 +1626,42 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn container_lane_root_honors_waylode_config_dir_and_xdg_state_home() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        // WAYLODE_CONFIG_DIR takes highest precedence when absolute.
+        assert_eq!(
+            container_lane_root_from_env(
+                "lane-1",
+                os("/custom/waylode"),
+                os("/custom/state"),
+                os("/home/user")
+            ),
+            PathBuf::from("/custom/waylode/container-lanes/lane-1")
+        );
+        // Relative WAYLODE_CONFIG_DIR is ignored; absolute XDG_STATE_HOME wins next.
+        assert_eq!(
+            container_lane_root_from_env(
+                "lane-2",
+                os("relative/cfg"),
+                os("/custom/state"),
+                os("/home/user")
+            ),
+            PathBuf::from("/custom/state/waylode/container-lanes/lane-2")
+        );
+        // Relative XDG_STATE_HOME falls through to HOME/.local/state.
+        assert_eq!(
+            container_lane_root_from_env("lane-3", None, os(".state"), os("/home/user")),
+            PathBuf::from("/home/user/.local/state/waylode/container-lanes/lane-3")
+        );
+        // Unusable HOME falls back to /tmp/waylode-container-lanes.
+        assert_eq!(
+            container_lane_root_from_env("lane-4", None, None, os("rel-home")),
+            PathBuf::from("/tmp/waylode-container-lanes/lane-4")
+        );
+    }
+
     #[test]
     fn prepare_isolated_shallow_clone_propagates_identity_disables_gpgsign_and_blocks_push() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1732,6 +1828,50 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&remote_sha.stdout).trim(),
             res.resigned_sha
+        );
+    }
+
+    #[test]
+    fn prepare_isolated_shallow_clone_propagates_git_identity_and_blocks_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        crate::test_support::git_in(&host_repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&host_repo, &["config", "user.name", "Lane Author"]);
+        crate::test_support::git_in(&host_repo, &["config", "user.email", "lane@example.com"]);
+        std::fs::write(host_repo.join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane =
+            prepare_isolated_shallow_clone(&host_repo, &clone_dir, "waylode-lane/id-test").unwrap();
+        assert_eq!(lane.git_user_name.as_deref(), Some("Lane Author"));
+        assert_eq!(lane.git_user_email.as_deref(), Some("lane@example.com"));
+        let env = lane.git_identity_env();
+        assert!(env.contains(&("GIT_AUTHOR_NAME".to_owned(), "Lane Author".to_owned())));
+        assert!(env.contains(&(
+            "GIT_COMMITTER_EMAIL".to_owned(),
+            "lane@example.com".to_owned()
+        )));
+
+        let pushurl = git_in_clone(
+            &clone_dir,
+            &["config", "--get", "remote.origin.pushurl"],
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&pushurl.stdout).trim(), "no_push");
+
+        let clone_name = git_in_clone(
+            &clone_dir,
+            &["config", "--get", "user.name"],
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&clone_name.stdout).trim(),
+            "Lane Author"
         );
     }
 }

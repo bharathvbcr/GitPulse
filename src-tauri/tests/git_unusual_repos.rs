@@ -184,7 +184,7 @@ fn a_shallow_boundary_is_dangling_not_root() {
         GitReader::read_commit_history_paged(path(&shallow), 0, 50, None, None, RefScope::Named)
             .expect("history");
     assert_eq!(commits.len(), 1, "a depth-1 clone holds one commit");
-    let rows = LaneSolver::new(12).solve(&commits);
+    let rows = LaneSolver::new(12).solve(commits.to_vec());
     assert!(!rows[0].is_root, "the shallow boundary was drawn as a root");
     assert!(
         rows[0].connections.iter().any(|c| c.is_dangling),
@@ -202,6 +202,6 @@ fn a_shallow_boundary_is_dangling_not_root() {
         RefScope::Named,
     )
     .expect("full history");
-    let rows = LaneSolver::new(12).solve(&full);
+    let rows = LaneSolver::new(12).solve(full.to_vec());
     assert!(rows.last().unwrap().is_root);
 }

@@ -923,4 +923,13 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
     expect(manvi).toContain("revealCard(card)");
   });
+
+  it("reveals targeted setting cards via openDestination when waylode:open-settings carries a setting", () => {
+    const dest = source.slice(source.indexOf("async function openDestination"), source.indexOf("function groupTarget"));
+    expect(dest).toContain("await tick()");
+    expect(dest).toContain("settingCard(section, setting)");
+    expect(dest).toContain("revealCard(card)");
+    expect(source).toContain("requestedSetting = null");
+    expect(source).toContain("void openDestination(section, setting)");
+  });
 });

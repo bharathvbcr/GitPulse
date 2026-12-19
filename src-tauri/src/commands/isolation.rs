@@ -129,6 +129,7 @@ pub(crate) fn describe_policy_weakenings(
         writable_roots,
         allow_devcontainer,
         break_glass_devcontainer,
+        scoped_git_signing,
     } = next;
     let EgressPolicy {
         mode,
@@ -215,6 +216,9 @@ pub(crate) fn describe_policy_weakenings(
     }
     if !current.break_glass_devcontainer && *break_glass_devcontainer {
         reasons.push("enabled break_glass_devcontainer".to_owned());
+    }
+    if !current.scoped_git_signing && *scoped_git_signing {
+        reasons.push("enabled scoped_git_signing".to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),
@@ -329,7 +333,7 @@ pub async fn cmd_isolation_set_policy(
     policy: IsolationPolicy,
 ) -> Result<EnforcedIsolationPolicy, IpcError> {
     off_thread(move || {
-        let config_dir = crate::tool_config::default_config_dir()
+        let config_dir = crate::path_layout::config_dir()
             .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
         set_isolation_policy_in_dir(&config_dir, policy, &crate::desktop::confirm::native)
             .map_err(CommandError::plain)
@@ -342,7 +346,7 @@ pub async fn cmd_isolation_enforce_floor(
     requested: Option<IsolationPolicy>,
 ) -> Result<EnforcedIsolationPolicy, IpcError> {
     off_thread(move || {
-        let config_dir = crate::tool_config::default_config_dir();
+        let config_dir = crate::path_layout::config_dir();
         enforce_floor_with_config_dir(config_dir.as_deref(), requested).map_err(CommandError::plain)
     })
     .await
