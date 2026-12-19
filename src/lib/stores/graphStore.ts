@@ -173,6 +173,31 @@ export interface RefDecoration {
   remote?: string;
 }
 
+/**
+ * An edge whose child sits above a viewport slice (`child_row < start_row`)
+ * and whose target lands inside or crosses past the slice (`target_row >= start_row`).
+ */
+export interface CrossingEdge {
+  child_row: number;
+  target_row: number;
+  from_lane: number;
+  to_lane: number;
+  color_index: number;
+  is_merge: boolean;
+}
+
+/** Wire payload returned by `cmd_get_commit_graph_slice`. */
+export interface CommitGraphSlice {
+  handle: string;
+  start_row: number;
+  total_rows: number;
+  max_lane: number;
+  rows: VisualCommitRow[];
+  boundary_active_lanes: number[];
+  boundary_active_lane_colors: number[];
+  crossing_edges: CrossingEdge[];
+}
+
 export interface CommitGraphPayload {
   rows: VisualCommitRow[];
   head_id: string | null;
@@ -231,6 +256,12 @@ export interface CommitGraphPayload {
    * `rows` is empty. The window is recognised as identical, never patched.
    */
   window_unchanged?: boolean;
+  /** Backend solved-graph session handle when viewport windowing is active. */
+  handle?: string;
+  /** Total solved rows in the cached backend session when viewport windowing is active. */
+  total_rows?: number;
+  /** Highest occupied lane across the full solved graph, for stable gutter sizing. */
+  max_lane?: number;
 }
 
 /**
@@ -282,6 +313,66 @@ export interface GraphState {
   mainlineId: string | null;
   /** Ref the mainline is anchored on, for labelling; null when unnamed. */
   mainlineName: string | null;
+  /** Backend session handle when server-side viewport windowing is active. */
+  graphHandle: string | null;
+  /** Total solved rows in the backend window (equals `rows.length` when not windowed). */
+  totalRows: number;
+  /** Highest occupied lane across the full solved graph. */
+  maxLane: number;
+  /** Start index of the active contiguous slice in `rows` (0 for full payloads). */
+  sliceStart: number;
+  /** Crossing edges entering the active slice from rows above `sliceStart`. */
+  crossingEdges: CrossingEdge[];
+  /** Bounded sparse client-side row cache indexed by absolute row index. */
+  rowWindow: ReadonlyMap<number, VisualCommitRow>;
+}
+
+/** Initial viewport slice rows requested from `cmd_get_commit_graph`. */
+export const INITIAL_VIEWPORT_ROWS = 250;
+/** Rows prefetched above and below the visible viewport on scroll. */
+const SLICE_OVERSCAN_ROWS = 64;
+/** Maximum rows retained in the client-side sparse window per repository. */
+const SPARSE_WINDOW_MAX_ROWS = 1_200;
+
+function isSessionEvictedError(err: unknown): boolean {
+  const msg = formatErrorRaw(err).toLowerCase();
+  return (
+    msg.includes("evicted") ||
+    msg.includes("handle") && msg.includes("not found") ||
+    msg.includes("expired")
+  );
+}
+
+function maxLaneOfRows(rows: readonly VisualCommitRow[]): number {
+  let max = 0;
+  for (const row of rows) {
+    if (Number.isFinite(row.lane) && row.lane > max) max = row.lane;
+    if (Array.isArray(row.active_lanes)) {
+      for (const l of row.active_lanes) {
+        if (Number.isFinite(l) && l > max) max = l;
+      }
+    }
+  }
+  return max;
+}
+
+function buildRowWindow(startRow: number, rows: readonly VisualCommitRow[]): Map<number, VisualCommitRow> {
+  const map = new Map<number, VisualCommitRow>();
+  for (let i = 0; i < rows.length; i++) {
+    map.set(startRow + i, rows[i]);
+  }
+  return map;
+}
+
+function pruneRowWindow(window: Map<number, VisualCommitRow>, anchorRow: number): void {
+  if (window.size <= SPARSE_WINDOW_MAX_ROWS) return;
+  const excess = window.size - SPARSE_WINDOW_MAX_ROWS;
+  const ranked = Array.from(window.keys()).sort(
+    (a, b) => Math.abs(b - anchorRow) - Math.abs(a - anchorRow),
+  );
+  for (let i = 0; i < excess; i++) {
+    window.delete(ranked[i]);
+  }
 }
 
 /**
@@ -337,6 +428,12 @@ interface CachedGraph {
    * reload of the exact same view (query, scope, window) may send it.
    */
   graphToken: string | null;
+  graphHandle: string | null;
+  totalRows: number;
+  maxLane: number;
+  sliceStart: number;
+  crossingEdges: CrossingEdge[];
+  rowWindow: Map<number, VisualCommitRow>;
 }
 /**
  * Stand-in row for a selected commit the graph walk does not draw. It has no
@@ -386,6 +483,12 @@ function emptyVisible(
     notices: [],
     mainlineId: null,
     mainlineName: null,
+    graphHandle: null,
+    totalRows: 0,
+    maxLane: 0,
+    sliceStart: 0,
+    crossingEdges: [],
+    rowWindow: new Map<number, VisualCommitRow>(),
   };
 }
 
@@ -556,6 +659,11 @@ export function createGraphStore(
    * caller left (unless the newer load joined it).
    */
   const loads = new Map<string, AbortController>();
+  /** In-flight viewport slice request per repository, aborted when a newer scroll lands. */
+  const sliceLoads = new Map<string, AbortController>();
+  /** Monotonic per-repo sequence for viewport slice requests. */
+  const sliceSeqs = new Map<string, number>();
+  let sliceSeqSource = 0;
   /**
    * The warning set last written to diagnostics, per repository.
    *
@@ -802,6 +910,12 @@ export function createGraphStore(
           notices: cached.notices,
           mainlineId: cached.mainlineId,
           mainlineName: cached.mainlineName,
+          graphHandle: cached.graphHandle,
+          totalRows: cached.totalRows,
+          maxLane: cached.maxLane,
+          sliceStart: cached.sliceStart,
+          crossingEdges: cached.crossingEdges,
+          rowWindow: cached.rowWindow,
           error: null,
           errorRequest: null,
           isLoading: false,
@@ -846,11 +960,19 @@ export function createGraphStore(
         });
       }
       cache.clear();
+      for (const ctrl of sliceLoads.values()) ctrl.abort();
+      sliceLoads.clear();
+      sliceSeqs.clear();
       if (visiblePath !== null) {
         const path = visiblePath;
         update((s) => ({
           ...s,
           rows: [],
+          graphHandle: null,
+          totalRows: 0,
+          sliceStart: 0,
+          crossingEdges: [],
+          rowWindow: new Map<number, VisualCommitRow>(),
           isLoading: false,
           visiblePath: path,
         }));
@@ -871,6 +993,9 @@ export function createGraphStore(
       selections.delete(path);
       loads.get(path)?.abort();
       loads.delete(path);
+      sliceLoads.get(path)?.abort();
+      sliceLoads.delete(path);
+      sliceSeqs.delete(path);
       warnedSignatures.delete(path);
       if (visiblePath === path) {
         visiblePath = null;
@@ -916,6 +1041,8 @@ export function createGraphStore(
       const controller = new AbortController();
       const olderLoad = loads.get(repoPath);
       loads.set(repoPath, controller);
+      sliceLoads.get(repoPath)?.abort();
+      sliceLoads.delete(repoPath);
       // The token vouches for the page held, so it is offered only for a
       // reload of that very page: same query, branch, scope and window. A
       // "load more" raises the window and so never sends one.
@@ -939,6 +1066,7 @@ export function createGraphStore(
               revision: revision || null,
               refScope,
               knownToken,
+              viewportRows: INITIAL_VIEWPORT_ROWS,
             },
             { signal: controller.signal },
           );
@@ -1024,6 +1152,7 @@ export function createGraphStore(
             // later reload whose fingerprint returned to the old one be
             // answered unchanged while these refs stayed on screen.
             previous.graphToken = payload.graph_token ?? null;
+            if (payload.handle) previous.graphHandle = payload.handle;
             touch(repoPath, previous);
             previous.signature = graphSignatureFrom(
               {
@@ -1067,6 +1196,7 @@ export function createGraphStore(
             previous.refScope === refScope &&
             previous.maxCommits === max
           ) {
+            if (payload.handle) previous.graphHandle = payload.handle;
             settleVisible(repoPath);
             return;
           }
@@ -1088,6 +1218,19 @@ export function createGraphStore(
           // downstream caches (canvas strips) survive untouched. The state
           // moved without moving the page, so the token is the new one.
           previous.graphToken = payload.graph_token ?? null;
+          if (payload.handle && payload.handle !== previous.graphHandle) {
+            previous.graphHandle = payload.handle;
+            if (visiblePath === repoPath) {
+              update((s) => ({
+                ...s,
+                graphHandle: previous.graphHandle,
+                isLoading: false,
+                error: null,
+                errorRequest: null,
+              }));
+              return;
+            }
+          }
           settleVisible(repoPath);
           return;
         }
@@ -1115,6 +1258,10 @@ export function createGraphStore(
           previous.selectedCommitDetails?.id === selectedCommit.id
             ? previous.selectedCommitDetails
             : null;
+        const graphHandle = payload.handle ?? null;
+        const totalRows = payload.total_rows ?? payload.rows.length;
+        const maxLane = payload.max_lane ?? maxLaneOfRows(payload.rows);
+        const rowWindow = buildRowWindow(0, payload.rows);
         const next: CachedGraph = {
           rows: payload.rows,
           commits: payload.rows,
@@ -1136,6 +1283,12 @@ export function createGraphStore(
           signature,
           rowsSignature,
           graphToken: payload.graph_token ?? null,
+          graphHandle,
+          totalRows,
+          maxLane,
+          sliceStart: 0,
+          crossingEdges: [],
+          rowWindow,
         };
         shed.delete(repoPath);
         touch(repoPath, next);
@@ -1157,6 +1310,12 @@ export function createGraphStore(
             notices: next.notices,
             mainlineId: next.mainlineId,
             mainlineName: next.mainlineName,
+            graphHandle: next.graphHandle,
+            totalRows: next.totalRows,
+            maxLane: next.maxLane,
+            sliceStart: next.sliceStart,
+            crossingEdges: next.crossingEdges,
+            rowWindow: next.rowWindow,
             error: null,
             errorRequest: null,
             isLoading: false,
@@ -1203,6 +1362,119 @@ export function createGraphStore(
             errorRequest: { limit: max, refining },
             visiblePath: repoPath,
           }));
+        }
+      }
+    },
+    /**
+     * Ensures the sparse client-side row window covers `[startRow, startRow + count)`
+     * plus adjacent overscan rows. Cancels stale slice requests via `AbortController`,
+     * prunes distant rows to stay O(viewport), and transparently re-opens the backend
+     * session if its cached handle was evicted.
+     */
+    requestViewportRange: async (
+      startRow: number,
+      count: number,
+      repoPath?: string,
+      _retried = false,
+    ): Promise<void> => {
+      const path = repoPath ?? visiblePath;
+      if (!path) return;
+      const cached = cache.get(path);
+      if (!cached || !cached.graphHandle || cached.totalRows === 0) return;
+
+      const safeStart = Math.max(0, Math.min(Math.floor(startRow), cached.totalRows - 1));
+      const safeCount = Math.max(1, Math.floor(count));
+      const desiredStart = Math.max(0, safeStart - SLICE_OVERSCAN_ROWS);
+      const desiredEnd = Math.min(
+        cached.totalRows,
+        Math.max(safeStart + safeCount + SLICE_OVERSCAN_ROWS, desiredStart + INITIAL_VIEWPORT_ROWS),
+      );
+      const desiredCount = Math.max(1, desiredEnd - desiredStart);
+
+      // Skip IPC if every row in the desired overscan band is already in the sparse window
+      // and the active slice covers the visible band.
+      let allPresent = true;
+      for (let i = desiredStart; i < desiredEnd; i++) {
+        if (!cached.rowWindow.has(i)) {
+          allPresent = false;
+          break;
+        }
+      }
+      if (
+        allPresent &&
+        safeStart >= cached.sliceStart &&
+        safeStart + safeCount <= cached.sliceStart + cached.rows.length
+      ) {
+        return;
+      }
+
+      const seq = ++sliceSeqSource;
+      sliceSeqs.set(path, seq);
+      const token = generations.get(path) ?? 0;
+      const controller = new AbortController();
+      const prevSlice = sliceLoads.get(path);
+      sliceLoads.set(path, controller);
+      prevSlice?.abort();
+
+      try {
+        const slice = await invokeFn<CommitGraphSlice>(
+          "cmd_get_commit_graph_slice",
+          {
+            handle: cached.graphHandle,
+            startRow: desiredStart,
+            count: desiredCount,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        const current = cache.get(path);
+        if (!current) return;
+
+        for (let i = 0; i < slice.rows.length; i++) {
+          current.rowWindow.set(slice.start_row + i, slice.rows[i]);
+        }
+        pruneRowWindow(current.rowWindow, safeStart + Math.floor(safeCount / 2));
+
+        current.rows = slice.rows;
+        current.commits = slice.rows;
+        current.sliceStart = slice.start_row;
+        current.totalRows = slice.total_rows;
+        current.maxLane = slice.max_lane;
+        current.crossingEdges = slice.crossing_edges ?? [];
+
+        if (visiblePath === path) {
+          update((s) => ({
+            ...s,
+            rows: current.rows,
+            commits: current.commits,
+            graphHandle: current.graphHandle,
+            totalRows: current.totalRows,
+            maxLane: current.maxLane,
+            sliceStart: current.sliceStart,
+            crossingEdges: current.crossingEdges,
+            rowWindow: new Map(current.rowWindow),
+          }));
+        }
+      } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        if (!_retried && isSessionEvictedError(err)) {
+          // Backend evicted this handle: transparently re-open the session and retry the slice.
+          const current = cache.get(path);
+          if (!current) return;
+          await api.loadGraph(path, current.query, current.revision, {
+            forceLimit: current.maxCommits,
+            refScope: current.refScope,
+            withoutToken: true,
+          });
+          await api.requestViewportRange(safeStart, safeCount, path, true);
+          return;
+        }
+        reportFailure("graph-slice", `${path}: ${formatErrorRaw(err)}`);
+      } finally {
+        if (sliceLoads.get(path) === controller) {
+          sliceLoads.delete(path);
         }
       }
     },
