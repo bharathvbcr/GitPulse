@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: a123c9ee5ba14111d550e0a40b4abc94f93d3621
+  DEVMAP_REV: ade7be0a844d4473aa58bcfb34562ffcaa311788
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
@@ -243,6 +243,17 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Schema Parity Gate (DevCouncil manifest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/devcouncil-src/DevCouncil"
+          rm -rf "$src"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/DevCouncil.git "$src"
+          git -C "$src" fetch --quiet origin "$DEVMAP_REV"
+          git -C "$src" checkout --quiet "$DEVMAP_REV"
+          WAYLODE_DEVCOUNCIL_ROOT="$src" bun run check:schema-parity
 
       # Two lib tests drive a real `manvi` under its default gate; build from
       # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail

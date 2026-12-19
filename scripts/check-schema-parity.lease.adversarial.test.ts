@@ -7,7 +7,20 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 const C = "STACK_FORMAT_VERSION";
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
+const LEASE_REGISTRY = {
+  "devmap_store.current_schema_version": { group: "devmap_store", key: "current_schema_version", label: "devmap store", constant: "CURRENT_SCHEMA_VERSION", file: "devmap-store/src/schema.rs" },
+  "dc_store.schema_version": { group: "dc_store", key: "schema_version", label: "dc-store", constant: "SCHEMA_VERSION", file: "dc-store/src/lib.rs" },
+  "dc_store.workbench_schema": { group: "dc_store", key: "workbench_schema", label: "workbench", constant: "WORKBENCH_SCHEMA", file: "dc-store/src/workbench/mod.rs" },
+  "devmap_formats.extraction_schema_version": { group: "devmap_formats", key: "extraction_schema_version", label: "devmap-extract", constant: "EXTRACTION_SCHEMA_VERSION", file: "devmap-extract/src/cache.rs" },
+  "devmap_formats.stack_lease_format": { group: "devmap_formats", key: "stack_lease_format", label: "stack lease", constant: "STACK_FORMAT_VERSION", file: "devmap-query/src/stacked.rs" },
+};
+const owner = {
+  "devmap_store.current_schema_version": 27,
+  "dc_store.schema_version": 9,
+  "dc_store.workbench_schema": 13,
+  "devmap_formats.extraction_schema_version": 94,
+  "devmap_formats.stack_lease_format": 2,
+};
 
 describe("lease rustConstant shapes", () => {
   it("reads u8/u32 pub const, refuses pub(crate), underscores, hex, expressions, missing", () => {
@@ -32,32 +45,32 @@ describe("lease rustConstant shapes", () => {
   });
   it("lease row at a pin predating stacked.rs: key left out, judged unverifiable not match/crash", () => {
     const run = ((_c: string, a: readonly string[]) => a[0] === "cat-file" ? { status: 0, stdout: "" } : { status: 128, stdout: "" }) as never;
-    const got = schemasAt("/x", "a".repeat(40), run);
-    expect(got.lease).toBeUndefined();
-    expect(judge(owner, { reader: "r", keys: ["store", "dcStore", "workbench", "extract", "lease"], schemas: got }).verdict).toBe("unverifiable");
+    const got = schemasAt("/x", "a".repeat(40), run, LEASE_REGISTRY);
+    expect(got["devmap_formats.stack_lease_format"]).toBeUndefined();
+    expect(judge(owner, { reader: "r", keys: Object.keys(LEASE_REGISTRY), schemas: got }, LEASE_REGISTRY).verdict).toBe("unverifiable");
   });
   it("git show spawn error for lease file throws (reported as row error), not a match", () => {
     const run = ((_c: string, a: readonly string[]) => a[0] === "cat-file" ? { status: 0, stdout: "" } : { error: new Error("boom") }) as never;
-    expect(() => schemasAt("/x", "a".repeat(40), run)).toThrow();
+    expect(() => schemasAt("/x", "a".repeat(40), run, LEASE_REGISTRY)).toThrow();
   });
 });
 
 describe("lease judging", () => {
-  const keys = ["store", "extract", "lease"] as const;
-  const base = { store: 27, extract: 94 };
+  const keys = ["devmap_store.current_schema_version", "devmap_formats.extraction_schema_version", "devmap_formats.stack_lease_format"] as const;
+  const base = { "devmap_store.current_schema_version": 27, "devmap_formats.extraction_schema_version": 94 };
   it("reader N, writer N+1 stale; equal match; reader ahead is stale too", () => {
-    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, lease: 1 } }).verdict).toBe("stale");
-    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, lease: 2 } }).verdict).toBe("match");
-    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, lease: 3 } }).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, "devmap_formats.stack_lease_format": 1 } }, LEASE_REGISTRY).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, "devmap_formats.stack_lease_format": 2 } }, LEASE_REGISTRY).verdict).toBe("match");
+    expect(judge(owner, { reader: "r", keys: [...keys], schemas: { ...base, "devmap_formats.stack_lease_format": 3 } }, LEASE_REGISTRY).verdict).toBe("stale");
   });
   it("lease unreported -> unverifiable; any unverifiable fails overall", () => {
-    expect(judge(owner, { reader: "r", keys: [...keys], schemas: base }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: [...keys], schemas: base }, LEASE_REGISTRY).verdict).toBe("unverifiable");
     expect(summarize([{ verdict: "match" }, { verdict: "unverifiable" }] as never).ok).toBe(false);
   });
   it("devmapReading lists lease and a null lease is not a match", () => {
-    const r = devmapReading({ available: true, expected: 27, extract: 94, lease: null, versionLine: "x", source: "version" } as never);
-    expect(r.keys).toContain("lease");
-    expect(judge(owner, r).verdict).toBe("unverifiable");
+    const r = devmapReading({ available: true, expected: 27, extract: 94, lease: null, versionLine: "x", source: "version" } as never, LEASE_REGISTRY);
+    expect(r.keys).toContain("devmap_formats.stack_lease_format");
+    expect(judge(owner, r, LEASE_REGISTRY).verdict).toBe("unverifiable");
   });
 });
 

@@ -45,7 +45,9 @@ use dc_regress::{
     WalkCompleteness, WalkReasonCollector,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
-use devmap_query::{StackedStore, StoreQueryEngine};
+use devmap_query::{
+    HonestyCategory, HonestyCaveat, HonestySummary, StackedStore, StoreQueryEngine,
+};
 use devmap_store::Store;
 
 /// Token budget for the cone walk.
@@ -570,15 +572,13 @@ impl CodeGraph for StoreGraph<'_> {
                         collector.push_reason(reason);
                     }
                 }
-                if let Some(reason) = &walk.walk_incomplete {
-                    classify_walk_reason_clauses(
-                        reason,
-                        &mut collector,
-                        &mut caveat_collector,
-                        &mut caveats,
-                        &mut seen_caveat_messages,
-                    );
-                }
+                collect_honesty_caveats(
+                    &walk.honesty,
+                    &mut collector,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
+                );
                 // Separate genuinely unknown, not-indexed, or call-blind
                 // targets (which remain hard incompleteness) from cleanly
                 // call-indexed symbols that simply have zero inbound edges.
@@ -712,24 +712,20 @@ impl CodeGraph for StoreGraph<'_> {
                     collector.push_reason(reason);
                 }
             }
-            if let Some(reason) = &report.tests.walk_incomplete {
-                classify_walk_reason_clauses(
-                    reason,
-                    &mut collector,
-                    &mut caveat_collector,
-                    &mut caveats,
-                    &mut seen_caveat_messages,
-                );
-            }
-            if let Some(reason) = &report.blast_radius.layers.walk_incomplete {
-                classify_walk_reason_clauses(
-                    reason,
-                    &mut collector,
-                    &mut caveat_collector,
-                    &mut caveats,
-                    &mut seen_caveat_messages,
-                );
-            }
+            collect_honesty_caveats(
+                &report.tests.honesty,
+                &mut collector,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
+            );
+            collect_honesty_caveats(
+                &report.blast_radius.layers.honesty,
+                &mut collector,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
+            );
             for target in &report.blast_radius.unmatched_targets {
                 if self.is_known_call_indexed_symbol(target) {
                     known_zero_inbound.insert(target.clone());
@@ -822,6 +818,72 @@ impl CodeGraph for StoreGraph<'_> {
     }
 }
 
+/// Classify typed [`HonestyCaveat`] items into hard walk incompleteness
+/// reasons versus structured non-fatal [`WalkCaveat`] entries, preserving
+/// fail-closed completeness semantics for depth stops, walk caps, call-blind
+/// inputs, parse/coverage gaps, and non-incidental attribution gaps.
+fn collect_honesty_caveats(
+    honesty: &HonestySummary,
+    hard_collector: &mut WalkReasonCollector,
+    caveat_collector: &mut WalkReasonCollector,
+    caveats: &mut Vec<WalkCaveat>,
+    seen_caveat_messages: &mut BTreeSet<String>,
+) {
+    for caveat in &honesty.caveats {
+        match caveat {
+            HonestyCaveat::Note { .. } => {
+                // Non-warning operational notes are not coverage gaps.
+            }
+            HonestyCaveat::DepthStop { message, .. }
+            | HonestyCaveat::WalkCap { message, .. }
+            | HonestyCaveat::CallBlind { message, .. } => {
+                hard_collector.push_reason(message);
+            }
+            HonestyCaveat::CoverageGap {
+                category, message, ..
+            } => match category {
+                HonestyCategory::UnresolvedAttribution => {
+                    for raw_clause in message.split(';') {
+                        let clause = raw_clause.trim();
+                        if clause.is_empty() {
+                            continue;
+                        }
+                        if clause.contains("unresolved_namesakes.names_not_checked")
+                            || clause.starts_with("the unresolved ledger was checked for ")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "namesake_check_capped".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else if clause.contains("unresolved call site(s) name ")
+                            || clause.contains("call site(s) the resolver could not bind name ")
+                            || clause.contains("listed in `unresolved_namesakes`")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "unresolved_namesakes".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else {
+                            hard_collector.push_reason(clause);
+                        }
+                    }
+                }
+                _ => {
+                    hard_collector.push_reason(message);
+                }
+            },
+        }
+    }
+}
+
 fn is_no_target_matched_reason(reason: &str) -> bool {
     reason.to_ascii_lowercase().contains("no target matched")
 }
@@ -846,50 +908,6 @@ fn format_non_call_indexed_files(files: &BTreeSet<String>) -> Option<String> {
     }
 }
 
-/// Partition semicolon-delimited `walk_incomplete` clauses from `devmap-query`
-/// into hard walk/coverage gaps vs non-fatal per-seed caveats (such as
-/// unresolved-namesake diagnostics or namesake-check caps).
-fn classify_walk_reason_clauses(
-    reason: &str,
-    hard_collector: &mut WalkReasonCollector,
-    caveat_collector: &mut WalkReasonCollector,
-    caveats: &mut Vec<WalkCaveat>,
-    seen_caveat_messages: &mut BTreeSet<String>,
-) {
-    for raw_clause in reason.split(';') {
-        let clause = raw_clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        if clause.contains("unresolved_namesakes.names_not_checked")
-            || clause.starts_with("the unresolved ledger was checked for ")
-        {
-            caveat_collector.push_reason(clause);
-            if seen_caveat_messages.insert(clause.to_string()) {
-                caveats.push(WalkCaveat {
-                    kind: "namesake_check_capped".to_string(),
-                    message: clause.to_string(),
-                    seed_count: None,
-                });
-            }
-        } else if clause.contains("unresolved call site(s) name ")
-            || clause.contains("call site(s) the resolver could not bind name ")
-            || clause.contains("listed in `unresolved_namesakes`")
-        {
-            caveat_collector.push_reason(clause);
-            if seen_caveat_messages.insert(clause.to_string()) {
-                caveats.push(WalkCaveat {
-                    kind: "unresolved_namesakes".to_string(),
-                    message: clause.to_string(),
-                    seed_count: None,
-                });
-            }
-        } else {
-            hard_collector.push_reason(clause);
-        }
-    }
-}
-
 fn finalize_walk_completeness(
     hard_collector: WalkReasonCollector,
     caveat_collector: WalkReasonCollector,
@@ -905,7 +923,6 @@ fn finalize_walk_completeness(
         WalkCompleteness::complete_with_caveats(caveat_collector.finish().into_reason(), caveats)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::{file_of, fold_band};
@@ -1964,6 +1981,113 @@ mod tests {
             drop(graph);
             drop(stacked);
             let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn collect_honesty_caveats_classifies_every_variant_strictly_by_type() {
+            use super::super::{collect_honesty_caveats, finalize_walk_completeness};
+            use dc_regress::{WalkCaveat, WalkReasonCollector};
+            use devmap_query::{HonestyCategory, HonestyCaveat, HonestySummary};
+            use std::collections::BTreeSet;
+
+            let classify = |summary: &HonestySummary| {
+                let mut hard = WalkReasonCollector::default();
+                let mut caveat_collector = WalkReasonCollector::default();
+                let mut caveats: Vec<WalkCaveat> = Vec::new();
+                let mut seen = BTreeSet::new();
+                collect_honesty_caveats(
+                    summary,
+                    &mut hard,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen,
+                );
+                finalize_walk_completeness(hard, caveat_collector, caveats)
+            };
+
+            // DepthStop remains fail-closed (Incomplete).
+            let mut depth_only = HonestySummary::default();
+            depth_only.push(HonestyCaveat::DepthStop {
+                depth: 3,
+                message: "stopped at depth 3 (max_depth)".to_string(),
+            });
+            assert!(classify(&depth_only).is_incomplete());
+
+            // Non-warning operational Note stays complete.
+            let mut note_only = HonestySummary::default();
+            note_only.push(HonestyCaveat::note(
+                HonestyCategory::SearchScope,
+                "lexical.bin not built",
+            ));
+            assert!(classify(&note_only).is_complete());
+            assert!(classify(&note_only).caveats().is_empty());
+
+            // WalkCap is always blocking.
+            let mut walk_cap = HonestySummary::default();
+            walk_cap.push(HonestyCaveat::WalkCap {
+                category: HonestyCategory::NodeLimit,
+                count: Some(5_000),
+                message: "node cap hit".to_string(),
+            });
+            assert!(classify(&walk_cap).is_incomplete());
+
+            // CallBlind is always blocking.
+            let mut call_blind = HonestySummary::default();
+            call_blind.push(HonestyCaveat::CallBlind {
+                count: Some(1),
+                unchecked: 0,
+                message: "call-blind start".to_string(),
+            });
+            assert!(classify(&call_blind).is_incomplete());
+
+            // ParseFailure and CoverageGap are always blocking.
+            let mut parse_failure = HonestySummary::default();
+            parse_failure.push_coverage_gap(
+                HonestyCategory::ParseFailure,
+                Some(1),
+                "1 file failed to parse",
+            );
+            assert!(classify(&parse_failure).is_incomplete());
+
+            let mut coverage_gap = HonestySummary::default();
+            coverage_gap.push_coverage_gap(
+                HonestyCategory::CoverageGap,
+                None,
+                "analysis was partial",
+            );
+            assert!(classify(&coverage_gap).is_incomplete());
+
+            // Incidental UnresolvedAttribution records a non-fatal WalkCaveat while staying complete.
+            let mut unresolved_attr = HonestySummary::default();
+            unresolved_attr.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                Some(4),
+                "4 unresolved call site(s) name foo and are not edges; they are listed in `unresolved_namesakes`",
+            );
+            let result = classify(&unresolved_attr);
+            assert!(result.is_complete());
+            assert!(result
+                .caveats()
+                .iter()
+                .any(|c| c.kind == "unresolved_namesakes"));
+
+            // Material attribution gaps (e.g. failed ledger read or unchecked radius keys)
+            // remain blocking even under UnresolvedAttribution.
+            let mut failed_ledger = HonestySummary::default();
+            failed_ledger.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "the unresolved ledger could not be read at generation 7",
+            );
+            assert!(classify(&failed_ledger).is_incomplete());
+
+            let mut unchecked_keys = HonestySummary::default();
+            unchecked_keys.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "only 50 of 100 reached key(s) were checked against the unresolved ledger",
+            );
+            assert!(classify(&unchecked_keys).is_incomplete());
         }
 
         #[test]

@@ -71,6 +71,20 @@ export function versionToken(line, label) {
 
 const leaseFormat = (/** @type {string} */ line) => versionToken(line, "stack lease format");
 const extractSchema = (/** @type {string} */ line) => versionToken(line, "extract schema");
+const resolutionReuseEpochToken = (/** @type {string} */ line) => versionToken(line, "resolution reuse epoch");
+const csrGraphToken = (/** @type {string} */ line) => versionToken(line, "csr graph");
+const codeGraphToken = (/** @type {string} */ line) => versionToken(line, "code graph schema");
+const hostContractToken = (/** @type {string} */ line) => versionToken(line, "host contract");
+
+/** @param {unknown} v @returns {number | null} */
+function positiveInt(v) {
+  if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) return v;
+  if (typeof v === "string" && /^\d+$/.test(v)) {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
 
 /** @param {string} [bin] the devmap to ask; PATH's by default */
 export function readCliSchema(bin = "devmap") {
@@ -85,15 +99,26 @@ export function readCliSchema(bin = "devmap") {
     try {
       const parsed = JSON.parse((doctor.stdout || "").trim().split("\n").pop() || "");
       if (typeof parsed.expected_schema_version === "number") {
-        // doctor does not name the extraction schema; the --version line may.
+        // doctor does not name the extraction schema or lease format; the --version line may.
         const line = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
-        const extract = line.status === 0 ? extractSchema(line.stdout || "") : null;
+        const versionText = line.status === 0 ? (line.stdout || "") : "";
+        const extract = extractSchema(versionText);
+        const lease = leaseFormat(versionText);
+        const codeGraph = positiveInt(parsed.code_graph_schema_version) ?? codeGraphToken(versionText);
+        const hostContract = positiveInt(parsed.host_contract_version) ?? hostContractToken(versionText);
+        const csrGraph = positiveInt(parsed.csr_graph_version) ?? csrGraphToken(versionText);
+        const resolutionReuseEpoch =
+          positiveInt(parsed.resolution_reuse_epoch) ?? resolutionReuseEpochToken(versionText);
         return {
           available: true,
           extract,
-          lease: line.status === 0 ? leaseFormat(line.stdout || "") : null,
+          lease,
+          codeGraph,
+          hostContract,
+          csrGraph,
+          resolutionReuseEpoch,
           expected: parsed.expected_schema_version,
-          versionLine: `doctor expected_schema_version ${parsed.expected_schema_version} (code_graph ${parsed.code_graph_schema_version ?? "?"}, version ${parsed.version ?? "?"})`,
+          versionLine: `doctor expected_schema_version ${parsed.expected_schema_version} (code_graph ${parsed.code_graph_schema_version ?? "?"}, csr_graph ${parsed.csr_graph_version ?? "?"}, resolution_reuse_epoch ${parsed.resolution_reuse_epoch ?? "?"}, version ${parsed.version ?? "?"})`,
           source: "doctor",
         };
       }
@@ -114,6 +139,7 @@ export function readCliSchema(bin = "devmap") {
   // Optional: printed only by a devmap that names its extraction schema.
   const extract = extractSchema(versionLine);
   let expected = fromVersion ? Number(fromVersion[1]) : null;
+  let hostContract = hostContractToken(versionLine);
   try {
     const status = execFileSync(bin, ["status", "--json", "--progress", "never"], {
       encoding: "utf8",
@@ -126,13 +152,27 @@ export function readCliSchema(bin = "devmap") {
     } else if (typeof parsed.schema_version === "number" && expected == null) {
       expected = parsed.schema_version;
     }
+    if (hostContract == null) {
+      hostContract = positiveInt(parsed.host_contract_version);
+    }
   } catch {
     // status may fail with no store; the --version line is still authoritative for the binary.
   }
   if (expected == null) {
     return { available: false, reason: `could not parse schema from: ${versionLine}` };
   }
-  return { available: true, expected, versionLine, source: "version", extract, lease: leaseFormat(versionLine) };
+  return {
+    available: true,
+    expected,
+    versionLine,
+    source: "version",
+    extract,
+    lease: leaseFormat(versionLine),
+    codeGraph: codeGraphToken(versionLine),
+    hostContract,
+    csrGraph: csrGraphToken(versionLine),
+    resolutionReuseEpoch: resolutionReuseEpochToken(versionLine),
+  };
 }
 
 /** @param {string[]} argv */
