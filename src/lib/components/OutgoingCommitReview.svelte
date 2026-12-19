@@ -131,7 +131,7 @@
     {#if busy}
       <div class="py-3" aria-label="Reviewing commit headers"><Skeleton variant="text" count={3} /></div>
     {:else if review}
-      <p class="mb-2 text-textSecondary">{summarizeCommitReview(review)} <span class="font-mono text-textMuted">{review.range}</span></p>
+      <p class="mb-2 text-textMuted">{summarizeCommitReview(review)} <span class="font-mono text-textMuted">{review.range}</span></p>
       <div class="max-h-56 space-y-1 overflow-auto">
         {#each review.findings as finding, i (`${finding.commit_id}:${finding.code}#${i}`)}
           <div class="rounded-lg bg-surface/50 px-2.5 py-2">

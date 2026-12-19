@@ -480,6 +480,7 @@ describe("WorkView repoStatusViewState guards", () => {
       statusUnavailableSince: 1_700_000_000_000,
     });
     const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-stale"');
     expect(body).toContain("Status stale");
     expect(body).toContain("Refresh");
     expect(body).not.toContain("working tree clean");
@@ -494,6 +495,7 @@ describe("WorkView repoStatusViewState guards", () => {
       hasHydrated: false,
     });
     const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-error"');
     expect(body).toContain("Status unavailable");
     expect(body).toContain("Try again");
     expect(body).not.toContain("working tree clean");
@@ -507,8 +509,31 @@ describe("WorkView repoStatusViewState guards", () => {
       hasHydrated: false,
     });
     const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-loading"');
     expect(body).toContain("Status loading");
     expect(body).not.toContain("working tree clean");
+  });
+
+  it("enforces error > loading > stale precedence via repoStatusViewState", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/precedence",
+      currentBranch: "main",
+      error: "boom",
+      isLoading: true,
+      hasHydrated: true,
+      statusUnavailableSince: 12345,
+    });
+    const errBody = render(WorkView).body;
+    expect(errBody).toContain('data-testid="work-status-error"');
+    expect(errBody).not.toContain('data-testid="work-status-loading"');
+    expect(errBody).not.toContain('data-testid="work-status-stale"');
+
+    mockRepo.error = null;
+    const loadBody = render(WorkView).body;
+    expect(loadBody).toContain('data-testid="work-status-loading"');
+    expect(loadBody).not.toContain('data-testid="work-status-stale"');
+
+    expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(2);
   });
 
   it("renders working tree clean when hydrated, healthy, and empty", () => {
@@ -519,5 +544,8 @@ describe("WorkView repoStatusViewState guards", () => {
     });
     const { body } = render(WorkView);
     expect(body).toContain("working tree clean");
+    expect(body).not.toContain('data-testid="work-status-error"');
+    expect(body).not.toContain('data-testid="work-status-loading"');
+    expect(body).not.toContain('data-testid="work-status-stale"');
   });
 });

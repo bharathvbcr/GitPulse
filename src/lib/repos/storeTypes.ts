@@ -212,6 +212,12 @@ export interface RepoSession {
   statuses: FileStatus[];
   selectedCommitId: string | null;
   /**
+   * 1-based merge parent index for `selectedCommitId` when viewing Parent 2+.
+   * Null means default (Parent 1 / first-parent). Reset when selecting another
+   * commit or any non-commit selection.
+   */
+  selectedCommitParentIndex: number | null;
+  /**
    * The base of a two-commit comparison (`selectedCompareBase..selectedCommitId`),
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
@@ -222,9 +228,8 @@ export interface RepoSession {
   /** Whether `selectedDiff` was fetched with whitespace-only changes ignored. */
   selectedIgnoreWhitespace: boolean;
   /**
-   * Internal-only: how the current selection was made. Worktree-file
-   * selections can be refetched when the whitespace preference flips; a
-   * commit/range selection merely records the preference for the next click.
+   * Internal-only: how the current selection was made, so toggling whitespace
+   * filtering or merge parent index refetches through the matching reader.
    */
   selectionKind: SelectionKind;
   selectedDiff: string | null;
@@ -383,6 +388,8 @@ export interface RepoState {
   /** Staged files among `statuses`; counted once per statuses array, in the projection. */
   stagedCount: number;
   selectedCommitId: string | null;
+  /** 1-based merge parent index for `selectedCommitId` when viewing Parent 2+; null for Parent 1. */
+  selectedCommitParentIndex: number | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
   selectedFilePath: string | null;
@@ -482,6 +489,11 @@ export interface RepoStoreDeps {
       revision?: string | null,
     ): Promise<void>;
     evict(path: string): void;
+    reloadDetailsForParent?(
+      commitId: string,
+      parentIndex: number | null,
+      repoPath?: string,
+    ): Promise<void>;
   };
   filter?: {
     subscribe(run: (value: FilterState) => void): () => void;

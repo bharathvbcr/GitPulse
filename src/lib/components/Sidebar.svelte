@@ -52,14 +52,14 @@
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
-  import BranchList from "./BranchList.svelte";
   import CommitComposer from "./CommitComposer.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
-  import WorktreesPanel from "./WorktreesPanel.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
+  import { loadBranchList, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -790,11 +790,11 @@
       <TrustExtensionBanner />
 
       <div class="gp-sidebar-branches">
-        <BranchList />
+        <LazyMount load={loadBranchList} name="Branches" />
       </div>
 
       <div bind:this={worktreesSection}>
-        <WorktreesPanel />
+        <LazyMount load={loadWorktreesPanel} name="Worktrees" />
       </div>
 
       <!-- Shared file filter -->

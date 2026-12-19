@@ -175,4 +175,26 @@ describe("host platform store inside Tauri", () => {
     resetHostPlatformForTests(windows);
     expect(hostPlatformNow()).toEqual(windows);
   });
+
+  it("seeds host platform from a pre-fetched boot snapshot without invoking IPC", async () => {
+    const invoke = vi.fn();
+    vi.doMock("@tauri-apps/api/core", () => ({ invoke }));
+    const { seedHostPlatform, loadHostPlatform, hostPlatformNow } = await freshStore();
+
+    seedHostPlatform({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: true,
+      high_refresh: true,
+    });
+    expect(hostPlatformNow().os).toBe("macos");
+    expect(hostPlatformNow().dock_hiding).toBe(true);
+
+    // Subsequent loadHostPlatform returns the seeded value without calling IPC.
+    const resolved = await loadHostPlatform();
+    expect(resolved.os).toBe("macos");
+    expect(invoke).not.toHaveBeenCalled();
+  });
 });

@@ -129,8 +129,8 @@ impl HostPaths {
     /// terminal host's, and per user by construction, so another user's or
     /// another profile's server is never at this path.
     pub(crate) fn for_app() -> Result<Self, String> {
-        crate::tool_config::default_config_dir()
-            .map(|dir| Self::under(&dir.join(DIR_NAME)))
+        crate::path_layout::runtime_subdir_validated(DIR_NAME, 16)
+            .map(|dir| Self::under(&dir))
             .ok_or_else(|| "the application configuration directory is unavailable".to_string())
     }
 

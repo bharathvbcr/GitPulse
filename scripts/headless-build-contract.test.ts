@@ -24,6 +24,7 @@ const GUI_CRATES = [
   "tauri-plugin-opener",
   "tauri-plugin-autostart",
   "tauri-plugin-single-instance",
+  "tauri-plugin-updater",
   "rfd",
   "wry",
 ];
@@ -114,8 +115,8 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
+  it("leaves the five headless binaries free of required-features", () => {
+    for (const name of ["wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");

@@ -804,6 +804,27 @@ describe("BranchList repoStatusViewState empty-state guards", () => {
     expect(body).not.toContain("No branches found");
   });
 
+  it("enforces error > loading > stale precedence via repoStatusViewState", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/precedence",
+      error: "ref error",
+      isLoading: true,
+      hasHydrated: true,
+      statusUnavailableSince: 12345,
+    });
+    const errBody = render(BranchList).body;
+    expect(errBody).toContain("Branches unavailable");
+    expect(errBody).not.toContain("Loading branches…");
+    expect(errBody).not.toContain("Status stale");
+
+    mockRepo.error = null;
+    const loadBody = render(BranchList).body;
+    expect(loadBody).toContain("Loading branches…");
+    expect(loadBody).not.toContain("Status stale");
+
+    expect((source.match(/onClick: \(\) => void repoStore\.refresh\(\)/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
   it("renders No branches found when hydrated, healthy, and empty", () => {
     Object.assign(mockRepo, {
       currentPath: "/r/clean",

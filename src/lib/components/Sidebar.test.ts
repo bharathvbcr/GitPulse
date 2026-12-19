@@ -573,6 +573,48 @@ describe("Sidebar repoStatusViewState guards", () => {
     expect(body).not.toContain("Working tree clean");
   });
 
+  it("enforces error > loading > stale precedence via repoStatusViewState", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/precedence",
+      currentBranch: "main",
+      error: "boom",
+      isLoading: true,
+      hasHydrated: true,
+      statusUnavailableSince: 12345,
+    });
+    const errBody = render(Sidebar).body;
+    expect(errBody).toContain("Status unavailable");
+    expect(errBody).not.toContain("Loading status…");
+    expect(errBody).not.toContain("Status stale");
+
+    mockRepo.error = null;
+    const loadBody = render(Sidebar).body;
+    expect(loadBody).toContain("Loading status…");
+    expect(loadBody).not.toContain("Status stale");
+  });
+
+  it("keeps populated staged and unstaged file lists visible when degraded", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/populated",
+      currentBranch: "main",
+      hasHydrated: true,
+      error: "revocation denied",
+      isLoading: true,
+      statusUnavailableSince: 12345,
+      statuses: [
+        { path: "src/staged.ts", is_staged: true, status_code: "M", is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "src/unstaged.ts", is_staged: false, status_code: "??", is_conflicted: false, additions: 2, deletions: 1 },
+      ],
+    });
+
+    const { body } = render(Sidebar);
+    expect(body).toContain("Staged Changes (1)");
+    expect(body).toContain("Changes (1)");
+    expect(body).toContain('style="height: 30px"');
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
   it("renders normal clean copy when hydrated, healthy, and empty", () => {
     Object.assign(mockRepo, {
       currentPath: "/r/clean",

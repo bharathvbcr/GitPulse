@@ -456,6 +456,7 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
 }
 
 fn main() {
+    waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
@@ -478,6 +479,10 @@ fn main() {
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
+    if let Err(err) = waylode_lib::harness::declare_headless_key_owner() {
+        log::error!(target: "wayloded", "failed to claim headless credentials: {err}");
+        waylode_lib::procguard::exit(1);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match parse(&argv) {
         Parsed::Help => {
@@ -493,7 +498,7 @@ fn main() {
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
                 .config_dir
-                .or_else(waylode_lib::tool_config::default_config_dir)
+                .or_else(waylode_lib::path_layout::state_dir)
             {
                 Some(dir) => dir,
                 None => {
@@ -537,6 +542,7 @@ fn main() {
                     }
                 }
             };
+            waylode_lib::ledger::enable_write_batching();
             let mut cycle = 0u64;
             loop {
                 cycle += 1;
@@ -555,8 +561,10 @@ fn main() {
                 if config.once {
                     break;
                 }
+                waylode_lib::ledger::flush_all();
                 std::thread::sleep(config.interval);
             }
+            waylode_lib::ledger::flush_all();
         }
     }
     // Not a bare `return`: a cycle that finished while a caught signal was

@@ -118,19 +118,31 @@ pub(crate) fn claude_home() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".claude"))
 }
 
-/// Waylode's user configuration directory (`WAYLODE_CONFIG_DIR`, or the
-/// hermetic test config dir under `#[cfg(test)]`, else platform default).
+/// Waylode's durable state directory for `agy-workspaces/` (resolved via
+/// [`crate::path_layout::state_dir`], with hermetic test fallback under `#[cfg(test)]`).
 pub(crate) fn waylode_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("WAYLODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
     #[cfg(test)]
     {
+        if std::env::var_os(crate::path_layout::WAYLODE_STATE_DIR_ENV)
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os(crate::path_layout::WAYLODE_HOME_ENV).is_some_and(|v| !v.is_empty())
+        {
+            return crate::path_layout::state_dir();
+        }
+        if std::env::var_os(crate::path_layout::WAYLODE_CONFIG_DIR_ENV)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return crate::path_layout::config_dir();
+        }
         Some(crate::test_support::hermetic_config_dir())
     }
     #[cfg(not(test))]
     {
-        crate::tool_config::default_config_dir()
+        let migrated = crate::path_layout::resolve_state_entry("agy-workspaces")?;
+        migrated
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(crate::path_layout::state_dir)
     }
 }
 
@@ -624,7 +636,7 @@ pub(crate) fn antigravity_homes_in(agy_home: Option<PathBuf>, home: Option<&Path
 /// conventions), `~/.claude`, the XDG `claude` directory, every `~/.claude-*`
 /// directory, and every seat target declared in `~/.claude-accounts`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ClaudeConfigDirs {
+pub struct ClaudeConfigDirs {
     pub dirs: Vec<PathBuf>,
     /// Set when the home directory could not be listed for `~/.claude-*`:
     /// directories may exist that are not in `dirs`, so the list is not
@@ -632,7 +644,7 @@ pub(crate) struct ClaudeConfigDirs {
     pub error: Option<String>,
 }
 
-pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
+pub fn claude_config_dirs() -> ClaudeConfigDirs {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = var("HOME")
         .or_else(|| var("USERPROFILE"))
@@ -646,7 +658,7 @@ pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
 }
 
 /// [`claude_config_dirs`] with the environment as arguments.
-pub(crate) fn config_dirs_in(
+pub fn config_dirs_in(
     config_dir: Option<PathBuf>,
     extra: Option<std::ffi::OsString>,
     xdg_config_home: Option<PathBuf>,

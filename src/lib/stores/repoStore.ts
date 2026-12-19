@@ -700,6 +700,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     bumpOpenEpoch: () => ++openEpoch,
     openRepo: tabActions.openRepo,
     flushPersist,
+    reloadCommitDetails: (commitId, parentIndex, repoPath) =>
+      graph.reloadDetailsForParent?.(commitId, parentIndex, repoPath) ?? Promise.resolve(),
   });
 
   mutationRunner = createMutationRunner({
@@ -888,6 +890,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "discard",
         filePath,
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    restoreFileFromCommit: async (
+      commitId: string,
+      filePath: string,
+      parent: boolean = false,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "restore",
+        filePath,
+        (path) =>
+          invokeFn("cmd_restore_file_from_commit", {
+            repoPath: path,
+            commitId,
+            filePath,
+            parent,
+          }),
         { target, ...WORKTREE_ONLY },
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan

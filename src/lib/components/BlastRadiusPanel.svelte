@@ -136,7 +136,7 @@
               {#each blast.layers as layer (layer.depth)}
                 <li class="flex items-baseline gap-2 text-micro">
                   <span class="w-9 shrink-0 font-mono text-textMuted">hop {layer.depth}</span>
-                  <span class="w-14 shrink-0 font-mono tabular-nums text-textSecondary">
+                  <span class="w-14 shrink-0 font-mono tabular-nums text-textMuted">
                     {layer.node_count.toLocaleString()}
                   </span>
                   <!-- Symbol first: the name answers "what breaks?", and it is
@@ -145,7 +145,7 @@
                     {#each layer.nodes.slice(0, 3) as node (node)}
                       {@const label = nodeLabel(node)}
                       <span class="min-w-0 truncate" title={label.path ?? node}>
-                        <span class="font-mono text-textSecondary">{label.symbol}</span>
+                        <span class="font-mono text-textMuted">{label.symbol}</span>
                         {#if label.file}
                           <span class="text-faint">{label.file}</span>
                         {/if}
