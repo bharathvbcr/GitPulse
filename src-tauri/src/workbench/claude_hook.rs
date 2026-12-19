@@ -191,13 +191,38 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
-///
-/// A missing binary is logged here, once per launch, because nothing else
-/// will say so: the launch proceeds and the agent runs ungated.
-pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+/// How collision-guard protection attaches to a launched provider session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollisionGuardTransport {
+    /// Claude Code inline `--settings '{"hooks": ...}'` injection.
+    ClaudeSettings,
+    /// Cursor `preToolUse` plugin hook (`cursor-hooks.json`) + local `pre-push` gate.
+    CursorPluginAndPrePush,
+    /// Antigravity `PreToolUse` plugin hook (`hooks.json`) + local `pre-push` gate.
+    AntigravityPluginAndPrePush,
+    /// Providers without native `PreToolUse` CLI hook injection (`codex`, `gemini`, `opencode`):
+    /// enforced deterministically via an installable local git `pre-push` collision gate.
+    LocalPrePushGate,
+}
+
+/// Maps a provider name to its collision-guard enforcement transport.
+pub(crate) fn collision_guard_transport(provider: &str) -> Option<CollisionGuardTransport> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some(CollisionGuardTransport::ClaudeSettings),
+        "cursor" | "cursor-agent" => Some(CollisionGuardTransport::CursorPluginAndPrePush),
+        "agy" | "antigravity" => Some(CollisionGuardTransport::AntigravityPluginAndPrePush),
+        "codex" | "gemini" | "gemini-cli" | "opencode" => {
+            Some(CollisionGuardTransport::LocalPrePushGate)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the `waylode-hook` binary for any provider supported by
+/// [`collision_guard_transport`] (Claude Code, Cursor, Antigravity, Codex,
+/// Gemini CLI, and OpenCode).
+pub(crate) fn for_collision_guard(provider: &str) -> HookInjection {
+    if collision_guard_transport(provider).is_none() {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,10 +233,23 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode collision guard binary: {reason}"
         );
     }
     decision
+}
+
+/// What `provider`'s launch does about the Claude `--settings` hook. Only
+/// Claude Code accepts inline `--settings` hooks on the CLI; other providers
+/// use [`for_collision_guard`].
+///
+/// A missing binary is logged here, once per launch, because nothing else
+/// will say so: the launch proceeds and the agent runs ungated.
+pub(crate) fn for_launch(provider: &str) -> HookInjection {
+    if provider != "claude" {
+        return HookInjection::NotApplicable;
+    }
+    for_collision_guard(provider)
 }
 
 /// POSIX single-quoting, so a path with spaces or quotes stays one word of

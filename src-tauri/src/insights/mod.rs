@@ -407,6 +407,10 @@ pub struct CollisionRisk {
     /// Worktrees whose uncommitted-path scan stopped at [`worktree::MAX_CHANGED_PATHS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated_worktrees: Vec<String>,
+    /// Worktree listing already collected by the scan, reused by bounded
+    /// committed-divergence checks so they never re-run `git worktree list`.
+    #[serde(skip)]
+    pub(crate) worktrees: Vec<WorktreeInfo>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -663,6 +667,7 @@ fn empty_collisions(error: impl Into<String>) -> CollisionRisk {
         claims_total: 0,
         claims_truncated: false,
         truncated_worktrees: Vec::new(),
+        worktrees: Vec::new(),
     }
 }
 
@@ -2341,6 +2346,7 @@ fn collision_from_list_reading(
         claims_total: 0,
         claims_truncated: false,
         truncated_worktrees,
+        worktrees: list.to_vec(),
     }
 }
 
