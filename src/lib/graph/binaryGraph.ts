@@ -315,6 +315,9 @@ interface BinaryMetaTail {
   mainline_id?: string | null;
   mainline_name?: string | null;
   graph_token?: string | null;
+  handle?: string | null;
+  total_rows?: number | null;
+  max_lane?: number | null;
   supernodes?: Array<[number, SupernodeMetadata]>;
 }
 
@@ -717,7 +720,7 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
   segmentTables.set(rows, segTable);
   binaryRowSignatures.set(rows, computeBinarySignature(bytes, rowsDataEnd));
 
-  return {
+  const payload: CommitGraphPayload = {
     rows,
     head_id: meta.head_id ?? null,
     refs: meta.refs ?? [],
@@ -730,4 +733,14 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
     unchanged,
     window_unchanged: windowUnchanged,
   };
+  if (meta.handle != null) {
+    payload.handle = meta.handle;
+  }
+  if (meta.total_rows != null) {
+    payload.total_rows = meta.total_rows;
+  }
+  if (meta.max_lane != null) {
+    payload.max_lane = meta.max_lane;
+  }
+  return payload;
 }

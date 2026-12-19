@@ -177,9 +177,41 @@ fn push_unique(landed: &mut Vec<Landed>, attempt: &Landed) {
     }
 }
 
+#[cfg(test)]
+fn contains_check_counts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn contains_checks_in(repo: &Path) -> usize {
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    contains_check_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Whether `tip` contains `commit`. Git answers 0 for yes and 1 for no; any
 /// other outcome is an error, not a no.
 pub(crate) fn contains(repo: &Path, tip: &str, commit: &str) -> Result<bool, CommandError> {
+    #[cfg(test)]
+    {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        *contains_check_counts()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert(0) += 1;
+    }
+    if let Some(result) = crate::engine::gix_pool::is_ancestor(repo, commit, tip)? {
+        return Ok(result);
+    }
     let run = git_cli::git_captured(repo, &["merge-base", "--is-ancestor", commit, tip])?;
     match (run.cancelled, run.status_code) {
         (false, 0) => Ok(true),
