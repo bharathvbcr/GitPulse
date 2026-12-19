@@ -220,30 +220,39 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
   });
 });
 
-describe("entry-chunk budget: targeted splits, deferred boot, and CSS partitioning", () => {
-  const app = readFileSync(join(src, "App.svelte"), "utf8");
-  const commitComposer = readFileSync(join(src, "lib/components/CommitComposer.svelte"), "utf8");
-  const worktreesPanel = readFileSync(join(src, "lib/components/WorktreesPanel.svelte"), "utf8");
-  const resourceBudgetWiring = readFileSync(join(src, "lib/stores/resourceBudgetWiring.ts"), "utf8");
-  const idleShedderWiring = readFileSync(join(src, "lib/runtime/idleShedderWiring.ts"), "utf8");
-  const appCss = readFileSync(join(src, "app.css"), "utf8");
-
-  it("CommitComposer loads MarkdownBody lazily instead of pulling Markdown into startup", () => {
-    expect(commitComposer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/MarkdownBody\.svelte["']/m);
-    expect(commitComposer).toContain("loadMarkdownBody");
+describe("entry-chunk budget: leaked modules stay out of the startup graph", () => {
+  it("CommitComposer defers MarkdownBody so markdownLinks and terminal/links stay lazy", () => {
+    const composer = readFileSync(join(src, "lib/components/CommitComposer.svelte"), "utf8");
+    expect(composer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/MarkdownBody\.svelte["']/m);
+    expect(composer).toContain("loadMarkdownBody");
+    const loaders = readFileSync(join(src, "lib/components/lazyLoaders.ts"), "utf8");
+    expect(loaders).toMatch(/import\(\s*["']\.\/MarkdownBody\.svelte["']\s*\)/);
   });
 
-  it("WorktreesPanel and App load workbench/taskOpen dynamically on demand", () => {
+  it("WorktreesPanel and App reach workbench/taskOpen only through dynamic imports", () => {
     const staticTaskOpen = /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/workbench\/taskOpen["']/m;
-    expect(worktreesPanel).not.toMatch(staticTaskOpen);
+    const worktrees = readFileSync(join(src, "lib/components/WorktreesPanel.svelte"), "utf8");
+    expect(worktrees).not.toMatch(staticTaskOpen);
+    expect(worktrees).toContain('import("../workbench/taskOpen")');
+
+    const app = readFileSync(join(src, "App.svelte"), "utf8");
     expect(app).not.toMatch(staticTaskOpen);
+    expect(app).toContain('import("./lib/workbench/taskOpen")');
   });
 
-  it("resourceBudgetWiring and idleShedderWiring decouple from terminal/gpuRenderer", () => {
-    const staticGpu = /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/terminal\/gpuRenderer["']/m;
-    expect(resourceBudgetWiring).not.toMatch(staticGpu);
-    expect(idleShedderWiring).not.toMatch(staticGpu);
+  it("terminal/gpuRenderer is only statically imported by the lazy terminal session", () => {
+    const allowed = new Set(["lib/components/TerminalSession.svelte"]);
+    const staticGpu = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/gpuRenderer["']/m;
+    const importers = files
+      .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
+      .filter((path, index) => staticGpu.test(files[index].text) && !allowed.has(path));
+    expect(importers).toEqual([]);
   });
+});
+
+describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  const appCss = readFileSync(join(src, "app.css"), "utf8");
 
   it("App.svelte defers post-first-paint boot wiring into lib/boot/postMountBoot", () => {
     for (const mod of [

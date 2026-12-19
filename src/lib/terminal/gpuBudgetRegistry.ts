@@ -1,65 +1,67 @@
+/**
+ * Lightweight state registry decoupling eager boot wiring (`resourceBudgetWiring.ts`
+ * and `idleShedderWiring.ts`) from `gpuRenderer.ts` so the WebGL terminal renderer
+ * stays inside the lazy `TerminalPanel` chunk.
+ *
+ * Before `gpuRenderer.ts` loads, budget updates and idle-shedder state changes are
+ * recorded here; once `gpuRenderer.ts` registers its live `gpuPolicy` and `gpuSlots`,
+ * the buffered state is applied immediately and all subsequent updates forward
+ * synchronously.
+ */
 import { COMPACT_BUDGETS } from "../resourceBudgets";
 
-/**
- * Lightweight registration seam between eager budget/idle wiring
- * (`resourceBudgetWiring.ts`, `idleShedderWiring.ts`) and the lazy terminal
- * WebGL pool (`gpuRenderer.ts`).
- *
- * Without this seam, importing `gpuSlots`/`gpuPolicy` directly pulls the
- * entire 34 KB `gpuRenderer.ts` module into the startup bundle even in
- * sessions that never open a terminal. Budgets written before `gpuRenderer`
- * loads are buffered here and applied immediately when `gpuRenderer` registers.
- */
-export interface GpuBudgetSlotsTarget {
-  setCap(cap: number): void;
-  releaseIdle?: () => number;
-  setSuspended?: (suspended: boolean) => void;
-}
-
-export interface GpuBudgetPolicyTarget {
-  hideGraceMs: number;
-}
-
 export interface GpuBudgetTarget {
-  slots: GpuBudgetSlotsTarget;
-  policy: GpuBudgetPolicyTarget;
+  policy: { hideGraceMs: number };
+  slots: {
+    setCap(cap: number): void;
+    releaseIdle?(): number;
+    setSuspended?(suspended: boolean): void;
+  };
 }
 
 let registered: GpuBudgetTarget | null = null;
-let pendingCap: number | null = null;
-let pendingHideGraceMs: number | null = null;
-let pendingSuspended: boolean | null = null;
+let desiredCap = COMPACT_BUDGETS.gpu_contexts;
+let desiredHideGraceMs = COMPACT_BUDGETS.gpu_hide_grace_ms;
+let desiredSuspended = false;
 
-/** Called once by `gpuRenderer.ts` on module load to attach the live pool. */
 export function registerGpuBudgetTarget(target: GpuBudgetTarget): void {
   registered = target;
-  if (pendingCap !== null) target.slots.setCap(pendingCap);
-  if (pendingHideGraceMs !== null) target.policy.hideGraceMs = pendingHideGraceMs;
-  if (pendingSuspended !== null) target.slots.setSuspended?.(pendingSuspended);
+  target.slots.setCap(desiredCap);
+  target.policy.hideGraceMs = desiredHideGraceMs;
+  if (desiredSuspended) {
+    target.slots.setSuspended?.(true);
+  }
 }
 
-/** Proxy for the terminal GPU slot pool; safe to call before `gpuRenderer` loads. */
-export const gpuBudgetSlots: GpuBudgetSlotsTarget = {
-  setCap(cap: number) {
-    pendingCap = cap;
-    registered?.slots.setCap(cap);
+export const gpuBudgetTarget: GpuBudgetTarget = {
+  policy: {
+    get hideGraceMs(): number {
+      return registered ? registered.policy.hideGraceMs : desiredHideGraceMs;
+    },
+    set hideGraceMs(value: number) {
+      desiredHideGraceMs = value;
+      if (registered) registered.policy.hideGraceMs = value;
+    },
   },
-  releaseIdle(): number {
-    return registered?.slots.releaseIdle?.() ?? 0;
-  },
-  setSuspended(suspended: boolean) {
-    pendingSuspended = suspended;
-    registered?.slots.setSuspended?.(suspended);
+  slots: {
+    setCap(cap: number): void {
+      desiredCap = cap;
+      registered?.slots.setCap(cap);
+    },
+    releaseIdle(): number {
+      return registered?.slots.releaseIdle?.() ?? 0;
+    },
+    setSuspended(suspended: boolean): void {
+      desiredSuspended = suspended;
+      registered?.slots.setSuspended?.(suspended);
+    },
   },
 };
 
-/** Proxy for the terminal GPU hide-grace policy; safe before `gpuRenderer` loads. */
-export const gpuBudgetPolicy: GpuBudgetPolicyTarget = {
-  get hideGraceMs(): number {
-    return registered ? registered.policy.hideGraceMs : (pendingHideGraceMs ?? COMPACT_BUDGETS.gpu_hide_grace_ms);
-  },
-  set hideGraceMs(value: number) {
-    pendingHideGraceMs = value;
-    if (registered) registered.policy.hideGraceMs = value;
-  },
-};
+/** Test seam: clears any registered target and restores compact defaults. */
+export function resetGpuBudgetRegistryForTests(): void {
+  registered = null;
+  desiredCap = COMPACT_BUDGETS.gpu_contexts;
+  desiredHideGraceMs = COMPACT_BUDGETS.gpu_hide_grace_ms;
+  desiredSuspended = false;
+}

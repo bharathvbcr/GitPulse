@@ -1,5 +1,5 @@
 import { bindResourceBudgets } from "../resourceBudgets";
-import { gpuBudgetPolicy, gpuBudgetSlots } from "../terminal/gpuBudgetRegistry";
+import { gpuBudgetTarget } from "../terminal/gpuBudgetRegistry";
 import { graphStore } from "./graphStore";
 import { resourceProfile } from "./hostLoadStore";
 
@@ -14,8 +14,8 @@ let following: (() => void) | null = null;
 export function startResourceBudgets(): void {
   if (following) return;
   following = bindResourceBudgets(resourceProfile, {
-    slots: gpuBudgetSlots,
-    policy: gpuBudgetPolicy,
+    slots: gpuBudgetTarget.slots,
+    policy: gpuBudgetTarget.policy,
     graph: graphStore,
   });
 }

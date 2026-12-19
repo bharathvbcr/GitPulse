@@ -601,7 +601,7 @@ export function createGpuSlots(
  * to `MAX_VISIBLE_SESSIONS`.
  */
 export const gpuSlots = createGpuSlots(COMPACT_BUDGETS.gpu_contexts, MAX_VISIBLE_SESSIONS);
-registerGpuBudgetTarget({ slots: gpuSlots, policy: gpuPolicy });
+registerGpuBudgetTarget({ policy: gpuPolicy, slots: gpuSlots });
 
 export interface GpuRenderer {
   /**

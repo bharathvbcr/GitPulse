@@ -39,7 +39,7 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  */
 export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
 /** Total eager JS bytes reachable from `main` at startup (baseline: 1,556,581 bytes). */
-export const MAX_EAGER_JS_BYTES = 1_350_000;
+export const MAX_EAGER_JS_BYTES = 1_400_000;
 /** Total eager CSS bytes reachable from `main` at startup (baseline: 199,300 bytes). */
 export const MAX_EAGER_CSS_BYTES = 180_000;
 

@@ -30,7 +30,8 @@
     "isolationPosture": {
       "type": "string",
       "description": "Containment tier ordered strictly: native < contained < container.",
-      "enum": ["native", "contained", "container"]
+      "enum": ["native", "contained", "container"],
+      "default": "contained"
     },
     "sandboxOwner": {
       "type": "string",

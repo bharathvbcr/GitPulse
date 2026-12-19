@@ -2588,6 +2588,7 @@
             resize: true,
             escape: "capture",
           },
+          menuKeyboard: true,
           onDismiss: () => {
             contextMenu = null;
             contextHtmlTarget = null;

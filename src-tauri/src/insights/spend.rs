@@ -36,7 +36,7 @@ pub(crate) fn effective_config_dir() -> Option<PathBuf> {
             }
         }
     }
-    crate::tool_config::default_config_dir()
+    crate::path_layout::config_dir()
 }
 
 /// Atomically writes `bytes` to `path` with `0o600` permissions on Unix.
