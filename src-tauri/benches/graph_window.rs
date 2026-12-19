@@ -40,10 +40,14 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{assemble_commit_graph, CommitGraphPayload, GraphNotes};
-use waylode_lib::graph::RawCommitNode;
+use waylode_lib::commands::{
+    assemble_commit_graph, assemble_commit_graph_with_hints, CommitGraphPayload, GraphNotes,
+};
+use waylode_lib::graph::{LaneHint, RawCommitNode, VisualCommitRow};
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
 
@@ -102,6 +106,45 @@ fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
     )
 }
 
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> u64 {
+    let mut crossings = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            crossings += rows[check_row]
+                .active_lanes
+                .iter()
+                .filter(|&&col| col > lo && col < hi)
+                .count() as u64;
+        }
+    }
+    crossings
+}
+
+fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> u64 {
+    let prior: HashMap<&str, (u32, u32)> = before
+        .iter()
+        .map(|r| (r.id.as_str(), (r.lane, r.color_index)))
+        .collect();
+    after
+        .iter()
+        .filter(|r| {
+            prior
+                .get(r.id.as_str())
+                .is_some_and(|&(col, color)| col != r.lane || color != r.color_index)
+        })
+        .count() as u64
+}
+
 fn main() {
     let mut report = Report::new("graph_window");
     let opts = &report.opts;
@@ -111,6 +154,41 @@ fn main() {
         .map(|(label, count)| (*label, history(*count)))
         .collect();
     let payloads: Vec<CommitGraphPayload> = fixtures.iter().map(|(_, c)| assemble(c)).collect();
+    let incremented: Vec<(Vec<RawCommitNode>, HashMap<String, LaneHint>)> = fixtures
+        .iter()
+        .zip(&payloads)
+        .map(|((_, commits), payload)| {
+            let mut next_commits = Vec::with_capacity(commits.len());
+            let new_tip = node(
+                commits.len() + 1,
+                commits
+                    .first()
+                    .map(|c| vec![c.id.clone()])
+                    .unwrap_or_default(),
+            );
+            next_commits.push(new_tip);
+            next_commits.extend(
+                commits
+                    .iter()
+                    .take(commits.len().saturating_sub(1))
+                    .cloned(),
+            );
+            let hints: HashMap<String, LaneHint> = payload
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        LaneHint {
+                            column: r.lane,
+                            color: r.color_index,
+                        },
+                    )
+                })
+                .collect();
+            (next_commits, hints)
+        })
+        .collect();
     let encoded: Vec<Vec<u8>> = payloads
         .iter()
         .map(|p| serde_json::to_vec(p).expect("serialize payload"))
@@ -132,14 +210,38 @@ fn main() {
     let mut cases: Vec<Case> = Vec::new();
     for (index, (label, commits)) in fixtures.iter().enumerate() {
         let payload = &payloads[index];
+        let (next_commits, lane_hints) = &incremented[index];
         let bytes = &encoded[index];
         cases.push(Case::new(format!("assemble {label}"), move || {
             let payload = assemble(commits);
             let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&payload.rows);
             std::hint::black_box(&payload);
             Sample::default()
                 .counter("rows", payload.rows.len() as u64)
                 .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+        }));
+        cases.push(Case::new(format!("solve_with_hints {label}"), move || {
+            let solved = assemble_commit_graph_with_hints(
+                next_commits.clone(),
+                next_commits.len(),
+                &CommitFilter::default(),
+                Vec::new(),
+                Some("main"),
+                next_commits.first().map(|c| c.id.clone()),
+                GraphNotes::default(),
+                lane_hints,
+            );
+            let connections: usize = solved.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&solved.rows);
+            let nodes_moved = count_moved_nodes(&payload.rows, &solved.rows);
+            std::hint::black_box(&solved);
+            Sample::default()
+                .counter("rows", solved.rows.len() as u64)
+                .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+                .counter("nodes_moved", nodes_moved)
         }));
         cases.push(Case::new(format!("serialize {label}"), move || {
             let out = serde_json::to_vec(payload).expect("serialize");
