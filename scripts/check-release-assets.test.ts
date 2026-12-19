@@ -18,7 +18,9 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedHeadlessCliNames,
   expectedInstallerNames,
+  expectedPublishedArtifactNames,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
@@ -137,10 +139,12 @@ describe("release asset completeness contract", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
+    const headless = expectedHeadlessCliNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
+    expect(headless).toHaveLength(6);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
+      .toEqual([...arm, ...headless, ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
   });
 
@@ -256,7 +260,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(19);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -406,15 +410,15 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the five executables this crate builds, so a sixth would be required automatically", () => {
+  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
   });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 

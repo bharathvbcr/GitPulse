@@ -60,11 +60,11 @@ pub fn platform_target() -> &'static str {
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        "x86_64-unknown-linux-gnu"
+        "x86_64-unknown-linux-musl"
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        "aarch64-unknown-linux-gnu"
+        "aarch64-unknown-linux-musl"
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {

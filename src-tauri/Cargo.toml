@@ -53,6 +53,10 @@ path = "src/main.rs"
 required-features = ["gui"]
 
 [[bin]]
+name = "wl"
+path = "src/bin/wl.rs"
+
+[[bin]]
 name = "wayloded"
 path = "src/bin/wayloded.rs"
 
