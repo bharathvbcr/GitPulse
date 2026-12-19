@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyzer::CommitFilter;
 use crate::graph::{
-    mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, VisualCommitRow,
+    coarsen_history, decode_graph_binary, encode_graph_binary, mainline_chain_ids,
+    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneSolver,
+    MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +67,18 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// Session handle for server-side viewport slicing (`cmd_get_commit_graph_slice`).
+    /// Present when `viewport_rows` was requested and the solved graph was
+    /// retained in the bounded backend LRU cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Total solved rows in the cached session when viewport windowing is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    /// Highest occupied lane across the full solved graph, so the frontend can
+    /// size the gutter accurately from the initial viewport slice alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lane: Option<u32>,
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -213,6 +226,36 @@ pub fn resolve_mainline_hint(
 /// as the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_coarsening(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        &CoarsenOptions::default(),
+    )
+}
+
+/// [`assemble_commit_graph`] with explicit supernode coarsening options.
+///
+/// When a query filter is active, [`simplify_history_reporting`] runs first
+/// and coarsening runs on the surviving graph only if it still satisfies
+/// `coarsen.should_activate`. Coarsening runs before
+/// [`LaneSolver::solve_with_mainline`] so every lane invariant holds on the
+/// coarsened topology, and any collapsed-span disclosure is recorded in
+/// [`CommitGraphPayload::notices`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_coarsening(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -220,6 +263,7 @@ pub fn assemble_commit_graph(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    coarsen: &CoarsenOptions,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -257,7 +301,23 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let rows = if coarsen.should_activate(raw_commits.len()) {
+        let mut coarsened =
+            coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
+        notes.notices.extend(coarsened.notice());
+
+        let mut rows = LaneSolver::new(12).solve_with_mainline(coarsened.commits, &hint);
+        if !coarsened.supernodes.is_empty() {
+            for row in &mut rows {
+                if let Some(meta) = coarsened.supernodes.remove(&row.id) {
+                    row.supernode = Some(meta);
+                }
+            }
+        }
+        rows
+    } else {
+        LaneSolver::new(12).solve_with_mainline(raw_commits, &hint)
+    };
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -280,5 +340,50 @@ pub fn assemble_commit_graph(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
     }
+}
+
+/// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.
+pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
+    let meta = GraphPayloadMeta {
+        head_id: payload.head_id.clone(),
+        refs: payload.refs.clone(),
+        has_more: payload.has_more,
+        warnings: payload.warnings.clone(),
+        notices: payload.notices.clone(),
+        mainline_id: payload.mainline_id.clone(),
+        mainline_name: payload.mainline_name.clone(),
+        graph_token: payload.graph_token.clone(),
+        unchanged: payload.unchanged,
+        window_unchanged: payload.window_unchanged,
+        handle: payload.handle.clone(),
+        total_rows: payload.total_rows,
+        max_lane: payload.max_lane,
+    };
+    encode_graph_binary(&payload.rows, &meta)
+}
+
+/// Decodes a `GPBG` v1 binary wire frame back into a [`CommitGraphPayload`].
+pub fn decode_commit_graph_payload(bytes: &[u8]) -> Result<CommitGraphPayload, BinaryGraphError> {
+    let decoded = decode_graph_binary(bytes)?;
+    let rows = decoded.materialize_rows()?;
+    Ok(CommitGraphPayload {
+        rows,
+        head_id: decoded.meta.head_id,
+        refs: decoded.meta.refs,
+        has_more: decoded.meta.has_more,
+        warnings: decoded.meta.warnings,
+        notices: decoded.meta.notices,
+        mainline_id: decoded.meta.mainline_id,
+        mainline_name: decoded.meta.mainline_name,
+        graph_token: decoded.meta.graph_token,
+        unchanged: decoded.meta.unchanged,
+        window_unchanged: decoded.meta.window_unchanged,
+        handle: decoded.meta.handle,
+        total_rows: decoded.meta.total_rows,
+        max_lane: decoded.meta.max_lane,
+    })
 }

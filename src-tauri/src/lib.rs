@@ -13,7 +13,7 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -48,6 +49,7 @@ pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
+pub mod path_layout;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -79,6 +81,8 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+pub mod portable_repo_id;
+pub mod workspace_pack;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
@@ -92,6 +96,7 @@ pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
+pub mod startup;
 pub mod storage;
 pub mod supervisor;
 pub mod syntax;
@@ -157,7 +162,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
-    let Some(dir) = tool_config::default_config_dir() else {
+    let Some(dir) = path_layout::state_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
     };
@@ -188,7 +193,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 #[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {
-    let Some(config) = tool_config::default_config_dir() else {
+    let Some(config) = path_layout::state_dir() else {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
@@ -338,6 +343,7 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -346,7 +352,7 @@ pub fn run() {
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
-        .manage(mods::ModsState::load_default())
+        .manage(mods::ModsState::empty())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -385,20 +391,6 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                    }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
-            }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is
@@ -431,6 +423,8 @@ pub fn run() {
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
             crate::ledger::set_app_handle(app.handle().clone());
+            // Long-lived GUI process: enable per-repo async WAL write batching.
+            crate::ledger::enable_write_batching();
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -570,20 +564,6 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
-            if !mods::is_safe_mode() {
-                if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
-                        let mut guard = mods_state
-                            .watcher
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(w);
-                    }
-                }
-            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -599,6 +579,10 @@ pub fn run() {
             if let Err(error) = desktop::terminate::install(app.handle()) {
                 log::error!(target: "setup", "quit guard not installed; AppKit quits bypass it: {error}");
             }
+            // Arm the in-memory trust migration barrier before the WebView can
+            // issue any trust read, hook, MCP call, or terminal spawn; the actual
+            // migration runs on a background thread right after window creation.
+            repository_trust::begin_async_migration();
             // Build `"main"` lazily on `--background` when the persisted tray
             // hint confirms the status icon is enabled, so login launches use
             // 0 MB WebView RAM until revealed. When `--background` is absent, or
@@ -643,6 +627,9 @@ pub fn run() {
                     }
                 }
             }
+            // Spawn non-window-blocking disk tasks (trust migration, mod load &
+            // watcher, Antigravity plugin sync) off the pre-WebView critical path.
+            startup::spawn_post_webview_tasks(app.handle());
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.
@@ -653,11 +640,45 @@ pub fn run() {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
+            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
+            // preserving user config checksums and keychain inventory for handoff to the
+            // Developer ID signed unified Waylode release.
+            match desktop::bridge_migration::run_bridge_handoff_default() {
+                Ok(receipt) => {
+                    log::info!(
+                        target: "setup",
+                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
+                        receipt.source_signing_mode,
+                        receipt.config_checksums.len(),
+                        receipt.keychain_services.len()
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "setup",
+                        "bridge migration receipt skipped: {error}"
+                    );
+                }
+            }
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if let Some(dir) = path_layout::runtime_dir() {
+                    if let desktop::instance::Claim::Primary(primary) =
+                        desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
+                    {
+                        let deliver_app = app.handle().clone();
+                        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+                            desktop::serve_agent_deliver(&deliver_app, request)
+                        }));
+                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                    }
+                }
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -708,6 +729,7 @@ pub fn run() {
             cmd_branch_stats,
             cmd_get_status,
             cmd_get_commit_graph,
+            cmd_get_commit_graph_slice,
             cmd_cancel_read,
             cmd_get_file_diff,
             cmd_get_commit_diff,
@@ -822,6 +844,7 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
@@ -940,6 +963,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_boot_snapshot,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
@@ -979,6 +1003,7 @@ pub fn run() {
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
+            cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
             cmd_bind_worktree_task,
@@ -1017,6 +1042,7 @@ pub fn run() {
             cmd_workspace_link_candidates,
             cmd_insights_snapshot,
             cmd_collision_risk,
+            cmd_launch_preflight,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
@@ -1047,6 +1073,9 @@ pub fn run() {
             cmd_session_alerts_visible,
             cmd_session_attention_standing,
             cmd_session_attention_answered,
+            cmd_lappi_settings,
+            cmd_lappi_settings_save,
+            cmd_lappi_pr_triage,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
@@ -1152,6 +1181,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                    primary.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
@@ -1159,3 +1192,7 @@ pub fn run() {
             desktop::handle_run_event(app, &event);
         });
 }
+
+#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
+static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+    std::sync::OnceLock::new();

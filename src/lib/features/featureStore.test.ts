@@ -130,4 +130,16 @@ describe("featureStore", () => {
     expect(await store.save(["view:mavi"])).toBe(false);
     expect(get(store)).toMatchObject({ disabled: ["view:code"], error: "too many ids" });
   });
+
+  it("hydrates from a boot snapshot without invoking cmd_features and records section errors", () => {
+    const invoke = vi.fn();
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+
+    store.hydrate(answer({ disabled: ["view:mavi"] }));
+    expect(invoke).not.toHaveBeenCalled();
+    expect(get(store)).toMatchObject({ loaded: true, disabled: ["view:mavi"], error: null });
+
+    store.recordError("boot features section failed");
+    expect(get(store).error).toBe("boot features section failed");
+  });
 });

@@ -291,9 +291,10 @@ describe("nothing the sheet defined before the vocabulary was lost", () => {
       "@keyframes gp-pop-in",
       "@keyframes gp-overlay-in",
       "@keyframes gp-slide",
-      ".gp-markdown {",
     ]) {
       expect(css, marker).toContain(marker);
     }
+    const markdownCss = readFileSync(new URL("../styles/markdown.css", import.meta.url), "utf8");
+    expect(markdownCss, ".gp-markdown {").toContain(".gp-markdown {");
   });
 });

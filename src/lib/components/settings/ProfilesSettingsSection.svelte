@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Download, Upload, Check } from "@lucide/svelte";
   import { interfaceStore } from "../../stores/interfaceStore";
+  import { keymapStore } from "../../stores/keymapStore";
   import { featureStore } from "../../features/featureStore";
   import {
     WORKSPACE_PRESETS,
@@ -64,6 +65,13 @@
         return;
       }
       interfaceStore.applySettingsPatch(res.patch);
+      if (res.keybindings) {
+        keymapStore.applyPreset(res.keybindings.preset);
+        keymapStore.setLeaderKey(res.keybindings.leaderKey);
+        keymapStore.applyKeys(res.keybindings.keys);
+      } else if (res.patch.keymapOverrides && Object.keys(res.patch.keymapOverrides).length > 0) {
+        keymapStore.migrateLegacyOverrides(res.patch.keymapOverrides);
+      }
       interfaceStore.saveProfile(
         buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
       );

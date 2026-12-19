@@ -719,16 +719,29 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
         field(key, value.as_bytes());
     }
 
-    let replace = ref_cache::git_text(
-        repo,
-        &["refs/replace"],
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            "refs/replace/",
-        ],
-    )
-    .ok()?;
+    let replace = match crate::engine::gix_refs::for_each_ref_oids(repo, &["refs/replace/"]) {
+        Ok(crate::engine::gix_refs::GixRead::Value(rows)) => {
+            let mut out = String::new();
+            for (name, oid) in rows {
+                out.push_str(&name);
+                out.push('\0');
+                out.push_str(&oid);
+                out.push('\n');
+            }
+            out
+        }
+        Ok(crate::engine::gix_refs::GixRead::Fallback(_)) => ref_cache::git_text(
+            repo,
+            &["refs/replace"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/replace/",
+            ],
+        )
+        .ok()?,
+        Err(_) => return None,
+    };
     field("replace", replace.as_bytes());
 
     let mut files = vec![
@@ -1682,7 +1695,8 @@ mod tests {
                     );
                 }
             }
-            ancestry_checks += spawns_named(&repo, "--is-ancestor");
+            ancestry_checks += spawns_named(&repo, "--is-ancestor")
+                + crate::harness::review::contains_checks_in(&repo);
         }
         assert!(carried_answers > 0, "the histories never reused an answer");
         assert!(

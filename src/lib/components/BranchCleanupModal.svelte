@@ -330,7 +330,7 @@
       aria-labelledby="deadbranch-title"
     >
       <!-- Modal Header -->
-      <div class="px-6 py-4 flex items-center justify-between bg-surfaceSecondary/40 shrink-0">
+      <div class="px-6 py-4 flex items-center justify-between bg-surface/40 shrink-0">
         <div class="flex items-center gap-3">
           <div class="w-8 h-8 rounded-lg bg-ok/10 text-ok flex items-center justify-center">
             <Trash2 size={16} />
@@ -435,7 +435,7 @@
         </div>
 
         <!-- Filter Controls -->
-        <div class="px-6 py-3 bg-surfaceSecondary/20 flex flex-wrap items-center gap-4 text-xs shrink-0">
+        <div class="px-6 py-3 bg-surface/20 flex flex-wrap items-center gap-4 text-xs shrink-0">
           <!-- Search input -->
           <div class="relative flex-1 min-w-44">
             <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
@@ -531,7 +531,7 @@
           {:else}
             <!-- Table Header -->
             <div
-              class="sticky top-0 bg-surfaceSecondary px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted"
+              class="sticky top-0 bg-surface px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted"
               style="z-index: {LAYERS.STICKY};"
             >
               <Checkbox
@@ -551,7 +551,7 @@
               {@const disabled = branch.is_protected || branch.is_current_or_worktree}
 
               <div
-                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
+                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surface/40' : ''}"
               >
                 <Checkbox
                   checked={isSelected}
@@ -624,7 +624,7 @@
         </div>
 
         <!-- Footer / Clean Execution Bar -->
-        <div class="px-6 py-4 bg-surfaceSecondary/40 flex items-center justify-between gap-4 text-xs shrink-0">
+        <div class="px-6 py-4 bg-surface/40 flex items-center justify-between gap-4 text-xs shrink-0">
           <div class="flex items-center gap-4">
             <Checkbox
               label="Create backup file before deletion"

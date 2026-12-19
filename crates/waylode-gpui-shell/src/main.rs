@@ -4,6 +4,8 @@
 //! - `--headless-bridge`: runs the end-to-end headless verification of the
 //!   Diagnostics, Health & Platform command family, typed event channels, and
 //!   `wry` IPC wire handler without requiring a display server.
+//! - `--live-window [--url URL]`: launches a GPUI window hosting `ShellRoot`
+//!   with an attached `wry` child webview pointing at the Svelte frontend URL.
 //! - `--bench-bridge [--runs N] [--iterations M] [--idle-ms MS] [--json-out PATH]`:
 //!   runs repeated-round latency/RSS/idle-CPU benchmarks comparing the direct
 //!   Rust bridge against a Tauri JSON IPC baseline.
@@ -13,13 +15,37 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use waylode_gpui_shell::bench::{run_bridge_benchmark, BenchConfig};
-use waylode_gpui_shell::shell::{HeadlessShell, ShellConfig};
+use waylode_gpui_shell::shell::{
+    launch_live_window, parse_live_window_args, verify_headless_lappi_mount, HeadlessShell,
+    ShellConfig,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return ExitCode::SUCCESS;
+    }
+
+    if args.iter().any(|a| a == "--headless-lappi") {
+        match verify_headless_lappi_mount() {
+            Ok(state) => {
+                println!(
+                    "OK: headless GPUI LappiSettingsView mount verified (ask={}, record={}, collect_forced_off={}, transport_supported={}, socket={:?}, store={})",
+                    state.settings.ask_on_ambiguous_commit_type,
+                    state.settings.record_caller_data,
+                    state.collect_forced_off,
+                    state.transport_supported,
+                    state.socket,
+                    state.store.is_some()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("FAIL: headless GPUI LappiSettingsView mount failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     if args.iter().any(|a| a == "--headless-bridge") {
@@ -41,6 +67,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if args.iter().any(|a| a == "--live-window") {
+        let config = match parse_live_window_args(&args) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: {err}");
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+        };
+        return match launch_live_window(config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: cannot launch --live-window: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if args.iter().any(|a| a == "--bench-bridge") {
@@ -139,6 +183,8 @@ fn print_usage() {
         "waylode-gpui-shell {} (Stage 2 GPUI + wry prototype)\n\n\
          USAGE:\n  \
            waylode-gpui-shell --headless-bridge\n  \
+           waylode-gpui-shell --headless-lappi\n  \
+           waylode-gpui-shell --live-window [--url URL]\n  \
            waylode-gpui-shell --bench-bridge [--runs 9] [--iterations 5000] [--idle-ms 100] [--json-out PATH]",
         env!("CARGO_PKG_VERSION")
     );

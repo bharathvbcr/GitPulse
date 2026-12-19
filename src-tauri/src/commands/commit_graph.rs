@@ -2,13 +2,15 @@
 
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
+use crate::graph::{global_graph_cache, CommitGraphSlice, SessionKey};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
 
 pub use crate::graph::assemble::{
-    assemble_commit_graph, resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
-    MAINLINE_NAME_FALLBACKS,
+    assemble_commit_graph, assemble_commit_graph_with_coarsening, decode_commit_graph_payload,
+    encode_commit_graph_payload, resolve_mainline_hint, CommitGraphPayload, GraphNotes,
+    ResolvedMainline, MAINLINE_NAME_FALLBACKS,
 };
 
 /// A failed `git rev-parse HEAD` on a branch with no commits yet (a brand-new
@@ -21,6 +23,38 @@ use crate::engine::git_reader::head_is_unborn;
 pub(super) const UNBORN_HEAD_NOTICE: &str =
     "This repository has no commits yet, so the graph has no HEAD marker.";
 
+/// Fetches a viewport slice `[start_row .. start_row + count]` from a cached
+/// solved commit-graph session, along with boundary active-lane state and
+/// exact crossing edges entering `start_row`.
+#[tauri::command(async)]
+pub async fn cmd_get_commit_graph_slice(
+    handle: String,
+    start_row: usize,
+    count: usize,
+) -> Result<CommitGraphSlice, IpcError> {
+    off_thread(move || commit_graph_slice(&handle, start_row, count)).await
+}
+
+/// Synchronous inner implementation of [`cmd_get_commit_graph_slice`], testable
+/// without spawning onto the Tauri blocking pool.
+pub fn commit_graph_slice(
+    handle: &str,
+    start_row: usize,
+    count: usize,
+) -> Result<CommitGraphSlice, CommandError> {
+    let session = {
+        let mut cache = global_graph_cache()
+            .lock()
+            .map_err(|_| CommandError::from("graph session cache lock poisoned"))?;
+        cache.get_by_handle(handle)
+    };
+    let Some(session) = session else {
+        return Err(CommandError::from(format!(
+            "graph session evicted: handle {handle} not found"
+        )));
+    };
+    Ok(session.slice(start_row, count))
+}
 /// One page of solved graph rows, with the refs that decorate them.
 ///
 /// `ref_scope` decides which refs seed the walk AND which refs get labelled —
@@ -33,9 +67,13 @@ pub(super) const UNBORN_HEAD_NOTICE: &str =
 /// repository's state the answer is `unchanged`: no history walk, no lane
 /// solve, no rows on the wire. It only ever short-circuits — a page is always
 /// one lane solve over its whole window, never stitched from two.
+///
+/// `viewport_rows`, when `Some(n)`, retains the full solved graph in the
+/// bounded backend LRU cache and returns only the initial `0..n` slice on the
+/// wire alongside `handle`, `total_rows`, and `max_lane`.
 // The IPC arguments are flat, as for the other wide commands (cmd_add_worktree,
-// cmd_terminal_spawn): request_id (read cancellation) and known_token (graph
-// token) each joined a six-argument command.
+// cmd_terminal_spawn): request_id (read cancellation), known_token (graph
+// token), and viewport_rows (server-side viewport windowing) joined the command.
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_get_commit_graph(
@@ -47,16 +85,19 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
-) -> Result<CommitGraphPayload, IpcError> {
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
+) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
     // (the long pole) is cancellable; the short probes beside it run on.
     let read = ReadScope::open(request_id.as_deref());
-    off_thread(move || {
+    let bytes = off_thread(move || {
         // In force on the pool thread; `commit_graph_page` carries it into the
         // walk, whether the walk runs beside the probes or after them.
         let _cancellable = read.enter();
-        commit_graph_page(
+        let payload = commit_graph_page(
             repo_path,
             max_commits,
             query,
@@ -64,9 +105,14 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
-        )
+            coarsen_mode,
+            expanded_span_ids,
+            viewport_rows,
+        )?;
+        Ok(encode_commit_graph_payload(&payload))
     })
-    .await
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// A token names a graph page by four hashes and the second it was issued.
@@ -127,14 +173,28 @@ fn hash_of(parts: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
-/// The hash of the arguments a page is asked for.
+/// The hash of the arguments a page is asked for, including coarsening mode
+/// and canonicalized expanded span IDs so toggling coarsening or expanding a
+/// span invalidates `graph_token`.
 pub(super) fn view_key(
     repo_path: &str,
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
+    coarsen_mode: CoarsenMode,
+    expanded_span_ids: &[String],
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
+    canonical_spans.sort_unstable();
+    canonical_spans.dedup();
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        ref_scope == RefScope::All,
+        coarsen_mode,
+        canonical_spans,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -258,6 +318,7 @@ pub(super) fn graph_stamp(repo_path: &str, ref_scope: RefScope) -> Option<u64> {
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
     max_commits: usize,
@@ -266,6 +327,9 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -281,6 +345,14 @@ pub(super) fn commit_graph_page(
         // why the frontend normalizes the persisted preference before sending
         // it. Widening the graph beyond the refs it can label stays opt-in.
         let ref_scope = ref_scope.unwrap_or_default();
+        let coarsen_mode = coarsen_mode.unwrap_or_default();
+        let expanded_span_ids = expanded_span_ids.unwrap_or_default();
+        let coarsen_options = CoarsenOptions {
+            mode: coarsen_mode,
+            threshold: DEFAULT_COARSEN_THRESHOLD,
+            expanded_span_ids: expanded_span_ids.clone(),
+            ..CoarsenOptions::default()
+        };
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
@@ -321,7 +393,14 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+        let view = view_key(
+            &repo_path,
+            max_commits,
+            query.as_deref(),
+            ref_scope,
+            coarsen_mode,
+            &expanded_span_ids,
+        );
         // The probes run before the walk only for a token that can still hold
         // (same view, same stamp, unexpired): then the likeliest answer is
         // `unchanged` and a walk started beside the probes would be wasted. Any
@@ -486,6 +565,12 @@ pub(super) fn commit_graph_page(
             .flatten();
         if let (Some(known), Some((stamp, content))) = (known_token.as_deref(), current) {
             if token_names(known, view, stamp, content) {
+                let cached_meta = viewport_rows.and_then(|_| {
+                    global_graph_cache()
+                        .lock()
+                        .ok()
+                        .and_then(|mut cache| cache.touch_by_token(&repo_path, view, known))
+                });
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
@@ -500,6 +585,9 @@ pub(super) fn commit_graph_page(
                     graph_token: Some(known.to_string()),
                     unchanged: true,
                     window_unchanged: false,
+                    handle: cached_meta.as_ref().map(|s| s.handle.clone()),
+                    total_rows: cached_meta.as_ref().map(|s| s.rows.len()),
+                    max_lane: cached_meta.as_ref().map(|s| s.max_lane),
                 });
             }
         }
@@ -517,8 +605,11 @@ pub(super) fn commit_graph_page(
         };
         let raw_commits = history?;
         // What the walk returned, before any lane is solved. Computed for the
-        // plain view only: a filter's notices come from assembly.
-        let window = filter.is_empty().then(|| {
+        // plain uncoarsened view only: a filter or active coarsening produces
+        // notices and ref-dependent span boundaries during assembly.
+        let effective_rows = raw_commits.len().min(max_commits);
+        let may_coarsen = coarsen_options.should_activate(effective_rows);
+        let window = (filter.is_empty() && !may_coarsen).then(|| {
             window_key(
                 &raw_commits,
                 &refs,
@@ -545,6 +636,11 @@ pub(super) fn commit_graph_page(
                     }
                     _ => None,
                 };
+                let handle = viewport_rows.and_then(|_| {
+                    global_graph_cache().lock().ok().and_then(|mut cache| {
+                        cache.update_token_for_view(&repo_path, view, known, token.clone())
+                    })
+                });
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
@@ -557,10 +653,13 @@ pub(super) fn commit_graph_page(
                     graph_token: token,
                     unchanged: false,
                     window_unchanged: true,
+                    handle,
+                    total_rows: None,
+                    max_lane: None,
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let mut payload = assemble_commit_graph_with_coarsening(
             raw_commits,
             max_commits,
             &filter,
@@ -568,6 +667,7 @@ pub(super) fn commit_graph_page(
             default_branch.as_deref(),
             head_id,
             notes,
+            &coarsen_options,
         );
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
@@ -578,6 +678,26 @@ pub(super) fn commit_graph_page(
             payload.graph_token = current.map(|(stamp, content)| {
                 issued_token(view, stamp, content, window.unwrap_or(0), issued)
             });
+        }
+        if let Some(viewport_count) = viewport_rows {
+            let slice_count = viewport_count.max(1);
+            let total_rows = payload.rows.len();
+            if let Ok(mut cache) = global_graph_cache().lock() {
+                let full_rows = std::mem::take(&mut payload.rows);
+                let session = cache.insert(
+                    SessionKey {
+                        repo_path,
+                        view_key: view,
+                        graph_token: payload.graph_token.clone(),
+                    },
+                    full_rows,
+                );
+                let initial = session.slice(0, slice_count);
+                payload.rows = initial.rows;
+                payload.handle = Some(session.handle.clone());
+                payload.total_rows = Some(total_rows);
+                payload.max_lane = Some(session.max_lane);
+            }
         }
         Ok(payload)
     }

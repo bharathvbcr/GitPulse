@@ -6,6 +6,7 @@ pub mod bench_seam;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod multiplexer;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -372,6 +373,7 @@ fn insert_watch_session(
             registration: None,
         },
     );
+    crate::engine::gix_pool::set_active_worktrees(sessions.len());
     Ok(Some(stop))
 }
 
@@ -1680,6 +1682,30 @@ where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
+    start_watch_with_priority(
+        state,
+        repo_path,
+        scope,
+        common_dir_hub::SubscriberPriority::ActiveTab,
+        on_change,
+        on_gone,
+    )
+}
+
+/// [`start_watch_scoped`] with an explicit [`common_dir_hub::SubscriberPriority`]
+/// so background scan watches register as [`common_dir_hub::SubscriberPriority::ParkedScan`].
+pub(crate) fn start_watch_with_priority<F, G>(
+    state: &WatcherState,
+    repo_path: String,
+    scope: Option<WatchScope>,
+    priority: common_dir_hub::SubscriberPriority,
+    on_change: F,
+    on_gone: G,
+) -> Result<String, CommandError>
+where
+    F: Fn(RepoChangedPayload) + Send + 'static,
+    G: FnOnce(RepoGonePayload) + Send + 'static,
+{
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
     // A watch only reads: it registers OS watches on the work tree and the Git
@@ -1739,11 +1765,12 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
+    let mut watcher = RepoFileWatcher::watch_repo_scoped_with_priority(
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
         scope.unwrap_or_default(),
+        priority,
     )?;
 
     #[cfg(test)]
@@ -1767,6 +1794,9 @@ where
             }
         }
     };
+    if !scan_watch::is_scan_state(state) {
+        scan_watch::notify_tab_watch_change();
+    }
     // Before the loop exists: a stop that lands in between is replayed here.
     stop.arm(watcher.waker());
 
@@ -1913,6 +1943,7 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
             retired.push(session);
         }
     }
+    crate::engine::gix_pool::set_active_worktrees(guard.len());
     drop(guard);
     retire_sessions(retired)
 }
@@ -1970,6 +2001,7 @@ pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
         .drain()
         .map(|(_, session)| session)
         .collect();
+    crate::engine::gix_pool::set_active_worktrees(0);
     retire_sessions(retired)
 }
 

@@ -16,6 +16,10 @@ waylode-ptyd — Waylode terminal host
 
 USAGE:
     waylode-ptyd [--dir <PATH>] [--idle-exit-ms <MS>]
+    waylode-ptyd connect [--dir <PATH>] [--idle-exit-ms <MS>]
+
+SUBCOMMANDS:
+    connect               Bridge stdio to the terminal host socket (spawning the host if needed)
 
 OPTIONS:
     --dir <PATH>          The host directory (default: Waylode's config directory, pty-host)
@@ -25,8 +29,8 @@ OPTIONS:
     --help                Print this message
 
 EXIT:
-    0  idle, or retired by a newer app
-    1  could not start (directory, socket, receipts)
+    0  idle, retired by a newer app, or connect bridge closed cleanly
+    1  could not start (directory, socket, receipts, or connect bridge error)
     2  the arguments could not be understood, or this platform has no host
     3  another host already serves this protocol in that directory
 ";
@@ -42,13 +46,22 @@ enum Parsed {
         dir: Option<std::path::PathBuf>,
         idle_exit: Option<Duration>,
     },
+    Connect {
+        dir: Option<std::path::PathBuf>,
+        idle_exit: Option<Duration>,
+    },
     Error(String),
 }
 
 fn parse(argv: &[String]) -> Parsed {
     let mut dir = None;
     let mut idle_exit = None;
-    let mut args = argv.iter();
+    let mut connect = false;
+    let mut args = argv.iter().peekable();
+    if args.peek().map(|s| s.as_str()) == Some("connect") {
+        connect = true;
+        args.next();
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Parsed::Help,
@@ -81,7 +94,11 @@ fn parse(argv: &[String]) -> Parsed {
             other => return Parsed::Error(format!("unexpected argument {other:?}")),
         }
     }
-    Parsed::Run { dir, idle_exit }
+    if connect {
+        Parsed::Connect { dir, idle_exit }
+    } else {
+        Parsed::Run { dir, idle_exit }
+    }
 }
 
 fn main() {
@@ -118,6 +135,7 @@ fn main() {
             2
         }
         Parsed::Run { dir, idle_exit } => run(dir, idle_exit),
+        Parsed::Connect { dir, idle_exit } => run_connect(dir, idle_exit),
     };
     waylode_lib::procguard::exit(code);
 }
@@ -136,8 +154,19 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     })
 }
 
+#[cfg(unix)]
+fn run_connect(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
+    waylode_lib::terminal::host::bridge::run_connect(dir, idle_exit)
+}
+
 #[cfg(not(unix))]
 fn run(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -> i32 {
+    eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
+    2
+}
+
+#[cfg(not(unix))]
+fn run_connect(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -> i32 {
     eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
     2
 }
@@ -168,6 +197,27 @@ mod tests {
                 idle_exit: Some(Duration::from_millis(2500))
             }
         );
+        assert_eq!(
+            parse(&args(&["connect"])),
+            Parsed::Connect {
+                dir: None,
+                idle_exit: None
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "connect",
+                "--dir",
+                absolute,
+                "--idle-exit-ms",
+                "2500"
+            ])),
+            Parsed::Connect {
+                dir: Some(absolute.into()),
+                idle_exit: Some(Duration::from_millis(2500))
+            }
+        );
+        assert_eq!(parse(&args(&["connect", "--help"])), Parsed::Help);
         assert_eq!(parse(&args(&["--help"])), Parsed::Help);
         assert_eq!(parse(&args(&["--version"])), Parsed::Version);
         for bad in [
@@ -177,6 +227,7 @@ mod tests {
             &["--idle-exit-ms", "999999999"],
             &["--idle-exit-ms", "soon"],
             &["--repo", "/x"],
+            &["connect", "--bogus"],
         ] {
             assert!(matches!(parse(&args(bad)), Parsed::Error(_)), "{bad:?}");
         }
