@@ -27,7 +27,7 @@ use anyhow::{bail, Context, Result};
 use devmap_extract::paths::csr_path_for_store;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::csr::{CsrGraphReader, CsrHeader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION};
+use crate::csr::{CsrGraphReader, CsrHeader};
 
 /// How the staged file was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ pub fn discard_staged(path: &Path) {
 /// Whether process `pid` exists. Conservative: a platform with no way to ask,
 /// or an answer other than "no such process", reports it alive, so nothing a
 /// live process might be using is ever swept.
-fn process_is_alive(pid: u32) -> bool {
+pub fn process_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -1155,16 +1155,9 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
         }
         filled += n;
     }
-    // SAFETY: `header` holds exactly `size_of::<CsrHeader>()` initialised bytes
-    // and every bit pattern is a valid `CsrHeader` (integers and a byte array);
-    // `read_unaligned` makes no alignment assumption.
-    let header = unsafe { std::ptr::read_unaligned(header.as_ptr() as *const CsrHeader) };
-    if &header.magic != DC_GRAPH_MAGIC {
-        bail!("Invalid CSR graph magic bytes");
-    }
-    if header.version != DC_GRAPH_VERSION {
-        bail!("Unsupported CSR graph version: {}", header.version);
-    }
+    // A version this build does not read is refused here as at open, with
+    // `CsrUnsupportedVersion`, so its stamp is never taken for a current file's.
+    let header = CsrHeader::parse(&header)?;
     Ok(header.generation)
 }
 

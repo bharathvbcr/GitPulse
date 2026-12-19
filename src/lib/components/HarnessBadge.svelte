@@ -1,14 +1,5 @@
-<script module lang="ts">
-  /**
-   * The startup probe runs once per app session, not once per mount: the badge
-   * moves between the status bar and the title bar as the surface changes, and
-   * each move is a fresh mount that must not repeat the loopback sweep.
-   */
-  let startupProbed = false;
-</script>
-
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { ensureHarnessProbed } from "../boot/postReady";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -43,15 +34,6 @@
 
   const instanceId = $props.id();
   let chipEl = $state<HTMLButtonElement | null>(null);
-  let menuEl = $state<HTMLElement | null>(null);
-
-  onMount(() => {
-    // One probe at startup: the sweep is a handful of loopback connections and
-    // a handshake, and the answer decides what the commit box can offer.
-    if (startupProbed) return;
-    startupProbed = true;
-    void harnessStore.refresh();
-  });
 
   /**
    * The menu's navigation items open the card that owns their subject: the
@@ -104,11 +86,10 @@
             : `Manvi uses cloud: ${cloudChoice.model}. Checking its credential…`,
   );
 
-  /** Focus moves into the menu on open so the keyboard lands on the model list. */
   function toggleMenu() {
     open = !open;
+    if (open) ensureHarnessProbed();
     if (open && onCloud) void loadCloudCredential();
-    if (open) void tick().then(() => menuEl?.querySelector<HTMLElement>("select")?.focus());
   }
 
   /**
@@ -129,6 +110,7 @@
       escape: "capture" as const,
       resize: true,
     },
+    menuKeyboard: true,
     onDismiss: (reason: string) => {
       open = false;
       if (reason === "escape") restoreFocusTo(chipEl);
@@ -340,7 +322,6 @@
 
   {#if open}
     <div
-      bind:this={menuEl}
       use:portal={"body"}
       use:popover={menuPopover} out:popoverExit
       data-manvi-menu
@@ -348,6 +329,7 @@
       style="z-index: {LAYERS.MENU}"
       role="menu"
       aria-label="Manvi and local model"
+      tabindex="-1"
     >
       <div role="none" class="flex flex-col gap-1.5 p-1.5">
         {#if cloudChoice}

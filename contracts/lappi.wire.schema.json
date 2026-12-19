@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.dev/protocols/lappi/wire.schema.json",
+  "title": "Lappi Caller Wire Protocol v1",
+  "description": "Canonical Unix-socket NDJSON wire protocol contract shared by DevCouncil (Go) and GitPulse (Rust) Lappi callers.",
+  "x-lappi-wire": {
+    "schema_version": 1,
+    "max_payload_bytes": 1572864,
+    "socket_env": "LAPPI_SOCKET",
+    "default_socket_relative_to_home": "Library/Caches/qd/qd.sock",
+    "max_kind_chars": 64,
+    "max_backend_chars": 256,
+    "outcomes": [
+      "model_answered",
+      "model_abstained",
+      "request_refused",
+      "backend_failed",
+      "unavailable",
+      "not_asked"
+    ],
+    "unavailable_reasons": [
+      "socket_not_found",
+      "connect_refused",
+      "deadline",
+      "closed_without_reply",
+      "reply_over_cap",
+      "reply_unparseable"
+    ]
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/reply_ok" },
+    { "$ref": "#/$defs/reply_refused" },
+    { "$ref": "#/$defs/reply_error" }
+  ],
+  "$defs": {
+    "outcome": {
+      "type": "string",
+      "description": "Closed six-way outcome vocabulary for one Lappi exchange.",
+      "enum": [
+        "model_answered",
+        "model_abstained",
+        "request_refused",
+        "backend_failed",
+        "unavailable",
+        "not_asked"
+      ]
+    },
+    "unavailable_reason": {
+      "type": "string",
+      "description": "Closed reason vocabulary when an exchange ends as unavailable.",
+      "enum": [
+        "socket_not_found",
+        "connect_refused",
+        "deadline",
+        "closed_without_reply",
+        "reply_over_cap",
+        "reply_unparseable"
+      ]
+    },
+    "slot_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "enum": ["choice", "span"] },
+        "options": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        }
+      }
+    },
+    "request": {
+      "type": "object",
+      "description": "Single NDJSON request line sent over the Lappi Unix socket (capped at 1,572,864 bytes).",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "task",
+        "context_b64",
+        "context_len",
+        "question",
+        "slots",
+        "route",
+        "example_id",
+        "metadata"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "minLength": 1 },
+        "context_b64": { "type": "string" },
+        "context_len": { "type": "integer", "minimum": 0 },
+        "question": { "type": "string", "minLength": 1 },
+        "slots": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/slot_spec" }
+        },
+        "route": { "type": "string", "minLength": 1 },
+        "example_id": { "type": "string", "minLength": 1 },
+        "metadata": { "type": "object" }
+      }
+    },
+    "span_value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_line", "end_line"],
+      "properties": {
+        "start_line": { "type": "integer", "minimum": 0 },
+        "end_line": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "slot_answer": {
+      "type": "object",
+      "description": "One slot of an ok reply. value is null if and only if noul is true.",
+      "additionalProperties": false,
+      "required": ["value", "conformal_set", "score", "noul", "degraded"],
+      "properties": {
+        "value": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string" },
+            { "$ref": "#/$defs/span_value" }
+          ]
+        },
+        "conformal_set": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          ]
+        },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "noul": { "type": "boolean" },
+        "degraded": { "type": "boolean" }
+      }
+    },
+    "reply_ok": {
+      "type": "object",
+      "description": "Successful reply envelope. Maps to model_answered if not degraded and at least one slot has noul=false; otherwise model_abstained.",
+      "additionalProperties": false,
+      "required": ["status", "schema_version", "backend", "degraded", "slots"],
+      "properties": {
+        "status": { "type": "string", "const": "ok" },
+        "schema_version": { "type": "integer", "const": 1 },
+        "backend": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[!-~]{1,256}$"
+        },
+        "degraded": { "type": "boolean" },
+        "slots": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/slot_answer" }
+        }
+      }
+    },
+    "reply_refused": {
+      "type": "object",
+      "description": "Refusal reply envelope. Maps to request_refused with refusal.kind.",
+      "additionalProperties": false,
+      "required": ["status", "schema_version", "refusal", "message"],
+      "properties": {
+        "status": { "type": "string", "const": "refused" },
+        "schema_version": { "type": "integer", "const": 1 },
+        "refusal": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_]{0,63}$"
+            }
+          }
+        },
+        "message": { "type": "string" }
+      }
+    },
+    "reply_error": {
+      "type": "object",
+      "description": "Backend error reply envelope. Maps to backend_failed with error.kind.",
+      "additionalProperties": false,
+      "required": ["status", "schema_version", "error", "message"],
+      "properties": {
+        "status": { "type": "string", "const": "error" },
+        "schema_version": { "type": "integer", "const": 1 },
+        "error": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_]{0,63}$"
+            }
+          }
+        },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

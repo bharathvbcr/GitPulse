@@ -6,12 +6,23 @@ vi.mock("../platform", () => ({ isTauri: vi.fn() }));
 
 const { invoke } = await import("../ipc/invoke");
 const { isTauri } = await import("../platform");
-const { DEFAULT_LAPPI_SETTINGS, lappi, refreshLappi, saveLappi } = await import("./lappiStore");
+const {
+  DEFAULT_LAPPI_SETTINGS,
+  extractPatchPaths,
+  lappi,
+  refreshLappi,
+  runPrTriage,
+  saveLappi,
+} = await import("./lappiStore");
 
 const invokeMock = vi.mocked(invoke);
 const isTauriMock = vi.mocked(isTauri);
 
-const ON = { ask_on_ambiguous_commit_type: true, record_caller_data: true };
+const ON = {
+  ask_on_ambiguous_commit_type: true,
+  ask_on_pr_triage: true,
+  record_caller_data: true,
+};
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -34,8 +45,12 @@ describe("Lappi switches in a browser preview", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  it("starts with both switches off", () => {
-    expect(DEFAULT_LAPPI_SETTINGS).toEqual({ ask_on_ambiguous_commit_type: false, record_caller_data: false });
+  it("starts with all switches off", () => {
+    expect(DEFAULT_LAPPI_SETTINGS).toEqual({
+      ask_on_ambiguous_commit_type: false,
+      ask_on_pr_triage: false,
+      record_caller_data: false,
+    });
   });
 });
 
@@ -46,6 +61,7 @@ describe("Lappi switches in the app", () => {
       settings: ON,
       collect_forced_off: true,
       socket: "/tmp/lappi.sock",
+      socket_available: true,
       store: null,
       transport_supported: true,
     };
@@ -58,9 +74,14 @@ describe("Lappi switches in the app", () => {
   it("saves through the backend and shows the backend's answer, not the request", async () => {
     isTauriMock.mockReturnValue(true);
     const answer = {
-      settings: { ask_on_ambiguous_commit_type: true, record_caller_data: false },
+      settings: {
+        ask_on_ambiguous_commit_type: true,
+        ask_on_pr_triage: true,
+        record_caller_data: false,
+      },
       collect_forced_off: true,
       socket: null,
+      socket_available: false,
       store: null,
       transport_supported: true,
     };
@@ -76,5 +97,78 @@ describe("Lappi switches in the app", () => {
     invokeMock.mockImplementation(() => Promise.reject(new Error("save refused")));
     await expect(saveLappi(ON)).rejects.toThrow("save refused");
     expect(get(lappi)).toEqual(before);
+  });
+});
+
+describe("Local PR triage IPC helper", () => {
+  it("invokes cmd_lappi_pr_triage with local refs and optional paths", async () => {
+    const fakeReport = {
+      deterministic_risk: "low",
+      reasons: ["No worktree collisions or high-impact blast radius detected locally."],
+      diff: {
+        source: "branch_diff",
+        base_ref: "main",
+        head_ref: "feat/demo",
+        file_count: 1,
+        additions: 5,
+        deletions: 2,
+        truncated: false,
+        files: [{ path: "src/app.ts", additions: 5, deletions: 2 }],
+      },
+      collisions: {
+        scan_ok: true,
+        scan_error: null,
+        overlapping_pr_files: 0,
+        repo_overlapping_files: 0,
+        worktrees_involved: 0,
+        scanned_worktrees: 1,
+        truncated: false,
+        items: [],
+      },
+      impact: {
+        available: false,
+        reason: "no index",
+        checked_files: 0,
+        skipped_files: 1,
+        total_impacted_edges: 0,
+        total_impacted_files: 0,
+        items: [],
+      },
+      advisor: {
+        enabled: false,
+        status: "disabled",
+        reason: "disabled",
+        advisory_label: null,
+        backend: null,
+        latency_ms: null,
+      },
+      generated_at: "2026-12-19T00:00:00Z",
+    };
+    invokeMock.mockResolvedValue(fakeReport);
+    await expect(
+      runPrTriage({
+        repoPath: "/tmp/demo",
+        baseRef: "main",
+        headRef: "feat/demo",
+        paths: ["src/app.ts"],
+      }),
+    ).resolves.toEqual(fakeReport);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_lappi_pr_triage", {
+      repoPath: "/tmp/demo",
+      baseRef: "main",
+      headRef: "feat/demo",
+      paths: ["src/app.ts"],
+    });
+  });
+
+  it("extracts unique paths from unified diff headers", () => {
+    const patch = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "diff --git a/src/a.ts b/src/a.ts",
+    ].join("\n");
+    expect(extractPatchPaths(patch)).toEqual(["src/a.ts", "src/b.ts"]);
   });
 });

@@ -142,6 +142,29 @@ pub async fn cmd_ledger_status(repo_path: String) -> Result<crate::ledger::Ledge
     .await
 }
 
+/// Reads both ledger status and the newest event tail after `cursor` under one
+/// repository validation and worktree-family lookup.
+#[tauri::command(async)]
+pub async fn cmd_ledger_sync(
+    repo_path: String,
+    cursor: i64,
+    limit: u32,
+    newest: Option<bool>,
+) -> Result<crate::ledger::LedgerSync, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        crate::ledger::bindings::repository_sync(
+            &repo.to_string_lossy(),
+            cursor,
+            limit,
+            newest.unwrap_or(true),
+        )
+        .map_err(|e| e.to_string())
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
 // --- task binding ------------------------------------------------------
 
 /// DevCouncil tasks currently leased in this repository.

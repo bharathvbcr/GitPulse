@@ -2,10 +2,8 @@
  * What the Lappi settings say about the data they move.
  *
  * "Ask Lappi" sends the staged diff, whole, to the local Lappi process
- * (`src-tauri/src/lappi/request.rs`: `context_b64` is the diff). A switch that
- * says only "ask a running agent" leaves that out, and the diff is the one
- * thing a person deciding whether to turn it on needs to know travels. Source
- * read, like the other copy contracts here: the wording is the contract.
+ * (`src-tauri/src/lappi/request.rs`: `context_b64` is the diff). Source read,
+ * like the other copy contracts here: the wording is the contract.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -37,11 +35,6 @@ describe("the Ask Lappi switch", () => {
     expect(description).toContain("has its own consent");
   });
 
-  // The first version of this file pinned "GitPulse sends it nowhere else".
-  // That sentence is false of GitPulse: `generate_commit_message` sends the
-  // same diff to the confirmed model server under the AI consent gate. The
-  // switch's own claim is the only one it may make, so the overclaim is a
-  // regression, not wording.
   it("does not claim the diff goes nowhere else", () => {
     expect(description).not.toMatch(/nowhere else/i);
     expect(description).not.toMatch(/not to an AI provider/i);
@@ -50,6 +43,16 @@ describe("the Ask Lappi switch", () => {
   it("keeps what it already said: off by default, and the answer only pre-selects", () => {
     expect(description).toContain("Off by default");
     expect(description).toContain("pre-select the type");
+  });
+});
+
+describe("the PR triage advisor switch", () => {
+  it("says it is off by default, redacted, local-socket only, and advisory", () => {
+    const description = descriptionOf("Ask Lappi on PR triage");
+    expect(description).toContain("Off by default");
+    expect(description).toContain("redacted local PR triage summary");
+    expect(description).toContain("local socket");
+    expect(description).toContain("Advisory only");
   });
 });
 

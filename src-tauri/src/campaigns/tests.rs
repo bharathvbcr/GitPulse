@@ -96,6 +96,37 @@ fn rejects_cycles_self_deps_and_dangling_deps() {
 }
 
 #[test]
+fn validates_100_branch_campaign_concurrency_and_rejects_above_128() {
+    let nodes: Vec<CampaignNode> = (0..100)
+        .map(|i| {
+            CampaignNode::new(
+                format!("lane-{i:03}"),
+                format!("task-{i:03}"),
+                vec![],
+                "claude",
+                NodeRole::Author,
+            )
+        })
+        .collect();
+    let dag_100 = make_dag(nodes.clone(), 100);
+    let order = dag_100
+        .validate()
+        .expect("100-branch concurrency must pass with 128 default cap");
+    assert_eq!(order.len(), 100);
+
+    let dag_128 = make_dag(nodes.clone(), MAX_CAMPAIGN_CONCURRENCY);
+    assert!(dag_128.validate().is_ok());
+
+    let dag_over = make_dag(nodes, MAX_CAMPAIGN_CONCURRENCY + 1);
+    assert_eq!(
+        dag_over.validate(),
+        Err(CampaignDagError::InvalidConcurrency(
+            MAX_CAMPAIGN_CONCURRENCY + 1
+        ))
+    );
+}
+
+#[test]
 fn enforces_max_concurrency_and_fail_closed_dependency_gating() {
     let dag = make_dag(
         vec![

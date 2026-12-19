@@ -10,8 +10,9 @@ use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 use waylode_vt::alacritty_terminal::grid::Dimensions;
 use waylode_vt::alacritty_terminal::index::{Column, Line};
-use waylode_vt::alacritty_terminal::term::cell::Flags;
+use waylode_vt::alacritty_terminal::term::cell::{Cell, Flags};
 use waylode_vt::alacritty_terminal::term::TermMode;
+use waylode_vt::alacritty_terminal::vte::ansi::{Color, NamedColor};
 use waylode_vt::VtCore;
 
 use crate::replies::{FrameProbe, QueryContext, ReplyScanner};
@@ -328,6 +329,240 @@ pub struct A11yTerminalSnapshot {
     pub find_match_count: usize,
 }
 
+/// 8-bit sRGB color tuple used for resolved terminal cell styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Returns a dimmed (2/3 intensity) variant used for SGR `DIM` and `NamedColor::Dim*`.
+    pub const fn dimmed(self) -> Self {
+        Self {
+            r: ((self.r as u16 * 2) / 3) as u8,
+            g: ((self.g as u16 * 2) / 3) as u8,
+            b: ((self.b as u16 * 2) / 3) as u8,
+        }
+    }
+}
+
+/// Default GitHub Dark foreground matching [`QueryContext::default`].
+pub const DEFAULT_FG: RgbColor = RgbColor::new(0xe6, 0xed, 0xf3);
+/// Default GitHub Dark background matching [`QueryContext::default`].
+pub const DEFAULT_BG: RgbColor = RgbColor::new(0x0d, 0x11, 0x17);
+/// Default cursor accent matching [`QueryContext::default`].
+pub const DEFAULT_CURSOR: RgbColor = RgbColor::new(0x58, 0xa6, 0xff);
+
+/// Standard 16-color ANSI palette (GitHub Dark dark-theme values).
+pub const ANSI_16_PALETTE: [RgbColor; 16] = [
+    RgbColor::new(0x48, 0x4f, 0x58), // 0: Black
+    RgbColor::new(0xff, 0x7b, 0x72), // 1: Red
+    RgbColor::new(0x3f, 0xb9, 0x50), // 2: Green
+    RgbColor::new(0xd2, 0x99, 0x22), // 3: Yellow
+    RgbColor::new(0x58, 0xa6, 0xff), // 4: Blue
+    RgbColor::new(0xbc, 0x8c, 0xff), // 5: Magenta
+    RgbColor::new(0x39, 0xc5, 0xcf), // 6: Cyan
+    RgbColor::new(0xb1, 0xba, 0xc4), // 7: White
+    RgbColor::new(0x6e, 0x76, 0x81), // 8: Bright Black
+    RgbColor::new(0xff, 0xa1, 0x98), // 9: Bright Red
+    RgbColor::new(0x56, 0xd3, 0x64), // 10: Bright Green
+    RgbColor::new(0xe3, 0xb3, 0x41), // 11: Bright Yellow
+    RgbColor::new(0x79, 0xc0, 0xff), // 12: Bright Blue
+    RgbColor::new(0xd2, 0xa8, 0xff), // 13: Bright Magenta
+    RgbColor::new(0x56, 0xd4, 0xdd), // 14: Bright Cyan
+    RgbColor::new(0xf0, 0xf6, 0xfc), // 15: Bright White
+];
+
+const fn cube_channel(v: u8) -> u8 {
+    if v == 0 {
+        0
+    } else {
+        55 + v * 40
+    }
+}
+
+/// Resolves an xterm 256-color palette index (0..=255) to sRGB.
+pub const fn resolve_indexed_color(idx: u8) -> RgbColor {
+    if idx < 16 {
+        ANSI_16_PALETTE[idx as usize]
+    } else if idx < 232 {
+        let cube = idx - 16;
+        let r = cube / 36;
+        let g = (cube % 36) / 6;
+        let b = cube % 6;
+        RgbColor::new(cube_channel(r), cube_channel(g), cube_channel(b))
+    } else {
+        let gray = 8 + (idx - 232) * 10;
+        RgbColor::new(gray, gray, gray)
+    }
+}
+
+/// Resolves an `alacritty_terminal` [`Color`] (`Named`, `Indexed`, or `Spec`) to sRGB.
+pub fn resolve_ansi_color(color: Color) -> RgbColor {
+    match color {
+        Color::Spec(rgb) => RgbColor::new(rgb.r, rgb.g, rgb.b),
+        Color::Indexed(idx) => resolve_indexed_color(idx),
+        Color::Named(named) => match named {
+            NamedColor::Black => ANSI_16_PALETTE[0],
+            NamedColor::Red => ANSI_16_PALETTE[1],
+            NamedColor::Green => ANSI_16_PALETTE[2],
+            NamedColor::Yellow => ANSI_16_PALETTE[3],
+            NamedColor::Blue => ANSI_16_PALETTE[4],
+            NamedColor::Magenta => ANSI_16_PALETTE[5],
+            NamedColor::Cyan => ANSI_16_PALETTE[6],
+            NamedColor::White => ANSI_16_PALETTE[7],
+            NamedColor::BrightBlack => ANSI_16_PALETTE[8],
+            NamedColor::BrightRed => ANSI_16_PALETTE[9],
+            NamedColor::BrightGreen => ANSI_16_PALETTE[10],
+            NamedColor::BrightYellow => ANSI_16_PALETTE[11],
+            NamedColor::BrightBlue => ANSI_16_PALETTE[12],
+            NamedColor::BrightMagenta => ANSI_16_PALETTE[13],
+            NamedColor::BrightCyan => ANSI_16_PALETTE[14],
+            NamedColor::BrightWhite => ANSI_16_PALETTE[15],
+            NamedColor::Foreground => DEFAULT_FG,
+            NamedColor::BrightForeground => ANSI_16_PALETTE[15],
+            NamedColor::Background => DEFAULT_BG,
+            NamedColor::Cursor => DEFAULT_CURSOR,
+            NamedColor::DimBlack => ANSI_16_PALETTE[0].dimmed(),
+            NamedColor::DimRed => ANSI_16_PALETTE[1].dimmed(),
+            NamedColor::DimGreen => ANSI_16_PALETTE[2].dimmed(),
+            NamedColor::DimYellow => ANSI_16_PALETTE[3].dimmed(),
+            NamedColor::DimBlue => ANSI_16_PALETTE[4].dimmed(),
+            NamedColor::DimMagenta => ANSI_16_PALETTE[5].dimmed(),
+            NamedColor::DimCyan => ANSI_16_PALETTE[6].dimmed(),
+            NamedColor::DimWhite => ANSI_16_PALETTE[7].dimmed(),
+            NamedColor::DimForeground => DEFAULT_FG.dimmed(),
+        },
+    }
+}
+
+fn is_already_dim_named(color: Color) -> bool {
+    matches!(
+        color,
+        Color::Named(
+            NamedColor::DimBlack
+                | NamedColor::DimRed
+                | NamedColor::DimGreen
+                | NamedColor::DimYellow
+                | NamedColor::DimBlue
+                | NamedColor::DimMagenta
+                | NamedColor::DimCyan
+                | NamedColor::DimWhite
+                | NamedColor::DimForeground
+        )
+    )
+}
+
+/// Resolved text-shaping style for a contiguous run of cells in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CellStyle {
+    pub fg: RgbColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+    pub underline: bool,
+    pub undercurl: bool,
+    pub strikeout: bool,
+}
+
+/// Resolves a terminal cell's effective foreground style and background color,
+/// applying `DIM`, `INVERSE`, and `HIDDEN` in xterm/alacritty order.
+pub fn resolve_cell_colors_and_style(cell: &Cell) -> (CellStyle, RgbColor) {
+    let flags = cell.flags;
+    let mut fg = resolve_ansi_color(cell.fg);
+    let mut bg = resolve_ansi_color(cell.bg);
+
+    let dim = flags.contains(Flags::DIM);
+    if dim && !is_already_dim_named(cell.fg) {
+        fg = fg.dimmed();
+    }
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if flags.contains(Flags::HIDDEN) {
+        fg = bg;
+    }
+
+    let style = CellStyle {
+        fg,
+        bold: flags.contains(Flags::BOLD),
+        italic: flags.contains(Flags::ITALIC),
+        dim,
+        underline: flags.intersects(Flags::ALL_UNDERLINES),
+        undercurl: flags.contains(Flags::UNDERCURL),
+        strikeout: flags.contains(Flags::STRIKEOUT),
+    };
+    (style, bg)
+}
+
+/// A contiguous UTF-8 byte span sharing identical [`CellStyle`] within a [`StyledRow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub byte_range: Range<usize>,
+    pub style: CellStyle,
+}
+
+impl StyledSpan {
+    pub fn byte_len(&self) -> usize {
+        self.byte_range.end - self.byte_range.start
+    }
+}
+
+/// A contiguous horizontal background quad for cells whose effective background
+/// differs from [`DEFAULT_BG`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundRun {
+    pub start_col: usize,
+    pub col_len: usize,
+    pub color: RgbColor,
+}
+
+/// One visible viewport row in a unified styled snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRow {
+    pub text: String,
+    pub spans: Vec<StyledSpan>,
+    pub bg_runs: Vec<BackgroundRun>,
+}
+
+/// Semantic kind of a highlight overlay rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightKind {
+    SearchMatch,
+    ActiveSearchMatch,
+    Selection,
+}
+
+/// A visible highlight rectangle clamped to viewport rows and wide-glyph boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighlightRect {
+    /// Visible viewport row (`0..screen_rows`).
+    pub row: usize,
+    /// Starting grid column (inclusive, `0..screen_cols`).
+    pub start_col: usize,
+    /// Ending grid column (exclusive, `start_col < end_col <= screen_cols`).
+    pub end_col: usize,
+    pub kind: HighlightKind,
+}
+
+/// Unified single-pass viewport snapshot read once per frame from `VtCore::term().grid()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledViewportSnapshot {
+    pub rows: Vec<StyledRow>,
+    pub highlights: Vec<HighlightRect>,
+    pub cursor: (usize, usize),
+    pub screen_rows: usize,
+    pub screen_cols: usize,
+    pub display_offset: usize,
+    pub a11y: A11yTerminalSnapshot,
+}
+
 /// Unicode 11 display width for a single scalar value aligned with `@xterm/addon-unicode11`.
 pub fn unicode11_char_width(ch: char) -> u8 {
     if ch == '\u{FE0F}' || ch == '\u{FE0E}' || ch == '\u{200D}' {
@@ -507,6 +742,54 @@ impl TerminalPaneState {
     /// Snaps the viewport back to the bottom (live output).
     pub fn scroll_to_bottom(&mut self) {
         self.display_offset = 0;
+    }
+
+    /// Adjusts `display_offset` so `grid_line` (negative in scrollback, `0..rows` on screen)
+    /// is visible inside the viewport. Leaves `display_offset` unchanged if already visible.
+    pub fn scroll_to_grid_line(&mut self, grid_line: i32) {
+        if self.is_alt_screen() {
+            self.display_offset = 0;
+            return;
+        }
+        let rows = self.rows() as i32;
+        if rows <= 0 {
+            return;
+        }
+        let history = self.history_size();
+        let offset = self.display_offset.min(history) as i32;
+        let vis_top = -offset;
+        let vis_bottom = rows - 1 - offset;
+        if grid_line >= vis_top && grid_line <= vis_bottom {
+            return;
+        }
+        let target_offset = (rows / 2) - grid_line;
+        self.display_offset = target_offset.clamp(0, history as i32) as usize;
+    }
+
+    /// Scrolls the viewport if needed so the active find-bar match is visible.
+    pub fn scroll_to_active_match(&mut self) {
+        if let Some(m) = self.find_bar.active_match() {
+            let line = m.start.line;
+            self.scroll_to_grid_line(line);
+        }
+    }
+
+    /// Advances to the next find-bar match and scrolls it into view if off-screen.
+    pub fn find_next_match(&mut self) -> Option<SearchMatch> {
+        let matched = self.find_bar.find_next().cloned();
+        if let Some(ref m) = matched {
+            self.scroll_to_grid_line(m.start.line);
+        }
+        matched
+    }
+
+    /// Moves to the previous find-bar match and scrolls it into view if off-screen.
+    pub fn find_previous_match(&mut self) -> Option<SearchMatch> {
+        let matched = self.find_bar.find_previous().cloned();
+        if let Some(ref m) = matched {
+            self.scroll_to_grid_line(m.start.line);
+        }
+        matched
     }
 
     /// Resizes the terminal grid and clamps `display_offset` to the new history size.
@@ -714,6 +997,7 @@ impl TerminalPaneState {
 
         if !self.find_bar.matches.is_empty() {
             self.find_bar.active_index = Some(0);
+            self.scroll_to_active_match();
         }
         self.find_bar.matches.len()
     }
@@ -768,6 +1052,239 @@ impl TerminalPaneState {
             out.push(text.trim_end_matches(' ').to_owned());
         }
         out
+    }
+
+    /// Builds a unified styled snapshot of the visible viewport in a single pass
+    /// over `VtCore::term().grid()`, including contiguous same-style UTF-8 spans,
+    /// non-default background quads, selection & search-match highlight rectangles,
+    /// cursor coordinates, and AccessKit accessibility metadata.
+    pub fn styled_viewport_snapshot(&self) -> StyledViewportSnapshot {
+        let term = self.core.term();
+        let grid = term.grid();
+        let screen_rows = term.screen_lines();
+        let screen_cols = term.columns();
+        let offset = self.display_offset.min(term.history_size());
+        let offset_i32 = offset as i32;
+        let vis_top = -offset_i32;
+        let vis_bottom = (screen_rows as i32) - 1 - offset_i32;
+
+        let mut styled_rows = Vec::with_capacity(screen_rows);
+        let mut a11y_lines = Vec::with_capacity(screen_rows);
+
+        for r in 0..screen_rows {
+            let grid_line = (r as i32) - offset_i32;
+            let row = &grid[Line(grid_line)];
+
+            // 1. Collect contiguous non-default background quads across all columns,
+            //    keeping wide-glyph spacer columns aligned with their leading cell.
+            let mut bg_runs: Vec<BackgroundRun> = Vec::new();
+            let mut prev_wide_bg: Option<RgbColor> = None;
+            let mut last_text_col: Option<usize> = None;
+
+            for col in 0..screen_cols {
+                let cell = &row[Column(col)];
+                let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && col > 0
+                    && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+                let margin_blank =
+                    cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == screen_cols;
+
+                let (style, effective_bg) = if second_half {
+                    let bg = prev_wide_bg.unwrap_or_else(|| resolve_cell_colors_and_style(cell).1);
+                    (
+                        CellStyle {
+                            fg: DEFAULT_FG,
+                            bold: false,
+                            italic: false,
+                            dim: false,
+                            underline: false,
+                            undercurl: false,
+                            strikeout: false,
+                        },
+                        bg,
+                    )
+                } else {
+                    let resolved = resolve_cell_colors_and_style(cell);
+                    prev_wide_bg = if cell.flags.contains(Flags::WIDE_CHAR) {
+                        Some(resolved.1)
+                    } else {
+                        None
+                    };
+                    resolved
+                };
+
+                if effective_bg != DEFAULT_BG {
+                    if let Some(last) = bg_runs.last_mut() {
+                        if last.start_col + last.col_len == col && last.color == effective_bg {
+                            last.col_len += 1;
+                        } else {
+                            bg_runs.push(BackgroundRun {
+                                start_col: col,
+                                col_len: 1,
+                                color: effective_bg,
+                            });
+                        }
+                    } else {
+                        bg_runs.push(BackgroundRun {
+                            start_col: col,
+                            col_len: 1,
+                            color: effective_bg,
+                        });
+                    }
+                }
+
+                if !second_half && !margin_blank {
+                    let has_glyph = cell.c != ' ' && cell.c != '\t';
+                    let has_zw = cell.zerowidth().is_some();
+                    let has_decor = style.underline || style.strikeout;
+                    if has_glyph || has_zw || has_decor {
+                        last_text_col = Some(col);
+                    }
+                }
+            }
+
+            // 2. Build UTF-8 row text and contiguous same-style spans up to last_text_col.
+            let mut text = String::new();
+            let mut spans: Vec<StyledSpan> = Vec::new();
+            if let Some(end_col) = last_text_col {
+                for col in 0..=end_col {
+                    let cell = &row[Column(col)];
+                    let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && col > 0
+                        && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+                    let margin_blank = cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                        && col + 1 == screen_cols;
+                    if second_half || margin_blank {
+                        continue;
+                    }
+
+                    let (style, _bg) = resolve_cell_colors_and_style(cell);
+                    let start_byte = text.len();
+                    text.push(if cell.c == '\t' { ' ' } else { cell.c });
+                    if let Some(extra) = cell.zerowidth() {
+                        text.extend(extra.iter());
+                    }
+                    let end_byte = text.len();
+
+                    if let Some(last) = spans.last_mut() {
+                        if last.style == style && last.byte_range.end == start_byte {
+                            last.byte_range.end = end_byte;
+                            continue;
+                        }
+                    }
+                    spans.push(StyledSpan {
+                        byte_range: start_byte..end_byte,
+                        style,
+                    });
+                }
+            }
+
+            a11y_lines.push(text.trim_end_matches(' ').to_owned());
+            styled_rows.push(StyledRow {
+                text,
+                spans,
+                bg_runs,
+            });
+        }
+
+        // 3. Collect highlight rectangles clamped to visible rows and wide-glyph boundaries.
+        let mut highlights = Vec::new();
+        let push_range_highlights = |highlights: &mut Vec<HighlightRect>,
+                                     start: GridPoint,
+                                     end: GridPoint,
+                                     kind: HighlightKind| {
+            if screen_rows == 0 || screen_cols == 0 || end.line < vis_top || start.line > vis_bottom
+            {
+                return;
+            }
+            let line_start = start.line.max(vis_top);
+            let line_end = end.line.min(vis_bottom);
+            for grid_line in line_start..=line_end {
+                let vis_row = (grid_line + offset_i32) as usize;
+                let mut col_start = if grid_line == start.line {
+                    start.col.min(screen_cols - 1)
+                } else {
+                    0
+                };
+                let mut col_end_inc = if grid_line == end.line {
+                    end.col.min(screen_cols - 1)
+                } else {
+                    screen_cols - 1
+                };
+                if col_start > col_end_inc {
+                    continue;
+                }
+
+                let row = &grid[Line(grid_line)];
+                if col_start > 0
+                    && row[Column(col_start)]
+                        .flags
+                        .contains(Flags::WIDE_CHAR_SPACER)
+                    && row[Column(col_start - 1)].flags.contains(Flags::WIDE_CHAR)
+                {
+                    col_start -= 1;
+                }
+                if col_end_inc + 1 < screen_cols
+                    && row[Column(col_end_inc)].flags.contains(Flags::WIDE_CHAR)
+                    && row[Column(col_end_inc + 1)]
+                        .flags
+                        .contains(Flags::WIDE_CHAR_SPACER)
+                {
+                    col_end_inc += 1;
+                }
+
+                highlights.push(HighlightRect {
+                    row: vis_row,
+                    start_col: col_start,
+                    end_col: col_end_inc + 1,
+                    kind,
+                });
+            }
+        };
+
+        if self.find_bar.open {
+            for (idx, m) in self.find_bar.matches.iter().enumerate() {
+                let kind = if self.find_bar.active_index == Some(idx) {
+                    HighlightKind::ActiveSearchMatch
+                } else {
+                    HighlightKind::SearchMatch
+                };
+                push_range_highlights(&mut highlights, m.start, m.end, kind);
+            }
+        }
+
+        if let Some(sel) = self.selection {
+            push_range_highlights(
+                &mut highlights,
+                sel.start,
+                sel.end,
+                HighlightKind::Selection,
+            );
+        }
+
+        let cursor_pt = grid.cursor.point;
+        let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
+        let a11y = A11yTerminalSnapshot {
+            label: format!("Waylode GPUI Terminal ({screen_cols}x{screen_rows})"),
+            rows: screen_rows,
+            cols: screen_cols,
+            cursor_row_1based: cursor.0 + 1,
+            cursor_col_1based: cursor.1 + 1,
+            scrolled_back: offset > 0,
+            visible_text: a11y_lines.join("\n"),
+            find_bar_open: self.find_bar.open,
+            find_match_count: self.find_bar.matches.len(),
+        };
+
+        StyledViewportSnapshot {
+            rows: styled_rows,
+            highlights,
+            cursor,
+            screen_rows,
+            screen_cols,
+            display_offset: offset,
+            a11y,
+        }
     }
 
     /// Builds a baseline AccessKit accessibility snapshot for the pane.
@@ -909,5 +1426,179 @@ mod tests {
         // Live feed afterward still answers fresh queries normally.
         let replies = pane.feed(b"\x1b[6n");
         assert_eq!(replies, vec![b"\x1b[1;8R".to_vec()]);
+    }
+
+    #[test]
+    fn styled_snapshot_resolves_ansi16_256_truecolor_and_sgr_span_batching() {
+        let mut pane = TerminalPaneState::new(6, 60, false, Some(200));
+        // Row 0: ANSI 16 Red fg + Green bg, then 256-color index 196 (cube red) + grayscale 240,
+        // then 24-bit RGB truecolor fg (12, 34, 56) & bg (78, 90, 123).
+        pane.feed(
+            b"\x1b[31;42mRED\x1b[38;5;196;48;5;240mC256\x1b[38;2;12;34;56;48;2;78;90;123mRGB\x1b[0m\r\n",
+        );
+        // Row 1: BOLD, ITALIC, DIM, UNDERLINE, STRIKEOUT, INVERSE.
+        pane.feed(b"\x1b[1mBO\x1b[0;3mIT\x1b[0;2mDM\x1b[0;4mUL\x1b[0;9mST\x1b[0;7mIV\x1b[0m\r\n");
+        // Row 2: Wide glyph + combining mark with style switch after wide glyph.
+        pane.feed("a🚀\x1b[32mé\u{0301}z\x1b[0m".as_bytes());
+
+        let snap = pane.styled_viewport_snapshot();
+
+        // Row 0 checks: 3 contiguous spans ("RED", "C256", "RGB") and 3 background runs.
+        let r0 = &snap.rows[0];
+        assert_eq!(r0.text, "REDC256RGB");
+        assert_eq!(r0.spans.len(), 3);
+        assert_eq!(&r0.text[r0.spans[0].byte_range.clone()], "RED");
+        assert_eq!(r0.spans[0].style.fg, ANSI_16_PALETTE[1]);
+        assert_eq!(&r0.text[r0.spans[1].byte_range.clone()], "C256");
+        assert_eq!(r0.spans[1].style.fg, resolve_indexed_color(196));
+        assert_eq!(&r0.text[r0.spans[2].byte_range.clone()], "RGB");
+        assert_eq!(r0.spans[2].style.fg, RgbColor::new(12, 34, 56));
+
+        assert_eq!(r0.bg_runs.len(), 3);
+        assert_eq!(
+            r0.bg_runs[0],
+            BackgroundRun {
+                start_col: 0,
+                col_len: 3,
+                color: ANSI_16_PALETTE[2],
+            }
+        );
+        assert_eq!(
+            r0.bg_runs[1],
+            BackgroundRun {
+                start_col: 3,
+                col_len: 4,
+                color: resolve_indexed_color(240),
+            }
+        );
+        assert_eq!(
+            r0.bg_runs[2],
+            BackgroundRun {
+                start_col: 7,
+                col_len: 3,
+                color: RgbColor::new(78, 90, 123),
+            }
+        );
+
+        // Row 1 checks: SGR flags.
+        let r1 = &snap.rows[1];
+        assert_eq!(r1.text, "BOITDMULSTIV");
+        assert_eq!(r1.spans.len(), 6);
+        assert!(r1.spans[0].style.bold);
+        assert!(r1.spans[1].style.italic);
+        assert!(r1.spans[2].style.dim);
+        assert_eq!(r1.spans[2].style.fg, DEFAULT_FG.dimmed());
+        assert!(r1.spans[3].style.underline);
+        assert!(r1.spans[4].style.strikeout);
+        // INVERSE swaps DEFAULT_FG and DEFAULT_BG.
+        assert_eq!(r1.spans[5].style.fg, DEFAULT_BG);
+        assert_eq!(
+            r1.bg_runs,
+            vec![BackgroundRun {
+                start_col: 10,
+                col_len: 2,
+                color: DEFAULT_FG,
+            }]
+        );
+
+        // Row 2 checks: UTF-8 byte offsets stay exact across wide glyph + combining mark.
+        let r2 = &snap.rows[2];
+        assert_eq!(r2.text, "a🚀é\u{0301}z");
+        let total_span_bytes: usize = r2.spans.iter().map(StyledSpan::byte_len).sum();
+        assert_eq!(total_span_bytes, r2.text.len());
+        assert_eq!(r2.spans.len(), 2);
+        assert_eq!(&r2.text[r2.spans[0].byte_range.clone()], "a🚀");
+        assert_eq!(&r2.text[r2.spans[1].byte_range.clone()], "é\u{0301}z");
+        assert_eq!(r2.spans[1].style.fg, ANSI_16_PALETTE[2]);
+    }
+
+    #[test]
+    fn find_next_and_previous_scroll_offscreen_scrollback_matches_into_view() {
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        // Push 20 lines so early lines sit deep in scrollback.
+        pane.feed(b"needle-first\r\n");
+        for i in 0..16 {
+            pane.feed(format!("filler-{i:02}\r\n").as_bytes());
+        }
+        pane.feed(b"needle-last\r\n");
+        assert_eq!(pane.display_offset(), 0);
+
+        pane.find_bar.open();
+        pane.find_bar.set_query("needle");
+        assert_eq!(pane.run_search(), 2);
+
+        // run_search activates match 0 ("needle-first" in scrollback) and scrolls it into view.
+        let m0 = pane.find_bar.active_match().unwrap().clone();
+        assert!(m0.start.line < 0);
+        assert!(pane.display_offset() > 0);
+        let vis_top = -(pane.display_offset() as i32);
+        let vis_bottom = (pane.rows() as i32) - 1 - (pane.display_offset() as i32);
+        assert!(m0.start.line >= vis_top && m0.start.line <= vis_bottom);
+
+        // find_next_match jumps to match 1 ("needle-last" near live screen) and scrolls back down.
+        let m1 = pane.find_next_match().unwrap();
+        let vis_top = -(pane.display_offset() as i32);
+        let vis_bottom = (pane.rows() as i32) - 1 - (pane.display_offset() as i32);
+        assert!(m1.start.line >= vis_top && m1.start.line <= vis_bottom);
+
+        // find_previous_match jumps back to match 0 in scrollback and updates display_offset.
+        let m0_again = pane.find_previous_match().unwrap();
+        assert_eq!(m0_again.start, m0.start);
+        assert!(pane.display_offset() > 0);
+        let vis_top = -(pane.display_offset() as i32);
+        let vis_bottom = (pane.rows() as i32) - 1 - (pane.display_offset() as i32);
+        assert!(m0_again.start.line >= vis_top && m0_again.start.line <= vis_bottom);
+    }
+
+    #[test]
+    fn highlight_geometry_clamps_to_visible_rows_and_wide_glyph_boundaries() {
+        let mut pane = TerminalPaneState::new(3, 12, false, Some(200));
+        // Push 4 lines into scrollback + 3 on screen.
+        for i in 0..4 {
+            pane.feed(format!("old-{i}\r\n").as_bytes());
+        }
+        // Visible row 0: "a🚀b" -> 'a' at col 0, '🚀' at col 1 (wide) + col 2 (spacer), 'b' at col 3.
+        pane.feed("a🚀b\r\n".as_bytes());
+        pane.feed(b"second-row\r\n");
+
+        // Selection starting in off-screen scrollback (-3, 0) and ending on col 1 ('🚀' leading cell).
+        pane.set_selection(Some(SelectionRange::ordered(
+            GridPoint { line: -3, col: 0 },
+            GridPoint { line: 0, col: 1 },
+        )));
+        // Also open find bar searching for "🚀" so we verify search-match wide expansion.
+        pane.find_bar.open();
+        pane.find_bar.set_query("🚀");
+        assert_eq!(pane.run_search(), 1);
+        pane.scroll_to_bottom();
+
+        let snap = pane.styled_viewport_snapshot();
+        // Active search match for "🚀" must expand to cover both cols 1..3.
+        assert!(snap.highlights.contains(&HighlightRect {
+            row: 0,
+            start_col: 1,
+            end_col: 3,
+            kind: HighlightKind::ActiveSearchMatch,
+        }));
+        // Selection clamped to visible row 0 must start at col 0 and expand end_col to 3 (covering 🚀).
+        assert!(snap.highlights.contains(&HighlightRect {
+            row: 0,
+            start_col: 0,
+            end_col: 3,
+            kind: HighlightKind::Selection,
+        }));
+
+        // Selection starting on the trailing spacer (col 2) must expand start_col left to col 1.
+        pane.set_selection(Some(SelectionRange::ordered(
+            GridPoint { line: 0, col: 2 },
+            GridPoint { line: 0, col: 3 },
+        )));
+        let snap2 = pane.styled_viewport_snapshot();
+        assert!(snap2.highlights.contains(&HighlightRect {
+            row: 0,
+            start_col: 1,
+            end_col: 4,
+            kind: HighlightKind::Selection,
+        }));
     }
 }

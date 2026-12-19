@@ -610,7 +610,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "lappi",
     section: "agents",
     label: "Lappi",
-    keywords: "lappi decision model commit type conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
+    keywords: "lappi decision model commit type pr triage conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
   },
   {
     id: "host-load",

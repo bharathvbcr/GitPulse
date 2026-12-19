@@ -67,8 +67,8 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import RepoPanel from "./RepoPanel.svelte";
   import LazyView from "./LazyView.svelte";
+  import { loadRepoPanel } from "./lazyLoaders";
   import {
     degradedSummary,
     dirtyCount,
@@ -707,8 +707,38 @@
         {/if}
 
         <span class="ml-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 text-meta font-mono">
-          {#if $repoStore.error || $repoStore.isLoading}
-            <span>Status {$repoStore.error ? "unavailable" : "loading"}</span>
+          <!-- Keep precedence identical across repository views (error, isLoading,
+               statusUnavailableSince !== null, then empty list). Any new repository
+               view must replicate these three guards because no single canonical
+               store selector enforces them. -->
+          {#if $repoStore.error}
+            <span class="inline-flex items-center gap-1.5 text-danger" role="alert" data-testid="work-status-error">
+              <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+              <span>Status unavailable</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 text-accent hover:underline"
+                onclick={() => void repoStore.refresh()}
+              >
+                <RefreshCw size={11} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </span>
+          {:else if $repoStore.isLoading}
+            <span class="text-textMuted" role="status" data-testid="work-status-loading">Status loading…</span>
+          {:else if $repoStore.statusUnavailableSince !== null}
+            <span class="inline-flex items-center gap-1.5 text-warn" role="status" data-testid="work-status-stale">
+              <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+              <span>Status unavailable — may be out of date</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 text-accent hover:underline"
+                onclick={() => void repoStore.refresh()}
+              >
+                <RefreshCw size={11} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </span>
           {:else}
           {#if here.conflicted > 0}
             <button
@@ -1291,7 +1321,7 @@
       {@render detailToggle(showRepoDetail, () => (showRepoDetail = !showRepoDetail), "Remotes, submodules and stash")}
       {#if showRepoDetail}
         <div class="mt-2">
-          <RepoPanel embedded />
+          <LazyView load={loadRepoPanel} name="remotes, submodules and stash" props={{ embedded: true }} />
         </div>
       {/if}
     </div>

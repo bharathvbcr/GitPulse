@@ -97,8 +97,8 @@ function waveDeps(over: Partial<WaveDeps> = {}): WaveDeps {
   };
 }
 
-describe("claims already recorded are told, never a hold", () => {
-  it("names the claiming run in a notice and launches the member anyway", () => {
+describe("claims already recorded hold back colliding candidates", () => {
+  it("excludes a colliding candidate and names the claiming run in skipped", () => {
     const read = heldFromRisk({
       file_claims: [{ source: "declared", run_id: "X", path: "a.rs", worktree: "/other", ts_ms: 1 }],
     });
@@ -111,9 +111,9 @@ describe("claims already recorded are told, never a hold", () => {
       { caseInsensitive: false },
       read.held,
     );
-    expect(plan.chosen.map((candidate) => candidate.id)).toEqual(["a", "b"]);
-    expect(plan.skipped).toEqual([]);
-    expect(plan.notices.map((notice) => notice.reason)).toEqual(["a.rs is claimed by run X"]);
+    expect(plan.chosen.map((candidate) => candidate.id)).toEqual(["b"]);
+    expect(plan.skipped).toEqual([{ id: "a", title: "Task a", reason: "a.rs is claimed by run X" }]);
+    expect(plan.notices).toEqual([]);
   });
 
   it("plans the batch and says so in the note when the claim store was not read", async () => {
@@ -134,24 +134,25 @@ describe("claims already recorded are told, never a hold", () => {
       heldPaths: async () => heldFromRisk({ file_claims: [cut], claims_truncated: true, claims_total: 900, claims_error: "1 unreadable claim line skipped" }),
     }));
     while (runner.record().members.length === 0) await new Promise((resolve) => setTimeout(resolve, 0));
-    const { note } = runner.record();
+    const { note, members } = runner.record();
     await runner.cancel();
+    expect(members.map((member) => member.taskId)).toEqual(["b"]);
     expect(note).toContain("the notices cover the newest 1 of 900 claims");
     expect(note).toContain("1 unreadable claim line skipped");
     expect(note).not.toContain("none were checked");
     expect(note).toContain("a.rs is claimed by run X");
   });
 
-  it("notes a cross-batch claim in the wave record without holding the member back", async () => {
+  it("holds back a cross-batch claimed candidate and records it in Held back", async () => {
     const runner = await startWave({ repositoryId: "r", n: 2, waves: 1 }, waveDeps({
       heldPaths: async () => ({ held: [{ path: "a.rs", holder: "run X" }] }),
     }));
     while (runner.record().members.length === 0) await new Promise((resolve) => setTimeout(resolve, 0));
     const { note, members } = runner.record();
     await runner.cancel();
-    expect(members.map((member) => member.taskId)).toEqual(["a", "b"]);
+    expect(members.map((member) => member.taskId)).toEqual(["b"]);
     expect(note).toContain("a.rs is claimed by run X");
-    expect(note).not.toContain("Held back");
+    expect(note).toContain("Held back");
   });
 
   it("reads an observed claim as its session, an absent list as nothing held, and a holderless claim as unread", () => {

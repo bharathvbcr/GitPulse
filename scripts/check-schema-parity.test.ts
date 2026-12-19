@@ -7,21 +7,27 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  CONTRACT_OWNERSHIP,
   SCHEMAS,
   SERVE_CONTRACT,
+  SIDECAR_MANIFEST_GOLDEN,
   contractRow,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
   judge,
+  localChecksumsRow,
+  manifestFormatsRow,
   manviPin,
   parseArgs,
   pinReading,
+  pinnedContractRow,
   protocolManifestReading,
   readSchemas,
   rustConstant,
   schemasAt,
   serverReading,
+  sharedContractRows,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
@@ -390,6 +396,73 @@ describe("contractRow", () => {
     expect(contractRow("serve", copy, owner).verdict).toBe("unverifiable");
     expect(contractRow("serve", copy, null).verdict).toBe("absent");
   });
+
+  it("checks DevCouncil's sidecar manifest golden fixture byte for byte", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-sidecar-golden-"));
+    tempDirs.push(root);
+    const copy = path.join(root, "ours.json");
+    writeFileSync(copy, '{"schema_version":1}\n');
+    const dc = path.join(root, "DevCouncil");
+    const owned = path.join(dc, SIDECAR_MANIFEST_GOLDEN);
+    mkdirSync(path.dirname(owned), { recursive: true });
+    writeFileSync(owned, '{"schema_version":1}\n');
+    expect(contractRow("sidecar golden", copy, dc, SIDECAR_MANIFEST_GOLDEN).verdict).toBe("match");
+    writeFileSync(owned, '{"schema_version":2}\n');
+    expect(contractRow("sidecar golden", copy, dc, SIDECAR_MANIFEST_GOLDEN).verdict).toBe("stale");
+  });
+});
+
+describe("sharedContractRows and CONTRACT_OWNERSHIP", () => {
+  it("declares one canonical owner per shared contract and covers all required contracts", () => {
+    const byId = new Map(CONTRACT_OWNERSHIP.contracts.map((c) => [c.id, c]));
+    expect(byId.size).toBe(CONTRACT_OWNERSHIP.contracts.length);
+    expect(byId.get("serve.ops.schema.json")?.owner).toEqual({ repo: "Manvi", path: "contracts/serve.ops.schema.json" });
+    expect(byId.get("devmap.mcp.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "backend/contracts/devmap.mcp.schema.json" });
+    expect(byId.get("protocols/isolation/v1.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/isolation/v1.schema.json" });
+    expect(byId.get("protocols/test-paths/v1.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/test-paths/v1.json" });
+  });
+
+  it("reports match when all copies are byte-identical and stale for each drifted copy", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-contracts-"));
+    tempDirs.push(root);
+    const dc = path.join(root, "DevCouncil");
+    const manvi = path.join(root, "Manvi");
+    const gp = path.join(root, "GitPulse");
+    const checkouts = { DevCouncil: dc, Manvi: manvi, GitPulse: gp };
+    const write = (base: string, rel: string, body: string) => {
+      const full = path.join(base, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    };
+    for (const entry of CONTRACT_OWNERSHIP.contracts) {
+      const body = `canonical:${entry.id}\n`;
+      write(checkouts[entry.owner.repo], entry.owner.path, body);
+      for (const consumer of entry.consumers) {
+        write(checkouts[consumer.repo], consumer.path, body);
+      }
+    }
+    const clean = sharedContractRows(checkouts);
+    expect(clean.every((r) => r.verdict === "match")).toBe(true);
+
+    // Drift two copies (one in Manvi, one in GitPulse) and confirm both report stale.
+    write(manvi, "contracts/devmap.mcp.schema.json", "stale-manvi\n");
+    write(gp, "src-tauri/src/isolation/v1.schema.json", "stale-isolation\n");
+    const drifted = sharedContractRows(checkouts);
+    const staleReaders = drifted.filter((r) => r.verdict === "stale").map((r) => r.reader);
+    expect(staleReaders).toEqual([
+      "Manvi copy of DevCouncil devmap.mcp.schema.json",
+      "Waylode copy of DevCouncil protocols/isolation/v1.schema.json",
+    ]);
+    expect(summarize(drifted).ok).toBe(false);
+  });
+
+  it("reports absent (never match) when a sibling checkout is missing", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-absent-"));
+    tempDirs.push(root);
+    const rows = sharedContractRows({ DevCouncil: null, Manvi: null, GitPulse: root });
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.verdict === "absent")).toBe(true);
+  });
 });
 
 describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
@@ -420,7 +493,7 @@ describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
 
 describe("parseArgs", () => {
   it("accepts the documented flags and refuses anything else", () => {
-    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({ app: "/x/Waylode.app", timeoutMs: 500, json: true });
+    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({ app: "/x/Waylode.app", timeoutMs: 500, json: true, sourceOnly: false });
     expect(parseArgs(["--timeout", "0"])).toHaveProperty("error");
     expect(parseArgs(["--bogus"])).toHaveProperty("error");
   });
@@ -615,4 +688,155 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("v1.json full format vector and --source-only mode", () => {
+  function writeFullTree(root: string, prefix: string, overrides: Record<string, string | number> = {}) {
+    const vals = {
+      current_schema_version: 45,
+      min_reader_schema_version: 30,
+      extraction_schema_version: "143",
+      code_graph_schema_version: 2,
+      resolution_reuse_epoch: "33",
+      stack_lease_format: 2,
+      host_contract_version: 3,
+      csr_graph_version: 2,
+      schema_version: 11,
+      workbench_schema: 19,
+      ...overrides,
+    };
+    const files: Record<string, string> = {
+      "devmap-store/src/schema.rs": `pub const CURRENT_SCHEMA_VERSION: i32 = ${vals.current_schema_version};\npub const MIN_READER_SCHEMA_VERSION: i32 = ${vals.min_reader_schema_version};\n`,
+      "devmap-extract/src/cache.rs": `pub const EXTRACTION_SCHEMA_VERSION: &str = "${vals.extraction_schema_version}";\n`,
+      "devmap-query/src/code_graph.rs": `pub const CODE_GRAPH_SCHEMA_VERSION: u32 = ${vals.code_graph_schema_version};\n`,
+      "devmap-resolve/src/resolver/resolve_all.rs": `pub const RESOLUTION_REUSE_EPOCH: &str = "${vals.resolution_reuse_epoch}";\n`,
+      "devmap-query/src/stacked.rs": `pub const STACK_FORMAT_VERSION: u32 = ${vals.stack_lease_format};\n`,
+      "devmap-query/src/contract.rs": `pub const HOST_CONTRACT_VERSION: u32 = ${vals.host_contract_version};\n`,
+      "devmap-store/src/csr/graph.rs": `pub const DC_GRAPH_VERSION: u32 = ${vals.csr_graph_version};\n`,
+      "dc-store/src/lib.rs": `pub const SCHEMA_VERSION: u32 = ${vals.schema_version};\n`,
+      "dc-store/src/workbench/mod.rs": `pub const WORKBENCH_SCHEMA: i64 = ${vals.workbench_schema};\n`,
+    };
+    for (const [rel, text] of Object.entries(files)) {
+      const full = path.join(root, prefix, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, text);
+    }
+  }
+
+  function writeV1Manifest(devcouncil: string, doc: Record<string, unknown>) {
+    const full = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, JSON.stringify(doc, null, 2));
+  }
+
+  const baseManifest = {
+    devmap_store: { current_schema_version: 45, min_reader_schema_version: 30 },
+    devmap_formats: {
+      extraction_schema_version: "143",
+      code_graph_schema_version: 2,
+      resolution_reuse_epoch: "33",
+      stack_lease_format: 2,
+      host_contract_version: 3,
+      csr_graph_version: 2,
+    },
+    dc_store: { schema_version: 11, workbench_schema: 19 },
+  };
+
+  it("matches when all 10 v1.json format keys agree between DevCouncil and Waylode vendored crates", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"));
+    writeV1Manifest(dc, baseManifest);
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("csr_graph_version=2");
+    expect(row.detail).toContain("resolution_reuse_epoch=33");
+  });
+
+  it("flags csr_graph_version and resolution_reuse_epoch drift as stale", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-drift-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-drift-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"), { csr_graph_version: 1, resolution_reuse_epoch: "32" });
+    writeV1Manifest(dc, baseManifest);
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("csr_graph_version");
+    expect(row.detail).toContain("resolution_reuse_epoch");
+  });
+
+  it("flags unmapped v1.json keys as unverifiable rather than ignoring them", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-unmapped-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-unmapped-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"));
+    writeV1Manifest(dc, {
+      ...baseManifest,
+      devmap_formats: { ...baseManifest.devmap_formats, future_format_version: 1 },
+    });
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("unmapped v1.json key devmap_formats.future_format_version");
+  });
+
+  it("parses --source-only flag in parseArgs", () => {
+    const parsed = parseArgs(["--source-only", "--json"]);
+    expect("error" in parsed).toBe(false);
+    if (!("error" in parsed)) {
+      expect(parsed.sourceOnly).toBe(true);
+      expect(parsed.json).toBe(true);
+    }
+  });
+});
+
+describe("pinnedContractRow and localChecksumsRow", () => {
+  it("reports stale when a consumer contract is unpinned or lags canonical producer", () => {
+    const consumer = mkdtempSync(path.join(tmpdir(), "waylode-pin-consumer-"));
+    const producer = mkdtempSync(path.join(tmpdir(), "waylode-pin-producer-"));
+    tempDirs.push(consumer, producer);
+
+    mkdirSync(path.join(consumer, "contracts"), { recursive: true });
+    mkdirSync(path.join(producer, "contracts"), { recursive: true });
+    writeFileSync(path.join(consumer, "contracts", "serve.ops.schema.json"), '{"v":1}\n');
+    writeFileSync(path.join(producer, "contracts", "serve.ops.schema.json"), '{"v":2}\n');
+
+    const unpinned = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: consumer,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: producer,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(unpinned.verdict).toBe("stale");
+    expect(unpinned.detail).toContain("not pinned");
+    expect(unpinned.detail).toContain("drifted from canonical");
+  });
+
+  it("reports absent when producer checkout is missing", () => {
+    const row = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: null,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(row.verdict).toBe("absent");
+  });
+
+  it("reports match for GitPulse's own contracts/CHECKSUMS coverage", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const row = localChecksumsRow(repoRoot);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("contract files verified");
+  });
 });

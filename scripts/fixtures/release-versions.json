@@ -1,0 +1,109 @@
+{
+  "$comment": "One grammar for the Waylode release version, read by scripts/check-release-version.mjs (tests), and by the Rust and TypeScript updater lanes. Stable X.Y.Z | beta X.Y.Z-beta.N (N 1..65535) | labs X.Y.Z-labs.N (N 1..65535) | nightly X.Y.Z-nightly.YYYYMMDD (a real calendar day). Tags: vX.Y.Z[-beta.N], labs-X.Y.Z-labs.N, or nightly-YYYYMMDD. 'ordered' is strictly ascending SemVer precedence. 'nightlyBase' is the nightly version rule.",
+  "valid": [
+    "0.0.0",
+    "0.2.5",
+    "1.10.100",
+    "0.2.6-beta.1",
+    "0.2.6-beta.65535",
+    "0.2.6-labs.1",
+    "0.2.6-labs.65535",
+    "0.2.6-nightly.20261202",
+    "0.3.0-nightly.20240229",
+    "255.255.65535"
+  ],
+  "invalid": [
+    "",
+    "v0.2.5",
+    "0.2",
+    "0.2.5.1",
+    "01.2.3",
+    "0.2.5-beta",
+    "0.2.5-beta.0",
+    "0.2.5-beta.65536",
+    "0.2.5-beta.01",
+    "0.2.5-labs",
+    "0.2.5-labs.0",
+    "0.2.5-labs.65536",
+    "0.2.5-labs.01",
+    "0.2.5-rc.1",
+    "0.2.5-alpha.1",
+    "0.2.5-nightly",
+    "0.2.5-nightly.2026120",
+    "0.2.5-nightly.202612021",
+    "0.2.5-nightly.20261340",
+    "0.2.5-nightly.20261232",
+    "0.2.5-nightly.20230229",
+    "0.2.5-nightly.19991231",
+    "0.2.5-nightly.20261202.1",
+    "0.2.5-beta.1-nightly.20261202",
+    "0.2.5+build.1",
+    " 0.2.5",
+    "0.2.5-Nightly.20261202"
+  ],
+  "ordered": [
+    "0.2.5",
+    "0.2.6-beta.1",
+    "0.2.6-beta.2",
+    "0.2.6-beta.10",
+    "0.2.6-labs.1",
+    "0.2.6-labs.2",
+    "0.2.6-nightly.20261201",
+    "0.2.6-nightly.20261202",
+    "0.2.6",
+    "0.2.7-beta.1",
+    "0.3.0-nightly.20270101",
+    "0.3.0",
+    "0.10.0",
+    "1.0.0"
+  ],
+  "channels": {
+    "0.2.5": "stable",
+    "0.2.6-beta.3": "beta",
+    "0.2.6-labs.1": "labs",
+    "0.2.6-nightly.20261202": "nightly"
+  },
+  "tags": {
+    "valid": [
+      "v0.2.5",
+      "v0.2.6-beta.1",
+      "labs-0.2.6-labs.1",
+      "nightly-20261202"
+    ],
+    "invalid": [
+      "0.2.5",
+      "v0.2.6-labs.1",
+      "labs-0.2.6",
+      "labs-0.2.6-beta.1",
+      "v0.2.6-nightly.20261202",
+      "nightly-2026120",
+      "nightly-20261340",
+      "nightly-20261202-1",
+      "Nightly-20261202",
+      "v0.2.5-rc.1",
+      "nightly"
+    ]
+  },
+  "nightlyBase": [
+    {
+      "base": "0.2.5",
+      "date": "20261202",
+      "expected": "0.2.6-nightly.20261202"
+    },
+    {
+      "base": "0.2.6-beta.3",
+      "date": "20261202",
+      "expected": "0.2.6-nightly.20261202"
+    },
+    {
+      "base": "0.2.6-nightly.20261201",
+      "date": "20261202",
+      "expected": "0.2.6-nightly.20261202"
+    },
+    {
+      "base": "0.2.65534",
+      "date": "20261202",
+      "expected": "0.2.65535-nightly.20261202"
+    }
+  ]
+}

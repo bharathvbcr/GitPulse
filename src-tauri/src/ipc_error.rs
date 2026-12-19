@@ -364,6 +364,7 @@ pub(crate) const REPLAY_SAFE_READS: &[&str] = &[
     "cmd_get_commit_file_diff",
     "cmd_get_commit_files",
     "cmd_get_commit_graph",
+    "cmd_get_commit_graph_slice",
     "cmd_get_commit_notes",
     "cmd_get_compare_diff",
     "cmd_get_compare_files",

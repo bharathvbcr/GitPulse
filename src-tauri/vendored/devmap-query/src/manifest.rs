@@ -1261,11 +1261,15 @@ fn consumer_manifest_json(
         .take(UNWIRED_CANDIDATE_CAP)
         .cloned()
         .collect();
-    let unwired_total = all_unwired.paths.len();
-    let unwired_shown: Vec<String> = all_unwired
-        .paths
+    let all_unwired_detailed = all_unwired.resolved_candidates();
+    let unwired_total = all_unwired_detailed.len();
+    let unwired_detailed_shown: Vec<devmap_analyze::UnwiredCandidate> = all_unwired_detailed
         .into_iter()
         .take(UNWIRED_CANDIDATE_CAP)
+        .collect();
+    let unwired_shown: Vec<String> = unwired_detailed_shown
+        .iter()
+        .map(|candidate| candidate.path.clone())
         .collect();
     let mut import_blind_files: Vec<String> = extraction_gaps(extractions)
         .into_iter()
@@ -1331,6 +1335,7 @@ fn consumer_manifest_json(
         // receives; emitting `[]` here made the two artifacts contradict each
         // other, and read to a consumer as "nothing is unwired".
         "unwired_candidates": unwired_shown,
+        "unwired_candidates_detailed": unwired_detailed_shown,
         // Files whose language has no import extractor in this build.
         //
         // `unwired_candidates` excludes them — they cannot answer "does
@@ -1355,6 +1360,7 @@ fn consumer_manifest_json(
         // component nothing outside reaches, over deterministic edges only,
         // with everything exported or wired already exempt.
         "unreachable_files": analysis.dead_clusters.unreachable_files,
+        "unreachable_files_detailed": analysis.dead_clusters.resolved_unreachable_files(),
         "dead_symbol_candidates": dead_symbol_candidates,
         // The W2.1 figure, published where a consumer that already reads this
         // artifact can fence it. It was emitted only by `build --json`, which
@@ -4586,5 +4592,41 @@ mod tests {
             CONSUMER_AUXILIARY_AREA_CAP + 6
         );
         assert_eq!(value["liveness_meta"]["auxiliary_areas"]["truncated"], true);
+    }
+
+    #[test]
+    fn consumer_manifest_exports_detailed_unwired_and_unreachable_metadata() {
+        let orphan = extract_file("src/orphan.py", "def unused():\n    return 1\n");
+        let mut analysis = empty_analysis();
+        analysis.dead_clusters.unreachable_files = vec!["src/cycle.py".to_string()];
+        analysis.dead_clusters.unreachable_files_detailed =
+            vec![devmap_analyze::UnreachableFileEntry {
+                path: "src/cycle.py".to_string(),
+                confidence: 0.5,
+                cluster_id: Some(1),
+            }];
+
+        let value = consumer_json(&[orphan], &analysis, &[]);
+        assert_eq!(value["unwired_candidates"], json!(["src/orphan.py"]));
+        let unwired_detailed = value["unwired_candidates_detailed"]
+            .as_array()
+            .expect("unwired_candidates_detailed array");
+        assert_eq!(unwired_detailed.len(), 1);
+        assert_eq!(unwired_detailed[0]["path"], json!("src/orphan.py"));
+        assert!(
+            unwired_detailed[0]["confidence"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected non-zero unwired confidence: {:?}",
+            unwired_detailed[0]
+        );
+        assert_eq!(unwired_detailed[0]["reason"], json!("direct_zero_inbound"));
+
+        assert_eq!(value["unreachable_files"], json!(["src/cycle.py"]));
+        let unreach_detailed = value["unreachable_files_detailed"]
+            .as_array()
+            .expect("unreachable_files_detailed array");
+        assert_eq!(unreach_detailed.len(), 1);
+        assert_eq!(unreach_detailed[0]["path"], json!("src/cycle.py"));
+        assert!((unreach_detailed[0]["confidence"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(unreach_detailed[0]["cluster_id"], json!(1));
     }
 }

@@ -1141,7 +1141,7 @@ pub(crate) fn wait_for_worker_wakeup(
 fn worker_loop(rt: &Arc<StewardRuntime>) {
     // A GitPulse that crashed mid-slowdown left its throttles in place; undo
     // them before anything else (whatever the settings now say).
-    if let Some(dir) = crate::tool_config::default_config_dir() {
+    if let Some(dir) = crate::path_layout::state_dir() {
         let restored = restore_throttle_journal(&dir, |pid, start_us| {
             crate::sysload::relief::steward_throttle(pid, start_us, false)
         });
@@ -1266,7 +1266,7 @@ pub fn save_repo_override(
 }
 
 fn release_all_live_throttles(rt: &StewardRuntime) {
-    let dir = crate::tool_config::default_config_dir();
+    let dir = crate::path_layout::state_dir();
     if let Some(dir) = &dir {
         let _ = clear_active_throttle_if_owned_or_stale(dir, now_epoch_ms());
     }
@@ -1293,7 +1293,7 @@ fn bump_settings_and_reconcile_live_throttles(
     let (forced_enabled, _) = env_override_of(read_steward_env().as_deref());
     let any_slow = any_slow_policy_enabled(settings, forced_enabled);
     if !any_slow {
-        if let Some(dir) = crate::tool_config::default_config_dir() {
+        if let Some(dir) = crate::path_layout::state_dir() {
             let _ = clear_active_throttle(&dir);
         }
     }
@@ -1321,7 +1321,7 @@ fn bump_settings_and_reconcile_live_throttles(
     for (pid, start_us) in to_restore {
         let _ = crate::sysload::relief::steward_throttle(pid, start_us, false);
     }
-    if let Some(dir) = crate::tool_config::default_config_dir() {
+    if let Some(dir) = crate::path_layout::state_dir() {
         let _ = write_throttle_journal(&dir, &remaining);
     }
 }
@@ -1750,7 +1750,7 @@ fn active_throttle_for_cwd_with_settings(
 }
 
 pub(crate) fn active_throttle_for_cwd(cwd: &str) -> Option<ActiveThrottleRecord> {
-    let dir = crate::tool_config::default_config_dir()?;
+    let dir = crate::path_layout::state_dir()?;
     active_throttle_for_cwd_with_settings(
         &dir,
         cwd,
@@ -1978,7 +1978,7 @@ impl StewardDeps for LiveDeps<'_> {
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
-        crate::tool_config::default_config_dir()
+        crate::path_layout::state_dir()
     }
 
     fn settings(&self) -> ManviStewardSettings {
