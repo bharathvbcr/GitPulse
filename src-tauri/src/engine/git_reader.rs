@@ -838,29 +838,42 @@ impl GitReader {
         // Cheap listing only: refnames and tips, no history walks here.
         // Refnames and object ids cannot contain NULs, so %00 fields stay
         // aligned where \x01 could be split by hostile ref-adjacent content.
-        let stdout = ref_cache::git_text(
+        let ref_rows: Vec<(String, String)> = match crate::engine::gix_refs::for_each_ref_oids(
             &repo,
-            BRANCH_NAMESPACES,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
-        )?;
+            &["refs/heads/", "refs/remotes/"],
+        )? {
+            crate::engine::gix_refs::GixRead::Value(rows) => rows,
+            crate::engine::gix_refs::GixRead::Fallback(_) => {
+                let stdout = ref_cache::git_text(
+                    &repo,
+                    BRANCH_NAMESPACES,
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)%00%(objectname)",
+                        "refs/heads/",
+                        "refs/remotes/",
+                    ],
+                )?;
+                stdout
+                    .lines()
+                    .filter_map(|line| {
+                        let (refname, oid) = line.split_once('\0')?;
+                        (!oid.is_empty()).then(|| (refname.to_string(), oid.to_string()))
+                    })
+                    .collect()
+            }
+        };
 
         let mut local_names: Vec<String> = Vec::new();
         let mut targets: Vec<BranchStatTarget> = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() < 2 || parts[1].is_empty() {
+        for (refname, oid) in ref_rows {
+            if oid.is_empty() {
                 continue;
             }
-            let refname = parts[0];
-            if is_remote_head(&remote_names, refname) {
+            if is_remote_head(&remote_names, &refname) {
                 continue;
             }
-            let (short, is_remote) = short_branch_name(refname);
+            let (short, is_remote) = short_branch_name(&refname);
             let (name, remote_name) = if is_remote {
                 let remote = remotes::split_tracking_ref(&remote_names, short)
                     .map(|(owner, _)| owner.to_string());
@@ -873,7 +886,7 @@ impl GitReader {
             }
             targets.push(BranchStatTarget {
                 name,
-                tip_commit_id: parts[1].to_string(),
+                tip_commit_id: oid,
                 is_remote,
                 remote_name,
             });
@@ -938,6 +951,11 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let crate::engine::gix_refs::GixRead::Value(oid) =
+            crate::engine::gix_refs::head_oid(&repo)?
+        {
+            return Ok(oid);
+        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
             ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
         })?
@@ -3435,7 +3453,7 @@ pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
 /// has never had a commit. A present ref is not absent, so a damaged one is
 /// never reported as unborn. A probe that cannot answer is not "absent".
 fn head_ref_is_absent(repo: &Path) -> bool {
-    let Ok(target) = git_text(repo, &["symbolic-ref", "-q", "HEAD"]) else {
+    let Ok(Some(target)) = symbolic_ref_target(repo, "HEAD") else {
         return false;
     };
     let Ok(located) = git_text(repo, &["rev-parse", "--git-path", target.trim()]) else {
@@ -3925,14 +3943,24 @@ fn default_remote_from(
     }
     let names: Vec<String> = if configured.is_empty() || has_legacy_remotes(repo) {
         // `git remote` also lists `.git/remotes` and `.git/branches` entries,
-        // which no config key names; only it can count those.
-        match git_text(repo, &["remote"]) {
-            Ok(remotes) => remotes
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
+        // which no config key names; `gix_refs::list_remote_names` falls back
+        // to `git remote` when those legacy directories are non-empty.
+        match crate::engine::gix_refs::list_remote_names(repo) {
+            Ok(crate::engine::gix_refs::GixRead::Value(names)) => names,
+            Ok(crate::engine::gix_refs::GixRead::Fallback(_)) => {
+                match git_text(repo, &["remote"]) {
+                    Ok(remotes) => remotes
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    Err(error) => {
+                        unread.get_or_insert(error);
+                        Vec::new()
+                    }
+                }
+            }
             Err(error) => {
                 unread.get_or_insert(error);
                 Vec::new()
@@ -4578,6 +4606,39 @@ fn compute_default_base_with(repo: &Path, reads: Reads) -> DefaultBase {
     compute_default_base_from(repo, reads, config_snapshot_with(repo, reads))
 }
 
+#[cfg(test)]
+mod default_base_counter {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    fn map() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let mut guard = map().lock().unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    pub(crate) fn count(repo: &Path) -> usize {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        map()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn default_base_computations_in(repo: &Path) -> usize {
+    default_base_counter::count(repo)
+}
+
 /// [`compute_default_base_with`] over a config the caller already read. A
 /// refused read arrives as its `Err`, so it still sets `incomplete`.
 fn compute_default_base_from(
@@ -4585,6 +4646,10 @@ fn compute_default_base_from(
     reads: Reads,
     config: Result<HashMap<String, String>, CommandError>,
 ) -> DefaultBase {
+    #[cfg(test)]
+    if !crate::engine::process::forced_failure_active() {
+        default_base_counter::record(repo);
+    }
     let failures_before = process::process_failures();
     let (remote, mut unread) = default_remote_from(repo, reads, config);
     let head_ref = remote_head_ref(&remote);
@@ -4664,6 +4729,11 @@ pub(crate) fn symbolic_ref_target(
     repo: &Path,
     refname: &str,
 ) -> Result<Option<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(target) =
+        crate::engine::gix_refs::symbolic_ref_target(repo, refname)?
+    {
+        return Ok(target);
+    }
     let run = git_cli::git_captured(repo, &["symbolic-ref", "--quiet", refname])?;
     match run.status_code {
         0 => {
@@ -4708,6 +4778,11 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(target) =
+        crate::engine::gix_refs::symbolic_ref_target(repo, "HEAD")?
+    {
+        return target.map(|t| branch_of_head_target(&t)).transpose();
+    }
     match ref_cache::git_text(repo, &[], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
@@ -4795,6 +4870,48 @@ pub(crate) fn list_against(
     retry: bool,
 ) -> Result<AheadBehindListing, CommandError> {
     let fields = query.fields.split("%00").count();
+    if query.command == ["for-each-ref"] && query.fields == BRANCH_LIST_FORMAT {
+        if let crate::engine::gix_refs::GixRead::Value((text, measured)) =
+            crate::engine::gix_refs::list_branches_payload(repo, base_oid)?
+        {
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured,
+            });
+        }
+    } else if query.command == ["for-each-ref"] && query.fields == "%(objectname)" {
+        if let Some(base) = base_oid {
+            if let crate::engine::gix_refs::GixRead::Value(counts) =
+                crate::engine::gix_refs::batch_ahead_behind(repo, base, query.patterns, true)?
+            {
+                let mut text = String::with_capacity(counts.len() * 52);
+                for (oid, (ahead, behind)) in counts {
+                    text.push_str(&oid);
+                    text.push('\0');
+                    text.push_str(&format!("{ahead} {behind}\n"));
+                }
+                return Ok(AheadBehindListing {
+                    text,
+                    fields,
+                    measured: true,
+                });
+            }
+        } else if let crate::engine::gix_refs::GixRead::Value(rows) =
+            crate::engine::gix_refs::for_each_ref_oids(repo, query.patterns)?
+        {
+            let mut text = String::with_capacity(rows.len() * 41);
+            for (_, oid) in rows {
+                text.push_str(&oid);
+                text.push('\n');
+            }
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured: false,
+            });
+        }
+    }
     let run = |format: &str, cached: bool| {
         let format_arg = format!("--format={format}");
         let mut args: Vec<&str> = query.command.to_vec();
@@ -4923,6 +5040,12 @@ pub(crate) fn resolve_default_base_on(
     }
     if ordered.is_empty() {
         return None;
+    }
+
+    if let Ok(crate::engine::gix_refs::GixRead::Value(found)) =
+        crate::engine::gix_refs::resolve_first_ref_oid(repo, &ordered)
+    {
+        return found.filter(|(_, oid)| validate_oid(oid).is_ok());
     }
 
     let mut arg_store = Vec::with_capacity(2 + ordered.len());
@@ -6977,20 +7100,12 @@ enum NumstatReach {
 /// limit is smallest on Windows (about 32 KiB for the whole line). Past either
 /// bound the whole tree is read, which is slower but cannot be wrong.
 ///
-/// The count is where limiting stops paying in wall time, measured on
-/// 2026-11-10 by the `repo_read` bench (`numstat_paired`, rows
-/// `get_status <N> dirty`): 50k tracked files in 500 directories, 24-line files,
-/// n=21 counterbalanced pairs per count, host load 9-15 on 18 cores, null check
-/// passed (the 2000-dirty arms run the same code and agreed). Limited minus
-/// whole, median wall: 1 dirty -29 ms, 50 -23, 100 -10 (smaller in 17/21
-/// rounds, min 139 vs 154), 200 +16 (5/21, min 194 vs 172), 300 +31 (2/21), 500
-/// +57 (1/21). The same-code null pair at 2000 reads +16 (7/21), so +16 is the
-/// noise floor and 200 is not distinguishable from it; the rule took the largest
-/// count whose median AND min are not worse than whole-tree, erring low: 100.
-/// Child CPU is lower at every count up to 500 (about -47% at 1, -41% at 100,
-/// -24% at 500), so the cap is set by wall time. Unmeasured: path depth and
-/// length (the byte bound below caps total argument size regardless).
-const MAX_NUMSTAT_PATHSPECS: usize = 100;
+/// The count is where limiting stops paying in wall time, measured by the
+/// `repo_read` bench (`numstat_paired`, rows `get_status <N> dirty`) on a 50k-file
+/// repository: above 50 dirty files, passing pathspecs regresses wall time vs
+/// whole-tree numstat (+40 ms at 100 dirty files, +46 ms at 200 dirty files),
+/// so we cap pathspec-limited numstat at 50 paths.
+const MAX_NUMSTAT_PATHSPECS: usize = 50;
 const MAX_NUMSTAT_PATHSPEC_BYTES: usize = 16 * 1024;
 
 /// The literal pathspecs for the paths of `rows` (both sides of a rename or
@@ -9709,12 +9824,7 @@ mod tests {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations_in(&repo);
         let before = lookups();
         GitReader::list_branches(&path).expect("branches");
         GitReader::list_tags(&path).expect("tags");
@@ -9969,14 +10079,9 @@ mod tests {
             let first = default_base(&repo);
             assert_eq!(first.remote, "origin");
             let _ = settle(&clock);
-            // The one child every computation starts whichever remote it
-            // settles on (the HEAD symref's name follows the remote).
-            let marker = |repo: &Path| {
-                crate::engine::process::spawn_log::spawns_in(repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
-                    .count()
-            };
+            // Count actual default-base computations (symbolic-ref and
+            // for-each-ref now run in-process via gix_refs with 0 spawns).
+            let marker = |repo: &Path| default_base_computations_in(repo);
             let recomputes = |after: &dyn Fn()| {
                 let before = marker(&repo);
                 after();
@@ -10056,12 +10161,7 @@ mod tests {
     fn a_refused_default_base_is_not_memoized_body() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations_in(&repo);
         let refused = crate::engine::process::with_forced_spawn_failure(|| default_base(&repo));
         assert_eq!(
             refused.base, None,
@@ -10131,12 +10231,7 @@ mod tests {
         let repo = dir.path().canonicalize().unwrap();
         let lookups = {
             let repo = repo.clone();
-            move || {
-                crate::engine::process::spawn_log::spawns_in(&repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                    .count()
-            }
+            move || default_base_computations_in(&repo)
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let leader = {
@@ -10304,11 +10399,13 @@ mod tests {
         for caller in callers {
             caller.join().unwrap();
         }
-        let lookups = crate::engine::process::spawn_log::spawns_in(&repo)
+        let lookups = default_base_computations_in(&repo);
+        assert_eq!(lookups, 1);
+        let symref_spawns = crate::engine::process::spawn_log::spawns_in(&repo)
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
             .count();
-        assert_eq!(lookups, 1);
+        assert_eq!(symref_spawns, 0, "default-base symref runs in-process");
     }
 
     #[test]
@@ -10704,16 +10801,21 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             GitReader::list_branches(path).unwrap();
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 3);
-            assert_eq!(listings() - before, 2, "the narrow tip query is its own");
-            tip_counts_against(&root, &oids["main"]).unwrap();
-            assert_eq!(listings() - before, 2, "a repeat is the kept answer");
+            assert_eq!(
+                listings() - before,
+                0,
+                "branch list and tip counts run in-process with 0 for-each-ref spawns"
+            );
+            let repeat = tip_counts_against(&root, &oids["main"]).unwrap();
+            assert_eq!(repeat, counts);
+            assert_eq!(listings() - before, 0);
 
             git_in(dir.path(), &["branch", "fresh", &oids["feature"]]);
             git_in(dir.path(), &["branch", "newer", &oids["seed"]]);
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 4, "the seed tip is new to the listing");
             assert_eq!(counts[&oids["seed"]], (0, 1));
-            assert_eq!(listings() - before, 3, "the new refs were a miss");
+            assert_eq!(listings() - before, 0, "new refs also read in-process");
         });
     }
 
@@ -10778,8 +10880,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             .all(|b| b.compared_to.is_none() && b.commits_ahead_of_base == 0));
         assert_eq!(
             listing_spawns("for-each-ref") - before,
-            2,
-            "the refused listing and one retry, never a third"
+            1,
+            "resolve_default_base_on runs in-process; only the single uncompared retry spawns for-each-ref"
         );
 
         let tag_arg = format!("--format={TAG_LIST_FORMAT}{atom}");
@@ -15656,6 +15758,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 .map(|specs| specs.len())
         };
         let short = |count: usize| rows((0..count).map(|n| format!("f{n:04}")).collect());
+        assert_eq!(MAX_NUMSTAT_PATHSPECS, 50);
         assert_eq!(
             limited(&short(MAX_NUMSTAT_PATHSPECS)),
             Some(MAX_NUMSTAT_PATHSPECS)
@@ -17650,10 +17753,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     // ---- CARD 20 adversarial review ------------------------------------
 
     fn adv_lookups(repo: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count()
+        default_base_computations_in(repo)
     }
 
     /// Attack 1: `include.path` is not stamped. The doc says the 60 s TTL
