@@ -249,6 +249,7 @@
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSetting = $state<string | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -287,13 +288,19 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId, setting?: string) {
+    const normalizedSetting = typeof setting === "string" && setting.length > 0 ? setting : null;
     requestedSettingsSection = section;
+    requestedSettingsSetting = normalizedSetting;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", {
+        detail: normalizedSetting ? { section, setting: normalizedSetting } : { section },
+      }),
+    );
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -831,12 +838,15 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
       const typed = section as SettingsSectionId;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
       requestedSettingsSection = typed;
+      requestedSettingsSetting = setting;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(typed, setting ?? undefined);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -2071,7 +2081,7 @@
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
     onPermissions={() => void openSettingsSection("permissions")}
-    onAgentSettings={() => void openSettingsSection("agents")}
+    onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}
     tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
@@ -2135,7 +2145,7 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, requestedSetting: requestedSettingsSetting, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; requestedSettingsSetting = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
