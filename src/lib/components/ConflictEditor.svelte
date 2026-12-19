@@ -684,7 +684,7 @@
         <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
       {/if}
       {#if proposalSnapshot}
-        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
+        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edgeSoft p-2">
           <div class="flex flex-wrap justify-between gap-2 text-meta">
             <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
             <span class="flex items-center gap-2 font-mono text-textMuted">
@@ -694,7 +694,7 @@
           </div>
           {#each proposalSnapshot.files as pfile (pfile.file_path)}
             {@const choice = proposalChoices[pfile.file_path]}
-            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
+            <div class="flex flex-col gap-1.5 rounded-md border border-edgeSoft p-1.5" data-testid="proposal-file-row">
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <span class="font-mono text-meta">{pfile.file_path}</span>
                 <div class="flex items-center gap-1 text-micro">

@@ -198,6 +198,29 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Deterministic local-first PR and worktree triage (zero network calls).
+///
+/// Combines local Git diff scope, cross-worktree collision risk, and DevMap
+/// blast radius, optionally consulting the local `qd` Unix socket when the
+/// user enabled `ask_on_pr_triage` in Lappi settings.
+#[tauri::command(async)]
+pub async fn cmd_lappi_pr_triage(
+    repo_path: String,
+    base_ref: Option<String>,
+    head_ref: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<crate::lappi::pr_triage::PrTriageReport, IpcError> {
+    off_thread(move || {
+        let req = crate::lappi::pr_triage::PrTriageRequest {
+            base_ref: base_ref.as_deref(),
+            head_ref: head_ref.as_deref(),
+            paths: paths.as_deref(),
+        };
+        crate::lappi::pr_triage::triage_pr(&repo_path, &req)
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

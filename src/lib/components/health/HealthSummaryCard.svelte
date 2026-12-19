@@ -112,7 +112,7 @@
         </span>
         <span class="hidden group-open:inline">Hide what this scan couldn't establish</span>
       </summary>
-      <ul class="mt-2 space-y-1 text-meta text-textSecondary list-disc pl-4">
+      <ul class="mt-2 space-y-1 text-meta text-textMuted list-disc pl-4">
         {#each summary.caveats as caveat, index (`${index}:${caveat}`)}
           <li class="leading-relaxed">{caveat}</li>
         {/each}

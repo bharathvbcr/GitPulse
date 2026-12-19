@@ -261,6 +261,48 @@ pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, 
     }
 }
 
+/// Combined status and event tail under one repository resolution and legacy
+/// consolidation pass, backing `cmd_ledger_sync`.
+pub(crate) fn repository_sync(
+    repo_path: &str,
+    cursor: i64,
+    limit: u32,
+    newest: bool,
+) -> Result<super::LedgerSync, LedgerError> {
+    let family = resolve_address(repo_path, repo_path)?;
+    match super::consolidate_worktree_ledgers(&family.address.anchor, &family.members) {
+        Ok(_) => {
+            let mut status = super::status(&family.address.anchor);
+            super::set_history_only_bindings(
+                &mut status,
+                super::history_only_binding_count(&family.address.anchor),
+            );
+            note_history_only_bindings(&mut status);
+            let events = if newest {
+                super::tail_newest(&family.address.anchor, cursor, limit)?
+            } else {
+                super::tail(&family.address.anchor, cursor, limit)?
+            };
+            Ok(super::LedgerSync { status, events })
+        }
+        Err(error) => {
+            let mut status = super::status(&family.address.anchor);
+            status.recording = false;
+            status.recording_state = super::STATE_UNKNOWN.to_string();
+            status.error = format!("legacy worktree ledger could not be consolidated: {error}");
+            status.error_code = "legacy_migration_failed".to_string();
+            super::set_history_only_bindings(
+                &mut status,
+                super::history_only_binding_count(&family.address.anchor),
+            );
+            Ok(super::LedgerSync {
+                status,
+                events: Vec::new(),
+            })
+        }
+    }
+}
+
 /// Adopts the repository's ledger after its identity record refused it for
 /// sitting in another directory than the one it was anchored in (a cross-device
 /// move, a restore, a copy whose source is gone). A person's action: `confirm`

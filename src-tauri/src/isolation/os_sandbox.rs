@@ -6,6 +6,9 @@
 //! - Provider-owned sandboxes (`ProviderCodex`, `ProviderClaude`, `ProviderAgy`): REFUSED
 //!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
 
+use crate::isolation::git_signing_broker::{
+    parse_and_validate_broker_endpoint, BrokerEndpointKind,
+};
 use crate::isolation::policy::{
     expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
 };
@@ -260,6 +263,27 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         EgressMode::Open => {}
     }
 
+    // Opt-in scoped Git signing broker: allow ONLY the single validated per-lane
+    // Unix socket path or loopback port. When disabled, emit no extra rule and
+    // keep all Unix sockets denied under DenyAll/Allowlist.
+    if spec.scoped_git_signing {
+        if let Some(raw_endpoint) = spec.signing_broker_endpoint.as_deref() {
+            match parse_and_validate_broker_endpoint(raw_endpoint)? {
+                BrokerEndpointKind::UnixSocket(sock_path) => {
+                    let escaped = escape_sbpl_string(&sock_path.to_string_lossy());
+                    sbpl.push_str(&format!(
+                        "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n"
+                    ));
+                }
+                BrokerEndpointKind::LoopbackTcp { port } => {
+                    sbpl.push_str(&format!(
+                        "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(sbpl)
 }
 
@@ -375,6 +399,25 @@ pub fn build_linux_bwrap_args(
 
     if spec.egress.mode == EgressMode::DenyAll {
         bwrap.push("--unshare-net".to_owned());
+    }
+
+    // Opt-in scoped Git signing broker: bind-mount ONLY the single validated
+    // per-lane Unix socket path (validated against symlinks and traversal).
+    // All host keyring / D-Bus / Docker sockets remain masked.
+    if spec.scoped_git_signing {
+        if let Some(raw_endpoint) = spec.signing_broker_endpoint.as_deref() {
+            if let BrokerEndpointKind::UnixSocket(sock_path) =
+                parse_and_validate_broker_endpoint(raw_endpoint)?
+            {
+                if sock_path.starts_with("/tmp/") {
+                    if let Some(parent) = sock_path.parent() {
+                        bwrap.extend(["--dir".to_owned(), parent.to_string_lossy().into_owned()]);
+                    }
+                }
+                let s = sock_path.to_string_lossy().into_owned();
+                bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+            }
+        }
     }
 
     bwrap.push("--".to_owned());
@@ -513,6 +556,8 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         }
     }
 
@@ -564,6 +609,8 @@ mod tests {
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
                 degraded_reason: None,
+                scoped_git_signing: false,
+                signing_broker_endpoint: None,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
             assert!(err.contains("never nest"));
@@ -958,5 +1005,81 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn scoped_signing_disabled_emits_no_extra_seatbelt_or_bwrap_socket_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+        let repo = tmp_canon.join("repo");
+        let ssh_dir = tmp_canon.join(".ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        spec.egress.mode = EgressMode::DenyAll;
+        spec.scoped_git_signing = false;
+        spec.signing_broker_endpoint = Some(format!("unix://{}/broker.sock", tmp_canon.display()));
+
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(sbpl.contains("(deny network*)"));
+        assert!(!sbpl.contains("unix-socket"));
+        assert!(!sbpl.contains("broker.sock"));
+
+        let bwrap = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(!bwrap.iter().any(|a| a.contains("broker.sock")));
+    }
+
+    #[test]
+    fn scoped_signing_enabled_allows_only_validated_broker_endpoint_and_rejects_traversal_and_symlinks(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = tmp.path().canonicalize().unwrap();
+        let repo = tmp_canon.join("repo");
+        let ssh_dir = tmp_canon.join(".ssh");
+        let sock_dir = tmp_canon.join("lane-sign");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+
+        let sock_path = sock_dir.join("broker.sock");
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        spec.egress.mode = EgressMode::DenyAll;
+        spec.scoped_git_signing = true;
+        spec.signing_broker_endpoint = Some(format!("unix://{}", sock_path.display()));
+
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(sbpl.contains("(deny network*)"));
+        assert!(sbpl.contains(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
+            sock_path.display()
+        )));
+
+        let bwrap = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        assert!(bwrap
+            .windows(3)
+            .any(|w| w == ["--bind", sock_str.as_str(), sock_str.as_str()]));
+
+        // Path traversal must fail closed in both Seatbelt and bwrap.
+        spec.signing_broker_endpoint = Some("unix:///tmp/../etc/broker.sock".into());
+        assert!(build_macos_sbpl_profile(&spec).is_err());
+        assert!(build_linux_bwrap_args("/bin/sh", &[], &spec).is_err());
+
+        // Symlinked socket directory must fail closed in both Seatbelt and bwrap.
+        #[cfg(unix)]
+        {
+            let link_dir = tmp_canon.join("symlink-sign");
+            std::os::unix::fs::symlink(&sock_dir, &link_dir).unwrap();
+            spec.signing_broker_endpoint =
+                Some(format!("unix://{}", link_dir.join("broker.sock").display()));
+            assert!(build_macos_sbpl_profile(&spec).is_err());
+            assert!(build_linux_bwrap_args("/bin/sh", &[], &spec).is_err());
+        }
+
+        // SANDBOX_STRIPPED_ENV_VARS remains intact.
+        assert!(SANDBOX_STRIPPED_ENV_VARS.contains(&"SSH_AUTH_SOCK"));
+        assert!(SANDBOX_STRIPPED_ENV_VARS.contains(&"GPG_AGENT_INFO"));
+        assert!(SANDBOX_STRIPPED_ENV_VARS.contains(&"XDG_RUNTIME_DIR"));
     }
 }

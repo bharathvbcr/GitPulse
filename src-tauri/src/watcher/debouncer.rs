@@ -1,4 +1,4 @@
-use super::common_dir_hub::{CommonDirHub, CommonDirSubscription, RefInterest};
+use super::common_dir_hub::{CommonDirHub, CommonDirSubscription, RefInterest, SubscriberPriority};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
@@ -405,6 +405,7 @@ impl Registration {
         let previous = std::mem::replace(&mut state.plan, plan);
         state.registered = effective_paths;
         if degradation.is_some() {
+            self.forwarder.filter.degrade_non_recursive();
             state.degradation = degradation;
         }
         state.pending = false;
@@ -794,6 +795,9 @@ impl Registration {
     /// Records explicit diagnostic state when an `inotify` watch-limit error
     /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream.
     pub(crate) fn note_inotify_limit(&self, fallback_non_recursive: bool, detail: &str) {
+        if fallback_non_recursive {
+            self.forwarder.filter.degrade_non_recursive();
+        }
         let mut state = lock_or_recover(&self.state);
         if state.degradation.is_none() {
             let message = format!(
@@ -941,7 +945,33 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            SubscriberPriority::ActiveTab,
+        )
+    }
+
+    /// [`Self::watch_repo_scoped`] with an explicit [`SubscriberPriority`] for
+    /// shared `<common_dir>` event routing.
+    pub(crate) fn watch_repo_scoped_with_priority(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        priority: SubscriberPriority,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            priority,
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -959,6 +989,7 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            SubscriberPriority::ActiveTab,
         )
     }
 
@@ -968,6 +999,7 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        priority: SubscriberPriority,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -1017,9 +1049,12 @@ impl RepoFileWatcher {
             filter: Arc::clone(&filter),
         });
         let common_sub = match separate_common {
-            Some(common) => {
-                Some(CommonDirHub::global().subscribe(common, &forwarder, filter.ref_interest())?)
-            }
+            Some(common) => Some(CommonDirHub::global().subscribe_with_priority(
+                common,
+                &forwarder,
+                filter.ref_interest(),
+                priority,
+            )?),
             None => None,
         };
         let target = Target {

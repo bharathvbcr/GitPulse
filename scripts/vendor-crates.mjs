@@ -275,6 +275,10 @@ export function sources(env = process.env, from = REPO) {
         "devmap-query",
         "devmap-resolve",
         "devmap-store",
+        // Transport-agnostic dual-era MCP protocol negotiation shared with
+        // devmap-serve so waylode-mcp and devmap mcp satisfy the same
+        // negotiation.v1.json conformance contract.
+        "mcp-negotiation",
       ],
       crateDir: (/** @type {string} */ name) => path.posix.join("rust", name),
       contracts: path.posix.join("backend", "contracts"),
@@ -763,11 +767,16 @@ export const LOCAL_OWNED_CONTRACTS = new Set([
   "edition-boundary.schema.json",
   "public-boundary-denylist.json",
   "svelte-parity-allowlist.json",
+  "lappi.wire.schema.json",
+  "lappi.caller-record.schema.json",
+  "lappi.golden.v1.json",
 ]);
 
 /**
- * Strips lines belonging to `LOCAL_OWNED_CONTRACTS` from `contracts/CHECKSUMS`
- * so the upstream-vendored portion still hashes identically to DevCouncil's copy.
+ * Strips lines belonging to `LOCAL_OWNED_CONTRACTS` or `MANVI_OWNED_CONTRACTS`
+ * from `contracts/CHECKSUMS` so the DevCouncil-vendored portion still hashes
+ * identically to DevCouncil's copy while every contract file on disk stays
+ * listed in `contracts/CHECKSUMS`.
  * @param {string} text
  */
 function stripLocalChecksumEntries(text) {
@@ -775,21 +784,21 @@ function stripLocalChecksumEntries(text) {
     .split("\n")
     .filter((line) => {
       const m = /^[0-9a-f]{64}\s{2}(.+)$/.exec(line.trim());
-      return !(m && LOCAL_OWNED_CONTRACTS.has(m[1]));
+      return !(m && (LOCAL_OWNED_CONTRACTS.has(m[1]) || MANVI_OWNED_CONTRACTS.has(m[1])));
     })
     .join("\n");
 }
 
 /**
- * Extracts `LOCAL_OWNED_CONTRACTS` lines from an existing `contracts/CHECKSUMS`
- * so vendor refreshes preserve them.
+ * Extracts `LOCAL_OWNED_CONTRACTS` and `MANVI_OWNED_CONTRACTS` lines from an
+ * existing `contracts/CHECKSUMS` so vendor refreshes preserve them.
  * @param {string} text
  * @returns {string[]}
  */
 function extractLocalChecksumEntries(text) {
   return text.split("\n").filter((line) => {
     const m = /^[0-9a-f]{64}\s{2}(.+)$/.exec(line.trim());
-    return Boolean(m && LOCAL_OWNED_CONTRACTS.has(m[1]));
+    return Boolean(m && (LOCAL_OWNED_CONTRACTS.has(m[1]) || MANVI_OWNED_CONTRACTS.has(m[1])));
   });
 }
 

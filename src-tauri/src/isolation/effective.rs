@@ -7,6 +7,7 @@
 //! exist. `commands::isolation` re-exports it so the IPC surface is unchanged.
 
 use crate::isolation::egress_proxy::EgressAuditLog;
+use crate::isolation::git_signing_broker::SigningAuditLog;
 use crate::isolation::policy::{
     enforce_posture_floor, load_policy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
     SignedEnterpriseFloorBundle,
@@ -23,10 +24,16 @@ pub(crate) const ENTERPRISE_PUBKEY_FILE: &str = "enterprise-isolation-pubkey.b64
 pub(crate) const ENTERPRISE_KEY_ID_FILE: &str = "enterprise-isolation-pubkey.key_id";
 
 static GLOBAL_EGRESS_AUDIT_LOG: OnceLock<EgressAuditLog> = OnceLock::new();
+static GLOBAL_SIGNING_AUDIT_LOG: OnceLock<SigningAuditLog> = OnceLock::new();
 
 /// Shared in-process egress proxy audit log inspected by Settings and container lanes.
 pub fn global_egress_audit_log() -> &'static EgressAuditLog {
     GLOBAL_EGRESS_AUDIT_LOG.get_or_init(EgressAuditLog::default)
+}
+
+/// Shared in-process host Git signing broker audit log.
+pub fn global_signing_audit_log() -> &'static SigningAuditLog {
+    GLOBAL_SIGNING_AUDIT_LOG.get_or_init(SigningAuditLog::default)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -254,7 +261,7 @@ pub fn effective_isolation_policy_from_dir(
 
 /// Resolves the active isolation policy along with any verified posture floor.
 pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy, String> {
-    let config_dir = crate::tool_config::default_config_dir();
+    let config_dir = crate::path_layout::config_dir();
     effective_isolation_policy_from_dir(config_dir.as_deref())
 }
 
