@@ -636,7 +636,7 @@ pub(crate) fn antigravity_homes_in(agy_home: Option<PathBuf>, home: Option<&Path
 /// conventions), `~/.claude`, the XDG `claude` directory, every `~/.claude-*`
 /// directory, and every seat target declared in `~/.claude-accounts`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ClaudeConfigDirs {
+pub struct ClaudeConfigDirs {
     pub dirs: Vec<PathBuf>,
     /// Set when the home directory could not be listed for `~/.claude-*`:
     /// directories may exist that are not in `dirs`, so the list is not
@@ -644,7 +644,7 @@ pub(crate) struct ClaudeConfigDirs {
     pub error: Option<String>,
 }
 
-pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
+pub fn claude_config_dirs() -> ClaudeConfigDirs {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = var("HOME")
         .or_else(|| var("USERPROFILE"))
@@ -658,7 +658,7 @@ pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
 }
 
 /// [`claude_config_dirs`] with the environment as arguments.
-pub(crate) fn config_dirs_in(
+pub fn config_dirs_in(
     config_dir: Option<PathBuf>,
     extra: Option<std::ffi::OsString>,
     xdg_config_home: Option<PathBuf>,

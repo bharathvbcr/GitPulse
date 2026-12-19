@@ -37,7 +37,141 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+/** Total eager JS bytes reachable from `main` at startup (baseline: 1,556,581 bytes). */
+export const MAX_EAGER_JS_BYTES = 1_400_000;
+/** Total eager CSS bytes reachable from `main` at startup (baseline: 199,300 bytes). */
+export const MAX_EAGER_CSS_BYTES = 180_000;
+
+export interface BundleBudgetLimits {
+  maxChunkBytes: number;
+  maxEagerJsBytes: number;
+  maxEagerCssBytes: number;
+}
+
+export interface BundleBudgetReport {
+  mainChunkBytes: number;
+  eagerJsBytes: number;
+  eagerJsChunks: number;
+  eagerCssBytes: number;
+  eagerCssFiles: number;
+  violations: string[];
+}
+
+interface BudgetBundleChunk {
+  type: "chunk";
+  fileName: string;
+  name?: string;
+  isEntry?: boolean;
+  code: string;
+  imports?: readonly string[];
+  viteMetadata?: { importedCss?: Set<string> };
+}
+
+interface BudgetBundleAsset {
+  type: "asset";
+  fileName: string;
+  source: string | Uint8Array;
+}
+
+type BudgetBundleEntry = BudgetBundleChunk | BudgetBundleAsset;
+
+function assetByteLength(source: string | Uint8Array): number {
+  return typeof source === "string" ? Buffer.byteLength(source, "utf8") : source.byteLength;
+}
+
+/**
+ * Evaluates per-chunk, total eager JS, and total eager CSS budgets over a
+ * Rollup/Vite output bundle. Pure function so unit tests can exercise all
+ * failure modes without running a full build.
+ */
+export function evaluateBundleBudget(
+  bundle: Record<string, BudgetBundleEntry>,
+  limits: BundleBudgetLimits = {
+    maxChunkBytes: MAX_PRODUCTION_CHUNK_BYTES,
+    maxEagerJsBytes: MAX_EAGER_JS_BYTES,
+    maxEagerCssBytes: MAX_EAGER_CSS_BYTES,
+  },
+): BundleBudgetReport {
+  const violations: string[] = [];
+  const chunksByFile = new Map<string, BudgetBundleChunk>();
+  const assetsByFile = new Map<string, BudgetBundleAsset>();
+  let mainEntry: BudgetBundleChunk | undefined;
+
+  for (const output of Object.values(bundle)) {
+    if (output.type === "chunk") {
+      chunksByFile.set(output.fileName, output);
+      const bytes = Buffer.byteLength(output.code, "utf8");
+      if (bytes > limits.maxChunkBytes) {
+        violations.push(
+          `production chunk ${output.fileName} is ${bytes} bytes; ` +
+            `the GitPulse limit is ${limits.maxChunkBytes} bytes`,
+        );
+      }
+      if (output.isEntry && (output.name === "main" || output.fileName.includes("main"))) {
+        mainEntry = output;
+      }
+    } else if (output.type === "asset") {
+      assetsByFile.set(output.fileName, output);
+    }
+  }
+
+  const visitedChunks = new Set<string>();
+  const eagerCssSet = new Set<string>();
+  if (mainEntry) {
+    const queue: BudgetBundleChunk[] = [mainEntry];
+    visitedChunks.add(mainEntry.fileName);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const cssFile of current.viteMetadata?.importedCss ?? []) {
+        eagerCssSet.add(cssFile);
+      }
+      for (const imported of current.imports ?? []) {
+        if (visitedChunks.has(imported)) continue;
+        const target = chunksByFile.get(imported);
+        if (!target) continue;
+        visitedChunks.add(imported);
+        queue.push(target);
+      }
+    }
+  }
+
+  let eagerJsBytes = 0;
+  for (const fileName of visitedChunks) {
+    const chunk = chunksByFile.get(fileName);
+    if (chunk) eagerJsBytes += Buffer.byteLength(chunk.code, "utf8");
+  }
+
+  let eagerCssBytes = 0;
+  for (const cssFile of eagerCssSet) {
+    const asset = assetsByFile.get(cssFile);
+    if (asset) eagerCssBytes += assetByteLength(asset.source);
+  }
+
+  const mainChunkBytes = mainEntry ? Buffer.byteLength(mainEntry.code, "utf8") : 0;
+
+  if (eagerJsBytes > limits.maxEagerJsBytes) {
+    violations.push(
+      `eager JS total is ${eagerJsBytes} bytes across ${visitedChunks.size} chunks; ` +
+        `the GitPulse limit is ${limits.maxEagerJsBytes} bytes`,
+    );
+  }
+  if (eagerCssBytes > limits.maxEagerCssBytes) {
+    violations.push(
+      `eager CSS total is ${eagerCssBytes} bytes across ${eagerCssSet.size} files; ` +
+        `the GitPulse limit is ${limits.maxEagerCssBytes} bytes`,
+    );
+  }
+
+  return {
+    mainChunkBytes,
+    eagerJsBytes,
+    eagerJsChunks: visitedChunks.size,
+    eagerCssBytes,
+    eagerCssFiles: eagerCssSet.size,
+    violations,
+  };
+}
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -69,20 +203,23 @@ export function gitpulseManualChunk(id: string): string | undefined {
 }
 
 /** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export function gitpulseBundleBudget(limits?: BundleBudgetLimits): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
+    enforce: "post",
     generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
-        }
+      const report = evaluateBundleBudget(
+        bundle as unknown as Record<string, BudgetBundleEntry>,
+        limits,
+      );
+      this.info(
+        `[gitpulse-bundle-budget] main=${report.mainChunkBytes} B, ` +
+          `eager JS=${report.eagerJsBytes} B (${report.eagerJsChunks} chunks), ` +
+          `eager CSS=${report.eagerCssBytes} B (${report.eagerCssFiles} files)`,
+      );
+      if (report.violations.length > 0) {
+        this.error(report.violations.join("\n"));
       }
     },
   };

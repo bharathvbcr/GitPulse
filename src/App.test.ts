@@ -340,14 +340,18 @@ describe("App overlay wiring", () => {
   });
 
   it("scans GitHub alerts when a repository opens and warns on serious findings", () => {
-    const { script } = scriptAndTemplate(source);
-    expect(script).toContain("maybeNotifyGithubAlerts");
-    expect(script).toContain("loadGithubAlerts");
-    expect(script).toContain("autoScanGithubAlerts");
-    expect(script).toContain('setActiveTab("insights", "health")');
-    expect(script).toContain('diagnostics.warn("github-alerts:check"');
-    expect(script).toContain("scanGithubAlerts(path)");
-    expect(script).toContain("interfaceStore.subscribe");
+    const postMountSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "lib/boot/postMountBoot.ts"),
+      "utf8",
+    );
+    expect(source).toContain('import("./lib/boot/postMountBoot")');
+    expect(postMountSource).toContain("maybeNotifyGithubAlerts");
+    expect(postMountSource).toContain("loadGithubAlerts");
+    expect(postMountSource).toContain("autoScanGithubAlerts");
+    expect(postMountSource).toContain('setActiveTab("insights", "health")');
+    expect(postMountSource).toContain('diagnostics.warn("github-alerts:check"');
+    expect(postMountSource).toContain("scanGithubAlerts(path)");
+    expect(postMountSource).toContain("interfaceStore.subscribe");
   });
 
   it("forwards repoStore.error without tracking the diagnostics/toast/setError writes", () => {
@@ -571,6 +575,69 @@ describe("title-bar overflow", () => {
     expect(gate).toContain("!exitRequestPending");
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
+  });
+});
+
+describe("coalesced boot snapshot and deferred startup wiring", () => {
+  const { script } = scriptAndTemplate(source);
+
+  it("coalesces static shell boot via fetchBootSnapshot and defers background tabs during restore", () => {
+    expect(script).toContain("bootSnapshot: isTauri() ? fetchBootSnapshot : undefined");
+    expect(script).toContain("applyBootSnapshot");
+    expect(script).toContain("repoStore.restoreWorkspace({ deferBackground: true })");
+  });
+
+  it("defers sidecar probes, mods boot, and background tab hydration until schedulePostReadyWork after cmd_main_ready", () => {
+    const onMountStart = script.indexOf("onMount(() => {");
+    expect(onMountStart).toBeGreaterThan(-1);
+    const onMountBody = script.slice(onMountStart);
+    const postReadyStart = onMountBody.indexOf("const schedulePostReadyWork = () => {");
+    expect(postReadyStart).toBeGreaterThan(-1);
+    const mainReadyCall = onMountBody.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    expect(mainReadyCall).toBeGreaterThan(postReadyStart);
+    const postReadyBody = onMountBody.slice(postReadyStart, mainReadyCall);
+
+    expect(postReadyBody).toContain("markMainReady()");
+    expect(postReadyBody).toContain("runDeferredGitPreflight()");
+    expect(postReadyBody).toContain("loadModsBoot()");
+    expect(postReadyBody).toContain("repoStore.hydrateBackgroundTabs()");
+    expect(postReadyBody).toContain("ensureHarnessProbed()");
+    expect(postReadyBody).toContain("ensureToolsStatusProbed()");
+
+    const afterMainReady = onMountBody.slice(mainReadyCall);
+    expect(afterMainReady).toContain("schedulePostReadyWork()");
+  });
+});
+
+describe("post-cmd_main_ready probe gating", () => {
+  const { script } = scriptAndTemplate(source);
+  const harnessBadgeSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib/components/HarnessBadge.svelte"),
+    "utf8",
+  );
+  const commitComposerSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib/components/CommitComposer.svelte"),
+    "utf8",
+  );
+
+  it("does not invoke refreshToolsStatus, cmd_harness_status, or cmd_ai_status eagerly before cmd_main_ready resolves", () => {
+    // App.svelte must not call refreshToolsStatus() directly in onMount.
+    expect(script).not.toMatch(/void\s+refreshToolsStatus\s*\(/);
+    // HarnessBadge.svelte must not invoke harnessStore.refresh() in onMount.
+    expect(harnessBadgeSource).not.toMatch(/onMount\s*\([^)]*harnessStore\.refresh/s);
+    expect(harnessBadgeSource).not.toContain("void harnessStore.refresh()");
+    // Both probes are triggered after cmd_main_ready resolves via schedulePostReadyIdle.
+    const mainReadyPos = script.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    const postReadyPos = script.indexOf("schedulePostReadyWork()", mainReadyPos);
+    expect(mainReadyPos).toBeGreaterThan(-1);
+    expect(postReadyPos).toBeGreaterThan(mainReadyPos);
+    expect(script).toContain("schedulePostReadyIdle(");
+    expect(script).toContain("ensureHarnessProbed()");
+    expect(script).toContain("ensureToolsStatusProbed()");
+    expect(script).toContain("repoStore.hydrateBackgroundTabs()");
+    // First user interaction with the Manvi badge or commit box triggers the probe immediately.
+    expect(harnessBadgeSource).toContain("ensureHarnessProbed()");
+    expect(commitComposerSource).toContain("ensureHarnessProbed()");
   });
 });
 

@@ -3,8 +3,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  evaluateBundleBudget,
+  gitpulseBundleBudget,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
+  MAX_EAGER_CSS_BYTES,
+  MAX_EAGER_JS_BYTES,
+  MAX_PRODUCTION_CHUNK_BYTES,
   tauriHotUpdateDecision,
 } from "../vite.config.ts";
 import vitestConfig from "../vitest.config.ts";
@@ -105,5 +110,89 @@ describe("Vitest worker budget", () => {
   it("keeps coverage stress tests below the measured safe file concurrency", () => {
     const config = vitestConfig as { test?: { maxWorkers?: number } };
     expect(config.test?.maxWorkers).toBe(4);
+  });
+});
+
+describe("gitpulseBundleBudget", () => {
+  const chunk = (
+    fileName: string,
+    bytes: number,
+    opts: { name?: string; isEntry?: boolean; imports?: string[]; importedCss?: string[] } = {},
+  ) => ({
+    type: "chunk" as const,
+    fileName,
+    name: opts.name ?? fileName,
+    isEntry: opts.isEntry ?? false,
+    code: "x".repeat(bytes),
+    imports: opts.imports ?? [],
+    viteMetadata: { importedCss: new Set(opts.importedCss ?? []) },
+  });
+
+  const cssAsset = (fileName: string, bytes: number) => ({
+    type: "asset" as const,
+    fileName,
+    source: "a".repeat(bytes),
+  });
+
+  it("keeps the 640 KB per-chunk ceiling and sets eager JS/CSS ceilings below baseline", () => {
+    expect(MAX_PRODUCTION_CHUNK_BYTES).toBe(640_000);
+    expect(MAX_EAGER_JS_BYTES).toBeLessThan(1_556_581);
+    expect(MAX_EAGER_CSS_BYTES).toBeLessThan(199_300);
+
+    const plugin = gitpulseBundleBudget();
+    expect(plugin.name).toBe("gitpulse-bundle-budget");
+    expect(plugin.apply).toBe("build");
+    expect(plugin.enforce).toBe("post");
+  });
+
+  it("reports and passes when per-chunk, eager JS, and eager CSS are within budget", () => {
+    const bundle = {
+      "assets/main.js": chunk("assets/main.js", 300_000, {
+        name: "main",
+        isEntry: true,
+        imports: ["assets/shared.js"],
+        importedCss: ["assets/main.css"],
+      }),
+      "assets/shared.js": chunk("assets/shared.js", 200_000, {
+        importedCss: ["assets/app.css"],
+      }),
+      "assets/lazy.js": chunk("assets/lazy.js", 500_000, {
+        importedCss: ["assets/lazy.css"],
+      }),
+      "assets/main.css": cssAsset("assets/main.css", 2_000),
+      "assets/app.css": cssAsset("assets/app.css", 100_000),
+      "assets/lazy.css": cssAsset("assets/lazy.css", 200_000),
+    };
+    const report = evaluateBundleBudget(bundle, {
+      maxChunkBytes: 640_000,
+      maxEagerJsBytes: 600_000,
+      maxEagerCssBytes: 120_000,
+    });
+    expect(report.violations).toEqual([]);
+    expect(report.eagerJsBytes).toBe(500_000);
+    expect(report.eagerJsChunks).toBe(2);
+    expect(report.eagerCssBytes).toBe(102_000);
+    expect(report.eagerCssFiles).toBe(2);
+  });
+
+  it("flags per-chunk, eager JS, and eager CSS violations independently", () => {
+    const bundle = {
+      "assets/main.js": chunk("assets/main.js", 650_000, {
+        name: "main",
+        isEntry: true,
+        imports: ["assets/shared.js"],
+        importedCss: ["assets/main.css"],
+      }),
+      "assets/shared.js": chunk("assets/shared.js", 500_000),
+      "assets/main.css": cssAsset("assets/main.css", 180_000),
+    };
+    const report = evaluateBundleBudget(bundle, {
+      maxChunkBytes: 640_000,
+      maxEagerJsBytes: 1_000_000,
+      maxEagerCssBytes: 150_000,
+    });
+    expect(report.violations.some((v) => v.includes("assets/main.js"))).toBe(true);
+    expect(report.violations.some((v) => v.includes("eager JS"))).toBe(true);
+    expect(report.violations.some((v) => v.includes("eager CSS"))).toBe(true);
   });
 });

@@ -16,7 +16,6 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
@@ -63,7 +62,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { elementHidden, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -77,6 +76,10 @@
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
+  // Idle shedding, resource budgets, update checks, GitHub alert scans, and
+  // window geometry persistence all start after first paint so they stay out
+  // of the startup entry chunk (lazyChunks.test.ts).
+  const loadPostMountBoot = () => import("./lib/boot/postMountBoot");
   // The action table imports the palette's stores and icons; loading it on first
   // use keeps it out of the entry chunk (lazyChunks.test.ts).
   const loadActionRegistry = () => import("./lib/palette/actionRegistry");
@@ -98,7 +101,7 @@
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
-    refreshToolsStatus,
+    seedToolConfig,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -115,13 +118,8 @@
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
-  import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
-  import {
-    startIdleShedder,
-    stopIdleShedder,
-    waitForBootListeners,
-    type WakePayload,
-  } from "./lib/runtime/idleShedderWiring";
+  import { waitForBootListeners } from "./lib/runtime/bootListeners";
+  import type { WakePayload } from "./lib/runtime/idleShedderWiring";
 
   // Views the app does not need to start. Each becomes its own chunk, so
   // opening a repository no longer parses the coverage, health, storage,
@@ -189,18 +187,16 @@
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
+  import { fetchBootSnapshot, type BootSnapshot } from "./lib/boot/bootSnapshot";
+  import { markMainReady } from "./lib/boot/bootReady";
+  import { seedHostPlatform } from "./lib/stores/platformStore";
+  import {
+    ensureHarnessProbed,
+    ensureToolsStatusProbed,
+    schedulePostReadyIdle,
+  } from "./lib/boot/postReady";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
-  import {
-    REPOSITORY_URL,
-    checkForAppUpdate,
-    createRecheckGate,
-    describeUpdateCheck,
-    maybeNotifyUpdate,
-  } from "./lib/updates/updateCheck";
-  import {
-    loadGithubAlerts,
-    maybeNotifyGithubAlerts,
-  } from "./lib/health/githubAlerts";
+  import { REPOSITORY_URL } from "./lib/updates/repoUrl";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -208,7 +204,6 @@
   import { applyTabWidth } from "./lib/ui/codeDisplay";
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
-  import { installWindowStatePersistence } from "./lib/desktop/windowState";
   import { askChoice, askConfirm, askText, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
@@ -288,6 +283,7 @@
 
   /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId, setting?: string) {
+    ensureToolsStatusProbed();
     const normalizedSetting = typeof setting === "string" && setting.length > 0 ? setting : null;
     requestedSettingsSection = section;
     requestedSettingsSetting = normalizedSetting;
@@ -731,18 +727,24 @@
       warmLazyChunks();
     }
 
-    startIdleShedder({
-      hasOpenModal: () =>
-        isRebaseModalOpen ||
-        isCloneModalOpen ||
-        isSettingsModalOpen ||
-        isShortcutsOpen ||
-        isDiagnosticsOpen ||
-        isBranchCleanupOpen ||
-        get(setupWizard).open,
-      onFlushBeforeHibernate: flushBeforeExit,
-    });
-    track(() => stopIdleShedder());
+    void loadPostMountBoot()
+      .then(({ startPostMountBoot }) => {
+        if (listeners.disposed) return;
+        startPostMountBoot({
+          track,
+          isDisposed: () => listeners.disposed,
+          hasOpenModal: () =>
+            isRebaseModalOpen ||
+            isCloneModalOpen ||
+            isSettingsModalOpen ||
+            isShortcutsOpen ||
+            isDiagnosticsOpen ||
+            isBranchCleanupOpen ||
+            get(setupWizard).open,
+          onFlushBeforeHibernate: flushBeforeExit,
+        });
+      })
+      .catch((error) => diagnostics.warn("boot:post-mount", error));
 
     track(installBackgroundScope({
       subscribe: repoStore.subscribe,
@@ -803,15 +805,17 @@
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
-    // unknown `git switch`. A probe shed under load says nothing either way
-    // and is not reported as a problem.
-    void repoStore.gitPreflight().then(
-      (preflight) => {
-        const problem = preflightProblem(preflight);
-        if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
-      },
-      (error) => diagnostics.warn("boot:git-preflight", error),
-    );
+    // unknown `git switch`. Deferred until after `cmd_main_ready` so spawning
+    // `git --version` does not contend with cold-launch first paint.
+    const runDeferredGitPreflight = () => {
+      void repoStore.gitPreflight().then(
+        (preflight) => {
+          const problem = preflightProblem(preflight);
+          if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
+        },
+        (error) => diagnostics.warn("boot:git-preflight", error),
+      );
+    };
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
 
@@ -857,11 +861,12 @@
     track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
     window.addEventListener("gitpulse:rebase", openRebaseDialog);
     track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
-    const openToolsSetup = () => openSetupWizard("devmap", "explain");
+    const openToolsSetup = () => {
+      ensureToolsStatusProbed();
+      openSetupWizard("devmap", "explain");
+    };
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1239,21 +1244,7 @@
     window.addEventListener("keydown", handleGlobalKeydown);
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
-    // Window geometry is remembered like everything else about a session.
-    // Detached from runBootSequence: a slow monitor enumeration must not delay
-    // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
-      (dispose) => track(dispose),
-      (error) => diagnostics.warn("boot:window-state", error),
-    );
-
     if (isTauri()) {
-      loadModsBoot()
-        .then((boot) => boot.startMods(track, reportMods))
-        .catch((error) => {
-          diagnostics.warn("boot:mods", error);
-          reportMods(modsFailureMessage("start", error));
-        });
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1420,11 +1411,30 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    let featuresSeededFromSnapshot = false;
+    let toolConfigSeededFromSnapshot = false;
+    const applyBootSnapshot = (snapshot: BootSnapshot) => {
+      if (snapshot.features.ok && snapshot.features.data) {
+        featureStore.hydrate(snapshot.features.data);
+        featuresSeededFromSnapshot = true;
+      } else if (snapshot.features.error) {
+        featureStore.recordError(snapshot.features.error);
+      }
+      if (snapshot.toolConfig.ok && snapshot.toolConfig.data) {
+        seedToolConfig(snapshot.toolConfig.data);
+        toolConfigSeededFromSnapshot = true;
+      }
+      if (snapshot.windowState.ok && snapshot.windowState.data) {
+        seedHostPlatform(snapshot.windowState.data.hostPlatform);
+      }
+    };
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
+        bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
+        applyBootSnapshot,
         takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreWorkspace: () => repoStore.restoreWorkspace({ deferBackground: true }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
@@ -1480,11 +1490,12 @@
     );
 
     // The action journal follows the durable ledger rather than accumulating
-    // in memory. Every guarded mutation announces its cursor; the store pages
-    // from where it left off, so a missed notification costs nothing.
+    // in memory. Every guarded mutation announces its cursor; active repos
+    // debounce into a combined sync while inactive repos are marked dirty and
+    // catch up lazily on tab focus.
     const ledgerListenReady = listen<LedgerAppended>("ledger-appended", (event) => {
       const path = event.payload?.repo_path;
-      if (path) void harnessStore.syncLedger(path);
+      if (path) harnessStore.onLedgerAppended(path);
     }).then(
       // `track` takes the unlisten, not the promise of one. Routing it through
       // the tracker is what makes a listener that resolves *after* teardown
@@ -1502,6 +1513,32 @@
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
     );
+
+    const schedulePostReadyWork = () => {
+      if (listeners.disposed) return;
+      markMainReady();
+      void repoStore.hydrateBackgroundTabs();
+      runDeferredGitPreflight();
+      if (!toolConfigSeededFromSnapshot) void refreshToolConfig();
+      if (!featuresSeededFromSnapshot) void featureStore.load();
+      if (isTauri()) {
+        loadModsBoot()
+          .then((boot) => {
+            if (!listeners.disposed) boot.startMods(track, reportMods);
+          })
+          .catch((error) => {
+            diagnostics.warn("boot:mods", error);
+            reportMods(modsFailureMessage("start", error));
+          });
+      }
+      track(
+        schedulePostReadyIdle(() => {
+          if (listeners.disposed) return;
+          ensureHarnessProbed();
+          ensureToolsStatusProbed();
+        }),
+      );
+    };
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
@@ -1523,155 +1560,19 @@
         })
         .then(() => {
           clearWakeSkeletonHint();
+          schedulePostReadyWork();
         })
         .catch((error) => {
           clearWakeSkeletonHint();
           diagnostics.warn("boot:main-ready", error);
+          schedulePostReadyWork();
         });
     } else {
       clearWakeSkeletonHint();
+      void bootPromise.finally(() => {
+        schedulePostReadyWork();
+      });
     }
-
-    // GitHub Dependabot / code scanning at repository open. Detached from
-    // boot the same way as the release check: a slow `gh api` must not delay
-    // workspace restore. Preference off means no request at all.
-    //
-    // The scan belongs to Insights → Health, so it also needs that section on
-    // (Settings → Features). It waits for Rust's answer so a stale last-known
-    // copy cannot start a request the user turned off.
-    void featureStore.load();
-    const githubScanWanted = () => {
-      const features = get(featureStore);
-      return (
-        get(interfaceStore).autoScanGithubAlerts &&
-        (features.loaded || features.error !== null) &&
-        !sectionDisabled("insights", "health", features.disabled)
-      );
-    };
-    let githubScanPath = "";
-    const notifiedGithub = new Map<string, string>();
-    const scanGithubAlerts = (path: string) => {
-      void maybeNotifyGithubAlerts({
-        repoPath: path,
-        enabled: githubScanWanted(),
-        load: loadGithubAlerts,
-        notified: notifiedGithub,
-        notify: (_snapshot, message) => {
-          toastStore.warning(
-            message,
-            {
-              label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
-            },
-            12_000,
-          );
-        },
-        onError: (message) => diagnostics.warn("github-alerts:check", message),
-      });
-    };
-    track(
-      repoStore.subscribe((state) => {
-        const path = state.currentPath;
-        if (!path || path === githubScanPath) return;
-        githubScanPath = path;
-        scanGithubAlerts(path);
-      }),
-    );
-    // Turning the setting on for a repository that is already open has to
-    // scan too: repoStore will not fire again until the path changes.
-    let githubAlertsEnabled = githubScanWanted();
-    const reconsiderGithubScan = () => {
-      const enabled = githubScanWanted();
-      const turnedOn = enabled && !githubAlertsEnabled;
-      githubAlertsEnabled = enabled;
-      if (!turnedOn) return;
-      const path = get(repoStore).currentPath;
-      if (path) scanGithubAlerts(path);
-    };
-    track(interfaceStore.subscribe(reconsiderGithubScan));
-    track(featureStore.subscribe(reconsiderGithubScan));
-
-    // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
-    // the preference is off, so the default build never contacts the network
-    // about itself. Detached from the boot sequence deliberately: a slow or
-    // unreachable remote must not delay the workspace restoring.
-    const runBackgroundUpdateCheck = (bypassThrottle = false) => {
-      if (listeners.disposed) return;
-      const prefs = get(interfaceStore);
-      const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
-      const stillValid = () => {
-        if (listeners.disposed) return false;
-        const current = get(interfaceStore);
-        const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
-        return current.checkForUpdates && currentChannel === expectedChannel;
-      };
-      void maybeNotifyUpdate({
-        prefs: {
-          checkForUpdates: prefs.checkForUpdates,
-          lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
-          dismissedUpdateVersion: prefs.dismissedUpdateVersion,
-        },
-        now: Date.now(),
-        check: () => checkForAppUpdate(),
-        markChecked: (at) => {
-          if (stillValid()) interfaceStore.markUpdateChecked(at);
-        },
-        notify: (result) => {
-          if (!stillValid()) return;
-          toastStore.action(
-            describeUpdateCheck(result).message,
-            "View release",
-            async () => {
-              try {
-                await openExternal(result.releaseUrl);
-                // Dismiss only after the browser hand-off actually succeeds.
-                if (!listeners.disposed) {
-                  interfaceStore.dismissUpdateVersion(result.latestVersion);
-                }
-              } catch (err) {
-                diagnostics.warn("update:open", err);
-                toastStore.error(`Couldn't open release page. ${formatError(err)}`);
-                return false;
-              }
-            },
-            12000,
-          );
-        },
-        onError: (message) => {
-          if (!listeners.disposed) diagnostics.warn("update:check", message);
-        },
-      });
-    };
-
-    runBackgroundUpdateCheck();
-
-    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
-    let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
-    track(
-      interfaceStore.subscribe((prefs) => {
-        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
-        const channelChanged =
-          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
-        prevCheckForUpdates = prefs.checkForUpdates;
-        prevIncludeBetaUpdates = prefs.includeBetaUpdates;
-        if (turnedOn || channelChanged) {
-          runBackgroundUpdateCheck(channelChanged);
-        }
-      }),
-    );
-
-    // The adaptive timer stops while the window is in the background (hidden or
-    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
-    // period is kept here: a tick runs the check only once an hour has passed
-    // since the last one (a failed check does not burn the 24 h throttle, so
-    // without this an offline machine would retry every tick).
-    const updateRecheckDue = createRecheckGate(Date.now);
-    track(
-      createAdaptiveTimer(() => {
-        if (listeners.disposed || !updateRecheckDue()) return;
-        runBackgroundUpdateCheck();
-      }, 60_000),
-    );
 
     return () => {
       listeners.dispose();

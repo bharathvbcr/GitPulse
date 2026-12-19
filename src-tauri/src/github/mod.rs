@@ -10,6 +10,8 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_order;
+pub mod pr_preflight;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -1129,6 +1131,43 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// Display cap for the open-PR list. One extra row is fetched so a capped
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
+
+/// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
+/// `closed`, `merged`, `all`) and display cap.
+pub fn list_pull_requests_for_repo(
+    repo_path: &str,
+    state: &str,
+    limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    let valid_state = match state {
+        "open" | "closed" | "merged" | "all" => state,
+        _ => return Err("state must be one of: open, closed, merged, all".into()),
+    };
+    let clamped = limit.clamp(1, PR_DISPLAY_LIMIT);
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let fetch_limit = (clamped + 1).to_string();
+    let stdout = run_gh(
+        &remote,
+        &[
+            "pr",
+            "list",
+            "--state",
+            valid_state,
+            "--limit",
+            &fetch_limit,
+            "--json",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+        ],
+        Duration::from_secs(45),
+        Some(&repo),
+    )?;
+    parse_pr_list(&stdout, clamped).map_err(CommandError::from)
+}
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
@@ -2796,6 +2835,277 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One structured check entry from `gh pr view --json statusCheckRollup`.
+///
+/// Preserves both modern GitHub Actions `CheckRun` entries (`name`, `status`,
+/// `conclusion`, `detailsUrl`, `workflowName`) and legacy `StatusContext`
+/// entries (`context`, `state`, `targetUrl`) so the UI and MCP can inspect
+/// individual checks without losing granularity to the aggregate `ci_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheckRun {
+    pub name: String,
+    /// Lifecycle status (`COMPLETED`, `IN_PROGRESS`, `QUEUED`, `PENDING`, `UNKNOWN`, …).
+    pub status: String,
+    /// Terminal verdict (`SUCCESS`, `FAILURE`, `NEUTRAL`, `SKIPPED`, `TIMED_OUT`,
+    /// `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `STALE`, or empty while running).
+    pub conclusion: String,
+    /// Numeric GitHub Check Run ID when present in `databaseId` or `detailsUrl`,
+    /// used for on-demand annotation fetches via `gh api`.
+    pub check_run_id: Option<u64>,
+    pub details_url: String,
+    pub workflow_name: String,
+    /// Normalized bucket: `pass`, `fail`, `pending`, `skipping`, or `unknown`.
+    pub bucket: String,
+}
+
+/// One diagnostic annotation returned by GitHub's Check Runs annotations API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunAnnotation {
+    pub path: String,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub annotation_level: String,
+    pub title: String,
+    pub message: String,
+}
+
+/// Bounded report for on-demand Check Run annotations (`gh api .../check-runs/{id}/annotations`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunAnnotationsReport {
+    pub available: bool,
+    pub check_run_id: u64,
+    pub annotations: Vec<CheckRunAnnotation>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Maximum number of annotations returned for one Check Run.
+const MAX_CHECK_RUN_ANNOTATIONS: usize = 50;
+
+/// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
+/// `https://github.com/owner/repo/actions/runs/111/job/222` or
+/// `https://github.com/owner/repo/runs/222`.
+pub(crate) fn extract_check_run_id_from_url(url: &str) -> Option<u64> {
+    let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    // Prefer `/job/<id>` over `/runs/<id>` because Actions URLs carry both
+    // the workflow run ID and the check run (job) ID.
+    for marker in ["job", "runs"] {
+        for window in segments.windows(2) {
+            if window[0] == marker {
+                if let Ok(id) = window[1].parse::<u64>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_check_bucket(status: &str, conclusion: &str) -> String {
+    let effective = if !conclusion.is_empty() {
+        conclusion
+    } else {
+        status
+    };
+    if effective.is_empty() {
+        "unknown".into()
+    } else if check_state_is_failure(effective) {
+        "fail".into()
+    } else if check_state_is_pending(effective) {
+        "pending".into()
+    } else if matches!(effective, "SKIPPED" | "NEUTRAL") {
+        "skipping".into()
+    } else if matches!(effective, "SUCCESS" | "COMPLETED") {
+        "pass".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Parses every entry from `statusCheckRollup` into structured [`PullRequestCheckRun`] rows.
+pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Null => return Vec::new(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("context"))
+            .and_then(Value::as_str)
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let raw_status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let raw_conclusion = entry
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let raw_state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        // StatusContext entries only carry `state` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`).
+        let (status, conclusion) = if raw_status.is_empty() && raw_conclusion.is_empty() {
+            if check_state_is_pending(&raw_state) {
+                (raw_state.clone(), String::new())
+            } else if !raw_state.is_empty() {
+                ("COMPLETED".to_string(), raw_state.clone())
+            } else {
+                ("UNKNOWN".to_string(), String::new())
+            }
+        } else {
+            (
+                if raw_status.is_empty() {
+                    "COMPLETED".to_string()
+                } else {
+                    raw_status
+                },
+                raw_conclusion,
+            )
+        };
+
+        let details_url = entry
+            .get("detailsUrl")
+            .or_else(|| entry.get("targetUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let workflow_name = entry
+            .get("workflowName")
+            .and_then(Value::as_str)
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let check_run_id = entry
+            .get("databaseId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .or_else(|| extract_check_run_id_from_url(&details_url));
+        let bucket = classify_check_bucket(&status, &conclusion);
+
+        out.push(PullRequestCheckRun {
+            name: if name.is_empty() {
+                "Unnamed check".to_string()
+            } else {
+                name
+            },
+            status,
+            conclusion,
+            check_run_id,
+            details_url,
+            workflow_name,
+            bucket,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCheckRunAnnotation {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    start_line: u64,
+    #[serde(default)]
+    end_line: u64,
+    #[serde(default)]
+    annotation_level: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+pub(crate) fn parse_check_run_annotations(
+    check_run_id: u64,
+    stdout: &[u8],
+) -> Result<CheckRunAnnotationsReport, String> {
+    let raw: Vec<GhCheckRunAnnotation> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse check-run annotations: {e}"))?;
+    let truncated = raw.len() > MAX_CHECK_RUN_ANNOTATIONS;
+    let annotations = raw
+        .into_iter()
+        .take(MAX_CHECK_RUN_ANNOTATIONS)
+        .map(|a| CheckRunAnnotation {
+            path: a.path,
+            start_line: a.start_line,
+            end_line: a.end_line,
+            annotation_level: a.annotation_level,
+            title: sanitize_gh_title(a.title.as_deref().unwrap_or("")),
+            message: bounded_error(sanitize_gh_body(a.message.as_deref().unwrap_or(""))),
+        })
+        .collect();
+    Ok(CheckRunAnnotationsReport {
+        available: true,
+        check_run_id,
+        annotations,
+        truncated,
+        error: None,
+    })
+}
+
+/// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
+///
+/// Always returns an explicit `available: false` report with a bounded error
+/// message when `gh` is missing, the repository has no GitHub remote, or the
+/// API call fails — never silently reporting zero annotations on failure.
+pub fn fetch_check_run_annotations(
+    repo_path: &str,
+    check_run_id: u64,
+) -> CheckRunAnnotationsReport {
+    let unavailable = |error: String| CheckRunAnnotationsReport {
+        available: false,
+        check_run_id,
+        annotations: Vec::new(),
+        truncated: false,
+        error: Some(bounded_error(error)),
+    };
+    if check_run_id == 0 {
+        return unavailable("Invalid check run ID".to_string());
+    }
+    if let Err(err) = validate_repo(repo_path) {
+        return unavailable(err.into_message());
+    }
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return unavailable(reason);
+    }
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => return unavailable("No GitHub remote configured".to_string()),
+        Err(err) => return unavailable(err.into_message()),
+    };
+    let per_page = MAX_CHECK_RUN_ANNOTATIONS + 1;
+    let endpoint = format!(
+        "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}",
+        remote.owner, remote.name
+    );
+    let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
+        Ok(out) => out,
+        Err(err) => return unavailable(err.into_message()),
+    };
+    if !output.success {
+        return unavailable(gh_api_error_message(&output));
+    }
+    match parse_check_run_annotations(check_run_id, &output.stdout) {
+        Ok(report) => report,
+        Err(err) => unavailable(err),
+    }
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2824,6 +3134,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheckRun>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2908,6 +3221,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: parse_check_runs(&pr.status_check_rollup),
     })
 }
 
@@ -3354,6 +3668,10 @@ pub enum PrAction {
         method: PrMergeMethod,
         delete_branch: bool,
         head_oid: String,
+        /// Explicit caller override to bypass a blocked local preflight
+        /// (conflict or stale head). Defaults to `false` (fail closed).
+        #[serde(default)]
+        override_preflight: bool,
     },
 }
 
@@ -3430,6 +3748,7 @@ pub fn pr_action_argv(
             method,
             delete_branch,
             head_oid,
+            override_preflight: _,
         } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
@@ -4537,6 +4856,7 @@ mod tests {
             method: PrMergeMethod::Squash,
             delete_branch: true,
             head_oid: oid.clone(),
+            override_preflight: false,
         };
         assert_eq!(
             pr_action_argv(&acme(), &merge, None).unwrap(),
@@ -4592,6 +4912,7 @@ mod tests {
                 method: PrMergeMethod::Merge,
                 delete_branch: false,
                 head_oid: head_oid.to_string(),
+                override_preflight: false,
             };
             assert!(
                 pr_action_argv(&acme(), &merge, None).is_err(),
@@ -6745,6 +7066,107 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_structured_checks_and_check_run_ids() {
+        let json = serde_json::json!({
+            "number": 42,
+            "title": "Add PR preflight",
+            "body": "Body",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/acme/repo/pull/42",
+            "headRefName": "feat/preflight",
+            "baseRefName": "main",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "cargo-test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/repo/actions/runs/999/job/123456789",
+                    "workflowName": "CI",
+                    "startedAt": "2026-06-01T10:00:00Z",
+                    "completedAt": "2026-06-01T10:02:00Z"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "vercel/preview",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://vercel.example/deploy/1",
+                    "description": "Preview ready"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+
+        assert_eq!(detail.checks[0].kind, "check_run");
+        assert_eq!(detail.checks[0].name, "cargo-test");
+        assert_eq!(detail.checks[0].status, "completed");
+        assert_eq!(detail.checks[0].conclusion.as_deref(), Some("failure"));
+        assert_eq!(detail.checks[0].check_run_id, Some(123456789));
+        assert_eq!(detail.checks[0].workflow_name.as_deref(), Some("CI"));
+
+        assert_eq!(detail.checks[1].kind, "status_context");
+        assert_eq!(detail.checks[1].name, "vercel/preview");
+        assert_eq!(detail.checks[1].conclusion.as_deref(), Some("success"));
+        assert_eq!(detail.checks[1].check_run_id, None);
+        assert_eq!(detail.checks[1].summary.as_deref(), Some("Preview ready"));
+
+        assert_eq!(
+            extract_check_run_id_from_url(
+                "https://github.com/acme/repo/runs/987654321?check_suite_focus=true"
+            ),
+            Some(987654321)
+        );
+        assert_eq!(
+            extract_check_run_id_from_url(
+                "https://github.com/acme/repo/actions/runs/111/job/222333"
+            ),
+            Some(222333)
+        );
+        assert_eq!(
+            extract_check_run_id_from_url("https://example.com/status"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_check_run_annotations_maps_and_bounds_entries() {
+        let json = serde_json::json!([
+            {
+                "path": "src/main.rs",
+                "start_line": 12,
+                "end_line": 14,
+                "annotation_level": "failure",
+                "title": "clippy::unwrap_used",
+                "message": "used unwrap() on Result"
+            },
+            {
+                "path": "src/lib.rs",
+                "start_line": 5,
+                "end_line": 5,
+                "annotation_level": "warning",
+                "title": null,
+                "message": "unused import"
+            }
+        ]);
+        let (anns, truncated) = parse_check_run_annotations(json.to_string().as_bytes()).unwrap();
+        assert!(!truncated);
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[0].path, "src/main.rs");
+        assert_eq!(anns[0].start_line, 12);
+        assert_eq!(anns[0].end_line, 14);
+        assert_eq!(anns[0].annotation_level, "failure");
+        assert_eq!(anns[0].title.as_deref(), Some("clippy::unwrap_used"));
+        assert_eq!(anns[1].title, None);
     }
 
     #[test]

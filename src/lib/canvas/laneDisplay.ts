@@ -18,6 +18,8 @@
  * solver's interval allocation is optimal.
  */
 
+import { getLaneSegmentTable } from "../graph/binaryGraph";
+
 export interface LaneDisplayRow {
   lane?: number;
   active_lanes?: readonly number[] | null;
@@ -62,6 +64,8 @@ export function collectLiveLanes(row: LaneDisplayRow): number[] {
  * Dangling to_lanes are ignored — stubs draw on from_lane.
  */
 export function maxOccupiedLane(rows: readonly LaneDisplayRow[]): number {
+  const segTable = getLaneSegmentTable(rows);
+  if (segTable !== null) return segTable.maxOccupiedLane;
   let max = 0;
   for (const row of rows) {
     if (isLiveLane(row.lane) && row.lane > max) max = row.lane;
