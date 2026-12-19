@@ -328,7 +328,6 @@ impl FileResolutionVerdict {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unresolved(key: ConflictFileKey, origin: ResolutionOrigin) -> Self {
         Self {
             key,
@@ -338,6 +337,13 @@ impl FileResolutionVerdict {
             resolved_mode: None,
             resolved_bytes: None,
         }
+    }
+
+    pub(crate) fn is_resolved_by_rule(&self) -> bool {
+        self.outcome == FileResolutionOutcome::Resolved
+            && self.origin == ResolutionOrigin::Rule
+            && self.hold_reason.is_none()
+            && self.resolved_bytes.is_some()
     }
 }
 
@@ -1667,6 +1673,29 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
     }
     let quarantine = ObjectQuarantine::new(repo).map_err(|e| CommandError::plain(e.to_string()))?;
     let alternates = quarantine_alternates(repo)?;
+    inspect_merge_conflicts_in_quarantine(
+        repo,
+        &quarantine,
+        &alternates,
+        ours_commit,
+        theirs_commit,
+    )
+}
+
+/// Inspects a 3-way merge `(ours_commit, theirs_commit)` inside an existing
+/// [`ObjectQuarantine`], allowing inspection of commits already materialized in
+/// the same quarantine session without mutating the main ODB, index, or
+/// working tree.
+pub(crate) fn inspect_merge_conflicts_in_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    ours_commit: &str,
+    theirs_commit: &str,
+) -> Result<QuarantinedMergeInspection, CommandError> {
+    if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
+        return Err("Merge operands must be full commit OIDs".into());
+    }
     let deadline = Instant::now() + DEFAULT_TIMEOUT;
 
     let run = without_lazy_fetch(|| {
@@ -1765,13 +1794,8 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
             theirs_mode,
         );
 
-        let (conflict_blob_mode, conflict_blob_bytes) = read_blob_from_quarantined_tree(
-            repo,
-            &quarantine,
-            &alternates,
-            &merged_tree_oid,
-            &path,
-        )?;
+        let (conflict_blob_mode, conflict_blob_bytes) =
+            read_blob_from_quarantined_tree(repo, quarantine, alternates, &merged_tree_oid, &path)?;
 
         conflicts.push(ExtractedConflictFile {
             key,
@@ -1786,6 +1810,215 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
         merged_tree_oid,
         conflicts,
     })
+}
+
+/// Reads a single blob by OID inside `quarantine` (reading through `alternates`),
+/// bounded by [`MAX_PROPOSAL_FILE_BYTES`].
+pub(crate) fn read_blob_from_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    oid: &str,
+) -> Result<Option<Vec<u8>>, CommandError> {
+    if oid.is_empty() {
+        return Ok(None);
+    }
+    if !is_full_lowercase_oid(oid) {
+        return Err(format!("Invalid blob OID {oid:?}").into());
+    }
+    let bytes = run_quarantined_with_stdin(
+        repo,
+        quarantine,
+        alternates,
+        &["cat-file", "blob", oid],
+        b"",
+        DEFAULT_TIMEOUT,
+    )?;
+    if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+/// Materializes a resolved candidate tree inside `quarantine` by replacing the
+/// specified conflicted paths in `base_merged_tree_oid` with their resolved
+/// blobs, without touching the repository's `.git/index` or working tree.
+pub(crate) fn materialize_resolved_tree_in_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &OsStr,
+    base_merged_tree_oid: &str,
+    resolved_files: &[ProposedFileInput],
+) -> Result<String, CommandError> {
+    if !is_full_lowercase_oid(base_merged_tree_oid) {
+        return Err(format!("Invalid base merged tree OID: {base_merged_tree_oid:?}").into());
+    }
+    if resolved_files.is_empty() {
+        return Ok(base_merged_tree_oid.to_string());
+    }
+
+    #[derive(Default)]
+    struct TreePatch {
+        files: BTreeMap<String, (String, String)>,
+        dirs: BTreeMap<String, TreePatch>,
+    }
+
+    fn insert_patch(
+        node: &mut TreePatch,
+        segments: &[&str],
+        mode: String,
+        blob_oid: String,
+        full_path: &str,
+    ) -> Result<(), CommandError> {
+        let Some((head, tail)) = segments.split_first() else {
+            return Err(format!("Empty path segments for {full_path:?}").into());
+        };
+        if tail.is_empty() {
+            if node.dirs.contains_key(*head) || node.files.contains_key(*head) {
+                return Err(format!("Duplicate or colliding resolved path: {full_path:?}").into());
+            }
+            node.files.insert((*head).to_string(), (mode, blob_oid));
+            Ok(())
+        } else {
+            if node.files.contains_key(*head) {
+                return Err(
+                    format!("File/directory collision in resolved path: {full_path:?}").into(),
+                );
+            }
+            let child = node.dirs.entry((*head).to_string()).or_default();
+            insert_patch(child, tail, mode, blob_oid, full_path)
+        }
+    }
+
+    fn apply_patch(
+        repo: &Path,
+        quarantine: &ObjectQuarantine,
+        alternates: &OsStr,
+        base_tree_oid: Option<&str>,
+        patch: &TreePatch,
+    ) -> Result<String, CommandError> {
+        // Parse existing entries in `base_tree_oid` (if present).
+        // Map: name -> (mode, obj_type, oid)
+        let mut entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+        if let Some(tree_oid) = base_tree_oid {
+            let deadline = Instant::now() + DEFAULT_TIMEOUT;
+            let ls = quarantine
+                .run(repo, &["ls-tree", "-z", tree_oid], deadline)
+                .map_err(|e| CommandError::plain(e.to_string()))?;
+            if !ls.success {
+                return Err(format!(
+                    "ls-tree failed for {tree_oid}: {}",
+                    String::from_utf8_lossy(&ls.stderr).trim()
+                )
+                .into());
+            }
+            for record in ls.stdout.split(|&b| b == 0) {
+                if record.is_empty() {
+                    continue;
+                }
+                let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                    return Err("Malformed ls-tree record while materializing resolved tree".into());
+                };
+                let meta = std::str::from_utf8(&record[..tab])
+                    .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
+                let name = std::str::from_utf8(&record[tab + 1..])
+                    .map_err(|e| format!("Invalid UTF-8 in ls-tree name: {e}"))?;
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next().unwrap_or_default().to_string();
+                let obj_type = parts.next().unwrap_or_default().to_string();
+                let oid = parts.next().unwrap_or_default().to_string();
+                if mode.is_empty() || obj_type.is_empty() || !is_full_lowercase_oid(&oid) {
+                    return Err(format!("Invalid ls-tree entry: {meta}").into());
+                }
+                entries.insert(name.to_string(), (mode, obj_type, oid));
+            }
+        }
+
+        for (name, (mode, blob_oid)) in &patch.files {
+            entries.insert(
+                name.clone(),
+                (mode.clone(), "blob".to_string(), blob_oid.clone()),
+            );
+        }
+
+        for (dir_name, sub_patch) in &patch.dirs {
+            let existing_subtree_oid = entries
+                .get(dir_name)
+                .filter(|(_, obj_type, _)| obj_type == "tree")
+                .map(|(_, _, oid)| oid.as_str());
+            let new_subtree_oid = apply_patch(
+                repo,
+                quarantine,
+                alternates,
+                existing_subtree_oid,
+                sub_patch,
+            )?;
+            entries.insert(
+                dir_name.clone(),
+                ("040000".to_string(), "tree".to_string(), new_subtree_oid),
+            );
+        }
+
+        let mut mktree_input = Vec::new();
+        for (name, (mode, obj_type, oid)) in &entries {
+            mktree_input.extend_from_slice(format!("{mode} {obj_type} {oid}\t{name}\0").as_bytes());
+        }
+        let out = run_quarantined_with_stdin(
+            repo,
+            quarantine,
+            alternates,
+            &["mktree", "-z"],
+            &mktree_input,
+            DEFAULT_TIMEOUT,
+        )?;
+        let new_tree_oid = String::from_utf8_lossy(&out).trim().to_string();
+        if !is_full_lowercase_oid(&new_tree_oid) {
+            return Err(format!("mktree returned invalid tree OID: {new_tree_oid:?}").into());
+        }
+        Ok(new_tree_oid)
+    }
+
+    let mut root_patch = TreePatch::default();
+    for file in resolved_files {
+        if !matches!(file.mode.as_str(), "100644" | "100755" | "120000") {
+            return Err(format!("Invalid Git mode {:?} for {}", file.mode, file.path).into());
+        }
+        if file.bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+            return Err(format!(
+                "Resolved blob for {} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes",
+                file.path
+            )
+            .into());
+        }
+        let segments = validate_proposed_path(&file.path)?;
+        let out = run_quarantined_with_stdin(
+            repo,
+            quarantine,
+            alternates,
+            &["hash-object", "-w", "--stdin"],
+            &file.bytes,
+            DEFAULT_TIMEOUT,
+        )?;
+        let blob_oid = String::from_utf8_lossy(&out).trim().to_string();
+        if !is_full_lowercase_oid(&blob_oid) {
+            return Err(format!("hash-object returned invalid blob OID: {blob_oid:?}").into());
+        }
+        insert_patch(
+            &mut root_patch,
+            &segments,
+            file.mode.clone(),
+            blob_oid,
+            &file.path,
+        )?;
+    }
+
+    apply_patch(
+        repo,
+        quarantine,
+        alternates,
+        Some(base_merged_tree_oid),
+        &root_patch,
+    )
 }
 
 fn read_blob_from_quarantined_tree(
@@ -2292,5 +2525,84 @@ mod tests {
             verify_required: true,
         });
         assert!(!d.allowed);
+    }
+
+    #[test]
+    fn materialize_resolved_tree_in_quarantine_updates_nested_blob_without_mutating_worktree() {
+        let (_dir, repo) = init_test_repo();
+        let _base = commit_file(&repo, "keep.txt", "keep\n", "base keep");
+        let base_head = commit_file(
+            &repo,
+            "src/imports.rs",
+            "use std::collections::HashMap;\n\nfn main() {}\n",
+            "base imports",
+        );
+        crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
+        let feat = commit_file(
+            &repo,
+            "src/imports.rs",
+            "use std::collections::HashMap;\nuse std::io;\n\nfn main() {}\n",
+            "feat imports",
+        );
+        crate::test_support::git_in(&repo, &["checkout", "main"]);
+        let tip = commit_file(
+            &repo,
+            "src/imports.rs",
+            "use std::collections::HashMap;\nuse std::fs;\n\nfn main() {}\n",
+            "main imports",
+        );
+        assert_ne!(base_head, tip);
+
+        let worktree_before = fs::read_to_string(repo.join("src/imports.rs")).unwrap();
+        let quarantine = ObjectQuarantine::new(&repo).unwrap();
+        let alternates = quarantine_alternates(&repo).unwrap();
+        let inspection =
+            inspect_merge_conflicts_in_quarantine(&repo, &quarantine, &alternates, &tip, &feat)
+                .unwrap();
+        assert!(!inspection.clean);
+        assert_eq!(inspection.conflicts.len(), 1);
+
+        let resolved_text =
+            "use std::collections::HashMap;\nuse std::fs;\nuse std::io;\n\nfn main() {}\n";
+        let candidate_tree = materialize_resolved_tree_in_quarantine(
+            &repo,
+            &quarantine,
+            &alternates,
+            &inspection.merged_tree_oid,
+            &[ProposedFileInput {
+                path: "src/imports.rs".to_string(),
+                mode: "100644".to_string(),
+                bytes: resolved_text.as_bytes().to_vec(),
+            }],
+        )
+        .unwrap();
+        assert!(is_full_lowercase_oid(&candidate_tree));
+        assert_ne!(candidate_tree, inspection.merged_tree_oid);
+
+        let (mode, bytes) = read_blob_from_quarantined_tree(
+            &repo,
+            &quarantine,
+            &alternates,
+            &candidate_tree,
+            "src/imports.rs",
+        )
+        .unwrap();
+        assert_eq!(mode.as_deref(), Some("100644"));
+        assert_eq!(bytes.as_deref(), Some(resolved_text.as_bytes()));
+
+        let (_, kept) = read_blob_from_quarantined_tree(
+            &repo,
+            &quarantine,
+            &alternates,
+            &candidate_tree,
+            "keep.txt",
+        )
+        .unwrap();
+        assert_eq!(kept.as_deref(), Some(b"keep\n".as_slice()));
+        assert_eq!(
+            fs::read_to_string(repo.join("src/imports.rs")).unwrap(),
+            worktree_before,
+            "quarantined materialization must not mutate working tree"
+        );
     }
 }

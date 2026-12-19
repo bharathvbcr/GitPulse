@@ -333,6 +333,7 @@ mod tests {
             git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
             git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
             tmux: "/usr/bin/tmux".into(),
+            waylode_ptyd: None,
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: Some("/usr/local/bin/codex".into()),
             login_path: "/usr/local/bin:/usr/bin".into(),

@@ -138,6 +138,8 @@ fn call(
         None,
         None,
         known,
+        None,
+        None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let wire = serde_json::to_vec(&payload).expect("serialize").len();
@@ -482,6 +484,8 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 ))
                 .expect("before load");
             let token = before.graph_token.clone();
@@ -497,11 +501,13 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
+                    None,
                 ))
                 .expect("after old");
             let after_spliced =
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
-                    path, window, None, None, None, None, None, token,
+                    path, window, None, None, None, None, None, token, None, None,
                 ))
                 .expect("after spliced");
             let _ = std::fs::remove_dir_all(&dest);

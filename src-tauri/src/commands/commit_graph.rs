@@ -226,7 +226,7 @@ pub fn assemble_commit_graph(
     head_id: Option<String>,
     notes: GraphNotes,
 ) -> CommitGraphPayload {
-    assemble_commit_graph_with_hints(
+    assemble_commit_graph_with_options(
         raw_commits,
         max_commits,
         filter,
@@ -235,6 +235,7 @@ pub fn assemble_commit_graph(
         head_id,
         notes,
         &HashMap::new(),
+        &CoarsenOptions::default(),
     )
 }
 
@@ -242,6 +243,64 @@ pub fn assemble_commit_graph(
 /// forwarded to [`LaneSolver::solve_with_hints`] for cross-reload continuity.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_with_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
+        &CoarsenOptions::default(),
+    )
+}
+
+/// [`assemble_commit_graph`] with explicit supernode coarsening options.
+///
+/// When a query filter is active, [`simplify_history_reporting`] runs first
+/// and coarsening runs on the surviving graph only if it still satisfies
+/// `coarsen.should_activate`. Coarsening runs before
+/// [`LaneSolver::solve_with_hints`] so every lane invariant holds on the
+/// coarsened topology, and any collapsed-span disclosure is recorded in
+/// [`CommitGraphPayload::notices`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_coarsening(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    coarsen: &CoarsenOptions,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        &HashMap::new(),
+        coarsen,
+    )
+}
+
+/// [`assemble_commit_graph`] with both prior [`LaneHint`] continuity hints and
+/// explicit [`CoarsenOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_options(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -250,6 +309,7 @@ pub fn assemble_commit_graph_with_hints(
     head_id: Option<String>,
     mut notes: GraphNotes,
     lane_hints: &HashMap<String, LaneHint>,
+    coarsen: &CoarsenOptions,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -287,7 +347,17 @@ pub fn assemble_commit_graph_with_hints(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_hints(&raw_commits, &hint, lane_hints);
+    let mut coarsened = coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
+    notes.notices.extend(coarsened.notice());
+
+    let mut rows = LaneSolver::new(12).solve_with_hints(&coarsened.commits, &hint, lane_hints);
+    if !coarsened.supernodes.is_empty() {
+        for row in &mut rows {
+            if let Some(meta) = coarsened.supernodes.remove(&row.id) {
+                row.supernode = Some(meta);
+            }
+        }
+    }
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -339,6 +409,8 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
 ) -> Result<CommitGraphPayload, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -356,6 +428,8 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
+            coarsen_mode,
+            expanded_span_ids,
         )
     })
     .await
@@ -419,14 +493,28 @@ fn hash_of(parts: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
-/// The hash of the arguments a page is asked for.
+/// The hash of the arguments a page is asked for, including coarsening mode
+/// and canonicalized expanded span IDs so toggling coarsening or expanding a
+/// span invalidates `graph_token`.
 pub(super) fn view_key(
     repo_path: &str,
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
+    coarsen_mode: CoarsenMode,
+    expanded_span_ids: &[String],
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
+    canonical_spans.sort_unstable();
+    canonical_spans.dedup();
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        ref_scope == RefScope::All,
+        coarsen_mode,
+        canonical_spans,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -847,6 +935,7 @@ fn try_incremental_splice(
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
     max_commits: usize,
@@ -855,6 +944,8 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -870,6 +961,14 @@ pub(super) fn commit_graph_page(
         // why the frontend normalizes the persisted preference before sending
         // it. Widening the graph beyond the refs it can label stays opt-in.
         let ref_scope = ref_scope.unwrap_or_default();
+        let coarsen_mode = coarsen_mode.unwrap_or_default();
+        let expanded_span_ids = expanded_span_ids.unwrap_or_default();
+        let coarsen_options = CoarsenOptions {
+            mode: coarsen_mode,
+            threshold: DEFAULT_COARSEN_THRESHOLD,
+            expanded_span_ids: expanded_span_ids.clone(),
+            ..CoarsenOptions::default()
+        };
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
@@ -910,7 +1009,14 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+        let view = view_key(
+            &repo_path,
+            max_commits,
+            query.as_deref(),
+            ref_scope,
+            coarsen_mode,
+            &expanded_span_ids,
+        );
         let cached_window = if tokenable && filter.is_empty() {
             known_token
                 .as_deref()
@@ -1158,8 +1264,11 @@ pub(super) fn commit_graph_page(
             }
         };
         // What the walk returned, before any lane is solved. Computed for the
-        // plain view only: a filter's notices come from assembly.
-        let window = filter.is_empty().then(|| {
+        // plain uncoarsened view only: a filter or active coarsening produces
+        // notices and ref-dependent span boundaries during assembly.
+        let effective_rows = raw_commits.len().min(max_commits);
+        let may_coarsen = coarsen_options.should_activate(effective_rows);
+        let window = (filter.is_empty() && !may_coarsen).then(|| {
             window_key(
                 &raw_commits,
                 &refs,
@@ -1239,7 +1348,7 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let mut payload = assemble_commit_graph_with_hints(
+        let mut payload = assemble_commit_graph_with_options(
             raw_commits,
             max_commits,
             &filter,
@@ -1248,6 +1357,7 @@ pub(super) fn commit_graph_page(
             head_id,
             notes,
             prior_hints,
+            &coarsen_options,
         );
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp

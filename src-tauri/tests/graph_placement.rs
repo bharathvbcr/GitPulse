@@ -260,6 +260,8 @@ fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPaylo
         None,
         None,
         known,
+        None,
+        None,
     ))
     .expect("cmd_get_commit_graph")
 }
