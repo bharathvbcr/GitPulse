@@ -11,25 +11,181 @@
 use std::ops::Range;
 use std::panic::Location;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
 use gpui::{
     div, fill, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
-    Window,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, Style, Styled,
+    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
 use crate::terminal::{
-    A11yTerminalSnapshot, GridPoint, SelectionRange, TerminalPaneState, SEARCH_HIGHLIGHT_LIMIT,
+    GridPoint, HighlightKind, RgbColor, SelectionRange, StyledViewportSnapshot, TerminalPaneState,
+    DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
 /// (typed input, committed IME text, or terminal query replies).
 pub type PtyWriteCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Callback invoked whenever the terminal viewport grid dimensions change
+/// and need to be forwarded to `waylode-ptyd`.
+pub type PtyResizeCallback = Arc<dyn Fn(u16, u16) + Send + Sync>;
+
+/// Default debounce window (milliseconds) for forwarding rapid window-drag
+/// resize events to `waylode-ptyd`.
+pub const PTY_RESIZE_DEBOUNCE_MS: u64 = 50;
+
+/// Converts viewport pixel bounds and cell metrics into `(rows, cols)`.
+///
+/// Returns `None` when bounds are non-positive, non-finite, or smaller than one cell
+/// (preventing spurious 0x0 or 1x1 resizes before initial layout settles).
+pub fn bounds_to_grid_size(
+    width_px: f32,
+    height_px: f32,
+    cell_width_px: u32,
+    cell_height_px: u32,
+) -> Option<(usize, usize)> {
+    if !width_px.is_finite()
+        || !height_px.is_finite()
+        || width_px <= 0.0
+        || height_px <= 0.0
+        || cell_width_px == 0
+        || cell_height_px == 0
+    {
+        return None;
+    }
+    let cols = (width_px / cell_width_px as f32).floor() as usize;
+    let rows = (height_px / cell_height_px as f32).floor() as usize;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((rows.min(u16::MAX as usize), cols.min(u16::MAX as usize)))
+}
+
+/// Decision returned by [`ResizeController::on_bounds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeDecision {
+    /// True when `(rows, cols)` changed and `TerminalPaneState::resize` must run.
+    pub resize_grid: bool,
+    /// `Some((rows, cols))` when the PTY resize callback should be invoked immediately.
+    pub notify_pty: Option<(u16, u16)>,
+    /// True when a newer size is buffered inside the debounce window and needs a trailing flush.
+    pub schedule_flush: bool,
+}
+
+/// Guards `prepaint` against redundant resizes with identical dimensions and
+/// applies leading+trailing debouncing so rapid window drags do not flood `waylode-ptyd`.
+#[derive(Debug, Clone)]
+pub struct ResizeController {
+    last_grid_size: Option<(usize, usize)>,
+    last_pty_sent: Option<(u16, u16)>,
+    last_pty_sent_at: Option<Instant>,
+    pending_pty_size: Option<(u16, u16)>,
+    debounce: Duration,
+}
+
+impl ResizeController {
+    pub fn new(initial_rows: usize, initial_cols: usize, debounce: Duration) -> Self {
+        let initial_pty = (
+            initial_rows.min(u16::MAX as usize) as u16,
+            initial_cols.min(u16::MAX as usize) as u16,
+        );
+        Self {
+            last_grid_size: Some((initial_rows, initial_cols)),
+            last_pty_sent: Some(initial_pty),
+            last_pty_sent_at: None,
+            pending_pty_size: None,
+            debounce,
+        }
+    }
+
+    pub fn debounce_duration(&self) -> Duration {
+        self.debounce
+    }
+
+    /// Evaluates newly measured `(rows, cols)` at timestamp `now`.
+    pub fn on_bounds(&mut self, rows: usize, cols: usize, now: Instant) -> ResizeDecision {
+        let grid_changed = self.last_grid_size != Some((rows, cols));
+        if grid_changed {
+            self.last_grid_size = Some((rows, cols));
+            let target = (
+                rows.min(u16::MAX as usize) as u16,
+                cols.min(u16::MAX as usize) as u16,
+            );
+            self.pending_pty_size = Some(target);
+        }
+
+        let Some(target) = self.pending_pty_size else {
+            return ResizeDecision {
+                resize_grid: grid_changed,
+                notify_pty: None,
+                schedule_flush: false,
+            };
+        };
+
+        if self.last_pty_sent == Some(target) {
+            self.pending_pty_size = None;
+            return ResizeDecision {
+                resize_grid: grid_changed,
+                notify_pty: None,
+                schedule_flush: false,
+            };
+        }
+
+        let can_send_now = self
+            .last_pty_sent_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.debounce);
+        if can_send_now {
+            self.last_pty_sent = Some(target);
+            self.last_pty_sent_at = Some(now);
+            self.pending_pty_size = None;
+            ResizeDecision {
+                resize_grid: grid_changed,
+                notify_pty: Some(target),
+                schedule_flush: false,
+            }
+        } else {
+            ResizeDecision {
+                resize_grid: grid_changed,
+                notify_pty: None,
+                schedule_flush: true,
+            }
+        }
+    }
+
+    /// Flushes any buffered PTY resize once the debounce interval has elapsed.
+    pub fn flush_pending(&mut self, now: Instant) -> Option<(u16, u16)> {
+        let target = self.pending_pty_size?;
+        if self.last_pty_sent == Some(target) {
+            self.pending_pty_size = None;
+            return None;
+        }
+        let can_send = self
+            .last_pty_sent_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.debounce);
+        if !can_send {
+            return None;
+        }
+        self.last_pty_sent = Some(target);
+        self.last_pty_sent_at = Some(now);
+        self.pending_pty_size = None;
+        Some(target)
+    }
+}
+
+fn rgb_to_hsla(c: RgbColor) -> Hsla {
+    Hsla::from(Rgba {
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
+        a: 1.0,
+    })
+}
 
 /// Encodes a GPUI keystroke into raw PTY input bytes.
 ///
@@ -64,11 +220,14 @@ pub fn encode_key_to_pty(
     }
 }
 
-/// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write callback.
+/// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
     focus_handle: FocusHandle,
     pty_write: PtyWriteCallback,
+    pty_resize: PtyResizeCallback,
+    resize_controller: ResizeController,
+    pending_resize_flush: Option<Task<()>>,
     drag_anchor: Option<GridPoint>,
     last_bounds: Bounds<Pixels>,
     last_paint_at: Option<Instant>,
@@ -80,13 +239,72 @@ impl TerminalPaneView {
         pty_write: PtyWriteCallback,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_resize(state, pty_write, Arc::new(|_rows: u16, _cols: u16| {}), cx)
+    }
+
+    pub fn with_resize(
+        state: Arc<Mutex<TerminalPaneState>>,
+        pty_write: PtyWriteCallback,
+        pty_resize: PtyResizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (initial_rows, initial_cols) = {
+            let st = state.lock().unwrap_or_else(|p| p.into_inner());
+            (st.rows(), st.cols())
+        };
         Self {
             state,
             focus_handle: cx.focus_handle(),
             pty_write,
+            pty_resize,
+            resize_controller: ResizeController::new(
+                initial_rows,
+                initial_cols,
+                Duration::from_millis(PTY_RESIZE_DEBOUNCE_MS),
+            ),
+            pending_resize_flush: None,
             drag_anchor: None,
             last_bounds: Bounds::default(),
             last_paint_at: None,
+        }
+    }
+
+    fn handle_bounds_resize(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.last_bounds = bounds;
+        let (cell_w, cell_h) = {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (st.cell_width_px, st.cell_height_px)
+        };
+        let Some((rows, cols)) = bounds_to_grid_size(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+            cell_w,
+            cell_h,
+        ) else {
+            return;
+        };
+
+        let decision = self.resize_controller.on_bounds(rows, cols, Instant::now());
+        if decision.resize_grid {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.resize(rows, cols);
+        }
+        if let Some((pty_rows, pty_cols)) = decision.notify_pty {
+            self.pending_resize_flush = None;
+            (self.pty_resize)(pty_rows, pty_cols);
+        } else if decision.schedule_flush && self.pending_resize_flush.is_none() {
+            let delay = self.resize_controller.debounce_duration();
+            self.pending_resize_flush = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |view, _cx| {
+                    view.pending_resize_flush = None;
+                    if let Some((pty_rows, pty_cols)) =
+                        view.resize_controller.flush_pending(Instant::now())
+                    {
+                        (view.pty_resize)(pty_rows, pty_cols);
+                    }
+                });
+            }));
         }
     }
 
@@ -161,9 +379,9 @@ impl TerminalPaneView {
             if state.find_bar.open {
                 if key == "enter" {
                     if mods.shift {
-                        state.find_bar.find_previous();
+                        state.find_previous_match();
                     } else {
-                        state.find_bar.find_next();
+                        state.find_next_match();
                     }
                     cx.notify();
                     return;
@@ -476,12 +694,10 @@ pub struct TerminalGridElement {
 }
 
 pub struct TerminalGridPrepaint {
-    lines: Vec<String>,
-    cursor: (usize, usize),
+    snapshot: StyledViewportSnapshot,
     cell_w: f32,
     cell_h: f32,
     ime_preedit: String,
-    a11y: A11yTerminalSnapshot,
 }
 
 impl Element for TerminalGridElement {
@@ -518,17 +734,15 @@ impl Element for TerminalGridElement {
         _window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.view.update(cx, |view, _cx| {
-            view.last_bounds = bounds;
+        self.view.update(cx, |view, cx| {
+            view.handle_bounds_resize(bounds, cx);
         });
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         TerminalGridPrepaint {
-            lines: state.visible_lines(),
-            cursor: state.cursor_point(),
+            snapshot: state.styled_viewport_snapshot(),
             cell_w: state.cell_width_px as f32,
             cell_h: state.cell_height_px as f32,
             ime_preedit: state.ime.preedit.clone(),
-            a11y: state.a11y_snapshot(),
         }
     }
 
@@ -542,40 +756,101 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Register manual GPUI EntityInputHandler for IME composition.
+        // 1. Register manual GPUI EntityInputHandler for IME composition.
         window.handle_input(
             &self.focus_handle,
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
 
-        // Background fill.
-        window.paint_quad(fill(bounds, rgb(0x0d1117)));
+        // 2. Default viewport background fill.
+        window.paint_quad(fill(bounds, rgb_to_hsla(DEFAULT_BG)));
 
-        let font = window.text_style().font();
+        // 3. Per-cell non-default background quads (ANSI/256/truecolor/inverse fills).
+        for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
+            if row.bg_runs.is_empty() {
+                continue;
+            }
+            let y = bounds.origin.y + px(row_idx as f32 * prepaint.cell_h);
+            for bg_run in &row.bg_runs {
+                let quad_origin = point(
+                    bounds.origin.x + px(bg_run.start_col as f32 * prepaint.cell_w),
+                    y,
+                );
+                let quad_size = size(
+                    px(bg_run.col_len as f32 * prepaint.cell_w),
+                    px(prepaint.cell_h),
+                );
+                window.paint_quad(fill(
+                    Bounds::new(quad_origin, quad_size),
+                    rgb_to_hsla(bg_run.color),
+                ));
+            }
+        }
+
+        // 4. Selection and search-match highlight quads (distinct colors per kind).
+        for rect in &prepaint.snapshot.highlights {
+            let color = match rect.kind {
+                HighlightKind::SearchMatch => hsla(0.12, 0.85, 0.50, 0.30),
+                HighlightKind::ActiveSearchMatch => hsla(0.08, 0.95, 0.55, 0.55),
+                HighlightKind::Selection => hsla(0.58, 0.85, 0.55, 0.35),
+            };
+            let quad_origin = point(
+                bounds.origin.x + px(rect.start_col as f32 * prepaint.cell_w),
+                bounds.origin.y + px(rect.row as f32 * prepaint.cell_h),
+            );
+            let quad_size = size(
+                px((rect.end_col - rect.start_col) as f32 * prepaint.cell_w),
+                px(prepaint.cell_h),
+            );
+            window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
+        }
+
+        // 5. Contiguous styled TextRun spans per row.
+        let base_font = window.text_style().font();
         let font_size = px(12.0);
-        let fg = hsla(0.58, 0.25, 0.92, 1.0);
+        let mut runs_buf: Vec<TextRun> = Vec::new();
 
-        for (row_idx, line) in prepaint.lines.iter().enumerate() {
-            if line.is_empty() {
+        for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
+            if row.text.is_empty() || row.spans.is_empty() {
                 continue;
             }
             let origin = point(
                 bounds.origin.x,
                 bounds.origin.y + px(row_idx as f32 * prepaint.cell_h),
             );
-            let run = TextRun {
-                len: line.len(),
-                font: font.clone(),
-                color: fg,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
+            runs_buf.clear();
+            for span in &row.spans {
+                let fg = rgb_to_hsla(span.style.fg);
+                let mut font = base_font.clone();
+                if span.style.bold {
+                    font.weight = FontWeight::BOLD;
+                }
+                if span.style.italic {
+                    font.style = FontStyle::Italic;
+                }
+                let underline = span.style.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                    wavy: span.style.undercurl,
+                });
+                let strikethrough = span.style.strikeout.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(fg),
+                });
+                runs_buf.push(TextRun {
+                    len: span.byte_len(),
+                    font,
+                    color: fg,
+                    background_color: None,
+                    underline,
+                    strikethrough,
+                });
+            }
             let shaped = window.text_system().shape_line(
-                SharedString::from(line.clone()),
+                SharedString::from(row.text.clone()),
                 font_size,
-                &[run],
+                &runs_buf,
                 None,
             );
             let _ = shaped.paint(
@@ -588,27 +863,39 @@ impl Element for TerminalGridElement {
             );
         }
 
-        // Paint cursor block.
+        // 6. Paint cursor block when visible inside the current viewport.
+        let cursor_screen_row = prepaint
+            .snapshot
+            .cursor
+            .0
+            .saturating_add(prepaint.snapshot.display_offset);
         let cursor_origin = point(
-            bounds.origin.x + px(prepaint.cursor.1 as f32 * prepaint.cell_w),
-            bounds.origin.y + px(prepaint.cursor.0 as f32 * prepaint.cell_h),
+            bounds.origin.x + px(prepaint.snapshot.cursor.1 as f32 * prepaint.cell_w),
+            bounds.origin.y + px(cursor_screen_row as f32 * prepaint.cell_h),
         );
-        window.paint_quad(fill(
-            Bounds::new(
-                cursor_origin,
-                size(px(prepaint.cell_w), px(prepaint.cell_h)),
-            ),
-            hsla(0.58, 0.90, 0.65, 0.75),
-        ));
+        if cursor_screen_row < prepaint.snapshot.screen_rows {
+            window.paint_quad(fill(
+                Bounds::new(
+                    cursor_origin,
+                    size(px(prepaint.cell_w), px(prepaint.cell_h)),
+                ),
+                hsla(0.58, 0.90, 0.65, 0.75),
+            ));
+        }
 
-        // Paint active IME preedit underline at cursor if composing.
-        if !prepaint.ime_preedit.is_empty() {
+        // 7. Paint active IME preedit underline at cursor if composing.
+        if !prepaint.ime_preedit.is_empty() && cursor_screen_row < prepaint.snapshot.screen_rows {
+            let preedit_color = hsla(0.14, 0.95, 0.75, 1.0);
             let run = TextRun {
                 len: prepaint.ime_preedit.len(),
-                font,
-                color: hsla(0.14, 0.95, 0.75, 1.0),
+                font: base_font,
+                color: preedit_color,
                 background_color: Some(hsla(0.60, 0.30, 0.20, 0.90)),
-                underline: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(preedit_color),
+                    wavy: false,
+                }),
                 strikethrough: None,
             };
             let shaped = window.text_system().shape_line(
@@ -627,7 +914,8 @@ impl Element for TerminalGridElement {
             );
         }
 
-        // Record live paint-to-paint frame interval into OSC 7700 FrameProbe when active.
+        // 8. Record live paint-to-paint frame interval into OSC 7700 FrameProbe AFTER
+        //    all styled spans, backgrounds, highlights, cursor, and IME preedit paint.
         let now = Instant::now();
         let prev_paint = self
             .view
@@ -638,8 +926,8 @@ impl Element for TerminalGridElement {
             state.frame_probe.record_frame_ms(interval_ms);
         }
 
-        // Keep prepaint.a11y live for accessibility inspection.
-        let _ = prepaint.a11y.cursor_row_1based;
+        // Keep prepaint.snapshot.a11y live for accessibility inspection.
+        let _ = prepaint.snapshot.a11y.cursor_row_1based;
     }
 
     fn a11y_role(&self) -> Option<A11yRole> {
@@ -681,5 +969,91 @@ mod tests {
             encode_key_to_pty("a", Some("a"), false, false, false),
             Some(b"a".to_vec())
         );
+    }
+
+    #[test]
+    fn bounds_to_grid_size_converts_pixels_and_rejects_degenerate_bounds() {
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8, 16), Some((24, 80)));
+        // Fractional remainders floor cleanly to exact whole cells.
+        assert_eq!(bounds_to_grid_size(647.9, 399.9, 8, 16), Some((24, 80)));
+        assert_eq!(bounds_to_grid_size(800.0, 480.0, 8, 16), Some((30, 100)));
+        // Degenerate or sub-cell bounds return None.
+        assert_eq!(bounds_to_grid_size(0.0, 384.0, 8, 16), None);
+        assert_eq!(bounds_to_grid_size(7.0, 384.0, 8, 16), None);
+        assert_eq!(bounds_to_grid_size(640.0, 15.0, 8, 16), None);
+        assert_eq!(bounds_to_grid_size(f32::NAN, 384.0, 8, 16), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 0, 16), None);
+    }
+
+    #[test]
+    fn resize_controller_guards_identical_dimensions_and_debounces_rapid_drags() {
+        let t0 = Instant::now();
+        let mut ctrl = ResizeController::new(24, 80, Duration::from_millis(50));
+
+        // Identical dimensions to initial size do not trigger grid or PTY resize.
+        let d0 = ctrl.on_bounds(24, 80, t0);
+        assert_eq!(
+            d0,
+            ResizeDecision {
+                resize_grid: false,
+                notify_pty: None,
+                schedule_flush: false,
+            }
+        );
+
+        // First real dimension change resizes grid and forwards to PTY immediately (leading edge).
+        let d1 = ctrl.on_bounds(30, 100, t0 + Duration::from_millis(10));
+        assert_eq!(
+            d1,
+            ResizeDecision {
+                resize_grid: true,
+                notify_pty: Some((30, 100)),
+                schedule_flush: false,
+            }
+        );
+
+        // Repeating 30x100 is a complete no-op.
+        let d2 = ctrl.on_bounds(30, 100, t0 + Duration::from_millis(20));
+        assert_eq!(
+            d2,
+            ResizeDecision {
+                resize_grid: false,
+                notify_pty: None,
+                schedule_flush: false,
+            }
+        );
+
+        // Rapid drag 15ms later updates local grid immediately but buffers PTY notify.
+        let d3 = ctrl.on_bounds(32, 110, t0 + Duration::from_millis(25));
+        assert_eq!(
+            d3,
+            ResizeDecision {
+                resize_grid: true,
+                notify_pty: None,
+                schedule_flush: true,
+            }
+        );
+
+        // Another rapid drag 10ms later overwrites buffered PTY target.
+        let d4 = ctrl.on_bounds(35, 120, t0 + Duration::from_millis(35));
+        assert_eq!(
+            d4,
+            ResizeDecision {
+                resize_grid: true,
+                notify_pty: None,
+                schedule_flush: true,
+            }
+        );
+
+        // Flushing before debounce elapses does nothing.
+        assert_eq!(ctrl.flush_pending(t0 + Duration::from_millis(50)), None);
+
+        // Flushing once debounce elapses emits only the latest settled size (35, 120).
+        assert_eq!(
+            ctrl.flush_pending(t0 + Duration::from_millis(65)),
+            Some((35, 120))
+        );
+        // Subsequent flush has nothing pending.
+        assert_eq!(ctrl.flush_pending(t0 + Duration::from_millis(120)), None);
     }
 }

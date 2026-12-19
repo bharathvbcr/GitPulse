@@ -430,20 +430,20 @@ impl PtydClient {
             let Some((frame, payload)) = self.read_next()? else {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    format!("waylode-ptyd closed connection while attaching to {session}"),
+                    "waylode-ptyd closed connection while attaching to session",
                 ));
             };
             match frame {
                 HostFrame::Reply { id, ok, error } if id == attach_id => {
                     if let Some(err) = error {
                         return Err(io::Error::other(format!(
-                            "waylode-ptyd rejected attach for {session}: {err}"
+                            "waylode-ptyd rejected attach: {err}"
                         )));
                     }
                     return ok.ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("waylode-ptyd returned empty attach reply for {session}"),
+                            "waylode-ptyd returned empty attach reply",
                         )
                     });
                 }
@@ -682,7 +682,9 @@ mod tests {
         let err = client
             .attach_and_wait("term-missing", 24, 80, |_, _| {})
             .unwrap_err();
-        assert!(err.to_string().contains("unknown session"));
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("unknown session"));
+        assert!(!err_msg.contains("term-missing"));
         server.join().unwrap();
     }
 }
