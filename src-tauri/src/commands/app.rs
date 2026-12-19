@@ -51,15 +51,21 @@ pub async fn cmd_mcp_info() -> Result<crate::insights::McpInfo, IpcError> {
 /// What connecting an installed agent to the GitPulse MCP server would do.
 /// Read-only: it stats `~/.local/bin` and asks each agent CLI `mcp get`.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPlan, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::plan_for_this_app())).await
+pub async fn cmd_agent_connect_plan(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectPlan, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::plan_for_this_app_with_options(&opts))).await
 }
 
 /// Applies the connect plan after the user confirmed the one shown. Rebuilds
 /// the plan itself, so only what is true now is written.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_connect_apply(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::apply_for_this_app_with_options(&opts))).await
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
