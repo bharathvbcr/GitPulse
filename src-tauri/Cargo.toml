@@ -644,6 +644,10 @@ name = "ipc_bridge_integration"
 required-features = ["gui"]
 
 [[test]]
+name = "coarsen_invariants"
+required-features = ["gui"]
+
+[[test]]
 name = "real_repo_smoke"
 required-features = ["gui"]
 

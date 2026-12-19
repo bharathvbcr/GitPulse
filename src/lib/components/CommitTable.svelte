@@ -593,6 +593,21 @@
     graphPanning = false;
   }
 
+  function activateRow(row: VisualCommitRow) {
+    if (row.supernode) {
+      const path = $repoStore.currentPath;
+      if (!path) return;
+      void graphStore.expandSpan(
+        path,
+        row.supernode.span_id,
+        $filterStore.searchQuery,
+        $filterStore.selectedBranch,
+      );
+      return;
+    }
+    repoStore.selectHistoryCommit(row.id);
+  }
+
   function handleCanvasClick(e: MouseEvent) {
     if (suppressGraphClick) {
       suppressGraphClick = false;
@@ -600,8 +615,9 @@
     }
     // Connector hits attribute to the commit that owns the descent, so
     // clicking anywhere along a branch's closing line selects that commit.
+    // Supernode pill hits expand the collapsed span in-place.
     const hit = hitAt(e.clientX, e.clientY);
-    if (hit) repoStore.selectHistoryCommit(hit.row.id);
+    if (hit) activateRow(hit.row);
   }
 
   /**
@@ -1033,7 +1049,7 @@
             onFocusRow={(element, keyboardVisible) =>
               handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
-            onSelect={() => repoStore.selectHistoryCommit(row.id)}
+            onSelect={() => activateRow(row)}
             suspect={suspectByCommit.get(row.id) ?? null}
           />
         {/each}
