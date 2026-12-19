@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 use std::panic::Location;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
@@ -30,6 +30,51 @@ use crate::terminal::{
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
 /// (typed input, committed IME text, or terminal query replies).
 pub type PtyWriteCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Coalescing cross-thread wakeup signal used by the `waylode-ptyd` reader
+/// thread to notify `TerminalPaneView` when new PTY bytes or session state
+/// changes arrive.
+#[derive(Debug, Default)]
+pub struct PtyWakeSignal {
+    state: Mutex<(u64, bool)>,
+    condvar: Condvar,
+}
+
+impl PtyWakeSignal {
+    /// Increments the generation counter and wakes a waiting GPUI background task.
+    pub fn notify(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        self.condvar.notify_one();
+    }
+
+    /// Marks the producer closed and wakes any waiting task so it can exit cleanly.
+    pub fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = true;
+        self.condvar.notify_all();
+    }
+
+    /// Current generation counter.
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).0
+    }
+
+    /// Blocks until the generation advances beyond `seen`, returning the new
+    /// generation or `None` once closed and caught up.
+    pub fn wait_for_change(&self, seen: u64) -> Option<u64> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.0 == seen && !guard.1 {
+            guard = self.condvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+        if guard.0 != seen {
+            Some(guard.0)
+        } else {
+            None
+        }
+    }
+}
 
 /// Encodes a GPUI keystroke into raw PTY input bytes.
 ///
@@ -71,7 +116,6 @@ pub struct TerminalPaneView {
     pty_write: PtyWriteCallback,
     drag_anchor: Option<GridPoint>,
     last_bounds: Bounds<Pixels>,
-    last_paint_at: Option<Instant>,
 }
 
 impl TerminalPaneView {
@@ -80,13 +124,48 @@ impl TerminalPaneView {
         pty_write: PtyWriteCallback,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_wake_signal(state, pty_write, None, cx)
+    }
+
+    /// Creates a `TerminalPaneView` wired to an optional `PtyWakeSignal` so
+    /// background `waylode-ptyd` reads wake GPUI to repaint immediately.
+    pub fn new_with_wake_signal(
+        state: Arc<Mutex<TerminalPaneState>>,
+        pty_write: PtyWriteCallback,
+        wake_signal: Option<Arc<PtyWakeSignal>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if let Some(signal) = wake_signal {
+            cx.spawn(async move |this, cx| {
+                let mut seen = 0u64;
+                loop {
+                    let wait_signal = Arc::clone(&signal);
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move { wait_signal.wait_for_change(seen) })
+                        .await;
+                    let Some(next_gen) = next else {
+                        break;
+                    };
+                    seen = next_gen;
+                    let alive = this
+                        .update(cx, |_view, cx| {
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         Self {
             state,
             focus_handle: cx.focus_handle(),
             pty_write,
             drag_anchor: None,
             last_bounds: Bounds::default(),
-            last_paint_at: None,
         }
     }
 
@@ -627,15 +706,14 @@ impl Element for TerminalGridElement {
             );
         }
 
-        // Record live paint-to-paint frame interval into OSC 7700 FrameProbe when active.
-        let now = Instant::now();
-        let prev_paint = self
-            .view
-            .update(cx, |view, _cx| view.last_paint_at.replace(now));
-        if let Some(prev) = prev_paint {
-            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        // Record live paint-to-paint frame interval into OSC 7700 FrameProbe when active
+        // and keep requesting animation frames until `frames-stop` ends the probe.
+        let probe_running = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.frame_probe.record_frame_ms(interval_ms);
+            state.frame_probe.record_paint_at(Instant::now())
+        };
+        if probe_running {
+            window.request_animation_frame();
         }
 
         // Keep prepaint.a11y live for accessibility inspection.
@@ -681,5 +759,33 @@ mod tests {
             encode_key_to_pty("a", Some("a"), false, false, false),
             Some(b"a".to_vec())
         );
+    }
+
+    #[test]
+    fn pty_wake_signal_coalesces_notifications_and_exits_on_close() {
+        let signal = Arc::new(PtyWakeSignal::default());
+        assert_eq!(signal.generation(), 0);
+
+        // Multiple rapid notifications coalesce into a single wakeup with the latest generation.
+        signal.notify();
+        signal.notify();
+        assert_eq!(signal.wait_for_change(0), Some(2));
+
+        // Waiting from another thread wakes when notify() is called, then exits on close().
+        let worker_signal = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            let gen = worker_signal.wait_for_change(2);
+            let done = worker_signal.wait_for_change(gen.unwrap_or(2));
+            (gen, done)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        signal.notify();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        signal.close();
+        let (gen, done) = handle.join().expect("worker joined");
+        assert_eq!(gen, Some(3));
+        // close() increments generation once more so final status update is delivered before exit.
+        assert_eq!(done, Some(4));
+        assert_eq!(signal.wait_for_change(4), None);
     }
 }

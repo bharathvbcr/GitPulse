@@ -7,6 +7,8 @@
 //! query before the reply is formatted (guaranteeing accurate `ESC[6n` cursor
 //! coordinates even when cursor-movement and DSR arrive in the same read).
 
+use std::time::Instant;
+
 /// Private OSC number used by `scripts/tui-redraw-bench.mjs` and `src/lib/diagnostics/frameProbe.ts`.
 pub const FRAME_PROBE_OSC: u16 = 7700;
 
@@ -69,6 +71,7 @@ pub fn compute_frame_stats(intervals: &[f64], period_override: Option<f64>) -> O
 pub struct FrameProbe {
     running: bool,
     period_override: Option<f64>,
+    last_paint_at: Option<Instant>,
     intervals: Vec<f64>,
 }
 
@@ -76,11 +79,27 @@ impl FrameProbe {
     pub fn start(&mut self, period_ms: Option<f64>) {
         self.running = true;
         self.period_override = period_ms.filter(|p| p.is_finite() && *p > 0.0);
+        self.last_paint_at = None;
         self.intervals.clear();
     }
 
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    /// Records a live paint timestamp while the probe is active, skipping the
+    /// first paint after `start()` so stale pre-probe idle time is never
+    /// recorded as a frame interval. Returns whether the probe is still active.
+    pub fn record_paint_at(&mut self, now: Instant) -> bool {
+        if !self.running {
+            self.last_paint_at = None;
+            return false;
+        }
+        if let Some(prev) = self.last_paint_at.replace(now) {
+            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            self.record_frame_ms(interval_ms);
+        }
+        true
     }
 
     /// Records a single frame interval (in ms) while the probe is active.
@@ -97,6 +116,7 @@ impl FrameProbe {
     /// Stops recording and returns the summary, or `None` if no frames were recorded.
     pub fn stop(&mut self) -> Option<FrameStats> {
         self.running = false;
+        self.last_paint_at = None;
         compute_frame_stats(&self.intervals, self.period_override)
     }
 
@@ -438,6 +458,30 @@ mod tests {
         assert!(reply_str.ends_with('\x07'));
         assert!(reply_str.contains("n=3;dropped=1;"));
         assert!(reply_str.contains("period=16.67;"));
+    }
+
+    #[test]
+    fn record_paint_at_skips_pre_start_gap_and_records_paint_intervals() {
+        use std::time::Duration;
+
+        let mut probe = FrameProbe::default();
+        let t0 = Instant::now();
+        // Paints while stopped are ignored.
+        assert!(!probe.record_paint_at(t0));
+
+        probe.start(Some(16.67));
+        // First paint after start establishes the baseline without recording a bogus idle gap.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(probe.record_paint_at(t1));
+        assert!(probe.record_paint_at(t1 + Duration::from_millis(16)));
+        assert!(probe.record_paint_at(t1 + Duration::from_millis(32)));
+        assert!(probe.record_paint_at(t1 + Duration::from_millis(62))); // 30 ms > 1.5 * 16.67
+
+        let stats = probe.stop().expect("paint intervals recorded");
+        assert_eq!(stats.intervals, 3);
+        assert_eq!(stats.dropped, 1);
+        assert!(stats.p50_ms >= 15.0 && stats.p50_ms <= 17.0);
+        assert!(stats.p95_ms >= 29.0 && stats.p95_ms <= 31.0);
     }
 
     #[test]

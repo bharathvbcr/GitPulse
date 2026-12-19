@@ -11,7 +11,7 @@ use waylode_gpui_term::bench::{
 };
 use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient};
 use waylode_gpui_term::terminal::TerminalPaneState;
-use waylode_gpui_term::view::{PtyWriteCallback, TerminalPaneView};
+use waylode_gpui_term::view::{PtyWakeSignal, PtyWriteCallback, TerminalPaneView};
 
 struct CliArgs {
     local_pty_bench: bool,
@@ -153,6 +153,7 @@ fn main() {
     }
 
     let state = Arc::new(Mutex::new(TerminalPaneState::new(24, 80, cli.agent, None)));
+    let wake_signal = Arc::new(PtyWakeSignal::default());
     let pty_write: PtyWriteCallback = if let (Some(sock), Some(session_id)) =
         (cli.socket, cli.session)
     {
@@ -180,6 +181,7 @@ fn main() {
                 if replay_ack_bytes > 0 {
                     let _ = client.ack(&session_id, replay_ack_bytes);
                 }
+                wake_signal.notify();
 
                 let mut reader_stream = match client.try_clone_stream() {
                     Ok(stream) => stream,
@@ -193,6 +195,7 @@ fn main() {
                 let client = Arc::new(Mutex::new(client));
                 let writer_client = Arc::clone(&client);
                 let reader_state = Arc::clone(&state);
+                let reader_wake = Arc::clone(&wake_signal);
                 let reader_session = session_id.clone();
 
                 // Dedicated reader thread owns its cloned UnixStream so blocking reads
@@ -213,6 +216,7 @@ fn main() {
                                 let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
                                 st.feed(&payload)
                             };
+                            reader_wake.notify();
                             let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
                             for reply in replies {
                                 let _ = c.write_pty(&reader_session, &reply);
@@ -220,27 +224,36 @@ fn main() {
                             let _ = c.ack(&reader_session, payload.len());
                         }
                         Ok(Some((HostFrame::Loss { loss }, _))) if loss.id == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_status = Some(format!("Output loss: {}", loss.message));
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_status = Some(format!("Output loss: {}", loss.message));
+                            }
+                            reader_wake.notify();
                         }
                         Ok(Some((HostFrame::End { session }, _))) if session == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            st.session_status = Some("Session ended".to_owned());
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_ended = true;
+                                st.session_status = Some("Session ended".to_owned());
+                            }
+                            reader_wake.notify();
                         }
                         Ok(Some((HostFrame::Exit { ended }, _)))
                             if ended.payload.id == reader_session =>
                         {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            let detail = match ended.payload.exit_code {
-                                Some(code) => format!("Session exited (code {code})"),
-                                None if !ended.payload.signal.is_empty() => {
-                                    format!("Session exited (signal {})", ended.payload.signal)
-                                }
-                                None => "Session exited".to_owned(),
-                            };
-                            st.session_status = Some(detail);
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_ended = true;
+                                let detail = match ended.payload.exit_code {
+                                    Some(code) => format!("Session exited (code {code})"),
+                                    None if !ended.payload.signal.is_empty() => {
+                                        format!("Session exited (signal {})", ended.payload.signal)
+                                    }
+                                    None => "Session exited".to_owned(),
+                                };
+                                st.session_status = Some(detail);
+                            }
+                            reader_wake.notify();
                         }
                         Ok(Some(_)) => {}
                         Ok(None) | Err(_) => {
@@ -252,6 +265,7 @@ fn main() {
                                         Some("Disconnected from waylode-ptyd".to_owned());
                                 }
                             }
+                            reader_wake.close();
                             let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
                             let _ = c.shutdown();
                             break;
@@ -287,8 +301,11 @@ fn main() {
     gpui_platform::application().run(move |cx| {
         let state = Arc::clone(&state);
         let pty_write = Arc::clone(&pty_write);
+        let wake_signal = Arc::clone(&wake_signal);
         drop(cx.open_window(WindowOptions::default(), |_window, cx| {
-            cx.new(|cx| TerminalPaneView::new(state, pty_write, cx))
+            cx.new(|cx| {
+                TerminalPaneView::new_with_wake_signal(state, pty_write, Some(wake_signal), cx)
+            })
         }));
     });
 }
