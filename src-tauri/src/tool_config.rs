@@ -720,6 +720,22 @@ fn is_default_shared_checkout_guard(mode: &SharedCheckoutGuardMode) -> bool {
     *mode == SharedCheckoutGuardMode::default()
 }
 
+fn lenient_cross_worktree_claim_guard<'de, D>(
+    deserializer: D,
+) -> Result<SharedCheckoutGuardMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable cross_worktree_claim_guard, keeping ask: {error}"
+        );
+        SharedCheckoutGuardMode::default()
+    }))
+}
+
 /// Reads `host_load_profile`; a value this build does not know (a newer tier,
 /// or not a string) is `auto` and costs no other setting.
 fn lenient_profile<'de, D>(deserializer: D) -> Result<crate::sysload::ProfileChoice, D::Error>
@@ -2126,6 +2142,16 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    /// What `collision-guard` does when another live session holds a fresh
+    /// (< 5 min) claim on the same path in a different worktree (`off`, `ask`,
+    /// `enforce`; default `ask`). Stored as its own top-level key so older
+    /// builds keep it in `unknown`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_cross_worktree_claim_guard",
+        skip_serializing_if = "is_default_shared_checkout_guard"
+    )]
+    pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2242,6 +2268,7 @@ impl Default for ToolConfig {
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -4160,6 +4187,29 @@ pub fn shared_checkout_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
 pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
     update(|cfg| {
         cfg.shared_checkout_guard = mode;
+        Ok(())
+    })
+}
+
+/// What `collision-guard` does when another live session holds a fresh
+/// (< 5 min) claim on the same path in a different worktree (`ask` by default).
+pub fn cross_worktree_claim_guard() -> SharedCheckoutGuardMode {
+    load()
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// [`cross_worktree_claim_guard`] read from `tools.json` in `dir`.
+pub fn cross_worktree_claim_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// Persists `cross_worktree_claim_guard` (`off`, `ask`, or `enforce`) to `tools.json`.
+pub fn set_cross_worktree_claim_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
+    update(|cfg| {
+        cfg.cross_worktree_claim_guard = mode;
         Ok(())
     })
 }
@@ -7602,6 +7652,48 @@ mod model_setting_tests {
             // Corrupt JSON falls back to `Ask`.
             write_raw(path, "{ broken");
             assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
+        });
+    }
+
+    #[test]
+    fn cross_worktree_claim_guard_defaults_to_ask_roundtrips_and_degrades_leniently() {
+        with_temp_config(|path| {
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Enforce).unwrap();
+            invalidate_cache();
+            assert_eq!(
+                cross_worktree_claim_guard(),
+                SharedCheckoutGuardMode::Enforce
+            );
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "enforce");
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Off).unwrap();
+            invalidate_cache();
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Off);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "off");
+
+            // Default (`ask`) is omitted on serialization.
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Ask).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("cross_worktree_claim_guard").is_none());
+
+            // Unreadable value degrades to `Ask` without losing sibling keys.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/fake"},"cross_worktree_claim_guard":"strict"}"#,
+            );
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+            assert_eq!(load().unwrap().devmap.binary.as_deref(), Some("/tmp/fake"));
+
+            // Corrupt JSON falls back to `Ask`.
+            write_raw(path, "{ broken");
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
         });
     }
 
