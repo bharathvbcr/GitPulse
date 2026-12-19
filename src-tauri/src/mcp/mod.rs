@@ -2272,7 +2272,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
         ),
     }
 }
@@ -8639,7 +8639,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -12391,7 +12391,8 @@ mod tests {
                 "lanes": [{
                     "branch": "feat/schema-batch",
                     "worktree_path": wt_batch_path,
-                    "squash": true
+                    "squash": true,
+                    "verify_in_scratch": false
                 }],
                 "remove_worktrees": true
             }),
@@ -19193,6 +19194,76 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn mcp_worktree_merge_batch_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/mcp-verify", &base_oid],
+        );
+        std::fs::write(repo.join("mcp.txt"), "mcp\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "mcp.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "mcp feat"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+        let repo_path = repo.to_string_lossy().to_string();
+
+        // Omitting verify_in_scratch must default to true and fail closed without CI manifests.
+        let default_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                }],
+            }),
+        )
+        .expect("mcp merge batch returns per-lane outcome");
+        assert_eq!(
+            default_res["outcomes"][0]["status"], "failed",
+            "default verify_in_scratch=true must fail closed without CI manifests: {default_res}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // Explicit verify_in_scratch: false must opt out and land cleanly.
+        let opt_out_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                    "verify_in_scratch": false,
+                }],
+            }),
+        )
+        .expect("explicit opt-out lands");
+        assert_eq!(
+            opt_out_res["outcomes"][0]["status"], "landed",
+            "explicit verify_in_scratch=false must land: {opt_out_res}"
+        );
     }
 
     #[test]
