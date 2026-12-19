@@ -666,6 +666,7 @@ struct SessionEntry {
     isolation_posture: crate::isolation::policy::IsolationPosture,
     container_lane: Option<Arc<ContainerLaneGuard>>,
     os_sandbox_proxy: Option<Arc<ProxyThreadGuard>>,
+    os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
@@ -702,6 +703,7 @@ struct ContainerLaneState {
     isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    signing_broker_shutdown: Option<std::sync::mpsc::Sender<()>>,
     preserve_on_drop: bool,
 }
 
@@ -794,6 +796,9 @@ impl ContainerLaneGuard {
         if let Some(ref tx) = state.proxy_shutdown {
             let _ = tx.send(());
         }
+        if let Some(ref tx) = state.signing_broker_shutdown {
+            let _ = tx.send(());
+        }
         finalize_container_lane_git(&mut state);
     }
 }
@@ -807,6 +812,175 @@ impl Drop for ContainerLaneGuard {
 struct EgressProxyThread {
     addr: String,
     shutdown: std::sync::mpsc::Sender<()>,
+}
+
+struct SigningBrokerThread {
+    endpoint: String,
+    format: crate::isolation::git_signing_broker::SigningFormat,
+    shutdown: std::sync::mpsc::Sender<()>,
+}
+
+fn spawn_signing_broker_thread(
+    config: crate::isolation::git_signing_broker::SigningBrokerConfig,
+    unix_socket_path: Option<std::path::PathBuf>,
+) -> Result<SigningBrokerThread, String> {
+    let format = config.signer.format();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    crate::supervisor::spawn_one_of_many(
+        "isolation-git-signing-broker",
+        "isolation git signing broker",
+        move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ =
+                        ready_tx.send(Err(format!("failed to build signing broker runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let started = match unix_socket_path {
+                    #[cfg(unix)]
+                    Some(ref sock_path) => {
+                        crate::isolation::git_signing_broker::start_signing_broker_unix(
+                            sock_path, config,
+                        )
+                        .await
+                    }
+                    #[cfg(not(unix))]
+                    Some(_) => {
+                        Err("Unix socket signing broker unsupported on this platform".to_owned())
+                    }
+                    None => {
+                        crate::isolation::git_signing_broker::start_signing_broker_tcp(config).await
+                    }
+                };
+                match started {
+                    Ok((handle, server)) => {
+                        let endpoint = handle.endpoint.clone();
+                        let _ = ready_tx.send(Ok(endpoint));
+                        let stop = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        });
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        },
+    )
+    .map_err(|e| format!("failed to spawn git signing broker thread: {e}"))?;
+
+    let endpoint = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "git signing broker startup timed out".to_owned())??;
+    Ok(SigningBrokerThread {
+        endpoint,
+        format,
+        shutdown: stop_tx,
+    })
+}
+
+fn resolve_signing_helper_binary() -> Result<std::path::PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(if cfg!(windows) {
+                "waylode-hook.exe"
+            } else {
+                "waylode-hook"
+            });
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    Err("Fail-closed: waylode-hook binary not found for scoped git signing helper".to_owned())
+}
+
+fn write_container_signing_helper(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create container signing helper dir: {e}"))?;
+    let helper = dir.join("waylode-git-sign");
+    let script = r#"#!/usr/bin/env python3
+import base64, json, os, socket, sys
+
+ep = os.environ.get("WAYLODE_SIGNING_BROKER", "").strip()
+tok = os.environ.get("WAYLODE_SIGNING_TOKEN", "").strip()
+fmt = os.environ.get("WAYLODE_SIGNING_FORMAT", "").strip().lower()
+if not ep or not tok:
+    sys.stderr.write("waylode-git-sign: scoped signing broker is not configured\n")
+    sys.exit(1)
+
+if fmt == "ssh" or "-Y" in sys.argv[1:]:
+    fmt = "ssh"
+    buf_path = sys.argv[-1]
+    with open(buf_path, "rb") as f:
+        payload = f.read()
+else:
+    fmt = "openpgp"
+    buf_path = None
+    payload = sys.stdin.buffer.read()
+
+req = (json.dumps({
+    "token": tok,
+    "format": fmt,
+    "payload_b64": base64.b64encode(payload).decode("ascii"),
+}) + "\n").encode("utf-8")
+
+if ep.startswith("unix://"):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15.0)
+    s.connect(ep[len("unix://"):])
+else:
+    hostport = ep[len("tcp://"):] if ep.startswith("tcp://") else ep
+    host, port = hostport.rsplit(":", 1)
+    s = socket.create_connection((host, int(port)), timeout=15.0)
+
+s.sendall(req)
+data = b""
+while not data.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+s.close()
+
+resp = json.loads(data.decode("utf-8"))
+if not resp.get("ok"):
+    sys.stderr.write("waylode-git-sign: " + str(resp.get("error", "rejected")) + "\n")
+    sys.exit(1)
+
+sig = base64.b64decode(resp["signature_b64"])
+if fmt == "ssh":
+    with open(buf_path + ".sig", "wb") as f:
+        f.write(sig)
+else:
+    status_b64 = resp.get("status_b64")
+    if status_b64:
+        sys.stderr.buffer.write(base64.b64decode(status_b64))
+    else:
+        sys.stderr.write("[GNUPG:] SIG_CREATED \n")
+    sys.stdout.buffer.write(sig)
+"#;
+    std::fs::write(&helper, script)
+        .map_err(|e| format!("failed to write container signing helper: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod container signing helper: {e}"))?;
+    }
+    Ok(helper)
 }
 
 fn spawn_egress_proxy_thread(
@@ -5420,6 +5594,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         });
     let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
     let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
+    let mut os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>> = None;
     // Judged from the spec as launched: the OS sandbox branch replaces it once
     // it knows the proxy it started.
     let mut effective_isolation = isolation
@@ -5445,8 +5620,49 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
+            let mut signing_env: Vec<(String, String)> = Vec::new();
+            if effective_spec.scoped_git_signing {
+                let lane_id = effective_spec
+                    .lane_id
+                    .clone()
+                    .unwrap_or_else(|| session_id.clone());
+                let signing_token = crate::terminal::orchestrate::mint_session_token()?;
+                let host_signer =
+                    crate::isolation::git_signing_broker::HostSigner::from_host_git_config(&repo)
+                        .map_err(CommandError::plain)?;
+                let helper_bin = resolve_signing_helper_binary().map_err(CommandError::plain)?;
+                let signing_dir = crate::isolation::git_boundary::default_container_lane_root(
+                    &format!("sign-{lane_id}"),
+                );
+                let wrapper_path =
+                    crate::isolation::git_signing_broker::write_lane_signing_wrapper(
+                        &signing_dir,
+                        &helper_bin,
+                    )
+                    .map_err(CommandError::plain)?;
+                let sock_path = signing_dir.join("broker.sock");
+                let broker = spawn_signing_broker_thread(
+                    crate::isolation::git_signing_broker::SigningBrokerConfig {
+                        lane_id,
+                        lane_repo_dir: Some(repo.clone()),
+                        auth_token: signing_token.clone(),
+                        signer: host_signer,
+                        audit: crate::isolation::effective::global_signing_audit_log().clone(),
+                    },
+                    Some(sock_path),
+                )
+                .map_err(CommandError::plain)?;
+                effective_spec.signing_broker_endpoint = Some(broker.endpoint.clone());
+                signing_env = crate::isolation::git_signing_broker::signing_lane_env(
+                    &broker.endpoint,
+                    &signing_token,
+                    broker.format,
+                    &wrapper_path,
+                );
+                os_sandbox_signing_broker = Some(Arc::new(ProxyThreadGuard::new(broker.shutdown)));
+            }
             effective_isolation = Some(effective_spec.effective());
-            prepare_os_sandbox_pty_command(
+            let mut sandbox_cmd = prepare_os_sandbox_pty_command(
                 &resolved,
                 is_default_shell,
                 args.as_deref(),
@@ -5455,7 +5671,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 &effective_spec,
                 proxy_url_override.as_deref(),
             )
-            .map_err(CommandError::plain)?
+            .map_err(CommandError::plain)?;
+            for (k, v) in signing_env {
+                sandbox_cmd.env(k, v);
+            }
+            sandbox_cmd
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
             let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
                 .map_err(CommandError::plain)?;
@@ -5523,8 +5743,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 });
 
             let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            let mut signing_broker_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
             let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
             let mut container_env: HashMap<String, String> = HashMap::new();
+            let mut extra_ro_mounts: Vec<String> = Vec::new();
             if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
@@ -5555,6 +5777,70 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 egress_proxy_addr = Some(proxy.addr);
                 proxy_shutdown = Some(proxy.shutdown);
             }
+            for (k, v) in isolated_git.git_identity_env() {
+                container_env.entry(k).or_insert(v);
+            }
+            if spec.scoped_git_signing {
+                let signing_token = crate::terminal::orchestrate::mint_session_token()
+                    .inspect_err(|_| {
+                        if let Some(ref tx) = proxy_shutdown {
+                            let _ = tx.send(());
+                        }
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                    })?;
+                let host_signer =
+                    match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
+                        &repo,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if let Some(tx) = proxy_shutdown {
+                                let _ = tx.send(());
+                            }
+                            let _ = std::fs::remove_dir_all(&lane_root);
+                            return Err(CommandError::plain(err));
+                        }
+                    };
+                let signing_dir = lane_root.join("signing");
+                if let Err(err) = write_container_signing_helper(&signing_dir) {
+                    if let Some(tx) = proxy_shutdown {
+                        let _ = tx.send(());
+                    }
+                    let _ = std::fs::remove_dir_all(&lane_root);
+                    return Err(CommandError::plain(err));
+                }
+                let broker = match spawn_signing_broker_thread(
+                    crate::isolation::git_signing_broker::SigningBrokerConfig {
+                        lane_id: lane_id.clone(),
+                        lane_repo_dir: Some(isolated_git.clone_dir.clone()),
+                        auth_token: signing_token.clone(),
+                        signer: host_signer,
+                        audit: crate::isolation::effective::global_signing_audit_log().clone(),
+                    },
+                    None,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(tx) = proxy_shutdown {
+                            let _ = tx.send(());
+                        }
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        return Err(CommandError::plain(err));
+                    }
+                };
+                let container_endpoint =
+                    broker.endpoint.replace("127.0.0.1", "host.docker.internal");
+                extra_ro_mounts.push(format!("{}:/run/waylode-signing:ro", signing_dir.display()));
+                for (k, v) in crate::isolation::git_signing_broker::signing_lane_env(
+                    &container_endpoint,
+                    &signing_token,
+                    broker.format,
+                    std::path::Path::new("/run/waylode-signing/waylode-git-sign"),
+                ) {
+                    container_env.insert(k, v);
+                }
+                signing_broker_shutdown = Some(broker.shutdown);
+            }
 
             if let Err(err) =
                 backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
@@ -5569,11 +5855,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     egress_proxy_addr,
                     env: container_env,
                     command: vec!["sleep".to_owned(), "infinity".to_owned()],
-                    extra_ro_mounts: Vec::new(),
+                    extra_ro_mounts,
                     use_linux_named_caches: true,
                 })
             {
                 if let Some(tx) = proxy_shutdown {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = signing_broker_shutdown {
                     let _ = tx.send(());
                 }
                 let _ = std::fs::remove_dir_all(&lane_root);
@@ -5585,6 +5874,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 isolated_git,
                 lane_root,
                 proxy_shutdown,
+                signing_broker_shutdown,
                 preserve_on_drop: false,
             })));
             let cli = backend.kind().cli_binary().unwrap_or("docker");
@@ -5768,6 +6058,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if let Some(ref proxy) = os_sandbox_proxy {
                 proxy.stop();
             }
+            if let Some(ref broker) = os_sandbox_signing_broker {
+                broker.stop();
+            }
             if let Some(observer) = &observer {
                 observer.spawn_failed(&session_id, reason.message());
             }
@@ -5862,6 +6155,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         isolation_posture,
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
+        os_sandbox_signing_broker: os_sandbox_signing_broker.clone(),
         last_output_ms: last_output_ms.clone(),
     };
 
@@ -5880,6 +6174,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             if let Some(ref proxy) = os_sandbox_proxy {
                 proxy.stop();
+            }
+            if let Some(ref broker) = os_sandbox_signing_broker {
+                broker.stop();
             }
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
@@ -6482,6 +6779,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(proxy) = entry.os_sandbox_proxy {
                             proxy.stop();
                         }
+                        if let Some(broker) = entry.os_sandbox_signing_broker {
+                            broker.stop();
+                        }
                     }
                     thread_orchestration.mark_ended(&sid_for_exit, payload.exit_code);
                     // After the last byte, before the exit: the page delivers
@@ -6512,6 +6812,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             if let Some(proxy) = entry.os_sandbox_proxy {
                 proxy.stop();
+            }
+            if let Some(broker) = entry.os_sandbox_signing_broker {
+                broker.stop();
             }
         }
         dead.store(true, Ordering::SeqCst);
@@ -9286,6 +9589,8 @@ mod tests {
             provider: None,
             egress_proxy_addr: None,
             degraded_reason: None,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         }
     }
 
@@ -15066,6 +15371,8 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
                 degraded_reason: None,
+                scoped_git_signing: false,
+                signing_broker_endpoint: None,
             };
 
             let proxy_override =
@@ -15185,6 +15492,8 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
             degraded_reason: None,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
@@ -15318,6 +15627,7 @@ mod tests {
             isolated_git: dirty_git,
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
+            signing_broker_shutdown: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut dirty_state);
@@ -15341,6 +15651,7 @@ mod tests {
             isolated_git: clean_git,
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
+            signing_broker_shutdown: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut clean_state);
