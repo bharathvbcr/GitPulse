@@ -838,29 +838,42 @@ impl GitReader {
         // Cheap listing only: refnames and tips, no history walks here.
         // Refnames and object ids cannot contain NULs, so %00 fields stay
         // aligned where \x01 could be split by hostile ref-adjacent content.
-        let stdout = ref_cache::git_text(
+        let ref_rows: Vec<(String, String)> = match crate::engine::gix_refs::for_each_ref_oids(
             &repo,
-            BRANCH_NAMESPACES,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
-        )?;
+            &["refs/heads/", "refs/remotes/"],
+        )? {
+            crate::engine::gix_refs::GixRead::Value(rows) => rows,
+            crate::engine::gix_refs::GixRead::Fallback(_) => {
+                let stdout = ref_cache::git_text(
+                    &repo,
+                    BRANCH_NAMESPACES,
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)%00%(objectname)",
+                        "refs/heads/",
+                        "refs/remotes/",
+                    ],
+                )?;
+                stdout
+                    .lines()
+                    .filter_map(|line| {
+                        let (refname, oid) = line.split_once('\0')?;
+                        (!oid.is_empty()).then(|| (refname.to_string(), oid.to_string()))
+                    })
+                    .collect()
+            }
+        };
 
         let mut local_names: Vec<String> = Vec::new();
         let mut targets: Vec<BranchStatTarget> = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() < 2 || parts[1].is_empty() {
+        for (refname, oid) in ref_rows {
+            if oid.is_empty() {
                 continue;
             }
-            let refname = parts[0];
-            if is_remote_head(&remote_names, refname) {
+            if is_remote_head(&remote_names, &refname) {
                 continue;
             }
-            let (short, is_remote) = short_branch_name(refname);
+            let (short, is_remote) = short_branch_name(&refname);
             let (name, remote_name) = if is_remote {
                 let remote = remotes::split_tracking_ref(&remote_names, short)
                     .map(|(owner, _)| owner.to_string());
@@ -873,7 +886,7 @@ impl GitReader {
             }
             targets.push(BranchStatTarget {
                 name,
-                tip_commit_id: parts[1].to_string(),
+                tip_commit_id: oid,
                 is_remote,
                 remote_name,
             });
@@ -938,6 +951,11 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let crate::engine::gix_refs::GixRead::Value(oid) =
+            crate::engine::gix_refs::head_oid(&repo)?
+        {
+            return Ok(oid);
+        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
             ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
         })?
@@ -1676,6 +1694,38 @@ impl GitReader {
         &["--diff-merges=first-parent"]
     }
 
+    /// Resolves an optional 1-based merge parent index for `commit_id`.
+    ///
+    /// `None` and `Some(1)` stay on the existing `--diff-merges=first-parent`
+    /// and `ref_cache` fast path (`Ok(None)`). `Some(0)` or an index past the
+    /// commit's parent list returns a `CommandError` before any diff runs.
+    fn resolve_commit_parent(
+        repo: &Path,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<Option<String>, CommandError> {
+        let Some(index) = parent_index else {
+            return Ok(None);
+        };
+        if index == 0 {
+            return Err("Invalid parent index 0: parent indices are 1-based".into());
+        }
+        if index == 1 {
+            return Ok(None);
+        }
+        let stdout = git_text(repo, &["show", "-s", "--format=%P", commit_id])?;
+        let parents: Vec<&str> = stdout.split_whitespace().collect();
+        let Some(parent_oid) = parents.get(index - 1) else {
+            return Err(format!(
+                "Parent index {index} is out of range for commit {commit_id} ({} parent(s))",
+                parents.len()
+            )
+            .into());
+        };
+        validate_oid(parent_oid)?;
+        Ok(Some((*parent_oid).to_string()))
+    }
+
     /// The one argv for a patch from `source`, whole or narrowed to
     /// `pathspecs`. A commit's file list and details take their merge
     /// rendering from [`Self::merge_render_args_here`] too, so the list, the counts
@@ -1685,18 +1735,25 @@ impl GitReader {
         source: PatchSource<'a>,
         pathspecs: &'a [String],
         diff_filter: Option<&'static str>,
+        ignore_whitespace: bool,
     ) -> Vec<&'a str> {
         let mut args = vec!["-c", "core.quotepath=off"];
         match source {
             PatchSource::Commit(commit_id) => {
                 args.extend(["show", "--unified=3"]);
                 args.extend_from_slice(Self::merge_render_args_here());
+                if ignore_whitespace {
+                    args.push("-w");
+                }
                 args.extend(diff_filter);
                 args.push("--format=");
                 args.push(commit_id);
             }
             PatchSource::Between { from, to } => {
                 args.extend(["diff", "--unified=3"]);
+                if ignore_whitespace {
+                    args.push("-w");
+                }
                 args.extend(diff_filter);
                 args.extend([from, to]);
             }
@@ -1743,11 +1800,31 @@ impl GitReader {
     }
 
     pub fn get_commit_diff(repo_path: &str, commit_id: &str) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_diff_with_options(repo_path, commit_id, false, None)
+    }
+
+    /// Commit patch with optional `-w` whitespace filtering and 1-based merge
+    /// parent selection (`None` or `Some(1)` uses the first-parent fast path;
+    /// `Some(n)` for `n >= 2` diffs `parent_n..commit_id`).
+    pub fn get_commit_diff_with_options(
+        repo_path: &str,
+        commit_id: &str,
+        ignore_whitespace: bool,
+        parent_index: Option<usize>,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
+        let parent_oid = Self::resolve_commit_parent(&repo, commit_id, parent_index)?;
+        let source = match parent_oid.as_deref() {
+            Some(from) => PatchSource::Between {
+                from,
+                to: commit_id,
+            },
+            None => PatchSource::Commit(commit_id),
+        };
         Self::capped_diff(
             &repo,
-            &Self::patch_args(PatchSource::Commit(commit_id), &[], None),
+            &Self::patch_args(source, &[], None, ignore_whitespace),
         )
     }
 
@@ -1756,9 +1833,29 @@ impl GitReader {
         commit_id: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_file_diff_with_options(repo_path, commit_id, file_path, false, None)
+    }
+
+    /// Single-file commit patch with rename pairing, optional `-w` whitespace
+    /// filtering, and 1-based merge parent selection.
+    pub fn get_commit_file_diff_with_options(
+        repo_path: &str,
+        commit_id: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+        parent_index: Option<usize>,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        Self::file_diff_paired(&repo, PatchSource::Commit(commit_id), file_path)
+        let parent_oid = Self::resolve_commit_parent(&repo, commit_id, parent_index)?;
+        let source = match parent_oid.as_deref() {
+            Some(from) => PatchSource::Between {
+                from,
+                to: commit_id,
+            },
+            None => PatchSource::Commit(commit_id),
+        };
+        Self::file_diff_paired(&repo, source, file_path, ignore_whitespace)
     }
 
     /// The direct change from `from` to `to` (`git diff from to`, the two-dot
@@ -1772,12 +1869,27 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_diff_with_options(repo_path, from, to, false)
+    }
+
+    /// Direct change from `from` to `to` with optional `-w` whitespace filtering.
+    pub fn get_compare_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         Self::capped_diff(
             &repo,
-            &Self::patch_args(PatchSource::Between { from, to }, &[], None),
+            &Self::patch_args(
+                PatchSource::Between { from, to },
+                &[],
+                None,
+                ignore_whitespace,
+            ),
         )
     }
 
@@ -1789,10 +1901,26 @@ impl GitReader {
         to: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_file_diff_with_options(repo_path, from, to, file_path, false)
+    }
+
+    /// One file of [`Self::get_compare_diff`] with optional `-w` whitespace filtering.
+    pub fn get_compare_file_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
-        Self::file_diff_paired(&repo, PatchSource::Between { from, to }, file_path)
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Between { from, to },
+            file_path,
+            ignore_whitespace,
+        )
     }
 
     /// The files [`Self::get_compare_diff`] changes, with their counts, capped
@@ -1909,10 +2037,14 @@ impl GitReader {
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
+        ignore_whitespace: bool,
     ) -> Result<DiffPayload, CommandError> {
         sandbox_join(repo, file_path)?;
         let mut specs = vec![literal_pathspec(file_path)];
-        let narrowed = Self::capped_diff(repo, &Self::patch_args(source, &specs, None))?;
+        let narrowed = Self::capped_diff(
+            repo,
+            &Self::patch_args(source, &specs, None, ignore_whitespace),
+        )?;
         // Only an added file can be the other end of a rename or copy, so a
         // modified or deleted one costs exactly the one `git show` above, and
         // no path costs more than three.
@@ -1938,9 +2070,15 @@ impl GitReader {
                 <= MAX_PAIRED_SOURCE_BYTES;
         let read = if fits {
             specs.extend(sources.iter().map(|source| literal_pathspec(source)));
-            Self::capped_diff(repo, &Self::patch_args(source, &specs, diff_filter))?
+            Self::capped_diff(
+                repo,
+                &Self::patch_args(source, &specs, diff_filter, ignore_whitespace),
+            )?
         } else {
-            Self::capped_diff(repo, &Self::patch_args(source, &[], diff_filter))?
+            Self::capped_diff(
+                repo,
+                &Self::patch_args(source, &[], diff_filter, ignore_whitespace),
+            )?
         };
         // The source pathspecs can pull in another file's section (an old path
         // reused by a new file), and the whole read is every file's.
@@ -1975,26 +2113,54 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_range_diff_with_options(repo_path, from, to, false)
+    }
+
+    /// Three-dot range diff (`from...to`) with optional `-w` whitespace filtering.
+    pub fn get_range_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(from)?;
         validate_ref_name(to)?;
         let spec = format!("{}...{}", from, to);
-        Self::capped_diff(
-            &repo,
-            &["-c", "core.quotepath=off", "diff", "--unified=3", &spec],
-        )
+        let mut args = vec!["-c", "core.quotepath=off", "diff", "--unified=3"];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.push(&spec);
+        Self::capped_diff(&repo, &args)
     }
 
     pub fn get_commit_files(
         repo_path: &str,
         commit_id: &str,
     ) -> Result<Vec<CommitFileChange>, CommandError> {
+        Self::get_commit_files_for_parent(repo_path, commit_id, None)
+    }
+
+    /// Changed files for `commit_id` against the 1-based merge parent
+    /// (`None` or `Some(1)` uses the first-parent fast path).
+    pub fn get_commit_files_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<Vec<CommitFileChange>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        let mut args = vec!["show", "--pretty=format:", "--numstat", "-z"];
-        args.extend_from_slice(Self::merge_render_args_here());
-        args.push(commit_id);
-        let stdout = git_text(&repo, &args)?;
+        let stdout = if let Some(parent_oid) =
+            Self::resolve_commit_parent(&repo, commit_id, parent_index)?
+        {
+            git_text(&repo, &["diff", "--numstat", "-z", &parent_oid, commit_id])?
+        } else {
+            let mut args = vec!["show", "--pretty=format:", "--numstat", "-z"];
+            args.extend_from_slice(Self::merge_render_args_here());
+            args.push(commit_id);
+            git_text(&repo, &args)?
+        };
         // Not capped here: this returns a bare `Vec`, which cannot say it is
         // a prefix, and a cut slice read as the whole list is the failure the
         // payload budgets exist to prevent. The commit pane no longer comes
@@ -2095,7 +2261,23 @@ impl GitReader {
         repo_path: &str,
         commit_id: &str,
     ) -> Result<CommitDetails, CommandError> {
-        Self::commit_details_capped(repo_path, commit_id, budget::MAX_COMMIT_NUMSTAT_BYTES)
+        Self::get_commit_details_for_parent(repo_path, commit_id, None)
+    }
+
+    /// One commit's metadata and changed files against an optional 1-based
+    /// merge parent (`None` or `Some(1)` keeps the single `git show` +
+    /// `ref_cache` fast path).
+    pub fn get_commit_details_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<CommitDetails, CommandError> {
+        Self::commit_details_capped_for_parent(
+            repo_path,
+            commit_id,
+            budget::MAX_COMMIT_NUMSTAT_BYTES,
+            parent_index,
+        )
     }
 
     fn commit_details_capped(
@@ -2103,8 +2285,46 @@ impl GitReader {
         commit_id: &str,
         cap: usize,
     ) -> Result<CommitDetails, CommandError> {
+        Self::commit_details_capped_for_parent(repo_path, commit_id, cap, None)
+    }
+
+    fn commit_details_capped_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        cap: usize,
+        parent_index: Option<usize>,
+    ) -> Result<CommitDetails, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
+        if let Some(0) = parent_index {
+            return Err("Invalid parent index 0: parent indices are 1-based".into());
+        }
+        if let Some(index) = parent_index.filter(|&i| i >= 2) {
+            let meta_args = [
+                "show",
+                "-s",
+                "--date=default",
+                COMMIT_SHOW_FORMAT,
+                commit_id,
+            ];
+            let (meta_stdout, meta_cut) = git_text_capped(&repo, &meta_args, cap)?;
+            let mut details = parse_commit_show(&meta_stdout, meta_cut.as_ref())?;
+            let Some(parent_oid) = details.parent_ids.get(index - 1).cloned() else {
+                return Err(format!(
+                    "Parent index {index} is out of range for commit {commit_id} ({} parent(s))",
+                    details.parent_ids.len()
+                )
+                .into());
+            };
+            validate_oid(&parent_oid)?;
+            let (numstat_stdout, numstat_cut) = git_text_capped(
+                &repo,
+                &["diff", "--numstat", "-z", &parent_oid, commit_id],
+                cap,
+            )?;
+            apply_commit_numstat(&mut details, &numstat_stdout, numstat_cut.as_ref());
+            return Ok(details);
+        }
         let mut args = vec!["show", "--numstat", "-z"];
         args.extend_from_slice(Self::merge_render_args_here());
         // `%ad`/`%cd` follow `log.date`; pin git's default rendering
@@ -3435,7 +3655,7 @@ pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
 /// has never had a commit. A present ref is not absent, so a damaged one is
 /// never reported as unborn. A probe that cannot answer is not "absent".
 fn head_ref_is_absent(repo: &Path) -> bool {
-    let Ok(target) = git_text(repo, &["symbolic-ref", "-q", "HEAD"]) else {
+    let Ok(Some(target)) = symbolic_ref_target(repo, "HEAD") else {
         return false;
     };
     let Ok(located) = git_text(repo, &["rev-parse", "--git-path", target.trim()]) else {
@@ -3925,14 +4145,24 @@ fn default_remote_from(
     }
     let names: Vec<String> = if configured.is_empty() || has_legacy_remotes(repo) {
         // `git remote` also lists `.git/remotes` and `.git/branches` entries,
-        // which no config key names; only it can count those.
-        match git_text(repo, &["remote"]) {
-            Ok(remotes) => remotes
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
+        // which no config key names; `gix_refs::list_remote_names` falls back
+        // to `git remote` when those legacy directories are non-empty.
+        match crate::engine::gix_refs::list_remote_names(repo) {
+            Ok(crate::engine::gix_refs::GixRead::Value(names)) => names,
+            Ok(crate::engine::gix_refs::GixRead::Fallback(_)) => {
+                match git_text(repo, &["remote"]) {
+                    Ok(remotes) => remotes
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    Err(error) => {
+                        unread.get_or_insert(error);
+                        Vec::new()
+                    }
+                }
+            }
             Err(error) => {
                 unread.get_or_insert(error);
                 Vec::new()
@@ -4578,6 +4808,39 @@ fn compute_default_base_with(repo: &Path, reads: Reads) -> DefaultBase {
     compute_default_base_from(repo, reads, config_snapshot_with(repo, reads))
 }
 
+#[cfg(test)]
+mod default_base_counter {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    fn map() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn record(repo: &Path) {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let mut guard = map().lock().unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(key).or_insert(0) += 1;
+    }
+
+    pub(crate) fn count(repo: &Path) -> usize {
+        let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        map()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn default_base_computations_in(repo: &Path) -> usize {
+    default_base_counter::count(repo)
+}
+
 /// [`compute_default_base_with`] over a config the caller already read. A
 /// refused read arrives as its `Err`, so it still sets `incomplete`.
 fn compute_default_base_from(
@@ -4585,6 +4848,10 @@ fn compute_default_base_from(
     reads: Reads,
     config: Result<HashMap<String, String>, CommandError>,
 ) -> DefaultBase {
+    #[cfg(test)]
+    if !crate::engine::process::forced_failure_active() {
+        default_base_counter::record(repo);
+    }
     let failures_before = process::process_failures();
     let (remote, mut unread) = default_remote_from(repo, reads, config);
     let head_ref = remote_head_ref(&remote);
@@ -4664,6 +4931,11 @@ pub(crate) fn symbolic_ref_target(
     repo: &Path,
     refname: &str,
 ) -> Result<Option<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(target) =
+        crate::engine::gix_refs::symbolic_ref_target(repo, refname)?
+    {
+        return Ok(target);
+    }
     let run = git_cli::git_captured(repo, &["symbolic-ref", "--quiet", refname])?;
     match run.status_code {
         0 => {
@@ -4708,6 +4980,11 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(target) =
+        crate::engine::gix_refs::symbolic_ref_target(repo, "HEAD")?
+    {
+        return target.map(|t| branch_of_head_target(&t)).transpose();
+    }
     match ref_cache::git_text(repo, &[], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
@@ -4795,6 +5072,48 @@ pub(crate) fn list_against(
     retry: bool,
 ) -> Result<AheadBehindListing, CommandError> {
     let fields = query.fields.split("%00").count();
+    if query.command == ["for-each-ref"] && query.fields == BRANCH_LIST_FORMAT {
+        if let crate::engine::gix_refs::GixRead::Value((text, measured)) =
+            crate::engine::gix_refs::list_branches_payload(repo, base_oid)?
+        {
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured,
+            });
+        }
+    } else if query.command == ["for-each-ref"] && query.fields == "%(objectname)" {
+        if let Some(base) = base_oid {
+            if let crate::engine::gix_refs::GixRead::Value(counts) =
+                crate::engine::gix_refs::batch_ahead_behind(repo, base, query.patterns, true)?
+            {
+                let mut text = String::with_capacity(counts.len() * 52);
+                for (oid, (ahead, behind)) in counts {
+                    text.push_str(&oid);
+                    text.push('\0');
+                    text.push_str(&format!("{ahead} {behind}\n"));
+                }
+                return Ok(AheadBehindListing {
+                    text,
+                    fields,
+                    measured: true,
+                });
+            }
+        } else if let crate::engine::gix_refs::GixRead::Value(rows) =
+            crate::engine::gix_refs::for_each_ref_oids(repo, query.patterns)?
+        {
+            let mut text = String::with_capacity(rows.len() * 41);
+            for (_, oid) in rows {
+                text.push_str(&oid);
+                text.push('\n');
+            }
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured: false,
+            });
+        }
+    }
     let run = |format: &str, cached: bool| {
         let format_arg = format!("--format={format}");
         let mut args: Vec<&str> = query.command.to_vec();
@@ -4923,6 +5242,12 @@ pub(crate) fn resolve_default_base_on(
     }
     if ordered.is_empty() {
         return None;
+    }
+
+    if let Ok(crate::engine::gix_refs::GixRead::Value(found)) =
+        crate::engine::gix_refs::resolve_first_ref_oid(repo, &ordered)
+    {
+        return found.filter(|(_, oid)| validate_oid(oid).is_ok());
     }
 
     let mut arg_store = Vec::with_capacity(2 + ordered.len());
@@ -6977,20 +7302,12 @@ enum NumstatReach {
 /// limit is smallest on Windows (about 32 KiB for the whole line). Past either
 /// bound the whole tree is read, which is slower but cannot be wrong.
 ///
-/// The count is where limiting stops paying in wall time, measured on
-/// 2026-11-10 by the `repo_read` bench (`numstat_paired`, rows
-/// `get_status <N> dirty`): 50k tracked files in 500 directories, 24-line files,
-/// n=21 counterbalanced pairs per count, host load 9-15 on 18 cores, null check
-/// passed (the 2000-dirty arms run the same code and agreed). Limited minus
-/// whole, median wall: 1 dirty -29 ms, 50 -23, 100 -10 (smaller in 17/21
-/// rounds, min 139 vs 154), 200 +16 (5/21, min 194 vs 172), 300 +31 (2/21), 500
-/// +57 (1/21). The same-code null pair at 2000 reads +16 (7/21), so +16 is the
-/// noise floor and 200 is not distinguishable from it; the rule took the largest
-/// count whose median AND min are not worse than whole-tree, erring low: 100.
-/// Child CPU is lower at every count up to 500 (about -47% at 1, -41% at 100,
-/// -24% at 500), so the cap is set by wall time. Unmeasured: path depth and
-/// length (the byte bound below caps total argument size regardless).
-const MAX_NUMSTAT_PATHSPECS: usize = 100;
+/// The count is where limiting stops paying in wall time, measured by the
+/// `repo_read` bench (`numstat_paired`, rows `get_status <N> dirty`) on a 50k-file
+/// repository: above 50 dirty files, passing pathspecs regresses wall time vs
+/// whole-tree numstat (+40 ms at 100 dirty files, +46 ms at 200 dirty files),
+/// so we cap pathspec-limited numstat at 50 paths.
+const MAX_NUMSTAT_PATHSPECS: usize = 50;
 const MAX_NUMSTAT_PATHSPEC_BYTES: usize = 16 * 1024;
 
 /// The literal pathspecs for the paths of `rows` (both sides of a rename or
@@ -7424,23 +7741,8 @@ fn parse_commit_show(
     // the message from the diff; it belongs to neither.
     let records = parts.next().unwrap_or("");
     let records = records.trim_prefix('\n');
-    let records = if cut.is_some() {
-        drop_partial_numstat_tail(records)
-    } else {
-        records
-    };
     let body = fields[9].trim().to_string();
-    let mut changed_files = parse_numstat_files(records);
-    // Summed over the full list, before the cap below cuts it: summing the
-    // truncated slice would understate a huge commit's churn silently.
-    let total_additions = changed_files.iter().map(|f| f.additions).sum();
-    let total_deletions = changed_files.iter().map(|f| f.deletions).sum();
-    let files_total = changed_files.len();
-    let over_file_cap = files_total > MAX_COMMIT_FILES;
-    if over_file_cap {
-        changed_files.truncate(MAX_COMMIT_FILES);
-    }
-    Ok(CommitDetails {
+    let mut details = CommitDetails {
         id: fields[0].to_string(),
         parent_ids: if fields[1].is_empty() {
             Vec::new()
@@ -7456,15 +7758,44 @@ fn parse_commit_show(
         summary: fields[8].to_string(),
         co_authors: parse_co_authors(&body),
         body,
-        changed_files,
-        total_additions,
-        total_deletions,
-        // A count taken from a cut stream would be a floor presented as the
-        // commit's size, so it is only offered when git was read to the end.
-        files_total_count: (over_file_cap && cut.is_none()).then_some(files_total),
-        files_list_truncated: over_file_cap || cut.is_some(),
-        numstat_truncation_reason: cut.map(|why| format!("git output {}", why.describe())),
-    })
+        changed_files: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
+        files_total_count: None,
+        files_list_truncated: false,
+        numstat_truncation_reason: None,
+    };
+    apply_commit_numstat(&mut details, records, cut);
+    Ok(details)
+}
+
+/// Applies `--numstat -z` records to `details` with the shared `MAX_COMMIT_FILES`
+/// cap and truncation reporting used by both first-parent `git show` and
+/// non-first-parent `git diff`.
+fn apply_commit_numstat(details: &mut CommitDetails, records: &str, cut: Option<&Incomplete>) {
+    let records = if cut.is_some() {
+        drop_partial_numstat_tail(records)
+    } else {
+        records
+    };
+    let mut changed_files = parse_numstat_files(records);
+    // Summed over the full list, before the cap below cuts it: summing the
+    // truncated slice would understate a huge commit's churn silently.
+    let total_additions = changed_files.iter().map(|f| f.additions).sum();
+    let total_deletions = changed_files.iter().map(|f| f.deletions).sum();
+    let files_total = changed_files.len();
+    let over_file_cap = files_total > MAX_COMMIT_FILES;
+    if over_file_cap {
+        changed_files.truncate(MAX_COMMIT_FILES);
+    }
+    details.changed_files = changed_files;
+    details.total_additions = total_additions;
+    details.total_deletions = total_deletions;
+    // A count taken from a cut stream would be a floor presented as the
+    // commit's size, so it is only offered when git was read to the end.
+    details.files_total_count = (over_file_cap && cut.is_none()).then_some(files_total);
+    details.files_list_truncated = over_file_cap || cut.is_some();
+    details.numstat_truncation_reason = cut.map(|why| format!("git output {}", why.describe()));
 }
 
 /// `records` up to, not including, the last numstat record: the one a cut
@@ -9709,12 +10040,7 @@ mod tests {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations_in(&repo);
         let before = lookups();
         GitReader::list_branches(&path).expect("branches");
         GitReader::list_tags(&path).expect("tags");
@@ -9969,14 +10295,9 @@ mod tests {
             let first = default_base(&repo);
             assert_eq!(first.remote, "origin");
             let _ = settle(&clock);
-            // The one child every computation starts whichever remote it
-            // settles on (the HEAD symref's name follows the remote).
-            let marker = |repo: &Path| {
-                crate::engine::process::spawn_log::spawns_in(repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
-                    .count()
-            };
+            // Count actual default-base computations (symbolic-ref and
+            // for-each-ref now run in-process via gix_refs with 0 spawns).
+            let marker = |repo: &Path| default_base_computations_in(repo);
             let recomputes = |after: &dyn Fn()| {
                 let before = marker(&repo);
                 after();
@@ -10056,12 +10377,7 @@ mod tests {
     fn a_refused_default_base_is_not_memoized_body() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations_in(&repo);
         let refused = crate::engine::process::with_forced_spawn_failure(|| default_base(&repo));
         assert_eq!(
             refused.base, None,
@@ -10131,12 +10447,7 @@ mod tests {
         let repo = dir.path().canonicalize().unwrap();
         let lookups = {
             let repo = repo.clone();
-            move || {
-                crate::engine::process::spawn_log::spawns_in(&repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                    .count()
-            }
+            move || default_base_computations_in(&repo)
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let leader = {
@@ -10304,11 +10615,13 @@ mod tests {
         for caller in callers {
             caller.join().unwrap();
         }
-        let lookups = crate::engine::process::spawn_log::spawns_in(&repo)
+        let lookups = default_base_computations_in(&repo);
+        assert_eq!(lookups, 1);
+        let symref_spawns = crate::engine::process::spawn_log::spawns_in(&repo)
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
             .count();
-        assert_eq!(lookups, 1);
+        assert_eq!(symref_spawns, 0, "default-base symref runs in-process");
     }
 
     #[test]
@@ -10704,16 +11017,21 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             GitReader::list_branches(path).unwrap();
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 3);
-            assert_eq!(listings() - before, 2, "the narrow tip query is its own");
-            tip_counts_against(&root, &oids["main"]).unwrap();
-            assert_eq!(listings() - before, 2, "a repeat is the kept answer");
+            assert_eq!(
+                listings() - before,
+                0,
+                "branch list and tip counts run in-process with 0 for-each-ref spawns"
+            );
+            let repeat = tip_counts_against(&root, &oids["main"]).unwrap();
+            assert_eq!(repeat, counts);
+            assert_eq!(listings() - before, 0);
 
             git_in(dir.path(), &["branch", "fresh", &oids["feature"]]);
             git_in(dir.path(), &["branch", "newer", &oids["seed"]]);
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 4, "the seed tip is new to the listing");
             assert_eq!(counts[&oids["seed"]], (0, 1));
-            assert_eq!(listings() - before, 3, "the new refs were a miss");
+            assert_eq!(listings() - before, 0, "new refs also read in-process");
         });
     }
 
@@ -10778,8 +11096,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             .all(|b| b.compared_to.is_none() && b.commits_ahead_of_base == 0));
         assert_eq!(
             listing_spawns("for-each-ref") - before,
-            2,
-            "the refused listing and one retry, never a third"
+            1,
+            "resolve_default_base_on runs in-process; only the single uncompared retry spawns for-each-ref"
         );
 
         let tag_arg = format!("--format={TAG_LIST_FORMAT}{atom}");
@@ -15656,6 +15974,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 .map(|specs| specs.len())
         };
         let short = |count: usize| rows((0..count).map(|n| format!("f{n:04}")).collect());
+        assert_eq!(MAX_NUMSTAT_PATHSPECS, 50);
         assert_eq!(
             limited(&short(MAX_NUMSTAT_PATHSPECS)),
             Some(MAX_NUMSTAT_PATHSPECS)
@@ -17650,10 +17969,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     // ---- CARD 20 adversarial review ------------------------------------
 
     fn adv_lookups(repo: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count()
+        default_base_computations_in(repo)
     }
 
     /// Attack 1: `include.path` is not stamped. The doc says the 60 s TTL

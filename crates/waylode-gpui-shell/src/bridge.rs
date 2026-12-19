@@ -718,6 +718,19 @@ pub fn format_event_push_script(event: &BridgeEvent) -> Result<String, serde_jso
     format_event_push_script_from_json(event.channel(), &payload)
 }
 
+/// Formats the JavaScript call evaluated on the `wry` webview to settle a
+/// pending `window.__WAYLODE_GPUI_BRIDGE__.dispatch` promise with the JSON
+/// envelope returned by [`DirectBridge::dispatch_wry_ipc`].
+///
+/// Validates that `reply_json` is syntactically valid JSON before embedding it
+/// so malformed payloads are rejected rather than evaluated as arbitrary script.
+pub fn format_ipc_reply_script(reply_json: &str) -> Result<String, serde_json::Error> {
+    let _ = serde_json::from_str::<serde::de::IgnoredAny>(reply_json)?;
+    Ok(format!(
+        "window.__WAYLODE_GPUI_BRIDGE__&&window.__WAYLODE_GPUI_BRIDGE__.__resolve({reply_json});"
+    ))
+}
+
 /// Initialization script injected into the `wry` webview before the Svelte bundle
 /// loads. Exposes `window.__WAYLODE_GPUI_BRIDGE__` so `src/lib/ipc/gpuiBridge.ts`
 /// transparently routes bridged commands and events without Tauri globals.
@@ -972,5 +985,33 @@ mod tests {
         for event in BRIDGED_EVENTS {
             assert!(script.contains(event), "init_script missing event {event}");
         }
+    }
+
+    #[test]
+    fn formats_ipc_reply_script_for_ok_and_error_envelopes_and_rejects_malformed_json() {
+        let bridge = DirectBridge::default();
+        let ok_reply =
+            bridge.dispatch_wry_ipc(r#"{"id":11,"cmd":"cmd_host_platform","args":null}"#);
+        let ok_script = format_ipc_reply_script(&ok_reply).expect("valid ok reply script");
+        assert_eq!(
+            ok_script,
+            format!(
+                "window.__WAYLODE_GPUI_BRIDGE__&&window.__WAYLODE_GPUI_BRIDGE__.__resolve({ok_reply});"
+            )
+        );
+
+        let err_reply = bridge.dispatch_wry_ipc(r#"{"id":12,"cmd":"cmd_unknown","args":{}}"#);
+        let err_script = format_ipc_reply_script(&err_reply).expect("valid err reply script");
+        assert!(err_script.starts_with(
+            "window.__WAYLODE_GPUI_BRIDGE__&&window.__WAYLODE_GPUI_BRIDGE__.__resolve("
+        ));
+        assert!(err_script.contains(r#""id":12"#));
+        assert!(err_script.contains(r#""ok":false"#));
+
+        let malformed_err = format_ipc_reply_script("{not-json");
+        assert!(
+            malformed_err.is_err(),
+            "malformed JSON must be rejected before script formatting"
+        );
     }
 }

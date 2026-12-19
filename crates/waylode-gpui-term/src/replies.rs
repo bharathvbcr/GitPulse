@@ -87,21 +87,6 @@ impl FrameProbe {
         self.running
     }
 
-    /// Records a live paint timestamp while the probe is active, skipping the
-    /// first paint after `start()` so stale pre-probe idle time is never
-    /// recorded as a frame interval. Returns whether the probe is still active.
-    pub fn record_paint_at(&mut self, now: Instant) -> bool {
-        if !self.running {
-            self.last_paint_at = None;
-            return false;
-        }
-        if let Some(prev) = self.last_paint_at.replace(now) {
-            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
-            self.record_frame_ms(interval_ms);
-        }
-        true
-    }
-
     /// Records a single frame interval (in ms) while the probe is active.
     pub fn record_frame_ms(&mut self, interval_ms: f64) {
         if self.running
@@ -110,6 +95,21 @@ impl FrameProbe {
             && self.intervals.len() < MAX_PROBE_INTERVALS
         {
             self.intervals.push(interval_ms);
+        }
+    }
+
+    /// Records a live GPU paint boundary timestamp while the probe is active.
+    ///
+    /// The first paint after `start()` establishes the baseline timestamp
+    /// (matching `src/lib/diagnostics/frameProbe.ts`) so idle time prior to
+    /// `frames-start` is never counted as a dropped frame.
+    pub fn record_paint_at(&mut self, now: Instant) {
+        if !self.running {
+            return;
+        }
+        if let Some(prev) = self.last_paint_at.replace(now) {
+            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            self.record_frame_ms(interval_ms);
         }
     }
 
@@ -461,30 +461,6 @@ mod tests {
     }
 
     #[test]
-    fn record_paint_at_skips_pre_start_gap_and_records_paint_intervals() {
-        use std::time::Duration;
-
-        let mut probe = FrameProbe::default();
-        let t0 = Instant::now();
-        // Paints while stopped are ignored.
-        assert!(!probe.record_paint_at(t0));
-
-        probe.start(Some(16.67));
-        // First paint after start establishes the baseline without recording a bogus idle gap.
-        let t1 = t0 + Duration::from_secs(10);
-        assert!(probe.record_paint_at(t1));
-        assert!(probe.record_paint_at(t1 + Duration::from_millis(16)));
-        assert!(probe.record_paint_at(t1 + Duration::from_millis(32)));
-        assert!(probe.record_paint_at(t1 + Duration::from_millis(62))); // 30 ms > 1.5 * 16.67
-
-        let stats = probe.stop().expect("paint intervals recorded");
-        assert_eq!(stats.intervals, 3);
-        assert_eq!(stats.dropped, 1);
-        assert!(stats.p50_ms >= 15.0 && stats.p50_ms <= 17.0);
-        assert!(stats.p95_ms >= 29.0 && stats.p95_ms <= 31.0);
-    }
-
-    #[test]
     fn replies_cover_dsr_da_color_and_size_queries() {
         let mut probe = FrameProbe::default();
         let ctx = QueryContext {
@@ -528,5 +504,29 @@ mod tests {
             TerminalQuery::TextAreaCells.format_reply(&ctx, &mut probe),
             Some(b"\x1b[8;30;100t".to_vec())
         );
+    }
+
+    #[test]
+    fn record_paint_at_ignores_first_paint_baseline_and_tracks_subsequent_intervals() {
+        use std::time::Duration;
+
+        let mut probe = FrameProbe::default();
+        let t0 = Instant::now();
+        // Inactive probe ignores paints.
+        probe.record_paint_at(t0);
+        assert!(probe.stop().is_none());
+
+        probe.start(Some(16.67));
+        // First paint sets baseline only (no interval recorded yet).
+        probe.record_paint_at(t0);
+        // Subsequent paints record paint-to-paint deltas.
+        probe.record_paint_at(t0 + Duration::from_millis(16));
+        probe.record_paint_at(t0 + Duration::from_millis(32));
+        probe.record_paint_at(t0 + Duration::from_millis(64));
+
+        let stats = probe.stop().expect("frame stats after 3 intervals");
+        assert_eq!(stats.intervals, 3);
+        assert_eq!(stats.dropped, 1);
+        assert!((stats.p50_ms - 16.0).abs() < 0.5);
     }
 }

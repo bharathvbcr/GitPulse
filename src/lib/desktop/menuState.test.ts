@@ -825,3 +825,28 @@ describe("createMenuPickGuard", () => {
     expect(createBranchLast()).toBe(false);
   });
 });
+
+describe("native menu accelerators from unified keymapStore", () => {
+  it("projects overridden global and Git workflow bindings into menu accelerators", () => {
+    const menu = buildMenuState(
+      loaded(),
+      prefs(),
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      0,
+      undefined,
+      [],
+      "macos",
+      {
+        "CmdOrCtrl+J": "palette.open",
+        "CmdOrCtrl+Alt+G": "git.push",
+      },
+    );
+    expect(menu.accelerators?.["palette"]).toBe("Super+J");
+    expect(menu.accelerators?.["push"]).toBe("Alt+Super+G");
+  });
+});

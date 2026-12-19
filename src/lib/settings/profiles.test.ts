@@ -220,4 +220,60 @@ describe("an imported keymap is judged on the real host", () => {
       expect(res.patch.keymapOverrides, os).toEqual({});
     }
   });
+
+  it("exports and round-trips unified keybindings while dropping invalid custom global chords", () => {
+    const doc = exportProfileDocument(get(interfaceStore), "Git Keyboard Profile", [], {
+      preset: "git-keyboard",
+      leaderKey: "Space",
+      keys: {
+        global: {
+          "CmdOrCtrl+J": "palette.open",
+          "CmdOrCtrl+Shift+G": "git.push",
+        },
+        diff: { s: "diff.stage_line" },
+        terminal: {},
+        tasks: {},
+        views: { history: { j: "git.graph_next", k: "git.graph_prev" } },
+        leader: { c: "git.quick_commit" },
+      },
+    });
+    expect(doc.settings.keybindings).toBeDefined();
+
+    const valid = validateProfileImport(doc, "macos");
+    expect(valid.ok).toBe(true);
+    expect(valid.keybindings?.preset).toBe("git-keyboard");
+    expect(valid.keybindings?.leaderKey).toBe("Space");
+    expect(valid.keybindings?.keys.global["CmdOrCtrl+J"]).toBe("palette.open");
+    expect(valid.keybindings?.keys.views.history).toEqual({ j: "git.graph_next", k: "git.graph_prev" });
+
+    // Invalid custom global chord (bare letter) is rejected and reported in skippedFields
+    const bad = validateProfileImport(
+      {
+        schema: PROFILE_SCHEMA_ID,
+        name: "Bad Keymap",
+        settings: {
+          keybindings: {
+            preset: "default",
+            leaderKey: "Space",
+            keys: {
+              global: {
+                A: "zen.toggle",
+                "CmdOrCtrl+J": "palette.open",
+              },
+              diff: {},
+              terminal: {},
+              tasks: {},
+              views: {},
+              leader: {},
+            },
+          },
+        },
+      },
+      "macos",
+    );
+    expect(bad.ok).toBe(true);
+    expect(bad.keybindings?.keys.global["A"]).toBeUndefined();
+    expect(bad.keybindings?.keys.global["CmdOrCtrl+J"]).toBe("palette.open");
+    expect(bad.skippedFields.some((f) => f.includes("zen.toggle"))).toBe(true);
+  });
 });
