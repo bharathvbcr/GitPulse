@@ -8,7 +8,7 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
-use crate::engine::git_cli::{git_captured, git_text, validate_repo};
+use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
@@ -16,10 +16,24 @@ use crate::engine::worktree::{
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "research-patch-fusion")]
+use crate::engine::process::DEFAULT_TIMEOUT;
+#[cfg(feature = "research-patch-fusion")]
+use crate::engine::research_patch_fusion::quarantine::resolve_tree_oid;
+#[cfg(feature = "research-patch-fusion")]
+use crate::engine::research_patch_fusion::{
+    fuse_candidates, materialize_fused_atoms_quarantined, merge_candidates_quarantined_retained,
+    require_runtime_flag, run_cross_verification, CandidateEvidence, CandidatePatch,
+    CrossCandidateVerifier, DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan,
+    TrustPolicy,
+};
+#[cfg(feature = "research-patch-fusion")]
+use std::time::Instant;
 
 /// Minimum candidate lanes required for a Best-of-N race.
 pub const MIN_RACE_CANDIDATES: usize = 2;
@@ -369,15 +383,203 @@ impl BestOfNRace {
     }
 }
 
-/// Coordinates Best-of-N candidate worktree races in memory.
+/// Coordinates Best-of-N candidate worktree races with durable per-repository
+/// JSON persistence under `<git-common-dir>/gitpulse/races/<race_id>.json`.
 #[derive(Default)]
 pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
+    hydrated_repos: Mutex<HashSet<PathBuf>>,
+}
+
+/// Summary of repository hydration and `.gitpulse/races/` worktree reconciliation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileRacesReport {
+    pub loaded_races: usize,
+    pub stale_candidates_marked: usize,
+    pub recovered_orphan_races: usize,
+    pub cleaned_empty_dirs: usize,
+}
+
+#[cfg(feature = "research-patch-fusion")]
+/// Which materialization path Study 007b fusion executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FusionMaterializationPath {
+    /// Non-conflicting multi-commit fusion via `ObjectQuarantine::open_stream`
+    /// (`git merge-tree --stdin --write-tree`) without atom-level index synthesis.
+    MergeTreeStreamFastPath,
+    /// Fallback atom-level index synthesis via `materialize_fused_atoms_quarantined`
+    /// after `merge-tree` reported hunk conflicts resolved by ECF.
+    AtomIndexFallback,
+    /// Single candidate fallback (fewer than two viable candidates or unresolvable conflict).
+    SingleCandidateFallback,
+}
+
+#[cfg(feature = "research-patch-fusion")]
+/// Evaluation telemetry produced by opt-in Study 007b race fusion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaceFusionEvaluation {
+    pub race_id: String,
+    pub base_oid: String,
+    pub candidate_ids: Vec<String>,
+    pub materialization_path: FusionMaterializationPath,
+    pub fused_tree_oid: Option<String>,
+    pub top_single_candidate_id: Option<String>,
+    pub top_single_tree_oid: Option<String>,
+    pub fused_differs_from_top_single: bool,
+    pub merge_tree_steps: usize,
+    pub merge_tree_conflict_paths: Vec<String>,
+    pub ecf_plan: Option<FusionPlan>,
+    pub cross_verification_triggered: bool,
+    pub cross_verification: Option<DualExecutionMatrix>,
+    pub fast_path_elapsed_ms: u64,
+    pub fallback_elapsed_ms: u64,
+    pub total_elapsed_ms: u64,
 }
 
 impl BestOfNCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a coordinator pre-hydrated from `<git-common-dir>/gitpulse/races/`
+    /// for `repo_path` and reconciled against `.gitpulse/races/`.
+    pub fn load_for_repo(repo_path: &str) -> Result<Self, CommandError> {
+        let coordinator = Self::new();
+        coordinator.hydrate_repo(repo_path)?;
+        Ok(coordinator)
+    }
+
+    /// Hydrates persisted races for `repo_path` from
+    /// `<git-common-dir>/gitpulse/races/*.json` and reconciles missing or
+    /// orphaned `.gitpulse/races/` worktrees.
+    pub fn hydrate_repo(&self, repo_path: &str) -> Result<ReconcileRacesReport, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let repo_canon = repo.to_string_lossy().into_owned();
+        let mut persisted = load_persisted_races(&repo)?;
+        let mut report = ReconcileRacesReport {
+            loaded_races: persisted.len(),
+            ..ReconcileRacesReport::default()
+        };
+
+        // Reconcile persisted races against on-disk candidate worktrees.
+        let mut dirty_races: Vec<BestOfNRace> = Vec::new();
+        for race in &mut persisted {
+            advance_race_seq_from_id(&race.id);
+            let mut modified = false;
+            let active = matches!(
+                race.status,
+                RaceStatus::Running | RaceStatus::ReadyForSelection
+            );
+            if active {
+                for cand in &mut race.candidates {
+                    if matches!(
+                        cand.status,
+                        CandidateStatus::Promoted | CandidateStatus::Retired
+                    ) {
+                        continue;
+                    }
+                    let wt_exists = Path::new(&cand.worktree_path).is_dir();
+                    if !wt_exists {
+                        if cand.status != CandidateStatus::Failed || cand.error.is_none() {
+                            cand.status = CandidateStatus::Failed;
+                            cand.error = Some(
+                                "Worktree directory is missing on disk; lane is stale.".to_string(),
+                            );
+                            report.stale_candidates_marked += 1;
+                            modified = true;
+                        }
+                    } else if cand.status == CandidateStatus::Verifying {
+                        // A previous verification was interrupted by restart.
+                        cand.status = CandidateStatus::Provisioned;
+                        modified = true;
+                    }
+                }
+            } else {
+                // Clean up empty leftover `.gitpulse/races/<race_id>` directory for
+                // completed/cancelled races if present.
+                let leftover = repo.join(".gitpulse").join("races").join(&race.id);
+                if remove_dir_if_empty(&leftover) {
+                    report.cleaned_empty_dirs += 1;
+                }
+            }
+            if modified {
+                dirty_races.push(race.clone());
+            }
+        }
+
+        // Insert persisted races into memory without clobbering newer in-memory state.
+        let tracked_ids: HashSet<String> = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for race in persisted {
+                guard.entry(race.id.clone()).or_insert(race);
+            }
+            guard
+                .values()
+                .filter(|r| Path::new(&r.repo_path) == repo.as_path())
+                .map(|r| r.id.clone())
+                .collect()
+        };
+
+        for race in &dirty_races {
+            let _ = save_race(race);
+        }
+
+        // Reconcile `.gitpulse/races/` on disk so zero orphaned worktrees stay untracked.
+        let races_worktree_root = repo.join(".gitpulse").join("races");
+        if let Ok(entries) = std::fs::read_dir(&races_worktree_root) {
+            for entry in entries.flatten() {
+                let race_dir = entry.path();
+                if !race_dir.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = race_dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if tracked_ids.contains(dir_name) {
+                    continue;
+                }
+                if remove_dir_if_empty(&race_dir) {
+                    report.cleaned_empty_dirs += 1;
+                    continue;
+                }
+                if let Some(recovered) =
+                    recover_orphaned_race_dir(&repo, &repo_canon, dir_name, &race_dir)
+                {
+                    advance_race_seq_from_id(&recovered.id);
+                    let _ = save_race(&recovered);
+                    self.races
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(recovered.id.clone())
+                        .or_insert(recovered);
+                    report.recovered_orphan_races += 1;
+                }
+            }
+        }
+
+        self.hydrated_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo);
+        Ok(report)
+    }
+
+    fn hydrate_repo_if_needed(&self, repo_path: &str) {
+        let Ok(repo) = validate_repo(repo_path) else {
+            return;
+        };
+        let already = self
+            .hydrated_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&repo);
+        if !already {
+            let _ = self.hydrate_repo(repo_path);
+        }
     }
 
     /// Creates `N` isolated candidate worktrees stacked on the repository's
@@ -530,6 +732,7 @@ impl BestOfNCoordinator {
             winner_id: None,
             candidates,
         };
+        save_race(&race)?;
         self.races
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -539,6 +742,9 @@ impl BestOfNCoordinator {
 
     /// Lists races (optionally filtered to `repo_path`), newest first.
     pub fn list_races(&self, repo_path: Option<&str>) -> Vec<BestOfNRace> {
+        if let Some(p) = repo_path {
+            self.hydrate_repo_if_needed(p);
+        }
         let filter_canon = repo_path.and_then(|p| validate_repo(p).ok());
         let guard = self
             .races
@@ -630,7 +836,10 @@ impl BestOfNCoordinator {
         {
             race.status = RaceStatus::ReadyForSelection;
         }
-        Ok(race.clone())
+        let updated = race.clone();
+        drop(guard);
+        save_race(&updated)?;
+        Ok(updated)
     }
 
     /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
@@ -640,7 +849,7 @@ impl BestOfNCoordinator {
         race_id: &str,
         candidate_id: &str,
     ) -> Result<ComparisonMatrix, CommandError> {
-        let (wt_path, prompt, base_oid) = {
+        let (repo_path, wt_path, prompt, base_oid, snapshot) = {
             let mut guard = self
                 .races
                 .lock()
@@ -648,6 +857,7 @@ impl BestOfNCoordinator {
             let race = guard.get_mut(race_id).ok_or_else(|| {
                 CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
             })?;
+            let repo_path = race.repo_path.clone();
             let prompt = race.prompt.clone();
             let cand = race
                 .candidates
@@ -657,8 +867,17 @@ impl BestOfNCoordinator {
                     CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
                 })?;
             cand.status = CandidateStatus::Verifying;
-            (cand.worktree_path.clone(), prompt, cand.base_oid.clone())
+            (
+                repo_path,
+                cand.worktree_path.clone(),
+                prompt,
+                cand.base_oid.clone(),
+                race.clone(),
+            )
         };
+        let repo = validate_repo(&repo_path)?;
+        crate::repository_trust::require(&repo)?;
+        let _ = save_race(&snapshot);
 
         let report = run_ci_local_for(&wt_path, Some(&prompt))?;
         let diff =
@@ -675,45 +894,51 @@ impl BestOfNCoordinator {
         report: &CiLocalReport,
         diff_override: Option<DiffMetrics>,
     ) -> Result<ComparisonMatrix, CommandError> {
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let race = guard
-            .get_mut(race_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
-        let cand = race
-            .candidates
-            .iter_mut()
-            .find(|c| c.id == candidate_id)
-            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
+        let (updated, matrix) = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let race = guard.get_mut(race_id).ok_or_else(|| {
+                CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
+            })?;
+            let cand = race
+                .candidates
+                .iter_mut()
+                .find(|c| c.id == candidate_id)
+                .ok_or_else(|| {
+                    CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
+                })?;
 
-        let ci = CiVerdictSummary::from_report(report);
-        if let Some(diff) = diff_override {
-            cand.metrics.diff = diff;
-        }
-        cand.metrics.ci = Some(ci.clone());
-        if cand.metrics.duration_ms == 0 {
-            cand.metrics.duration_ms = report.total_duration_ms;
-        }
-        cand.status = if ci.all_passed {
-            CandidateStatus::Completed
-        } else {
-            CandidateStatus::Failed
+            let ci = CiVerdictSummary::from_report(report);
+            if let Some(diff) = diff_override {
+                cand.metrics.diff = diff;
+            }
+            cand.metrics.ci = Some(ci.clone());
+            if cand.metrics.duration_ms == 0 {
+                cand.metrics.duration_ms = report.total_duration_ms;
+            }
+            cand.status = if ci.all_passed {
+                CandidateStatus::Completed
+            } else {
+                CandidateStatus::Failed
+            };
+            cand.score = score_candidate(&cand.metrics);
+
+            if race.candidates.iter().all(|c| {
+                matches!(
+                    c.status,
+                    CandidateStatus::Completed | CandidateStatus::Failed
+                )
+            }) && race.status == RaceStatus::Running
+            {
+                race.status = RaceStatus::ReadyForSelection;
+            }
+
+            (race.clone(), build_comparison_matrix(race))
         };
-        cand.score = score_candidate(&cand.metrics);
-
-        if race.candidates.iter().all(|c| {
-            matches!(
-                c.status,
-                CandidateStatus::Completed | CandidateStatus::Failed
-            )
-        }) && race.status == RaceStatus::Running
-        {
-            race.status = RaceStatus::ReadyForSelection;
-        }
-
-        Ok(build_comparison_matrix(race))
+        save_race(&updated)?;
+        Ok(matrix)
     }
 
     /// Produces a deterministic comparison matrix ranking every candidate lane.
@@ -791,20 +1016,33 @@ impl BestOfNCoordinator {
             retired.push(retire_candidate_lane(&race.repo_path, loser));
         }
 
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Promoted;
-            stored.winner_id = Some(winner.id.clone());
-            for cand in &mut stored.candidates {
-                if cand.id == winner.id {
-                    cand.status = CandidateStatus::Promoted;
-                } else {
-                    cand.status = CandidateStatus::Retired;
+        let updated = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stored) = guard.get_mut(race_id) {
+                stored.status = RaceStatus::Promoted;
+                stored.winner_id = Some(winner.id.clone());
+                for cand in &mut stored.candidates {
+                    if cand.id == winner.id {
+                        cand.status = CandidateStatus::Promoted;
+                    } else {
+                        cand.status = CandidateStatus::Retired;
+                    }
                 }
+                Some(stored.clone())
+            } else {
+                None
             }
+        };
+        if let Some(stored) = updated {
+            save_race(&stored)?;
+            let race_dir = Path::new(&stored.repo_path)
+                .join(".gitpulse")
+                .join("races")
+                .join(&stored.id);
+            let _ = remove_dir_if_empty(&race_dir);
         }
 
         Ok(PromotionReport {
@@ -831,18 +1069,473 @@ impl BestOfNCoordinator {
                 retired.push(retire_candidate_lane(&race.repo_path, cand));
             }
         }
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Cancelled;
-            for cand in &mut stored.candidates {
-                cand.status = CandidateStatus::Retired;
+        let updated = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stored) = guard.get_mut(race_id) {
+                stored.status = RaceStatus::Cancelled;
+                for cand in &mut stored.candidates {
+                    cand.status = CandidateStatus::Retired;
+                }
+                Some(stored.clone())
+            } else {
+                None
             }
+        };
+        if let Some(stored) = updated {
+            save_race(&stored)?;
+            let race_dir = Path::new(&stored.repo_path)
+                .join(".gitpulse")
+                .join("races")
+                .join(&stored.id);
+            let _ = remove_dir_if_empty(&race_dir);
         }
         Ok(retired)
     }
+
+    /// Opt-in Study 007b PatchFusion evaluation hook for a live Best-of-N race.
+    ///
+    /// Double-gated: compiled only when `--features research-patch-fusion` is
+    /// enabled and refused at runtime unless `WAYLODE_RESEARCH_PATCH_FUSION=1`
+    /// is set. Fast-paths non-conflicting multi-commit fusion through
+    /// `ObjectQuarantine::open_stream` (`merge_candidates_quarantined_retained`)
+    /// and invokes `materialize_fused_atoms_quarantined` only when `merge-tree`
+    /// reports hunk conflicts resolved by ECF. Never mutates the main repository
+    /// ODB, branch refs, or active checkout, and never auto-promotes.
+    #[cfg(feature = "research-patch-fusion")]
+    pub fn evaluate_race_fusion(
+        &self,
+        race_id: &str,
+        config: &FusionConfig,
+        trust: Option<TrustPolicy>,
+        mut verifier: Option<&mut CrossCandidateVerifier<'_>>,
+    ) -> Result<RaceFusionEvaluation, CommandError> {
+        require_runtime_flag().map_err(|e| CommandError::plain(e.to_string()))?;
+
+        let total_start = Instant::now();
+        let race = self.get_race(race_id)?;
+        let repo = validate_repo(&race.repo_path)?;
+        crate::repository_trust::require(&repo)?;
+
+        let matrix = build_comparison_matrix(&race);
+        let top_single_candidate_id = matrix.recommended_winner_id.clone();
+
+        // Collect active/completed candidates and their commit OIDs.
+        let mut eligible: Vec<(&CandidateLane, String)> = Vec::new();
+        for cand in &race.candidates {
+            if matches!(cand.status, CandidateStatus::Retired) {
+                continue;
+            }
+            let oid = resolve_candidate_head_oid(&repo, cand)?;
+            eligible.push((cand, oid));
+        }
+
+        let top_single_tree_oid = top_single_candidate_id
+            .as_deref()
+            .and_then(|top_id| eligible.iter().find(|(c, _)| c.id == top_id))
+            .and_then(|(_, oid)| resolve_tree_oid(&repo, oid).ok());
+
+        let candidate_ids: Vec<String> = eligible.iter().map(|(c, _)| c.id.clone()).collect();
+        if eligible.len() < 2 {
+            return Ok(RaceFusionEvaluation {
+                race_id: race.id,
+                base_oid: race.base_oid,
+                candidate_ids,
+                materialization_path: FusionMaterializationPath::SingleCandidateFallback,
+                fused_tree_oid: top_single_tree_oid.clone(),
+                top_single_candidate_id,
+                top_single_tree_oid,
+                fused_differs_from_top_single: false,
+                merge_tree_steps: 0,
+                merge_tree_conflict_paths: Vec::new(),
+                ecf_plan: None,
+                cross_verification_triggered: false,
+                cross_verification: None,
+                fast_path_elapsed_ms: 0,
+                fallback_elapsed_ms: 0,
+                total_elapsed_ms: total_start.elapsed().as_millis() as u64,
+            });
+        }
+
+        // Fast path: fold candidate commits via `ObjectQuarantine::open_stream`
+        // (`git merge-tree --stdin --write-tree`) without atom-level index synthesis.
+        let candidate_oids: Vec<String> = eligible.iter().map(|(_, oid)| oid.clone()).collect();
+        let fast_start = Instant::now();
+        let retained_merge = merge_candidates_quarantined_retained(
+            &repo,
+            &race.base_oid,
+            &candidate_oids,
+            DEFAULT_TIMEOUT,
+        )
+        .map_err(|e| CommandError::plain(e.to_string()))?;
+        let fast_path_elapsed_ms = fast_start.elapsed().as_millis() as u64;
+
+        let merge_tree_steps = retained_merge.result.steps;
+        let merge_tree_conflict_paths = retained_merge.result.conflict_paths.clone();
+
+        let mut fallback_elapsed_ms = 0u64;
+        let mut ecf_plan: Option<FusionPlan> = None;
+        let mut parsed_patches: Option<Vec<CandidatePatch>> = None;
+        let mut atom_materialization = None;
+
+        let (materialization_path, fused_tree_oid, fused_quarantine_dir) =
+            if retained_merge.result.clean {
+                (
+                    FusionMaterializationPath::MergeTreeStreamFastPath,
+                    retained_merge.result.tree_oid.clone(),
+                    retained_merge.quarantine_dir().map(Path::to_path_buf),
+                )
+            } else {
+                // `merge-tree` reported conflicts: run deterministic edit-atom ECF and
+                // invoke `materialize_fused_atoms_quarantined` only if ECF resolves them.
+                let fallback_start = Instant::now();
+                let (patches, evidence) =
+                    build_candidate_patches(&repo, &race.base_oid, &eligible)?;
+                let decision = fuse_candidates(&patches, &evidence, config)
+                    .map_err(|e| CommandError::plain(e.to_string()))?;
+                ecf_plan = Some(decision.plan.clone());
+                parsed_patches = Some(patches);
+
+                let outcome = match &decision.plan.outcome {
+                    FusionOutcome::Fused if !decision.selected_by_path.is_empty() => {
+                        let mat = materialize_fused_atoms_quarantined(
+                            &repo,
+                            &race.base_oid,
+                            &decision.selected_by_path,
+                        )
+                        .map_err(|e| CommandError::plain(e.to_string()))?;
+                        let tree = mat.tree_oid.clone();
+                        let qdir = mat.quarantine_dir().to_path_buf();
+                        atom_materialization = Some(mat);
+                        (
+                            FusionMaterializationPath::AtomIndexFallback,
+                            Some(tree),
+                            Some(qdir),
+                        )
+                    }
+                    _ => (
+                        FusionMaterializationPath::SingleCandidateFallback,
+                        top_single_tree_oid.clone(),
+                        None,
+                    ),
+                };
+                fallback_elapsed_ms = fallback_start.elapsed().as_millis() as u64;
+                outcome
+            };
+
+        let fused_differs_from_top_single =
+            fused_tree_oid.is_some() && fused_tree_oid != top_single_tree_oid;
+        let passing_base_ci_count = eligible
+            .iter()
+            .filter(|(c, _)| c.score.ci_passed == Some(true))
+            .count();
+
+        // Requirement 8: trigger opt-in cross-candidate test execution only when
+        // >= 2 candidates pass base CI or when the fused candidate differs from
+        // the top single candidate.
+        let should_cross_verify = passing_base_ci_count >= 2 || fused_differs_from_top_single;
+        let mut cross_verification_triggered = false;
+        let mut cross_verification = None;
+
+        if should_cross_verify {
+            if let (Some(trust_policy), Some(verifier_fn)) = (trust, verifier.as_deref_mut()) {
+                let patches = match parsed_patches {
+                    Some(p) => p,
+                    None => build_candidate_patches(&repo, &race.base_oid, &eligible)?.0,
+                };
+                let mut solution_trees: Vec<(String, String, Option<PathBuf>)> = Vec::new();
+                for (cand, oid) in &eligible {
+                    let tree = resolve_tree_oid(&repo, oid)
+                        .map_err(|e| CommandError::plain(e.to_string()))?;
+                    solution_trees.push((cand.id.clone(), tree, None));
+                }
+                if fused_differs_from_top_single {
+                    if let Some(ref fused_oid) = fused_tree_oid {
+                        solution_trees.push((
+                            "fused".to_string(),
+                            fused_oid.clone(),
+                            fused_quarantine_dir.clone(),
+                        ));
+                    }
+                }
+                let dual_matrix = run_cross_verification(
+                    &repo,
+                    trust_policy,
+                    &patches,
+                    &solution_trees,
+                    verifier_fn,
+                )
+                .map_err(|e| CommandError::plain(e.to_string()))?;
+                cross_verification_triggered = true;
+                cross_verification = Some(dual_matrix);
+            }
+        }
+
+        // Keep quarantines alive until after optional cross-verification finishes.
+        drop(atom_materialization);
+        drop(retained_merge);
+
+        Ok(RaceFusionEvaluation {
+            race_id: race.id,
+            base_oid: race.base_oid,
+            candidate_ids,
+            materialization_path,
+            fused_tree_oid,
+            top_single_candidate_id,
+            top_single_tree_oid,
+            fused_differs_from_top_single,
+            merge_tree_steps,
+            merge_tree_conflict_paths,
+            ecf_plan,
+            cross_verification_triggered,
+            cross_verification,
+            fast_path_elapsed_ms,
+            fallback_elapsed_ms,
+            total_elapsed_ms: total_start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn validate_race_id(race_id: &str) -> Result<(), CommandError> {
+    if race_id.is_empty()
+        || race_id.len() > 128
+        || !race_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CommandError::plain(format!(
+            "Invalid Best-of-N race id '{race_id}'."
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_race_store_dir(repo: &Path) -> Result<PathBuf, CommandError> {
+    let common = resolve_git_common_dir(repo)?;
+    Ok(common.join("gitpulse").join("races"))
+}
+
+/// Resolves `<git-common-dir>/gitpulse/races/<race_id>.json` safely.
+pub fn resolve_race_path(repo_path: &str, race_id: &str) -> Result<PathBuf, CommandError> {
+    validate_race_id(race_id)?;
+    let repo = validate_repo(repo_path)?;
+    Ok(resolve_race_store_dir(&repo)?.join(format!("{race_id}.json")))
+}
+
+/// Atomically persists a [`BestOfNRace`] under
+/// `<git-common-dir>/gitpulse/races/<race_id>.json`.
+pub fn save_race(race: &BestOfNRace) -> Result<PathBuf, CommandError> {
+    let path = resolve_race_path(&race.repo_path, &race.id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CommandError::plain(format!(
+                "Failed to create Best-of-N race store {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let json = serde_json::to_string_pretty(race)
+        .map_err(|e| CommandError::plain(format!("Failed to serialize Best-of-N race: {e}")))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json.as_bytes()).map_err(|e| {
+        CommandError::plain(format!(
+            "Failed to write temporary race file {}: {e}",
+            tmp.display()
+        ))
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        CommandError::plain(format!(
+            "Failed to persist Best-of-N race {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
+}
+
+fn load_persisted_races(repo: &Path) -> Result<Vec<BestOfNRace>, CommandError> {
+    let dir = resolve_race_store_dir(repo)?;
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(race) = serde_json::from_str::<BestOfNRace>(&raw) {
+                out.push(race);
+            }
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+    Ok(out)
+}
+
+fn advance_race_seq_from_id(race_id: &str) {
+    if let Some(seq_str) = race_id.rsplit('-').next() {
+        if let Ok(seq) = seq_str.parse::<u64>() {
+            let next = seq.saturating_add(1);
+            RACE_SEQ.fetch_max(next, Ordering::Relaxed);
+        }
+    }
+}
+
+fn remove_dir_if_empty(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    if entries.next().is_none() {
+        std::fs::remove_dir(dir).is_ok()
+    } else {
+        false
+    }
+}
+
+fn recover_orphaned_race_dir(
+    repo: &Path,
+    repo_canon: &str,
+    dir_name: &str,
+    race_dir: &Path,
+) -> Option<BestOfNRace> {
+    if validate_race_id(dir_name).is_err() {
+        return None;
+    }
+    let entries = std::fs::read_dir(race_dir).ok()?;
+    let base_oid = git_text(repo, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let base_branch = git_text(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "main".to_string());
+
+    let mut candidates = Vec::new();
+    let mut child_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    child_dirs.sort();
+
+    for (idx, wt_dir) in child_dirs.into_iter().enumerate() {
+        // Only recover directories that look like git worktrees (`.git` file/dir).
+        if !wt_dir.join(".git").exists() {
+            continue;
+        }
+        let dir_label = wt_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("orphan")
+            .to_string();
+        let branch = git_text(&wt_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| format!("race/{dir_name}/{dir_label}"));
+        let cand_id = format!("cand-{}", idx + 1);
+        let diff = if !base_oid.is_empty() {
+            compute_worktree_diff_metrics(&wt_dir, &base_oid).unwrap_or_default()
+        } else {
+            DiffMetrics::default()
+        };
+        let metrics = CandidateMetrics {
+            diff,
+            ..CandidateMetrics::default()
+        };
+        let score = score_candidate(&metrics);
+        candidates.push(CandidateLane {
+            id: cand_id,
+            label: dir_label,
+            provider: "recovered".to_string(),
+            model: None,
+            branch,
+            worktree_path: wt_dir.to_string_lossy().into_owned(),
+            base_oid: base_oid.clone(),
+            status: CandidateStatus::Provisioned,
+            metrics,
+            score,
+            error: Some("Recovered orphaned race worktree after restart.".to_string()),
+        });
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let created_at_ms = now_ms();
+    Some(BestOfNRace {
+        id: dir_name.to_string(),
+        repo_path: repo_canon.to_string(),
+        title: format!("Recovered race {dir_name}"),
+        prompt: "Recovered from orphaned .gitpulse/races worktrees.".to_string(),
+        base_branch,
+        base_oid,
+        created_at: created_at_ms.to_string(),
+        created_at_ms,
+        status: RaceStatus::ReadyForSelection,
+        winner_id: None,
+        candidates,
+    })
+}
+
+#[cfg(feature = "research-patch-fusion")]
+fn resolve_candidate_head_oid(repo: &Path, cand: &CandidateLane) -> Result<String, CommandError> {
+    let wt = Path::new(&cand.worktree_path);
+    if wt.is_dir() {
+        if let Ok(oid) = git_text(wt, &["rev-parse", "--verify", "HEAD"]) {
+            let trimmed = oid.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    let oid = git_text(repo, &["rev-parse", "--verify", &cand.branch])?;
+    Ok(oid.trim().to_string())
+}
+
+#[cfg(feature = "research-patch-fusion")]
+fn build_candidate_patches(
+    repo: &Path,
+    base_oid: &str,
+    eligible: &[(&CandidateLane, String)],
+) -> Result<(Vec<CandidatePatch>, BTreeMap<String, CandidateEvidence>), CommandError> {
+    let mut patches = Vec::with_capacity(eligible.len());
+    let mut evidence = BTreeMap::new();
+    for (cand, oid) in eligible {
+        let out = git_captured(
+            repo,
+            &["diff", "--no-ext-diff", "--unified=3", base_oid, oid],
+        )?;
+        if !out.success {
+            return Err(CommandError::plain(format!(
+                "git diff {base_oid}..{oid} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let diff_text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let patch = CandidatePatch::from_diff(
+            cand.id.clone(),
+            base_oid.to_string(),
+            Some(oid.clone()),
+            diff_text,
+            cand.metrics.clone(),
+        )
+        .map_err(|e| CommandError::plain(e.to_string()))?;
+        patches.push(patch);
+        evidence.insert(
+            cand.id.clone(),
+            CandidateEvidence {
+                base_tests_passed: cand.metrics.ci.as_ref().map(|ci| ci.all_passed),
+                ..CandidateEvidence::default()
+            },
+        );
+    }
+    Ok((patches, evidence))
 }
 
 fn retire_candidate_lane(repo_path: &str, cand: &CandidateLane) -> RetiredCandidateOutcome {
@@ -1050,7 +1743,7 @@ pub async fn cmd_best_of_n_promote(
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
 /// and returns the updated comparison matrix.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_verify(
     race_id: String,
     candidate_id: String,
@@ -1063,7 +1756,7 @@ pub async fn cmd_best_of_n_verify(
 
 /// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
     crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await
 }
@@ -1311,5 +2004,145 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn persisted_race_survives_coordinator_restart_with_intact_state() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Persist across restart",
+                "Add helper function",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Claude".into(),
+                        provider: "claude".into(),
+                        model: Some("sonnet".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Codex".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 7 }\n").unwrap();
+        git(&c1_wt, &["add", "."]);
+        git(&c1_wt, &["commit", "-qm", "c1 change"]);
+        coordinator
+            .record_candidate_run(&race.id, "cand-1", 3_200, 0.03, None)
+            .unwrap();
+        let matrix_before = coordinator
+            .record_candidate_verification(&race.id, "cand-1", &ci_report(4, 0, 1_200), None)
+            .unwrap();
+
+        let persisted_path = resolve_race_path(&root_str, &race.id).unwrap();
+        assert!(
+            persisted_path.is_file(),
+            "race JSON should exist at {}",
+            persisted_path.display()
+        );
+
+        // Simulate app restart with a fresh coordinator.
+        drop(coordinator);
+        let restarted = BestOfNCoordinator::new();
+        let listed = restarted.list_races(Some(&root_str));
+        assert_eq!(listed.len(), 1);
+        let loaded = &listed[0];
+        assert_eq!(loaded.id, race.id);
+        assert_eq!(loaded.title, "Persist across restart");
+        assert_eq!(loaded.candidates.len(), 2);
+        assert_eq!(loaded.candidates[0].status, CandidateStatus::Completed);
+        assert_eq!(loaded.candidates[0].score.ci_passed, Some(true));
+        assert_eq!(
+            loaded.candidates[0].worktree_path,
+            race.candidates[0].worktree_path
+        );
+        assert_eq!(loaded.candidates[1].status, CandidateStatus::Provisioned);
+
+        let matrix_after = restarted.comparison_matrix(&race.id).unwrap();
+        assert_eq!(
+            matrix_after.recommended_winner_id,
+            matrix_before.recommended_winner_id
+        );
+        assert_eq!(matrix_after.rows[0].candidate_id, "cand-1");
+        assert_eq!(matrix_after.rows[0].score, matrix_before.rows[0].score);
+    }
+
+    #[test]
+    fn hydrate_reconciles_missing_worktrees_and_orphaned_race_dirs() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Reconcile test",
+                "Test worktree reconciliation",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        // Remove candidate 2's worktree directory behind the coordinator's back.
+        std::fs::remove_dir_all(&race.candidates[1].worktree_path).unwrap();
+
+        // Create an orphaned race worktree under `.gitpulse/races/race-orphan-99/`.
+        let orphan_wt = root
+            .join(".gitpulse")
+            .join("races")
+            .join("race-orphan-99")
+            .join("cand-1-orphan");
+        std::fs::create_dir_all(orphan_wt.parent().unwrap()).unwrap();
+        add_worktree_extended(
+            &root_str,
+            &orphan_wt.to_string_lossy(),
+            Some("race/race-orphan-99/cand-1-orphan"),
+            Some(&race.base_oid),
+            false,
+            false,
+            false,
+        )
+        .expect("create orphan worktree");
+
+        drop(coordinator);
+        let restarted = BestOfNCoordinator::new();
+        let report = restarted.hydrate_repo(&root_str).expect("hydrate");
+        assert_eq!(report.loaded_races, 1);
+        assert_eq!(report.stale_candidates_marked, 1);
+        assert_eq!(report.recovered_orphan_races, 1);
+
+        let loaded = restarted.get_race(&race.id).unwrap();
+        assert_eq!(loaded.candidates[0].status, CandidateStatus::Provisioned);
+        assert_eq!(loaded.candidates[1].status, CandidateStatus::Failed);
+        assert!(loaded.candidates[1].error.is_some());
+
+        let orphan = restarted
+            .get_race("race-orphan-99")
+            .expect("orphan race recovered");
+        assert_eq!(orphan.candidates.len(), 1);
+        assert!(resolve_race_path(&root_str, "race-orphan-99")
+            .unwrap()
+            .is_file());
     }
 }

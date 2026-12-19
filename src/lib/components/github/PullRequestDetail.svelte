@@ -23,7 +23,16 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    CheckRunAnnotationsReport,
+    PrMergeMethod,
+    PrOrderReport,
+    PrPreflightReport,
+    PrReviewVerdict,
+    PullRequestCheckRun,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -87,7 +96,25 @@
   );
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
+  let overridePreflight = $state(false);
   let inflight: AsyncGuard | null = null;
+
+  // Per-check annotations (loaded on demand when a failing check is expanded)
+  let expandedCheckKey = $state<string | null>(null);
+  let annotationsByCheck = $state<Record<string, CheckRunAnnotationsReport>>({});
+  let annotationsLoadingKey = $state<string | null>(null);
+
+  // Local preflight state
+  let preflight = $state<PrPreflightReport | null>(null);
+  let preflightLoading = $state(false);
+  let preflightError = $state<string | null>(null);
+  let preflightGuard: AsyncGuard | null = null;
+
+  // Cross-PR merge order & conflicts state
+  let prOrder = $state<PrOrderReport | null>(null);
+  let prOrderLoading = $state(false);
+  let prOrderError = $state<string | null>(null);
+  let prOrderGuard: AsyncGuard | null = null;
 
   const reviewDraftKey = $derived(prReviewDraftKey(repoPath, number));
   let hydratedReviewKey = initialReviewDraftKey;
@@ -120,6 +147,121 @@
     return () => onBusyChange?.(false);
   });
 
+  async function loadPreflight(): Promise<PrPreflightReport | null> {
+    preflightGuard?.cancel();
+    const guard = createAsyncGuard();
+    preflightGuard = guard;
+    preflightLoading = true;
+    preflightError = null;
+    try {
+      const next = await invoke<PrPreflightReport>("cmd_github_pr_preflight", {
+        repoPath,
+        number,
+        baseRef: detail?.base_ref ?? null,
+      });
+      if (guard.isLive()) {
+        preflight = next;
+        return next;
+      }
+      return null;
+    } catch (error) {
+      if (guard.isLive()) preflightError = failure("run preflight for", `#${number}`, error);
+      return null;
+    } finally {
+      if (guard.isLive()) preflightLoading = false;
+    }
+  }
+
+  async function loadPrOrder(): Promise<PrOrderReport | null> {
+    prOrderGuard?.cancel();
+    const guard = createAsyncGuard();
+    prOrderGuard = guard;
+    prOrderLoading = true;
+    prOrderError = null;
+    try {
+      const next = await invoke<PrOrderReport>("cmd_github_pr_order", {
+        repoPath,
+        prNumbers: null,
+      });
+      if (guard.isLive()) {
+        prOrder = next;
+        return next;
+      }
+      return null;
+    } catch (error) {
+      if (guard.isLive()) prOrderError = failure("compute merge order for", `#${number}`, error);
+      return null;
+    } finally {
+      if (guard.isLive()) prOrderLoading = false;
+    }
+  }
+
+  function checkRowKey(check: PullRequestCheckRun, idx: number): string {
+    return `${check.check_run_id ?? "ctx"}:${check.name}:${idx}`;
+  }
+
+  function checkTone(bucket: string): string {
+    if (bucket === "pass") return "ok";
+    if (bucket === "fail") return "danger";
+    if (bucket === "pending") return "warn";
+    return "neutral";
+  }
+
+  function preflightTone(verdict: string): string {
+    if (verdict === "ready") return "ok";
+    if (verdict === "blocked") return "danger";
+    if (verdict === "warn") return "warn";
+    return "neutral";
+  }
+
+  function safeExternalUrl(url: string): string | null {
+    return url.startsWith("https://") || url.startsWith("http://") ? url : null;
+  }
+
+  async function toggleCheckAnnotations(check: PullRequestCheckRun, idx: number) {
+    const key = checkRowKey(check, idx);
+    if (expandedCheckKey === key) {
+      expandedCheckKey = null;
+      return;
+    }
+    expandedCheckKey = key;
+    if (annotationsByCheck[key]) return;
+    if (!check.check_run_id) {
+      annotationsByCheck = {
+        ...annotationsByCheck,
+        [key]: {
+          available: false,
+          check_run_id: 0,
+          annotations: [],
+          truncated: false,
+          error: "This check is a legacy status context without a GitHub Check Run ID for annotations.",
+        },
+      };
+      return;
+    }
+    annotationsLoadingKey = key;
+    try {
+      const report = await invoke<CheckRunAnnotationsReport>("cmd_github_pr_check_annotations", {
+        repoPath,
+        checkRunId: check.check_run_id,
+      });
+      annotationsByCheck = { ...annotationsByCheck, [key]: report };
+    } catch (error) {
+      annotationsByCheck = {
+        ...annotationsByCheck,
+        [key]: {
+          available: false,
+          check_run_id: check.check_run_id,
+          annotations: [],
+          truncated: false,
+          error: failure("load annotations for", check.name, error),
+        },
+      };
+    } finally {
+      if (annotationsLoadingKey === key) annotationsLoadingKey = null;
+    }
+  }
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -127,7 +269,13 @@
     loadError = null;
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
-      if (guard.isLive()) detail = next;
+      if (guard.isLive()) {
+        detail = next;
+        if (next.state === "OPEN") {
+          void loadPreflight();
+          void loadPrOrder();
+        }
+      }
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
     }
@@ -135,11 +283,32 @@
 
   $effect(() => {
     void number;
+    overridePreflight = false;
+    expandedCheckKey = null;
+    annotationsByCheck = {};
+    preflight = null;
+    preflightError = null;
+    prOrder = null;
+    prOrderError = null;
     void load();
-    return () => inflight?.cancel();
+    return () => {
+      inflight?.cancel();
+      preflightGuard?.cancel();
+      prOrderGuard?.cancel();
+    };
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const checks = $derived(detail?.checks ?? []);
+  const currentOrderEntry = $derived(prOrder?.order.find((e) => e.number === number) ?? null);
+  const currentConflicts = $derived(
+    (prOrder?.conflicts ?? []).filter((c) => c.state === "conflict" && (c.pr_a === number || c.pr_b === number)),
+  );
+  const preflightConflictOrStale = $derived(
+    preflight !== null &&
+      (preflight.mergeability.state === "conflict" ||
+        (preflight.head_oid !== "" && detail !== null && preflight.head_oid !== detail.head_oid)),
+  );
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -197,10 +366,31 @@
     void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
   }
 
-  function merge() {
-    if (!detail) return;
+  async function merge() {
+    if (!detail || busy) return;
+    actionError = null;
+    let latestPreflight = preflight;
+    if (!latestPreflight) {
+      latestPreflight = await loadPreflight();
+    }
+    const hasConflict = latestPreflight?.mergeability.state === "conflict";
+    const hasStaleHead =
+      Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== detail.head_oid;
+    if ((hasConflict || hasStaleHead) && !overridePreflight) {
+      actionError = hasStaleHead
+        ? `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the PR or check "Override preflight".`
+        : `Preflight blocked merge: local merge-tree detected ${latestPreflight?.mergeability.conflict_paths_total ?? 0} conflicting path(s). Resolve conflicts or check "Override preflight".`;
+      return;
+    }
     void run(
-      { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
+      {
+        kind: "merge",
+        number,
+        method: mergeMethod,
+        delete_branch: deleteBranch,
+        head_oid: detail.head_oid,
+        override_preflight: overridePreflight,
+      },
       `Merged #${number}.`,
     );
   }
@@ -455,6 +645,169 @@
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
+    {#if checks.length > 0}
+      <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-checks-panel">
+        <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+          <span>Checks ({checks.length})</span>
+          <span class="font-mono text-textMuted">summary: {detail.ci_status}</span>
+        </div>
+        <div class="space-y-1">
+          {#each checks as check, idx (checkRowKey(check, idx))}
+            {@const rowKey = checkRowKey(check, idx)}
+            {@const isExpanded = expandedCheckKey === rowKey}
+            {@const annReport = annotationsByCheck[rowKey]}
+            {@const extUrl = safeExternalUrl(check.details_url)}
+            <div class="rounded border border-edge/70 bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="gp-chip" data-tone={checkTone(check.bucket)}>
+                  {check.conclusion || check.status}
+                </span>
+                <span class="font-mono text-textPrimary truncate flex-1 min-w-0">
+                  {#if check.workflow_name}<span class="text-textMuted">{check.workflow_name} / </span>{/if}{check.name}
+                </span>
+                {#if check.bucket === "fail"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="pr-check-annotations-toggle"
+                    onclick={() => void toggleCheckAnnotations(check, idx)}
+                  >
+                    {isExpanded ? "Hide annotations" : "Annotations"}
+                  </button>
+                {/if}
+                {#if extUrl}
+                  <a
+                    href={extUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-meta text-accent hover:underline shrink-0"
+                  >Details</a>
+                {/if}
+              </div>
+              {#if isExpanded}
+                <div class="border-t border-edge/50 pt-1.5 space-y-1 text-micro" data-testid="pr-check-annotations">
+                  {#if annotationsLoadingKey === rowKey}
+                    <div class="text-textMuted">Loading annotations…</div>
+                  {:else if annReport && !annReport.available}
+                    <div class="text-warn">{annReport.error || "Annotations unavailable."}</div>
+                  {:else if annReport && annReport.annotations.length === 0}
+                    <div class="text-textMuted">No check-run annotations reported by GitHub.</div>
+                  {:else if annReport}
+                    {#each annReport.annotations as ann, annIdx (annIdx)}
+                      <div class="rounded bg-surface/60 px-2 py-1 font-mono space-y-0.5">
+                        <div class="flex items-center gap-2 text-meta">
+                          <span class="gp-chip" data-tone={ann.annotation_level === "failure" ? "danger" : "warn"}>{ann.annotation_level || "notice"}</span>
+                          <span class="text-textMuted">{ann.path}{ann.start_line ? `:${ann.start_line}` : ""}</span>
+                          {#if ann.title}<span class="text-textPrimary font-medium">{ann.title}</span>{/if}
+                        </div>
+                        {#if ann.message}<div class="whitespace-pre-wrap text-textPrimary/90">{ann.message}</div>{/if}
+                      </div>
+                    {/each}
+                    {#if annReport.truncated}
+                      <div class="text-meta text-warn">Showing first {annReport.annotations.length} annotations; open Details on GitHub for more.</div>
+                    {/if}
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    {#if open}
+      <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-preflight-panel">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-meta font-medium text-textPrimary">Local Preflight</span>
+            {#if preflight}
+              <span class="gp-chip" data-tone={preflightTone(preflight.verdict)}>{preflight.verdict}</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={preflightLoading}
+            onclick={() => void loadPreflight()}
+          >{preflightLoading ? "Checking…" : "Re-run"}</button>
+        </div>
+        {#if preflightError}
+          <div class="text-danger text-meta">{preflightError}</div>
+        {:else if preflight}
+          <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
+            <span>tree: {preflight.working_tree_clean ? "clean" : `${preflight.dirty_files_count} dirty`}</span>
+            <span>ci_local note: {preflight.ci_note.status}</span>
+            <span>merge-tree: {preflight.mergeability.state}</span>
+          </div>
+          {#if preflight.mergeability.conflict_paths.length > 0}
+            <div class="text-danger text-meta font-mono">
+              Conflicts ({preflight.mergeability.conflict_paths_total}): {preflight.mergeability.conflict_paths.slice(0, 5).join(", ")}
+            </div>
+          {/if}
+          {#each preflight.blockers as blocker, bIdx (bIdx)}
+            <div class="text-danger text-meta">• {blocker}</div>
+          {/each}
+          {#each preflight.warnings as warning, wIdx (wIdx)}
+            <div class="text-warn text-meta">• {warning}</div>
+          {/each}
+        {:else if preflightLoading}
+          <div class="text-meta text-textMuted">Running local preflight…</div>
+        {/if}
+      </div>
+
+      <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-order-panel">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-meta font-medium text-textPrimary">Cross-PR Merge Order</span>
+            {#if currentOrderEntry && prOrder}
+              <span class="gp-chip" data-tone={currentOrderEntry.conflicts_with.length > 0 || currentOrderEntry.in_cycle ? "warn" : "neutral"}>
+                #{currentOrderEntry.rank} of {prOrder.order.length}
+              </span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={prOrderLoading}
+            onclick={() => void loadPrOrder()}
+          >{prOrderLoading ? "Analyzing…" : "Refresh"}</button>
+        </div>
+        {#if prOrderError}
+          <div class="text-danger text-meta">{prOrderError}</div>
+        {:else if prOrder && !prOrder.available}
+          <div class="text-warn text-meta">{prOrder.error || "Cross-PR ordering unavailable."}</div>
+        {:else if prOrder}
+          {#if currentOrderEntry}
+            <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
+              {#if currentOrderEntry.depends_on.length > 0}
+                <span class="text-warn">land first: {currentOrderEntry.depends_on.map((n) => `#${n}`).join(", ")}</span>
+              {:else}
+                <span>no upstream PR dependencies</span>
+              {/if}
+              {#if currentOrderEntry.in_cycle}
+                <span class="text-danger">in dependency cycle</span>
+              {/if}
+              <span>devmap: {prOrder.devmap_available ? "active" : "unavailable"}</span>
+            </div>
+          {/if}
+          {#each currentConflicts as pair, cIdx (cIdx)}
+            {@const peer = pair.pr_a === number ? pair.pr_b : pair.pr_a}
+            <div class="text-danger text-meta font-mono">
+              Conflicts with PR #{peer} ({pair.paths_total} file{pair.paths_total === 1 ? "" : "s"}): {pair.paths.slice(0, 5).join(", ")}
+            </div>
+          {/each}
+          {#if prOrder.truncated}
+            <div class="text-warn text-meta">Analysis truncated ({prOrder.pairs_checked}/{prOrder.pairs_total} pairs checked).</div>
+          {/if}
+        {:else if prOrderLoading}
+          <div class="text-meta text-textMuted">Analyzing open pull requests…</div>
+        {/if}
+      </div>
+    {/if}
+
     <div class="flex flex-wrap gap-1.5">
       <button
         type="button"
@@ -570,6 +923,12 @@
           <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
           delete branch
         </label>
+        {#if preflightConflictOrStale}
+          <label class="flex items-center gap-1.5 text-meta text-warn">
+            <Checkbox ariaLabel="Override preflight" checked={overridePreflight} disabled={busy || locked} onchange={(next) => (overridePreflight = next)} />
+            override preflight
+          </label>
+        {/if}
         <button
           type="button"
           class="gp-btn"
@@ -577,7 +936,7 @@
           data-size="sm"
           disabled={busy || locked || detail.is_draft}
           title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
+          onclick={() => void merge()}
         >Merge…</button>
       </div>
     {/if}
