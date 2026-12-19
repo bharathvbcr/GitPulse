@@ -3900,3 +3900,113 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
     )
     .expect("the owner sends as itself");
 }
+
+#[cfg(unix)]
+#[test]
+fn reach_desktop_agent_deliver_delivers_live_wake_over_unix_socket() {
+    use crate::desktop::instance::{claim, Claim, Request};
+
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpdl")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary socket"),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_sink = std::sync::Arc::clone(&seen);
+    owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
+        seen_sink.lock().unwrap().push(req.clone());
+        Ok(json!({
+            "ok": true,
+            "delivery_outcome": "woken_immediately",
+            "channel": "managed",
+        }))
+    }));
+
+    let result = reach_desktop_agent_deliver(
+        &repo,
+        "claude:worker-linux",
+        "msg-cross-unix-1",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let reply = result
+        .expect("reach_desktop_agent_deliver must return Some on unix when owner is live")
+        .expect("agent_deliver RPC must succeed");
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["delivery_outcome"], "woken_immediately");
+    assert_eq!(reply["channel"], "managed");
+
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    match &captured[0] {
+        Request::AgentDeliver {
+            repo: got_repo,
+            peer_id,
+            msg_id,
+            ..
+        } => {
+            assert_eq!(got_repo, &repo);
+            assert_eq!(peer_id, "claude:worker-linux");
+            assert_eq!(msg_id, "msg-cross-unix-1");
+        }
+        other => panic!("expected Request::AgentDeliver, got {other:?}"),
+    }
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_running() {
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpmb")
+        .tempdir()
+        .expect("temp profile");
+    let mb_root = tempfile::tempdir().expect("temp mailbox root");
+    let mb_dir = mb_root.path().join("agent-mailbox");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    let sid = "77777777-7777-4777-8777-777777777771";
+    let provenance = EnvelopeProvenance::PeerAgent {
+        msg_id: "msg-fallback-1".to_string(),
+        from_peer: "waylode:radar".to_string(),
+        provider: "waylode".to_string(),
+        branch: "main".to_string(),
+        thread_key: "collision-advisory".to_string(),
+        hop: 0,
+        max_hops: agent_bus::DEFAULT_MAX_HOPS,
+        truncated_in_bus: false,
+        repo_root: repo.clone(),
+    };
+    let outcome = deliver_agent_or_mailbox_fallback(
+        &repo,
+        "claude:fallback-peer",
+        "msg-fallback-1",
+        Some(sid),
+        "Collision advisory: sibling lane editing src/lib.rs",
+        provenance,
+        Some(&mb_dir),
+    );
+    assert!(outcome.mailbox_deposited);
+    assert_eq!(outcome.channel, "mailbox_fallback");
+    assert_eq!(outcome.delivery_outcome, "queued_for_hook_boundary");
+
+    let mb = Mailbox::new(mb_dir);
+    assert!(mb
+        .has_unclaimed(sid)
+        .expect("mailbox should report pending fallback message"));
+
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}

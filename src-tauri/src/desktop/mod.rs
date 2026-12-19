@@ -1,6 +1,7 @@
 pub mod accessibility;
 pub mod actions;
 pub mod awake;
+pub mod bridge_migration;
 pub mod confirm;
 pub mod diagnostics;
 pub mod editor;

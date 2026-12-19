@@ -100,7 +100,7 @@ fn unix_mcp_process_delivers_live_agent_deliver_over_private_socket_and_falls_ba
     let repo_dir = init_repo(true);
     let repo = repo_dir.path().to_str().unwrap();
 
-    let profile_dir = waylode_lib::tool_config::default_config_dir().expect("hermetic profile dir");
+    let profile_dir = waylode_lib::path_layout::runtime_dir().expect("hermetic runtime dir");
 
     let my_pid = std::process::id();
     let registered = call_mcp_tool(

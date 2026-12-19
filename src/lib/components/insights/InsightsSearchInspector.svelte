@@ -29,6 +29,14 @@
   let mcpLoading = $state(false);
   let mcpError = $state<string | null>(null);
   let snapshot = $state<McpInspectorSnapshot | null>(null);
+  let selectedSeq = $state<number | null>(null);
+
+  function handleRowKeydown(event: KeyboardEvent, seq: number) {
+    if (event.key === "Enter" || event.key === " ") {
+      if (event.key === " ") event.preventDefault();
+      selectedSeq = seq;
+    }
+  }
 
   $effect(() => {
     void initialTab;
@@ -205,7 +213,15 @@
           </thead>
           <tbody>
             {#each snapshot.entries as entry (entry.seq)}
-              <tr class="hover:bg-surfaceHover/40" data-testid="mcp-inspector-row">
+              {@const isSelected = selectedSeq === entry.seq}
+              <tr
+                tabindex="0"
+                aria-selected={isSelected}
+                class="cursor-pointer hover:bg-surfaceHover/40 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/70 {isSelected ? 'bg-accent/10' : ''}"
+                onclick={() => (selectedSeq = entry.seq)}
+                onkeydown={(event) => handleRowKeydown(event, entry.seq)}
+                data-testid="mcp-inspector-row"
+              >
                 <td class="py-1.5 pr-3 font-mono text-micro text-textMuted">#{entry.seq}</td>
                 <td class="py-1.5 pr-3 font-mono text-xs text-textPrimary">{entry.tool_name}</td>
                 <td class="py-1.5 pr-3 font-mono text-micro">{entry.latency_ms}ms</td>

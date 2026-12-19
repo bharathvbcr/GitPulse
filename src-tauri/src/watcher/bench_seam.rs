@@ -20,9 +20,13 @@
 
 use crate::ipc_error::CommandError;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use notify::Event;
 
+use super::common_dir_hub::{HubEntry, RefInterest, SubscriberPriority, SubscriberSink};
 use super::{
     parse_ignored_directories, record_event_signal, start_watch_observed, ChangeAccumulator,
     IgnoreRules, WatcherState,
@@ -103,5 +107,108 @@ impl StormClassifier {
             kinds: window.kinds.len() as u64,
             truncated: window.truncated,
         }
+    }
+}
+
+/// Outcome of routing a ref event burst through [`CommonDirFanoutBench`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanoutOutcome {
+    /// Total subscriber deliveries across the burst.
+    pub wakeups: u64,
+    /// Deliveries suppressed by the shared-ref coalescing window.
+    pub coalesced_drops: u64,
+    /// Deliveries filtered out by branch/priority interest.
+    pub filtered_drops: u64,
+    /// Deliveries to active UI tab subscribers.
+    pub active_tab_wakeups: u64,
+    /// Deliveries to background parked scan subscribers.
+    pub parked_scan_wakeups: u64,
+}
+
+/// Deterministic `CommonDirHub` fan-out harness for `benches/watcher.rs`.
+///
+/// Subscribes `worktrees` worktrees (1 repo-wide active tab plus `worktrees - 1`
+/// linked worktrees split across `active_tabs` active tabs and the rest as
+/// parked scan watches) without starting any OS file-watcher stream.
+pub struct CommonDirFanoutBench {
+    entry: HubEntry,
+    _counters: Vec<Arc<AtomicU64>>,
+}
+
+impl CommonDirFanoutBench {
+    /// Builds a `HubEntry` with `worktrees` subscribers (`active_tabs` active
+    /// tabs including the repo-wide main view, and the remainder parked scans).
+    pub fn new(common_dir: &Path, worktrees: usize, active_tabs: usize) -> Self {
+        let entry = HubEntry::new(common_dir.to_path_buf());
+        let mut counters = Vec::with_capacity(worktrees);
+        if worktrees == 0 {
+            return Self {
+                entry,
+                _counters: counters,
+            };
+        }
+
+        // Subscriber 0: repo-wide active tab view on refs/heads/main.
+        let wide_counter = Arc::new(AtomicU64::new(0));
+        entry.add_subscriber_with_priority(
+            1,
+            SubscriberSink::Counter(Arc::downgrade(&wide_counter)),
+            Arc::new(RwLock::new(RefInterest {
+                tracked_branch: Some("refs/heads/main".to_string()),
+                base_ref: None,
+                repo_wide: true,
+            })),
+            SubscriberPriority::ActiveTab,
+        );
+        counters.push(wide_counter);
+
+        for i in 1..worktrees {
+            let counter = Arc::new(AtomicU64::new(0));
+            let priority = if i < active_tabs {
+                SubscriberPriority::ActiveTab
+            } else {
+                SubscriberPriority::ParkedScan
+            };
+            entry.add_subscriber_with_priority(
+                (i + 1) as u64,
+                SubscriberSink::Counter(Arc::downgrade(&counter)),
+                Arc::new(RwLock::new(RefInterest {
+                    tracked_branch: Some(format!("refs/heads/wt-{i:02}")),
+                    base_ref: Some("refs/heads/main".to_string()),
+                    repo_wide: false,
+                })),
+                priority,
+            );
+            counters.push(counter);
+        }
+
+        Self {
+            entry,
+            _counters: counters,
+        }
+    }
+
+    /// Routes `events` as a rapid burst spaced by `step_ms` milliseconds
+    /// starting from `base_time`, resetting coalescing state first so every
+    /// benchmark sample is deterministic.
+    pub fn run_burst(&self, events: &[Event], base_time: Instant, step_ms: u64) -> FanoutOutcome {
+        self.entry.reset_coalesce_state();
+        let mut out = FanoutOutcome {
+            wakeups: 0,
+            coalesced_drops: 0,
+            filtered_drops: 0,
+            active_tab_wakeups: 0,
+            parked_scan_wakeups: 0,
+        };
+        for (idx, event) in events.iter().enumerate() {
+            let at = base_time + Duration::from_millis((idx as u64) * step_ms);
+            let stats = self.entry.handle_event_at(Ok(event.clone()), at);
+            out.wakeups += stats.delivered;
+            out.coalesced_drops += stats.coalesced_drops;
+            out.filtered_drops += stats.filtered_drops;
+            out.active_tab_wakeups += stats.active_tab_delivered;
+            out.parked_scan_wakeups += stats.parked_scan_delivered;
+        }
+        out
     }
 }
