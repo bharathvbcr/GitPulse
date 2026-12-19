@@ -1,0 +1,96 @@
+# Publishes the updater's channel manifests (stable.json, beta.json,
+# nightly.json) of a published release to the rolling update-channels release.
+# See scripts/publish-channel-manifests.mjs for what is written and when.
+name: Channel Manifests
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Published release tag (v* or nightly-YYYYMMDD)'
+        required: true
+        type: string
+      version:
+        description: 'Its version (required for nightly-*)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'publish | halt | resume | set-rollout | withdraw'
+        required: true
+        default: publish
+        type: choice
+        options: [publish, halt, resume, set-rollout, withdraw]
+      tag:
+        description: 'publish / withdraw: the release tag (v*, or nightly-YYYYMMDD)'
+        required: false
+        type: string
+      version:
+        description: 'publish: optional, the version the tag must be'
+        required: false
+        type: string
+      channel:
+        description: 'halt / resume / set-rollout: stable, beta or nightly (the script rejects anything else)'
+        required: false
+        type: string
+      reason:
+        description: 'halt (required) / withdraw: one line, at most 200 characters'
+        required: false
+        type: string
+      rollout_percent:
+        description: 'set-rollout: an integer from 0 to 100'
+        required: false
+        type: string
+
+concurrency:
+  group: update-channels-manifests
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish Channel Manifests
+    if: ${{ github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      MANIFEST_ACTION: ${{ inputs.action || 'publish' }}
+      MANIFEST_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      MANIFEST_VERSION: ${{ inputs.version }}
+      MANIFEST_CHANNEL: ${{ inputs.channel }}
+      MANIFEST_REASON: ${{ inputs.reason }}
+      MANIFEST_ROLLOUT: ${{ inputs.rollout_percent }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Publish The Manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--action "$MANIFEST_ACTION")
+          if [ -n "$MANIFEST_TAG" ]; then args+=(--tag "$MANIFEST_TAG"); fi
+          if [ -n "$MANIFEST_VERSION" ]; then args+=(--version "$MANIFEST_VERSION"); fi
+          if [ -n "$MANIFEST_CHANNEL" ]; then args+=(--channel "$MANIFEST_CHANNEL"); fi
+          if [ -n "$MANIFEST_REASON" ]; then args+=(--reason "$MANIFEST_REASON"); fi
+          if [ -n "$MANIFEST_ROLLOUT" ]; then args+=(--rollout-percent "$MANIFEST_ROLLOUT"); fi
+          node scripts/publish-channel-manifests.mjs "${args[@]}"

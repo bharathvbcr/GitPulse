@@ -83,7 +83,25 @@ export function defaultSources(root) {
  * would each need their own MSI mapping (see {@link msiVersion}). N is 1 to
  * 65535, the range of the MSI version field it becomes.
  */
-const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d{0,4}))?$/;
+const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d{0,4})|-nightly\.(\d{8}))?$/;
+
+/** The three release channels, from least to most conservative. */
+export const CHANNELS = Object.freeze(["nightly", "beta", "stable"]);
+
+/**
+ * Whether `digits` (YYYYMMDD) names a real calendar day.
+ *
+ * @param {string} digits
+ */
+export function isCalendarDate(digits) {
+  if (!/^\d{8}$/.test(digits)) return false;
+  const year = Number(digits.slice(0, 4));
+  const month = Number(digits.slice(4, 6));
+  const day = Number(digits.slice(6, 8));
+  if (year < 2000 || year > 9999) return false;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === day;
+}
 
 /** The largest MSI major and minor (one byte each) and build field. */
 const MSI_MAJOR_MINOR_MAX = 255;
@@ -93,21 +111,90 @@ const MSI_FIELD_MAX = 65535;
  * Parses a release version into its parts, or null when it is neither shape.
  *
  * @param {string} version
- * @returns {{ major: number, minor: number, patch: number, beta: number | null } | null}
+ * @returns {{ major: number, minor: number, patch: number, beta: number | null, nightly: string | null, channel: "stable" | "beta" | "nightly" } | null}
  */
 export function parseReleaseVersion(version) {
   const match = RELEASE_VERSION.exec(version);
   if (!match) return null;
   const [major, minor, patch] = [match[1], match[2], match[3]].map(Number);
   const beta = match[4] === undefined ? null : Number(match[4]);
+  const nightly = match[5] === undefined ? null : match[5];
   if (![major, minor, patch].every(Number.isSafeInteger)) return null;
   if (beta !== null && beta > MSI_FIELD_MAX) return null;
-  return { major, minor, patch, beta };
+  if (nightly !== null && !isCalendarDate(nightly)) return null;
+  const channel = beta !== null ? "beta" : nightly !== null ? "nightly" : "stable";
+  return { major, minor, patch, beta, nightly, channel };
 }
 
 /** @param {string} version */
 export function isPrerelease(version) {
-  return parseReleaseVersion(version)?.beta != null;
+  const parsed = parseReleaseVersion(version);
+  return parsed !== null && parsed.channel !== "stable";
+}
+
+/** Channels a release of each kind is eligible for (and so writes), most conservative first. */
+export const CHANNELS_WRITTEN = Object.freeze({
+  stable: Object.freeze(["stable", "beta", "nightly"]),
+  beta: Object.freeze(["beta", "nightly"]),
+  nightly: Object.freeze(["nightly"]),
+});
+
+/**
+ * The channel a version belongs to, or null when it is not a release version.
+ *
+ * @param {string} version
+ * @returns {"stable" | "beta" | "nightly" | null}
+ */
+export function channelOf(version) {
+  return parseReleaseVersion(version)?.channel ?? null;
+}
+
+/**
+ * SemVer precedence of two release versions: negative when `a` is older.
+ *
+ * @param {string} a
+ * @param {string} b
+ */
+export function compareReleaseVersions(a, b) {
+  const rank = (/** @type {string} */ v) => {
+    const p = parseReleaseVersion(v);
+    if (!p) throw new Error(`not a release version: ${JSON.stringify(v)}`);
+    const pre = p.channel === "stable" ? [2, 0] : p.channel === "nightly" ? [1, Number(p.nightly)] : [0, p.beta ?? 0];
+    return [p.major, p.minor, p.patch, ...pre];
+  };
+  const left = rank(a);
+  const right = rank(b);
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The tag a release version is published under: `vX.Y.Z[-beta.N]`, or
+ * `nightly-YYYYMMDD` for a nightly. Null when it is not a release version.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function tagForVersion(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return null;
+  return parsed.channel === "nightly" ? `nightly-${parsed.nightly}` : `v${version}`;
+}
+
+/**
+ * Parses the tag of a nightly release, `nightly-YYYYMMDD`.
+ *
+ * @param {string} tag
+ * @returns {{ ok: true, date: string } | { ok: false, reason: string }}
+ */
+export function parseNightlyTag(tag) {
+  const match = /^nightly-(\d{8})$/.exec(tag);
+  if (!match || !isCalendarDate(match[1])) {
+    return { ok: false, reason: `tag ${JSON.stringify(tag)} must be nightly-<YYYYMMDD> naming a real calendar day` };
+  }
+  return { ok: true, date: match[1] };
 }
 
 /**

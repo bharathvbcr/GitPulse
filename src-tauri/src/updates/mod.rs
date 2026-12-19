@@ -30,12 +30,25 @@
 //! returns `checked: false` with an `error`, never `update_available: false`.
 //! An unreachable server must not be able to render as "you are up to date".
 
+pub mod verify;
+
 use crate::engine::process;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+/// Embedded `src-tauri/tauri.conf.json` carrying `plugins.updater.pubkey` and
+/// `plugins.updater.endpoints`.
+const EMBEDDED_TAURI_CONF: &str = include_str!("../../tauri.conf.json");
+
+/// Maximum bytes read when fetching a signed channel manifest (512 KiB).
+const MANIFEST_FETCH_CAP: usize = 512 * 1024;
+
+/// HTTPS-only protocol pinning for curl manifest fetches (matches
+/// `tool_install::release::CURL_HTTPS_ONLY`).
+const CURL_HTTPS_ONLY: [&str; 4] = ["--proto", "=https", "--proto-redir", "=https"];
 
 /// Upstream repository, taken from `Cargo.toml`'s `repository` field so the
 /// URL cannot drift from the package metadata.
@@ -55,15 +68,13 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Wall-clock ceiling for a single published-release HTTP HEAD probe.
+#[cfg(test)]
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Shared wall-clock ceiling across `git ls-remote` plus every release HEAD
 /// probe in one update check. Prevents slow/tarpitted probes from stacking
 /// into a multi-minute hang on a single check.
 const CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(35);
-
-/// Capture ceiling for `git ls-remote --tags --refs` output (2 MiB).
-const LS_REMOTE_OUTPUT_CAP: usize = 2 * 1024 * 1024;
 
 /// Upper bound on ref lines parsed from one listing.
 ///
@@ -572,6 +583,7 @@ pub fn release_marker_asset(version: Version) -> String {
 /// minutes after the tag lands, may fail, and publishes only when green, so
 /// announcing every tag told every user about builds nobody could install (and
 /// a mistaken `v9.0.0` stayed announced until someone deleted it).
+#[cfg(test)]
 fn release_is_published_with_timeout(
     tag: &str,
     version: Version,
@@ -583,6 +595,7 @@ fn release_is_published_with_timeout(
 
 /// Runs a probe against a shared wall-clock deadline so stacked probes cannot
 /// outlive [`CHECK_TOTAL_TIMEOUT`].
+#[cfg(test)]
 fn probe_with_deadline(
     deadline: Instant,
     now: Instant,
@@ -845,10 +858,12 @@ fn tip_fingerprint(
 
 /// Where the fail-closed record lives, when the platform cache directory
 /// resolves.
+#[cfg(test)]
 fn record_path() -> Option<std::path::PathBuf> {
     crate::tool_config::default_cache_dir().map(|dir| dir.join("update-check.json"))
 }
 
+#[cfg(test)]
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1028,14 +1043,17 @@ fn clear_record(path: &std::path::Path) {
 }
 
 /// The one `ls-remote` per launch: the listing text, or why it failed.
+#[cfg(test)]
 type LsRemote = dyn Fn() -> Result<String, String>;
 /// Whether a tag's release is published (see [`release_is_published_with_timeout`]).
+#[cfg(test)]
 type PublishedProbe = dyn Fn(&str, Version) -> Result<bool, CommandError>;
 
 /// Everything [`run_check`] needs from the outside world. Production fills it
 /// with [`CheckEnv::production`]; tests fill it with fakes, so the wiring
 /// between the real `ls-remote`, clock and record path and
 /// [`evaluate_with_backoff`] is exercised rather than assumed.
+#[cfg(test)]
 struct CheckEnv {
     channel: Channel,
     current_version: String,
@@ -1046,6 +1064,7 @@ struct CheckEnv {
     manual: bool,
 }
 
+#[cfg(test)]
 impl CheckEnv {
     /// The real version, probe, record path and clock around `ls_remote`.
     /// The network request itself is spelled out in [`check_for_update_with_options`],
@@ -1077,6 +1096,7 @@ impl CheckEnv {
 }
 
 /// One launch's check: a single `ls-remote`, then the back-off evaluation.
+#[cfg(test)]
 fn run_check(env: &CheckEnv) -> UpdateCheck {
     match (env.ls_remote)() {
         Ok(listing) => evaluate_with_backoff_mode(
@@ -1094,6 +1114,7 @@ fn run_check(env: &CheckEnv) -> UpdateCheck {
 
 /// Resolves the `git` binary without invoking the macOS `xcrun` stub when a
 /// real `git` is available.
+#[cfg(test)]
 fn resolve_git_binary() -> Result<std::path::PathBuf, String> {
     let git = std::path::PathBuf::from(
         process::find_external_tool("git").ok_or_else(|| "git is not installed".to_string())?,
@@ -1114,10 +1135,12 @@ fn resolve_git_binary() -> Result<std::path::PathBuf, String> {
 /// clears `credential.helper`, `http.extraHeader`, `SSH_ASKPASS`, and
 /// `GIT_HTTP_USER_AGENT`, while keeping standard proxy/TLS environment
 /// variables intact.
+#[cfg(test)]
 fn build_isolated_git_command(git: &Path) -> Command {
     build_isolated_git_command_in(git, &std::env::temp_dir())
 }
 
+#[cfg(test)]
 fn build_isolated_git_command_in(git: &Path, cwd: &Path) -> Command {
     #[cfg(windows)]
     const NULL_DEVICE: &str = "NUL";
@@ -1154,58 +1177,208 @@ fn build_isolated_git_command_in(git: &Path, cwd: &Path) -> Command {
     cmd
 }
 
-/// Runs `git ls-remote --tags --refs` against `url` in complete config and
-/// repository isolation, bounded by `timeout` and [`LS_REMOTE_OUTPUT_CAP`].
-fn run_isolated_ls_remote(url: &str, timeout: Duration) -> Result<String, String> {
+/// Builds the signed channel manifest URL for `channel` from the build-time
+/// `REPOSITORY_URL` constant (`update-channels/{stable|beta}.json`).
+pub fn channel_manifest_url(channel: Channel) -> String {
+    format!(
+        "{}/releases/download/update-channels/{}.json",
+        REPOSITORY_URL.trim_end_matches(".git"),
+        channel.label()
+    )
+}
+
+/// Hardened curl arguments for fetching a signed channel manifest: disables
+/// `~/.curlrc` (`-q`), pins initial request and every redirect hop to HTTPS,
+/// bounds redirects and wall-clock timeouts, and sends zero tokens or headers.
+fn curl_manifest_args_with_timeout(url: &str, timeout: Duration) -> Vec<String> {
+    let secs = timeout.as_secs().max(1).to_string();
+    let connect_secs = timeout.as_secs().clamp(1, 10).to_string();
+    let mut args = vec![
+        "-q".to_string(),
+        "-sS".to_string(),
+        "-f".to_string(),
+        "-L".to_string(),
+    ];
+    args.extend(CURL_HTTPS_ONLY.iter().map(|s| (*s).to_string()));
+    args.extend([
+        "--max-redirs".to_string(),
+        "5".to_string(),
+        "--connect-timeout".to_string(),
+        connect_secs,
+        "--max-time".to_string(),
+        secs,
+        url.to_string(),
+    ]);
+    args
+}
+
+/// Fetches a signed channel manifest over hardened HTTPS within `timeout` and
+/// [`MANIFEST_FETCH_CAP`].
+fn fetch_signed_channel_manifest(url: &str, timeout: Duration) -> Result<String, String> {
     if timeout.is_zero() {
-        return Err("update check deadline exceeded before listing remote tags".into());
+        return Err("update check deadline exceeded before fetching signed manifest".into());
     }
-    let git = resolve_git_binary()?;
-    let mut cmd = build_isolated_git_command(&git);
-    cmd.args(["ls-remote", "--tags", "--refs", url]);
-    let run =
-        process::run_bounded_capped(cmd, "git ls-remote", timeout, None, LS_REMOTE_OUTPUT_CAP)
-            .map_err(|e| e.into_message())?;
+    verify::validate_https_url(url).map_err(|e| e.to_string())?;
+    let curl =
+        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
+    let mut cmd = Command::new(&curl);
+    cmd.args(curl_manifest_args_with_timeout(url, timeout));
+    let run = process::run_bounded_capped(cmd, "curl manifest", timeout, None, MANIFEST_FETCH_CAP)
+        .map_err(|e| e.into_message())?;
     let run = run
-        .require_complete("git ls-remote")
+        .require_complete("curl manifest")
         .map_err(|e| e.into_message())?;
     if !run.success {
         let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("git ls-remote failed (exit {})", run.status_code)
+            format!(
+                "signed manifest fetch failed (curl exit {})",
+                run.status_code
+            )
         } else {
             stderr
         });
     }
-    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+    String::from_utf8(run.stdout)
+        .map_err(|e| format!("signed manifest response is not valid UTF-8: {e}"))
 }
 
-/// Runs the check against the upstream repository.
+/// Verifies a fetched manifest JSON document (either a rolling channel
+/// manifest with `waylode.meta` + `waylode.meta_sig` or a flat signed
+/// [`verify::UpdateManifest`]) against `pubkey`, enforcing signature
+/// verification, channel eligibility, and strict SemVer non-downgrade.
+pub fn verify_manifest_document(
+    manifest_json: &str,
+    current_version: &str,
+    channel: Channel,
+    pubkey: &verify::MinisignPublicKey,
+) -> Result<verify::ValidatedUpdate, verify::UpdaterError> {
+    let release_channel = match channel {
+        Channel::Stable => verify::ReleaseChannel::Stable,
+        Channel::Beta => verify::ReleaseChannel::Beta,
+    };
+    let parsed_val: serde_json::Value = serde_json::from_str(manifest_json)
+        .map_err(|e| verify::UpdaterError::InvalidManifestJson(e.to_string()))?;
+    if parsed_val.get("waylode").is_some() {
+        verify::verify_channel_manifest_json(
+            manifest_json,
+            current_version,
+            release_channel,
+            pubkey,
+        )
+    } else {
+        verify::validate_manifest_json(
+            manifest_json,
+            current_version,
+            release_channel,
+            &pubkey.verifying_key,
+        )
+    }
+}
+
+/// Builds an [`UpdateCheck`] from a cryptographically verified update.
+fn update_check_from_validated(
+    channel: Channel,
+    current_version: &str,
+    validated: &verify::ValidatedUpdate,
+) -> Result<UpdateCheck, verify::UpdaterError> {
+    let current = verify::SemVer::parse(current_version)?;
+    let candidate = verify::SemVer::parse(&validated.version)?;
+    if candidate < current {
+        return Err(verify::UpdaterError::DowngradeRefused {
+            current: current_version.to_string(),
+            candidate: validated.version.clone(),
+        });
+    }
+    let install_method = detect_install_method();
+    if candidate == current {
+        return Ok(UpdateCheck {
+            current_version: current_version.to_string(),
+            latest_version: validated.version.clone(),
+            update_available: false,
+            release_url: releases_url(),
+            checked: true,
+            error: None,
+            channel: channel.label().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: install_method.to_string(),
+            recommended_asset: None,
+            checksums_url: None,
+        });
+    }
+    let parsed_ver = parse_version(&validated.version);
+    let tag = format!("v{}", validated.version);
+    Ok(UpdateCheck {
+        current_version: current_version.to_string(),
+        latest_version: validated.version.clone(),
+        update_available: true,
+        release_url: validated
+            .notes_url
+            .clone()
+            .unwrap_or_else(|| release_tag_url(&tag)),
+        checked: true,
+        error: None,
+        channel: channel.label().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_method: install_method.to_string(),
+        recommended_asset: parsed_ver.and_then(|v| {
+            recommended_asset_for(
+                v,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                install_method,
+            )
+        }),
+        checksums_url: parsed_ver.map(|v| release_checksums_url(&tag, v)),
+    })
+}
+
+/// Testable verified update check entrypoint accepting a custom manifest
+/// fetcher, `current_version`, and `tauri_conf_json`. Returns the typed
+/// [`verify::UpdaterError`] on security/verification failure; callers convert
+/// any error to `UpdateCheck::failed_on` (`checked: false`).
+pub fn check_for_update_verified_with_fetcher<F>(
+    channel: Channel,
+    current_version: &str,
+    tauri_conf_json: &str,
+    fetcher: F,
+) -> Result<UpdateCheck, verify::UpdaterError>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    let (pubkey, _endpoints) = verify::validate_tauri_updater_config(tauri_conf_json)?;
+    let url = channel_manifest_url(channel);
+    verify::validate_https_url(&url)?;
+    let raw_manifest = fetcher(&url).map_err(verify::UpdaterError::InvalidManifestJson)?;
+    let validated = verify_manifest_document(&raw_manifest, current_version, channel, &pubkey)?;
+    update_check_from_validated(channel, current_version, &validated)
+}
+
+/// Runs the cryptographically verified update check against the signed channel
+/// manifest.
 ///
-/// Never panics and never returns `Err`: every failure mode is reported in
-/// the returned value with `checked: false`, because the caller's job is to
-/// display an outcome, not to decide what a transport error means.
-///
-/// Exactly one isolated `git ls-remote` per call; the HTTP probes behind it
-/// share [`CHECK_TOTAL_TIMEOUT`] and are subject to the fail-closed back-off
-/// of [`evaluate_with_backoff`] unless `manual` is true.
-/// `channel` decides which of the listed releases may be announced.
+/// Never panics and never returns `Err`: every failure mode (invalid key,
+/// transport error, invalid signature, downgrade refusal) is reported with
+/// `checked: false`.
 pub fn check_for_update(channel: Channel) -> UpdateCheck {
     check_for_update_with_options(channel, false)
 }
 
 /// [`check_for_update`] with an explicit `manual` flag (true for "Check now").
-pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCheck {
+pub fn check_for_update_with_options(channel: Channel, _manual: bool) -> UpdateCheck {
     let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
-    run_check(&CheckEnv::production(
+    match check_for_update_verified_with_fetcher(
         channel,
-        manual,
-        deadline,
-        Box::new(move || {
+        CURRENT_VERSION,
+        EMBEDDED_TAURI_CONF,
+        |url| {
             let budget = CHECK_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            run_isolated_ls_remote(REPOSITORY_URL, budget)
-        }),
-    ))
+            fetch_signed_channel_manifest(url, budget)
+        },
+    ) {
+        Ok(check) => check,
+        Err(err) => UpdateCheck::failed_on(channel, err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -2540,5 +2713,295 @@ mod tests {
         assert_eq!(stable.channel, "stable");
         assert!(!stable.update_available);
         assert_eq!(stable.checksums_url, None);
+    }
+
+    fn make_ephemeral_minisign_key(
+        seed: [u8; 32],
+        key_id: [u8; 8],
+    ) -> (ed25519_dalek::SigningKey, String, verify::MinisignPublicKey) {
+        use base64::Engine as _;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pub_bytes = signing.verifying_key().to_bytes();
+        let mut raw = Vec::with_capacity(42);
+        raw.extend_from_slice(b"Ed");
+        raw.extend_from_slice(&key_id);
+        raw.extend_from_slice(&pub_bytes);
+        let body = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let key_file = format!("untrusted comment: minisign public key: TEST\n{body}\n");
+        let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(key_file.as_bytes());
+        let parsed = verify::MinisignPublicKey {
+            key_id,
+            verifying_key: pub_bytes,
+        };
+        (signing, pubkey_b64, parsed)
+    }
+
+    fn sign_minisign_box(
+        signing: &ed25519_dalek::SigningKey,
+        key_id: [u8; 8],
+        content: &[u8],
+        file_name: &str,
+        version: &str,
+        prehashed: bool,
+    ) -> String {
+        use base64::Engine as _;
+        use blake2::{Blake2b512, Digest as _};
+        use ed25519_dalek::Signer as _;
+        let (alg, sig) = if prehashed {
+            let digest = Blake2b512::digest(content);
+            (b"ED", signing.sign(digest.as_slice()))
+        } else {
+            (b"Ed", signing.sign(content))
+        };
+        let mut body_raw = Vec::with_capacity(74);
+        body_raw.extend_from_slice(alg);
+        body_raw.extend_from_slice(&key_id);
+        body_raw.extend_from_slice(&sig.to_bytes());
+        let trusted = format!("timestamp:1700000000\tfile:{file_name}\tversion:{version}");
+        let mut global_msg = Vec::with_capacity(64 + trusted.len());
+        global_msg.extend_from_slice(&sig.to_bytes());
+        global_msg.extend_from_slice(trusted.as_bytes());
+        let global_sig = signing.sign(&global_msg);
+        let box_text = format!(
+            "untrusted comment: signature from waylode test\n{}\ntrusted comment: {}\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(&body_raw),
+            trusted,
+            base64::engine::general_purpose::STANDARD.encode(global_sig.to_bytes()),
+        );
+        base64::engine::general_purpose::STANDARD.encode(box_text.as_bytes())
+    }
+
+    fn make_signed_channel_manifest(
+        signing: &ed25519_dalek::SigningKey,
+        key_id: [u8; 8],
+        version: &str,
+        channel: &str,
+        sha256: &str,
+        url: &str,
+        prehashed: bool,
+    ) -> String {
+        use base64::Engine as _;
+        let asset = format!("Waylode_{version}_universal.app.tar.gz");
+        let meta = serde_json::json!({
+            "schema": 1,
+            "version": version,
+            "channels": [channel],
+            "min_supported": null,
+            "critical": false,
+            "notes_sha256": "aa".repeat(32),
+            "platforms": {
+                "darwin-aarch64-app": {
+                    "file": asset,
+                    "sha256": sha256,
+                }
+            }
+        });
+        let meta_text = format!("{}\n", serde_json::to_string_pretty(&meta).unwrap());
+        let meta_name = format!("Waylode_{version}_update-meta.json");
+        let meta_sig = sign_minisign_box(
+            signing,
+            key_id,
+            meta_text.as_bytes(),
+            &meta_name,
+            version,
+            prehashed,
+        );
+        let asset_sig = sign_minisign_box(
+            signing,
+            key_id,
+            b"fake-installer-bytes",
+            &asset,
+            version,
+            prehashed,
+        );
+        serde_json::json!({
+            "version": version,
+            "notes": "Release notes",
+            "pub_date": "2026-12-01T00:00:00Z",
+            "platforms": {
+                "darwin-aarch64-app": {
+                    "signature": asset_sig,
+                    "url": url,
+                }
+            },
+            "waylode": {
+                "schema": 1,
+                "channel": channel,
+                "halted": false,
+                "halt_reason": "",
+                "rollout": { "percent": 100 },
+                "notes_url": format!("https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"),
+                "meta": base64::engine::general_purpose::STANDARD.encode(meta_text.as_bytes()),
+                "meta_sig": meta_sig,
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn tauri_conf_updater_key_and_endpoints_are_valid_and_non_synthetic() {
+        // Real committed src-tauri/tauri.conf.json must pass.
+        let (pubkey, endpoints) = verify::validate_tauri_updater_config(EMBEDDED_TAURI_CONF)
+            .expect(
+            "committed tauri.conf.json must carry a valid non-synthetic pubkey and HTTPS endpoints",
+        );
+        assert_ne!(pubkey.key_id, *b"WAYLODE1");
+        assert!(!endpoints.is_empty());
+        assert!(endpoints.iter().all(|e| e.starts_with("https://")));
+
+        // Known synthetic WAYLODE1 key ID (5741594C4F444531) must be rejected.
+        let synthetic_conf = serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK",
+                    "endpoints": ["https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"]
+                }
+            }
+        }).to_string();
+        assert!(matches!(
+            verify::validate_tauri_updater_config(&synthetic_conf),
+            Err(verify::UpdaterError::InvalidPublicKey(_))
+        ));
+
+        // Missing endpoints or HTTP endpoint must be rejected.
+        let (_, real_b64, _) = make_ephemeral_minisign_key([11u8; 32], [1, 2, 3, 4, 5, 6, 7, 8]);
+        let http_conf = serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": real_b64,
+                    "endpoints": ["http://example.com/stable.json"]
+                }
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            verify::validate_tauri_updater_config(&http_conf),
+            Err(verify::UpdaterError::InsecureUrl(_))
+        ));
+    }
+
+    #[test]
+    fn unsigned_tampered_and_wrong_key_manifests_fail_closed_with_invalid_signature() {
+        let key_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let (signing, pubkey_b64, _) = make_ephemeral_minisign_key([21u8; 32], key_id);
+        let (wrong_signing, _, _) = make_ephemeral_minisign_key([99u8; 32], key_id);
+        let conf = serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": pubkey_b64,
+                    "endpoints": ["https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"]
+                }
+            }
+        })
+        .to_string();
+
+        let good_url = "https://github.com/bharathvbcr/GitPulse/releases/download/v9.0.0/Waylode_9.0.0_universal.app.tar.gz";
+        let good_manifest = make_signed_channel_manifest(
+            &signing,
+            key_id,
+            "9.0.0",
+            "stable",
+            &"ab".repeat(32),
+            good_url,
+            true,
+        );
+        let ok = check_for_update_verified_with_fetcher(Channel::Stable, "0.2.0", &conf, |_| {
+            Ok(good_manifest.clone())
+        })
+        .expect("validly signed manifest must pass");
+        assert!(ok.checked);
+        assert!(ok.update_available);
+        assert_eq!(ok.latest_version, "9.0.0");
+
+        // 1. Unsigned manifest (empty meta_sig).
+        let mut unsigned: serde_json::Value = serde_json::from_str(&good_manifest).unwrap();
+        unsigned["waylode"]["meta_sig"] = serde_json::Value::String(String::new());
+        let err = check_for_update_verified_with_fetcher(Channel::Stable, "0.2.0", &conf, |_| {
+            Ok(unsigned.to_string())
+        })
+        .unwrap_err();
+        assert!(matches!(err, verify::UpdaterError::InvalidSignature(_)));
+        assert!(!UpdateCheck::failed_on(Channel::Stable, err.to_string()).checked);
+
+        // 2. Modified sha256 inside meta (tampered payload).
+        use base64::Engine as _;
+        let mut tampered_sha: serde_json::Value = serde_json::from_str(&good_manifest).unwrap();
+        let meta_raw = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(tampered_sha["waylode"]["meta"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+        .replace(&"ab".repeat(32), &"cd".repeat(32));
+        tampered_sha["waylode"]["meta"] = serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(meta_raw.as_bytes()),
+        );
+        let err = check_for_update_verified_with_fetcher(Channel::Stable, "0.2.0", &conf, |_| {
+            Ok(tampered_sha.to_string())
+        })
+        .unwrap_err();
+        assert!(matches!(err, verify::UpdaterError::InvalidSignature(_)));
+        assert!(!UpdateCheck::failed_on(Channel::Stable, err.to_string()).checked);
+
+        // 3. Modified URL pointing to a different asset name.
+        let mut tampered_url: serde_json::Value = serde_json::from_str(&good_manifest).unwrap();
+        tampered_url["platforms"]["darwin-aarch64-app"]["url"] =
+            serde_json::Value::String("https://evil.example/trojan.tar.gz".to_string());
+        let err = check_for_update_verified_with_fetcher(Channel::Stable, "0.2.0", &conf, |_| {
+            Ok(tampered_url.to_string())
+        })
+        .unwrap_err();
+        assert!(matches!(err, verify::UpdaterError::InvalidSignature(_)));
+        assert!(!UpdateCheck::failed_on(Channel::Stable, err.to_string()).checked);
+
+        // 4. Signed by a wrong key.
+        let wrong_key_manifest = make_signed_channel_manifest(
+            &wrong_signing,
+            key_id,
+            "9.0.0",
+            "stable",
+            &"ab".repeat(32),
+            good_url,
+            false,
+        );
+        let err = check_for_update_verified_with_fetcher(Channel::Stable, "0.2.0", &conf, |_| {
+            Ok(wrong_key_manifest)
+        })
+        .unwrap_err();
+        assert!(matches!(err, verify::UpdaterError::InvalidSignature(_)));
+        assert!(!UpdateCheck::failed_on(Channel::Stable, err.to_string()).checked);
+    }
+
+    #[test]
+    fn downgrade_manifest_is_refused_before_download_or_prompt() {
+        let key_id = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+        let (signing, pubkey_b64, _) = make_ephemeral_minisign_key([31u8; 32], key_id);
+        let conf = serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": pubkey_b64,
+                    "endpoints": ["https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"]
+                }
+            }
+        })
+        .to_string();
+
+        let older_url = "https://github.com/bharathvbcr/GitPulse/releases/download/v0.1.0/Waylode_0.1.0_universal.app.tar.gz";
+        let older_manifest = make_signed_channel_manifest(
+            &signing,
+            key_id,
+            "0.1.0",
+            "stable",
+            &"ab".repeat(32),
+            older_url,
+            true,
+        );
+        let err =
+            check_for_update_verified_with_fetcher(Channel::Stable, CURRENT_VERSION, &conf, |_| {
+                Ok(older_manifest)
+            })
+            .unwrap_err();
+        assert!(matches!(err, verify::UpdaterError::DowngradeRefused { .. }));
+        assert!(!UpdateCheck::failed_on(Channel::Stable, err.to_string()).checked);
     }
 }

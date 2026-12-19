@@ -60,7 +60,7 @@
   "bundle": {
     "active": true,
     "macOS": {
-      "signingIdentity": "-"
+      "hardenedRuntime": true
     },
     "windows": {
       "wix": {
@@ -106,5 +106,13 @@
         ]
       }
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU3OUZGMEI3NTE4Mjc2QTIKUldUbm4vQzNVWUoyb3ZPdmt3clNvcGtZZ0R5M29vbUxxUDFRWmFnc3FJMDlxN3lkUUxEdGFHQkwK",
+      "endpoints": [
+        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"
+      ]
+    }
   }
 }
