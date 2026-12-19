@@ -118,6 +118,7 @@ describe("change consequences", () => {
     { kind: "seturl", name: "origin", url: "https://example.test/n.git", push: false },
     { kind: "seturl", name: "origin", url: "https://example.test/n.git", push: true },
     { kind: "prune", name: "origin" },
+    { kind: "clearpushurl", name: "origin" },
   ];
 
   it("describes every change without leaving one blank", () => {
@@ -126,14 +127,21 @@ describe("change consequences", () => {
     }
   });
 
-  it("treats repointing a URL as destructive", () => {
+  it("treats repointing or clearing a URL as destructive", () => {
     // It silently redirects where every future push lands — the most
     // consequential change here and the least obviously dangerous.
     expect(isDestructiveRemoteChange({ kind: "seturl", name: "o", url: "u", push: true })).toBe(true);
+    expect(isDestructiveRemoteChange({ kind: "clearpushurl", name: "o" })).toBe(true);
     expect(isDestructiveRemoteChange({ kind: "remove", name: "o" })).toBe(true);
     expect(isDestructiveRemoteChange({ kind: "prune", name: "o" })).toBe(true);
     expect(isDestructiveRemoteChange({ kind: "add", name: "o", url: "u" })).toBe(false);
     expect(isDestructiveRemoteChange({ kind: "rename", name: "o", new_name: "u" })).toBe(false);
+  });
+
+  it("explains that clearing a push URL makes pushes follow the fetch URL", () => {
+    const text = remoteChangeConsequence({ kind: "clearpushurl", name: "origin" });
+    expect(text).toContain("origin");
+    expect(text).toContain("fetch URL");
   });
 
   it("reassures that removing a remote keeps local work", () => {

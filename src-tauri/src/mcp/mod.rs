@@ -148,7 +148,7 @@ pub(crate) fn suppress_devmap_tools() -> bool {
 /// with: the lifecycle spec says the server "MUST respond with another protocol
 /// version it supports. This SHOULD be the *latest* version supported by the
 /// server", and it is the client's job to disconnect if it cannot use it.
-pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2024-11-05"];
+pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// Largest single JSON-RPC message, in either direction, matching the harness
 /// sidecar's frame cap. The one owner of the figure: the transport refuses to
@@ -2281,6 +2281,61 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct ExternalConflictPairArg {
+        target_a: String = Spec::bytes(
+            "First conflicting target (branch, commit, or worktree path)",
+            1,
+            4096,
+        ),
+        target_b: String = Spec::bytes(
+            "Second conflicting target (branch, commit, or worktree path)",
+            1,
+            4096,
+        ),
+        source: Option<String> = Spec::bytes(
+            "Optional conflict source label (default 'git_merge_tree')",
+            1,
+            128,
+        ),
+        paths: Option<Vec<String>> = Spec::bytes_array(
+            "Optional conflicting repo-relative file paths",
+            128,
+            512,
+        ),
+    }
+}
+
+tool_args! {
+    struct MergeQueuePlanArgs {
+        repo_path: String = repo_spec(),
+        target_branch: Option<String> = Spec::bytes(
+            "Target base branch or ref to plan against (defaults to repository default base branch)",
+            1,
+            256,
+        ),
+        targets: Vec<String> = Spec::StrArray {
+            desc: "Candidate targets (branches, commits, or worktree paths) to order and partition into conflict-free batches (1 to 32 targets)",
+            min_items: 1,
+            max_items: 32,
+            item_min: 1,
+            item_max: 4096,
+            unit: validate::Unit::Bytes,
+        },
+        external_conflicts: Option<Vec<ExternalConflictPairArg>> = Spec::ObjArray {
+            desc: "Optional external conflict pairs (e.g. from git merge-tree) to incorporate into the conflict matrix",
+            min_items: 0,
+            max_items: 128,
+            item: ExternalConflictPairArg::object_schema,
+        },
+        budget_ms: Option<u64> = Spec::int(
+            "Wall-clock planning budget in milliseconds (default 2000, max 15000)",
+            1,
+            devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
+        ),
+    }
+}
+
 const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
 
@@ -3142,10 +3197,32 @@ fn build_tools() -> Vec<Value> {
                         "description": "How current the ledger data this context read is: `as_of` is the `ts_utc` of the newest row it could see (null when none), with the same `stale` and `last_catch_up` as the ledger tool.",
                         "properties": ledger_freshness_properties()
                     },
+                    "impact": {
+                        "type": ["object", "null"],
+                        "description": "Bounded DevMap blast impact summary for this worktree's dirty or branch changes, or null when `impact_ok` is false.",
+                        "properties": {
+                            "change": { "type": "string" },
+                            "complete": { "type": "boolean" },
+                            "truncated": { "type": "boolean" },
+                            "depth": { "type": "integer", "minimum": 0 },
+                            "seed_count": { "type": "integer", "minimum": 0 },
+                            "impacted_symbols_total": { "type": "integer", "minimum": 0 },
+                            "impacted_files_count": { "type": "integer", "minimum": 0 },
+                            "unattributed_count": { "type": "integer", "minimum": 0 },
+                            "impacted": { "type": "array" },
+                            "affected_tests": { "type": "array" },
+                            "unattributed": { "type": "array" },
+                            "walk_incomplete": { "type": "string" },
+                            "indexed_head": { "type": "string" },
+                            "stacked_overlay": { "type": "boolean" }
+                        }
+                    },
+                    "impact_ok": { "type": "boolean" },
+                    "impact_error": { "type": "string" },
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 },
-                "required": ["repo_path", "worktree", "worktree_ok", "task_id", "task_ok", "changes", "collisions", "operation", "operation_ok"]
+                "required": ["repo_path", "worktree", "worktree_ok", "task_id", "task_ok", "changes", "collisions", "operation", "operation_ok", "impact", "impact_ok"]
             }),
         ),
         tool(
@@ -4840,8 +4917,8 @@ fn build_tools() -> Vec<Value> {
         )),
         destructive_tool(
             "waylode_worktree_merge_batch",
-            "FIFO batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+            "DevMap-planned batched ODB merge landing across parallel worktree lanes",
+            "Coalesce and land 1..=32 parallel worktree branches into target_branch through the ODB batched land_queue using DevMap topological merge-queue planning with fail-closed FIFO fallback (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
             WorktreeMergeBatchArgs::properties(),
             &WorktreeMergeBatchArgs::required(),
             json!({
@@ -4853,6 +4930,8 @@ fn build_tools() -> Vec<Value> {
                     "after_oid": { "type": ["string", "null"] },
                     "landed_count": { "type": "integer", "minimum": 0 },
                     "failed_count": { "type": "integer", "minimum": 0 },
+                    "plan_applied": { "type": "boolean" },
+                    "plan_degraded_reason": { "type": ["string", "null"] },
                     "outcomes": {
                         "type": "array",
                         "items": {
@@ -4868,7 +4947,9 @@ fn build_tools() -> Vec<Value> {
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
-                                "error": { "type": ["string", "null"] }
+                                "error": { "type": ["string", "null"] },
+                                "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
+                                "plan_degraded_reason": { "type": ["string", "null"] }
                             },
                             "required": [
                                 "branch", "status", "already_landed",
@@ -4880,6 +4961,38 @@ fn build_tools() -> Vec<Value> {
                 "required": [
                     "ok", "target_branch", "before_oid", "after_oid",
                     "landed_count", "failed_count", "outcomes"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_merge_queue_plan",
+            "Read-only N-by-N DevMap merge-queue planner for parallel branches or worktrees",
+            "Plan an N-by-N merge queue across 1..=32 local targets (branches, commits, or worktree paths) using local Git objects and the local DevMap CSR store: enforces hard callee-before-caller topological order, ranks independent targets by risk and conflict degree, partitions into conflict-free compatible_batches, and degrades fail-closed when the CSR store is unavailable or stale (read-only)",
+            MergeQueuePlanArgs::properties(),
+            &MergeQueuePlanArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["clean", "conflicts", "degraded"] },
+                    "verified": { "type": "boolean" },
+                    "csr_graph_available": { "type": "boolean" },
+                    "csr_generation": { "type": ["integer", "null"] },
+                    "base_head_sha": { "type": ["string", "null"] },
+                    "degraded_reason": { "type": ["string", "null"] },
+                    "diagnostic_note": { "type": ["string", "null"] },
+                    "has_conflicts": { "type": ["boolean", "null"] },
+                    "targets_requested": { "type": "integer", "minimum": 0 },
+                    "targets_analyzed": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "targets": { "type": "array" },
+                    "recommended_order": { "type": "array", "items": { "type": "string" } },
+                    "conflict_matrix": { "type": "array" },
+                    "compatible_batches": { "type": "array" }
+                },
+                "required": [
+                    "status", "verified", "csr_graph_available", "targets_requested",
+                    "targets_analyzed", "targets", "recommended_order",
+                    "conflict_matrix", "compatible_batches"
                 ]
             }),
         ),
@@ -5200,7 +5313,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (88 canonical tools by default: 75 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7254,6 +7367,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_host_load" => handle_host_load(parse(name, arguments)?),
         "waylode_session_teardown" => handle_session_teardown(parse(name, arguments)?),
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
+        "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
@@ -7924,6 +8038,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
                 "error": format!("Invalid branch name {:?}", lane.branch),
+                "plan_batch_index": Value::Null,
+                "plan_degraded_reason": Value::Null,
             }));
             continue;
         }
@@ -7940,6 +8056,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
                 "error": format!("Cannot merge branch {branch:?} into itself"),
+                "plan_batch_index": Value::Null,
+                "plan_degraded_reason": Value::Null,
             }));
             continue;
         }
@@ -7962,6 +8080,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
                     "error": format!("Branch {branch:?} could not be resolved: {}", err.message()),
+                    "plan_batch_index": Value::Null,
+                    "plan_degraded_reason": Value::Null,
                 }));
                 continue;
             }
@@ -7989,6 +8109,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         &expected[..expected.len().min(12)],
                         &resolved_oid[..resolved_oid.len().min(12)]
                     ),
+                    "plan_batch_index": Value::Null,
+                    "plan_degraded_reason": Value::Null,
                 }));
                 continue;
             }
@@ -8007,13 +8129,22 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         requests.push(req);
     }
 
+    let mut plan_applied = false;
+    let mut plan_degraded_reason: Option<String> = None;
+
     if !requests.is_empty() {
         let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
+        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
+            if plan_meta.plan_applied {
+                plan_applied = true;
+            }
+            if plan_degraded_reason.is_none() {
+                plan_degraded_reason = plan_meta.degraded_reason.clone();
+            }
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
-            outcomes[idx] = Some(match res {
+            let mut entry = match res {
                 Ok(landed) if landed.reverted_by.is_some() => json!({
                     "branch": branch,
                     "status": "reverted_previously",
@@ -8198,7 +8329,15 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "error": err.to_string(),
                     })
                 }
-            });
+            };
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("plan_batch_index".to_string(), json!(plan_meta.batch_index));
+                obj.insert(
+                    "plan_degraded_reason".to_string(),
+                    json!(plan_meta.degraded_reason),
+                );
+            }
+            outcomes[idx] = Some(entry);
         }
     }
 
@@ -8221,8 +8360,103 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         "after_oid": after_oid,
         "landed_count": landed_count,
         "failed_count": failed_count,
+        "plan_applied": plan_applied,
+        "plan_degraded_reason": plan_degraded_reason,
         "outcomes": final_outcomes,
     }))
+}
+
+fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let base_ref = match a
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            crate::engine::git_writer::validate_ref_name(name)
+                .map_err(CommandError::into_message)?;
+            Some(name.to_string())
+        }
+        None => crate::engine::git_reader::compute_default_base(&repo)
+            .checked()
+            .ok()
+            .and_then(|d| d.base.map(|(n, _)| n)),
+    };
+
+    let base_head_sha = base_ref
+        .as_deref()
+        .and_then(|b| {
+            crate::engine::git_cli::git_text(
+                &repo,
+                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
+            )
+            .ok()
+        })
+        .or_else(|| {
+            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        let report = devmap_query::MergeQueuePlanReport::degraded(
+            &a.targets,
+            base_head_sha,
+            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
+        );
+        return serde_json::to_value(report).map_err(|e| e.to_string());
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            let report = devmap_query::MergeQueuePlanReport::degraded(
+                &a.targets,
+                base_head_sha,
+                format!("DevMap store unavailable: {err}"),
+            );
+            return serde_json::to_value(report).map_err(|e| e.to_string());
+        }
+    };
+
+    let external_conflicts = a
+        .external_conflicts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pair| devmap_query::ExternalConflictPair {
+            target_a: pair.target_a,
+            target_b: pair.target_b,
+            source: pair
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("git_merge_tree")
+                .to_string(),
+            paths: pair.paths.unwrap_or_default(),
+        })
+        .collect();
+
+    let options = devmap_query::MergeQueuePlanOptions {
+        base_ref,
+        budget_ms: a.budget_ms.unwrap_or(2_000),
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    let report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
+        Ok(report) => report,
+        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+            &a.targets,
+            base_head_sha,
+            format!("merge-queue planning failed: {err}"),
+        ),
+    };
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
@@ -8672,38 +8906,6 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     }))
 }
 
-fn meta_object(params: &Value) -> Option<&Value> {
-    params.get("_meta")
-}
-
-fn requested_version(params: &Value) -> Option<&str> {
-    meta_object(params)?
-        .get("io.modelcontextprotocol/protocolVersion")?
-        .as_str()
-}
-
-fn has_client_capabilities(params: &Value) -> bool {
-    meta_object(params)
-        .and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"))
-        .is_some()
-}
-
-fn is_modern_request(params: &Value) -> bool {
-    requested_version(params).is_some()
-}
-
-fn unsupported_version(id: Value, requested: &str) -> JsonRpcResponse {
-    err(
-        id,
-        -32022,
-        "Unsupported protocol version",
-        Some(json!({
-            "supported": [PROTOCOL_VERSION],
-            "requested": requested
-        })),
-    )
-}
-
 fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
     err(
         id,
@@ -8854,55 +9056,66 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
         ));
     }
 
-    if req.method == "initialize" {
-        *era = Era::Legacy;
-        // An absent version asks for nothing in particular, so it gets the same
-        // answer as an unknown one rather than being assumed to mean the oldest.
-        let requested = req.params["protocolVersion"].as_str().unwrap_or("");
-        let protocol_version = if LEGACY_VERSIONS.contains(&requested) {
-            requested
-        } else if requested == PROTOCOL_VERSION {
-            // A modern client that still sends initialize: answer the handshake
-            // they asked for so they are not stuck, and name the modern version.
-            PROTOCOL_VERSION
-        } else {
-            LEGACY_VERSIONS[0]
-        };
-        return Accepted::Answered(ok(
+    match mcp_negotiation::decide_request(&req.method, Some(&req.params)) {
+        Err(e) => Accepted::Answered(err(
             id,
-            json!({
-                "protocolVersion": protocol_version,
-                "capabilities": capabilities(),
-                "serverInfo": server_info()
-            }),
-        ));
-    }
-
-    let modern = is_modern_request(&req.params);
-    if modern {
-        *era = Era::Modern;
-        let version = requested_version(&req.params).unwrap_or("");
-        if version != PROTOCOL_VERSION {
-            return Accepted::Answered(unsupported_version(id, version));
-        }
-        if !has_client_capabilities(&req.params) {
-            return Accepted::Answered(missing_meta(
+            i32::try_from(e.code).unwrap_or(-32603),
+            e.message,
+            e.data,
+        )),
+        Ok(mcp_negotiation::RequestDecision::Initialize { protocol_version }) => {
+            *era = Era::Legacy;
+            Accepted::Answered(ok(
                 id,
-                "io.modelcontextprotocol/clientCapabilities",
-            ));
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": capabilities(),
+                    "serverInfo": server_info()
+                }),
+            ))
         }
-    } else if *era != Era::Legacy && req.method != "notifications/initialized" {
-        // Modern clients must send _meta on every request. A dual-era process
-        // that already answered initialize may receive legacy calls without it.
-        return Accepted::Answered(missing_meta(id, "io.modelcontextprotocol/protocolVersion"));
+        Ok(mcp_negotiation::RequestDecision::Discover { era: req_era }) => {
+            let modern = req_era == mcp_negotiation::ProtocolEra::Modern;
+            if modern {
+                *era = Era::Modern;
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern: modern || *era == Era::Modern,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        Ok(mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Modern,
+        }) => {
+            *era = Era::Modern;
+            Accepted::Ready(Ready {
+                id,
+                modern: true,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        Ok(mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Handshake,
+        }) => {
+            if *era != Era::Legacy && req.method != "notifications/initialized" {
+                // Modern clients must send _meta on every request. A dual-era process
+                // that already answered initialize may receive legacy calls without it.
+                return Accepted::Answered(missing_meta(
+                    id,
+                    mcp_negotiation::META_PROTOCOL_VERSION,
+                ));
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern: *era == Era::Modern,
+                method: req.method,
+                params: req.params,
+            })
+        }
     }
-
-    Accepted::Ready(Ready {
-        id,
-        modern: modern || *era == Era::Modern,
-        method: req.method,
-        params: req.params,
-    })
 }
 
 /// Execute an accepted request. This is the half that reads git and SQLite, so
@@ -8923,10 +9136,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     match method.as_str() {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
-        // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
-        // legacy clients use it as a liveness check. Answering it in the legacy
-        // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
+        "ping" => ok(id, envelope(modern, json!({}))),
         "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -9400,12 +9610,7 @@ mod tests {
             LEGACY_VERSIONS.windows(2).all(|pair| pair[0] > pair[1]),
             "LEGACY_VERSIONS must be newest first: {LEGACY_VERSIONS:?}"
         );
-        for requested in [
-            json!("2025-06-18"),
-            json!("2025-03-26"),
-            json!("1999-01-01"),
-            json!(null),
-        ] {
+        for requested in [json!("1999-01-01"), json!(PROTOCOL_VERSION), json!(null)] {
             let mut era = Era::Unknown;
             let resp = process_request(
                 request(
@@ -9467,18 +9672,64 @@ mod tests {
     }
 
     #[test]
-    fn ping_answers_a_legacy_client_and_is_unknown_to_a_modern_one() {
+    fn ping_answers_both_legacy_and_modern_clients() {
         let mut era = Era::Unknown;
         process_request(request("initialize", Some(json!(0)), json!({})), &mut era);
-        assert!(
-            process_request(request("ping", Some(json!(1)), json!({})), &mut era)
-                .expect("answered")
-                .error
-                .is_none()
+        let legacy = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
+            .expect("answered");
+        assert!(legacy.error.is_none());
+        assert!(legacy.result.unwrap().get("resultType").is_none());
+
+        let modern = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(modern.error.is_none());
+        let result = modern.result.expect("result");
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
         );
-        // `ping` is not a 2026-07-28 method; answering it there would be inventing one.
-        let resp = call("ping", json!({ "_meta": modern_meta() }));
+    }
+
+    #[test]
+    fn initialize_echoes_2025_06_18() {
+        let mut era = Era::Unknown;
+        let resp = process_request(
+            request(
+                "initialize",
+                Some(json!(1)),
+                json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+            ),
+            &mut era,
+        )
+        .expect("answered");
+        assert_eq!(era, Era::Legacy);
+        assert_eq!(
+            resp.result.expect("result")["protocolVersion"],
+            "2025-06-18"
+        );
+    }
+
+    #[test]
+    fn unmeta_server_discover_lists_modern_version() {
+        let resp = call("server/discover", json!({}));
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("result");
+        assert_eq!(result["supportedVersions"][0], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn modern_initialize_returns_method_not_found() {
+        let resp = call("initialize", json!({ "_meta": modern_meta() }));
+        assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32601);
+    }
+
+    #[test]
+    fn modern_ping_returns_complete_envelope() {
+        let resp = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("result");
+        assert_eq!(result["resultType"], "complete");
     }
 
     #[test]
@@ -15667,6 +15918,7 @@ mod tests {
             ("waylode_host_load", HostLoadArgs),
             ("waylode_session_teardown", SessionTeardownArgs),
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+            ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
@@ -15695,6 +15947,7 @@ mod tests {
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
             ("devmap_ask_evidence", dm::AskEvidenceArgs),
+            ("devmap_blast", dm::BlastArgs),
         ]
     }
 
@@ -15821,6 +16074,7 @@ mod tests {
                 ("waylode_host_load", HostLoadArgs),
                 ("waylode_session_teardown", SessionTeardownArgs),
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+                ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
@@ -15849,6 +16103,7 @@ mod tests {
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
                 ("devmap_ask_evidence", dm::AskEvidenceArgs),
+                ("devmap_blast", dm::BlastArgs),
             ]
         }
 

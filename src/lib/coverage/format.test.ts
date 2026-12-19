@@ -3,9 +3,9 @@ import { coverageBarColor, coverageHitClass, formatCoveragePercent } from "./for
 
 describe("coverage format helpers", () => {
   it("maps percentages onto traffic-light colors", () => {
-    expect(coverageBarColor(80)).toBe("#34d399");
-    expect(coverageBarColor(50)).toBe("#fbbf24");
-    expect(coverageBarColor(49.9)).toBe("#f87171");
+    expect(coverageBarColor(80)).toBe("rgb(var(--c-ok))");
+    expect(coverageBarColor(50)).toBe("rgb(var(--c-warn))");
+    expect(coverageBarColor(49.9)).toBe("rgb(var(--c-danger))");
   });
 
   it("classifies line hits for the blame gutter", () => {
@@ -20,14 +20,14 @@ describe("coverage format helpers", () => {
   });
 
   it("treats non-finite and negative percentages as zero for bar colors", () => {
-    expect(coverageBarColor(Number.NaN)).toBe("#f87171");
-    expect(coverageBarColor(Number.POSITIVE_INFINITY)).toBe("#f87171");
-    expect(coverageBarColor(Number.NEGATIVE_INFINITY)).toBe("#f87171");
-    expect(coverageBarColor(-12)).toBe("#f87171");
+    expect(coverageBarColor(Number.NaN)).toBe("rgb(var(--c-danger))");
+    expect(coverageBarColor(Number.POSITIVE_INFINITY)).toBe("rgb(var(--c-danger))");
+    expect(coverageBarColor(Number.NEGATIVE_INFINITY)).toBe("rgb(var(--c-danger))");
+    expect(coverageBarColor(-12)).toBe("rgb(var(--c-danger))");
   });
 
   it("still colors finite out-of-range high percentages green", () => {
-    expect(coverageBarColor(120)).toBe("#34d399");
+    expect(coverageBarColor(120)).toBe("rgb(var(--c-ok))");
   });
 
   it("classifies non-finite and negative hit counts as unknown", () => {

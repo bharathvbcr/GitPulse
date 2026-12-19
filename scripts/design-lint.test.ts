@@ -421,8 +421,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-20, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");
@@ -463,6 +463,104 @@ describe("design-lint rule 19: page width cap", () => {
 
   it("does not treat a share of the parent, full or none as a cap", () => {
     expect(rule19('<PageHeader title="x" /><span class="max-w-full max-w-[40%] max-w-none max-w-[var(--w)]"></span>')).toEqual([]);
+  });
+});
+
+describe("design-lint rule 20: undefined semantic color tokens", () => {
+  const APP_CSS = [
+    "@theme {",
+    "  --color-background: rgb(var(--c-bg));",
+    "  --color-surface: rgb(var(--c-surface));",
+    "  --color-surfaceHover: rgb(var(--c-surface-hover));",
+    "  --color-border: rgb(var(--c-border));",
+    "  --color-accent: rgb(var(--c-accent));",
+    "  --color-textPrimary: rgb(var(--c-text));",
+    "  --color-textMuted: rgb(var(--c-text-muted));",
+    "  --color-ok: rgb(var(--c-ok));",
+    "  --color-warn: rgb(var(--c-warn));",
+    "  --color-danger: rgb(var(--c-danger));",
+    "  --color-edgeSoft: var(--gp-edge-soft);",
+    "}",
+  ].join("\n");
+
+  const rule20 = (entries: [string, string][]) =>
+    lintFiles([["src/app.css", APP_CSS], ...entries]).violations.filter((v) => v.rule === 20);
+
+  it("flags text-text, text-warning, text-success, and border-edge-soft in Svelte markup", () => {
+    const found = rule20([
+      [
+        "src/lib/components/Sample.svelte",
+        [
+          '<div class="border border-edge-soft bg-surface">',
+          '  <span class="text-text">Primary</span>',
+          '  <span class="text-warning">Warning</span>',
+          '  <span class="text-success">Success</span>',
+          "</div>",
+        ].join("\n"),
+      ],
+    ]);
+    expect(found.map((v) => `${v.line}:${v.term}`)).toEqual([
+      "1:border-edge-soft",
+      "2:text-text",
+      "3:text-warning",
+      "4:text-success",
+    ]);
+  });
+
+  it("flags undeclared semantic color utilities with variants, opacity, side prefixes, and in .ts and .css @apply", () => {
+    const found = rule20([
+      [
+        "src/lib/components/Variants.svelte",
+        '<div class="hover:text-warning/80 border-t-edge-soft bg-surfaceSecondary text-textSecondary"></div>\n',
+      ],
+      ["src/lib/tone.ts", 'export const badge = "text-warning bg-ok/15 text-success";\n'],
+      ["src/extra.css", ".banner { @apply text-text border-edge-soft; }\n"],
+    ]);
+    expect(found.map((v) => `${v.file}:${v.term}`)).toEqual([
+      "src/extra.css:text-text",
+      "src/extra.css:border-edge-soft",
+      "src/lib/components/Variants.svelte:text-warning",
+      "src/lib/components/Variants.svelte:border-t-edge-soft",
+      "src/lib/components/Variants.svelte:bg-surfaceSecondary",
+      "src/lib/components/Variants.svelte:text-textSecondary",
+      "src/lib/tone.ts:text-warning",
+      "src/lib/tone.ts:text-success",
+    ]);
+  });
+
+  it("passes canonical @theme tokens, built-in color keywords, and built-in non-color utilities", () => {
+    const found = rule20([
+      [
+        "src/lib/components/Clean.svelte",
+        [
+          '<div class="bg-background hover:bg-surfaceHover border border-edgeSoft border-0 border-2 border-t">',
+          '  <p class="text-xs text-sm text-meta text-micro text-display text-left text-center text-wrap text-ellipsis text-textPrimary text-textMuted">',
+          '    <span class="text-ok bg-warn/15 text-danger border-accent/65">ok</span>',
+          '    <span class="bg-transparent text-current bg-white/10 bg-black/10 text-[var(--c-text)] bg-size-[16px_16px] outline-solid fill-none stroke-2">ok</span>',
+          "  </p>",
+          "</div>",
+        ].join("\n"),
+      ],
+      ["src/lib/clean.ts", 'export const cls = "bg-ok/15 text-textPrimary border-edgeSoft";\n'],
+    ]);
+    expect(found).toEqual([]);
+  });
+
+  it("does not flag classes defined in a component <style> block or non-class SVG/CSS strings in .ts", () => {
+    const found = rule20([
+      [
+        "src/lib/components/LocalStyle.svelte",
+        '<div class="bg-ok-tint">ok</div>\n<style>\n  .bg-ok-tint { background: rgb(var(--c-ok) / 0.1); }\n</style>\n',
+      ],
+      [
+        "src/lib/svg.ts",
+        [
+          'export const svg = `<path stroke-width="2" fill-opacity="0.2" text-anchor="middle" />`;',
+          'export const note = { id: "accent-adjusted", box: "border-box" };',
+        ].join("\n"),
+      ],
+    ]);
+    expect(found).toEqual([]);
   });
 });
 

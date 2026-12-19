@@ -1,6 +1,6 @@
 <script lang="ts">
   import { currentRepoPath, repoStore } from "../stores/repoStore";
-  import { graphStore } from "../stores/graphStore";
+  import { graphStore, type CoarsenMode } from "../stores/graphStore";
   import { activeSectionFor } from "../views/viewRegistry";
   import ViewContextBar from "./ViewContextBar.svelte";
   import ViewSectionPanel from "./ViewSectionPanel.svelte";
@@ -57,6 +57,19 @@
   const list = $derived($repoStore.historyList);
   const asksSuspects = $derived(section === "graph" && list === "suspects");
 
+  const COARSEN_MODES: readonly { value: CoarsenMode; label: string; title: string }[] = [
+    {
+      value: "auto",
+      label: "Coarsen: Auto",
+      title: "Automatically collapse long linear runs and merged side branches on deep histories",
+    },
+    {
+      value: "off",
+      label: "Full",
+      title: "Show every commit without collapsing supernodes",
+    },
+  ];
+
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
   $effect(() => {
@@ -110,6 +123,26 @@
         value={list}
         onselect={(next) => repoStore.setHistoryList(next)}
       />
+      {#if list === "commits"}
+        <div class="ml-auto">
+          <SettingSegment
+            size="sm"
+            ariaLabel="History coarsening"
+            options={COARSEN_MODES}
+            value={$graphStore.coarsenMode}
+            onselect={(next) => {
+              const path = $currentRepoPath;
+              if (!path) return;
+              void graphStore.setCoarsenMode(
+                path,
+                next,
+                $filterStore.searchQuery,
+                $filterStore.selectedBranch,
+              );
+            }}
+          />
+        </div>
+      {/if}
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>

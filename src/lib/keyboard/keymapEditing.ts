@@ -1,9 +1,9 @@
 import type { HostOS } from "../platform";
 import {
-  KEYBINDING_SPECS,
   acceptedKeymapOverrides,
   canonicalChordKey,
   effectiveChordKeys,
+  findActionSpec,
   formatParsedChord,
   normalizeKeyName,
   overrideProblem,
@@ -11,7 +11,9 @@ import {
   reservedDefaultOwners,
   resolveKeymap,
   takenByOthers,
+  type KeyActionScope,
   type KeybindingActionId,
+  type KeybindingSpec,
 } from "./keymap";
 
 /*
@@ -51,10 +53,52 @@ export function validateKeybinding(
   currentOverrides: Readonly<Record<string, string>>,
   os: HostOS,
 ): { ok: true } | { ok: false; reason: string } {
-  const spec = KEYBINDING_SPECS.find((entry) => entry.id === actionId);
+  const spec = findActionSpec(actionId);
   if (!spec) return { ok: false, reason: "unknown action" };
   const { accepted } = acceptedKeymapOverrides(currentOverrides, os);
-  const taken = takenByOthers(effectiveChordKeys(accepted, os), actionId);
+  const taken = takenByOthers(effectiveChordKeys(accepted, os, spec.scope), actionId);
+  const reason = overrideProblem(spec, parseChord(chord, os), taken, reservedDefaultOwners());
+  return reason ? { ok: false, reason } : { ok: true };
+}
+
+/**
+ * Validates a chord rebinding within a live `keymapStore` scope map (`chord -> actionId`),
+ * applying the shared `overrideProblem` rules (no Escape, no reserved OS editing chords,
+ * recovery-door protection, and no same-scope conflicts).
+ */
+export function validateScopedRebind(
+  scope: KeyActionScope,
+  actionId: string,
+  chord: string,
+  scopeMap: Readonly<Record<string, string>>,
+  os: HostOS,
+  canonicalize: (raw: string) => string = (v) => v.trim(),
+): { ok: true } | { ok: false; reason: string } {
+  const canonicalId = canonicalize(actionId);
+  const found = findActionSpec(canonicalId);
+  const spec: KeybindingSpec = found
+    ? { ...found, scope }
+    : {
+        id: canonicalId as KeybindingActionId,
+        label: canonicalId,
+        description: "",
+        category: "Workspace",
+        scope,
+        defaultMac: "",
+        defaultOther: "",
+        defaultConfig: "",
+      };
+
+  const taken = new Map<string, string>();
+  for (const [rawChord, rawAct] of Object.entries(scopeMap)) {
+    const act = canonicalize(rawAct);
+    if (!act || act === "unbind" || act === "terminal" || act === canonicalId) continue;
+    const parsedExisting = parseChord(rawChord, os);
+    if (parsedExisting) {
+      taken.set(canonicalChordKey(parsedExisting), act);
+    }
+  }
+
   const reason = overrideProblem(spec, parseChord(chord, os), taken, reservedDefaultOwners());
   return reason ? { ok: false, reason } : { ok: true };
 }
@@ -73,14 +117,15 @@ export function findKeybindingConflicts(
   for (const binding of resolveKeymap(overrides, os, modBindings)) {
     const parsed = parseChord(binding.chord, os);
     if (!parsed) continue;
-    const key = canonicalChordKey(parsed);
+    const key = `${binding.scope}:${canonicalChordKey(parsed)}`;
     const list = byChord.get(key) ?? [];
     list.push(binding.id);
     byChord.set(key, list);
   }
   const conflicts: KeybindingConflict[] = [];
-  for (const [canonicalChord, actionIds] of byChord.entries()) {
+  for (const [scopedKey, actionIds] of byChord.entries()) {
     if (actionIds.length > 1) {
+      const canonicalChord = scopedKey.slice(scopedKey.indexOf(":") + 1);
       conflicts.push({ canonicalChord, actionIds });
     }
   }
