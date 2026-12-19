@@ -302,6 +302,12 @@
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import {
+    composerDraftStore,
+    confirmDiscardDraft,
+    diffCommentDraftKey,
+    type DiffCommentDraft,
+  } from "../stores/composerDraftStore";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import {
@@ -1136,16 +1142,51 @@
     }
     return counts;
   });
-  let commentComposer = $state<{
+  interface DiffCommentAnchor {
     filePath: string;
     startLine: number;
     endLine: number;
     side: ReviewCommentSide;
     snippet: string;
-  } | null>(null);
+  }
+
+  let commentComposer = $state<DiffCommentAnchor | null>(null);
   let commentDraftNote = $state("");
+  let hydratedCommentKey: string | null = null;
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+
+  function commentDraftKeyFor(anchor: DiffCommentAnchor | null): string | null {
+    if (!anchor) return null;
+    return diffCommentDraftKey(
+      reviewScopeKey,
+      anchor.filePath,
+      anchor.side,
+      anchor.startLine,
+      anchor.endLine,
+    );
+  }
+
+  function sameCommentAnchor(a: DiffCommentAnchor, b: DiffCommentAnchor): boolean {
+    return (
+      a.filePath === b.filePath &&
+      a.side === b.side &&
+      a.startLine === b.startLine &&
+      a.endLine === b.endLine
+    );
+  }
+
+  const activeCommentDraftKey = $derived(commentDraftKeyFor(commentComposer));
+
+  $effect(() => {
+    const key = activeCommentDraftKey;
+    if (!key || hydratedCommentKey !== key) return;
+    if (commentDraftNote !== "") {
+      composerDraftStore.set(key, { kind: "diff-comment", note: commentDraftNote });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1163,20 +1204,54 @@
     return { filePath, lineNumber, side, snippet: line.content };
   }
 
-  function openCommentForLine(index: number): void {
+  async function openCommentForAnchor(next: DiffCommentAnchor): Promise<void> {
+    if (commentComposer && sameCommentAnchor(commentComposer, next)) return;
+    if (commentComposer && commentDraftNote.trim().length > 0) {
+      const ok = await confirmDiscardDraft({
+        dirty: true,
+        title: "Switch review comment?",
+        message: "Discard your unsaved comment on the current line to comment on another line?",
+        confirmLabel: "Discard and switch",
+      });
+      if (!ok) return;
+      const prevKey = commentDraftKeyFor(commentComposer);
+      if (prevKey) composerDraftStore.delete(prevKey);
+    }
+    const nextKey = commentDraftKeyFor(next);
+    hydratedCommentKey = nextKey;
+    commentComposer = next;
+    commentDraftNote = nextKey
+      ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "")
+      : "";
+  }
+
+  async function closeCommentComposer(): Promise<void> {
+    const ok = await confirmDiscardDraft({
+      dirty: commentDraftNote.trim().length > 0,
+      title: "Discard review comment?",
+      message: "Your unsaved review comment will be discarded.",
+      confirmLabel: "Discard comment",
+    });
+    if (!ok) return;
+    if (activeCommentDraftKey) composerDraftStore.delete(activeCommentDraftKey);
+    hydratedCommentKey = null;
+    commentComposer = null;
+    commentDraftNote = "";
+  }
+
+  async function openCommentForLine(index: number): Promise<void> {
     const info = lineAnchorInfo(index);
     if (!info) return;
-    commentComposer = {
+    await openCommentForAnchor({
       filePath: info.filePath,
       startLine: info.lineNumber,
       endLine: info.lineNumber,
       side: info.side,
       snippet: info.snippet,
-    };
-    commentDraftNote = "";
+    });
   }
 
-  function openCommentForSelection(): void {
+  async function openCommentForSelection(): Promise<void> {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
     const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
@@ -1185,18 +1260,18 @@
     const sameFile = infos.filter((i) => i.filePath === first.filePath);
     const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
     const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
-    commentComposer = {
+    await openCommentForAnchor({
       filePath: first.filePath,
       startLine,
       endLine,
       side: first.side,
       snippet: sameFile.map((i) => i.snippet).join("\n"),
-    };
-    commentDraftNote = "";
+    });
   }
 
   function submitReviewComment(): void {
     if (!commentComposer || !commentDraftNote.trim()) return;
+    const key = activeCommentDraftKey;
     const input: AddReviewCommentInput = {
       scopeKey: reviewScopeKey,
       filePath: commentComposer.filePath,
@@ -1207,6 +1282,8 @@
       note: commentDraftNote.trim(),
     };
     reviewCommentsStore.add(input);
+    if (key) composerDraftStore.delete(key);
+    hydratedCommentKey = null;
     commentComposer = null;
     commentDraftNote = "";
   }
@@ -3492,7 +3569,7 @@
           class="gp-btn"
           data-variant="ghost"
           data-size="sm"
-          onclick={() => (commentComposer = null)}
+          onclick={() => void closeCommentComposer()}
         >
           Cancel
         </button>
@@ -3511,7 +3588,7 @@
             submitReviewComment();
           } else if (e.key === "Escape") {
             e.preventDefault();
-            commentComposer = null;
+            void closeCommentComposer();
           }
         }}
       ></textarea>
@@ -3613,7 +3690,7 @@
         </button>
         <button
           type="button"
-          onclick={openCommentForSelection}
+          onclick={() => void openCommentForSelection()}
           class="gp-btn"
           data-size="sm"
           data-testid="diff-selection-comment-btn"
@@ -3732,7 +3809,7 @@
             type="button"
             onclick={(e) => {
               e.stopPropagation();
-              openCommentForLine(index);
+              void openCommentForLine(index);
             }}
             onpointerdown={(e) => e.stopPropagation()}
             class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
@@ -3906,7 +3983,7 @@
           type="button"
           onclick={(e) => {
             e.stopPropagation();
-            openCommentForLine(index);
+            void openCommentForLine(index);
           }}
           onpointerdown={(e) => e.stopPropagation()}
           class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0

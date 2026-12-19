@@ -2,6 +2,12 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    composerDraftStore,
+    confirmDiscardDraft,
+    diffCommentDraftKey,
+    type DiffCommentDraft,
+  } from "../stores/composerDraftStore";
 
   interface Props {
     patch: string;
@@ -10,6 +16,7 @@
     totalBytes?: number;
     emptyMessage?: string;
     defaultExpandLimit?: number;
+    draftScopeKey?: string;
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
@@ -22,22 +29,83 @@
     totalBytes,
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
+    draftScopeKey,
     comments = [],
     onAddComment,
     onRemoveComment,
   }: Props = $props();
 
-  let draftAnchor = $state<{
+  interface DraftAnchor {
     filePath: string;
     lineNumber: number;
     side: ReviewCommentSide;
     snippet: string;
     rowKey: string;
-  } | null>(null);
+  }
+
+  let draftAnchor = $state<DraftAnchor | null>(null);
   let draftNote = $state("");
+  let hydratedDraftKey: string | null = null;
+
+  function anchorDraftKey(anchor: DraftAnchor | null): string | null {
+    if (!anchor || !draftScopeKey) return null;
+    return diffCommentDraftKey(
+      draftScopeKey,
+      anchor.filePath,
+      anchor.side,
+      anchor.lineNumber,
+      anchor.lineNumber,
+    );
+  }
+
+  const activeDraftKey = $derived(anchorDraftKey(draftAnchor));
+
+  $effect(() => {
+    const key = activeDraftKey;
+    if (!key || hydratedDraftKey !== key) return;
+    if (draftNote !== "") {
+      composerDraftStore.set(key, { kind: "diff-comment", note: draftNote });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
+
+  async function openDraftAnchor(next: DraftAnchor): Promise<void> {
+    if (draftAnchor?.rowKey === next.rowKey) return;
+    if (draftAnchor && draftNote.trim().length > 0) {
+      const ok = await confirmDiscardDraft({
+        dirty: true,
+        title: "Switch review comment?",
+        message: "Discard your unsaved comment on the current line to comment on another line?",
+        confirmLabel: "Discard and switch",
+      });
+      if (!ok) return;
+      const prevKey = anchorDraftKey(draftAnchor);
+      if (prevKey) composerDraftStore.delete(prevKey);
+    }
+    const nextKey = anchorDraftKey(next);
+    hydratedDraftKey = nextKey;
+    draftAnchor = next;
+    draftNote = nextKey ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "") : "";
+  }
+
+  async function closeDraftAnchor(): Promise<void> {
+    const ok = await confirmDiscardDraft({
+      dirty: draftNote.trim().length > 0,
+      title: "Discard review comment?",
+      message: "Your unsaved review comment will be discarded.",
+      confirmLabel: "Discard comment",
+    });
+    if (!ok) return;
+    if (activeDraftKey) composerDraftStore.delete(activeDraftKey);
+    hydratedDraftKey = null;
+    draftAnchor = null;
+    draftNote = "";
+  }
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
+    const key = activeDraftKey;
     onAddComment({
       filePath: draftAnchor.filePath,
       startLine: draftAnchor.lineNumber,
@@ -46,6 +114,8 @@
       snippet: draftAnchor.snippet,
       note: draftNote.trim(),
     });
+    if (key) composerDraftStore.delete(key);
+    hydratedDraftKey = null;
     draftAnchor = null;
     draftNote = "";
   }
@@ -283,16 +353,14 @@
                             aria-label={`Comment on ${file.path}:${lineNum}`}
                             title={`Add review comment at ${file.path}:${lineNum}`}
                             data-testid="unified-line-comment-btn"
-                            onclick={() => {
-                              draftAnchor = {
+                            onclick={() =>
+                              void openDraftAnchor({
                                 filePath: file.path,
                                 lineNumber: lineNum,
                                 side,
                                 snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
                                 rowKey,
-                              };
-                              draftNote = "";
-                            }}
+                              })}
                           >
                             <MessageSquarePlus size={11} />
                           </button>
@@ -337,12 +405,12 @@
                                 submitDraftComment();
                               } else if (e.key === "Escape") {
                                 e.preventDefault();
-                                draftAnchor = null;
+                                void closeDraftAnchor();
                               }
                             }}
                           ></textarea>
                           <div class="flex items-center justify-end gap-1.5">
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => void closeDraftAnchor()}>Cancel</button>
                             <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
                           </div>
                         </div>
