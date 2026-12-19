@@ -4,7 +4,7 @@
 //! writing anything into working trees or Git refs. State lives exclusively under
 //! `<git-common-dir>/gitpulse/lanes/`:
 //! - `claims.json`: bounded registry of active agent lanes, sparse cones, and
-//!   pre-edit file/symbol intent claims (`MAX_ACTIVE_LANES = 64`).
+//!   pre-edit file/symbol intent claims (`MAX_ACTIVE_LANES = 128`).
 //! - `messages.json`: bounded monotonic ring of agent-to-agent handoff, contract-change,
 //!   and blocker messages (`MAX_BUS_MESSAGES = 256`, `MAX_MESSAGE_BODY_BYTES = 16 KiB`).
 //! - `split_groups.json`: which terminal panes share a split group ([`split_groups`]).
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod split_groups;
 
-pub const MAX_ACTIVE_LANES: usize = 64;
+pub const MAX_ACTIVE_LANES: usize = 128;
 pub const MAX_PEER_RECORDS: usize = 256;
 pub const MAX_CLAIMED_ITEMS: usize = 128;
 pub const MAX_BUS_MESSAGES: usize = 256;
@@ -55,7 +55,7 @@ pub const MAX_PINNED_UNREAD_PER_RECIPIENT: usize = 8;
 pub const MAX_PINNED_UNREAD_DIRECT: usize = 64;
 pub const MAX_READ_BY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_HOPS: u32 = 6;
-pub const MAX_ODB_RADAR_PAIRS: usize = 32;
+pub const MAX_ODB_RADAR_PAIRS: usize = 128;
 pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
@@ -1878,9 +1878,10 @@ pub fn register_or_update_lane_with_owner(
         if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
             *existing = record.clone();
         } else {
-            if state.lanes.len() >= MAX_ACTIVE_LANES {
+            let max_active_lanes = crate::tool_config::fleet_limits().max_active_lanes;
+            if state.lanes.len() >= max_active_lanes {
                 return Err(CommandError::from(format!(
-                    "parallel agent lane cap ({MAX_ACTIVE_LANES}) reached; release finished lanes first"
+                    "parallel agent lane cap ({max_active_lanes}) reached; release finished lanes first"
                 )));
             }
             state.lanes.push(record.clone());
@@ -2420,9 +2421,10 @@ fn transfer_lanes_claims_locked(
         }
         lane.clone()
     } else {
-        if state.lanes.len() >= MAX_ACTIVE_LANES {
+        let max_active_lanes = crate::tool_config::fleet_limits().max_active_lanes;
+        if state.lanes.len() >= max_active_lanes {
             return Err(CommandError::from(format!(
-                "parallel agent lane cap ({MAX_ACTIVE_LANES}) reached; release finished lanes first"
+                "parallel agent lane cap ({max_active_lanes}) reached; release finished lanes first"
             )));
         }
         let lane = AgentLaneClaim {
@@ -7262,7 +7264,7 @@ pub fn scan_parallel_agent_radar(
         &anchor_path,
         &non_bare,
         &active_paths,
-        MAX_ODB_RADAR_PAIRS,
+        crate::tool_config::fleet_limits().max_odb_radar_pairs,
         odb_budget,
     );
     truncated |= odb_truncated;
@@ -12518,5 +12520,21 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn registers_100_active_lanes_without_hitting_old_64_lane_cap() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+        for i in 0..100 {
+            let agent = format!("agent-{i:03}");
+            let branch = format!("feat/lane-{i:03}");
+            register_or_update_lane(repo, &agent, &branch, None, &[], &[], &[])
+                .unwrap_or_else(|e| panic!("failed to register lane {i}: {e:?}"));
+        }
+        let lanes = list_live_lanes(repo).expect("list_live_lanes");
+        assert_eq!(lanes.len(), 100);
+        assert_eq!(MAX_ACTIVE_LANES, 128);
+        assert_eq!(MAX_ODB_RADAR_PAIRS, 128);
     }
 }

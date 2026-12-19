@@ -646,10 +646,11 @@ pub(crate) fn head_branch_from_metadata(checkout: &Path) -> Option<String> {
     Some(branch.to_string())
 }
 
-/// How many worktrees get a dirty-file scan when listing. Worktrees number in
-/// the several dozens under heavy multi-agent use; this cap matches the
-/// snapshot/collision scan ceilings while keeping pathological repos bounded.
-const MAX_DIRTY_SCANS: usize = 64;
+/// How many worktrees get a dirty-file scan when listing by default
+/// (configurable via `fleet_limits.max_dirty_scans`). Matches the
+/// snapshot/collision scan ceilings so 50- and 100-branch fleets scan
+/// completely while keeping pathological repos bounded.
+pub(crate) const MAX_DIRTY_SCANS: usize = 128;
 
 /// Worktrees one listing scans at a time. A full scan is one to three git
 /// children (status; a diff when status found changes; a `rev-list` when the
@@ -3013,12 +3014,13 @@ fn scan_listing(
             .collect());
     }
 
+    let max_dirty_scans = crate::tool_config::fleet_limits().max_dirty_scans;
     let scan_targets: Vec<usize> = parsed
         .iter()
         .enumerate()
         .filter(|(_, entry)| !entry.is_bare)
         .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .take(max_dirty_scans)
         .collect();
 
     let caller = crate::engine::process::read_cancel::CallerScope::capture();
@@ -3065,7 +3067,7 @@ fn scan_listing(
                 note: Some(if entry.is_bare {
                     "bare entry: no working tree to scan".to_string()
                 } else {
-                    format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit")
+                    format!("not scanned: past the {max_dirty_scans}-worktree scan limit")
                 }),
                 ..WorktreeScan::default()
             });
@@ -3219,12 +3221,13 @@ pub fn scan_dirty(info: &mut WorktreeInfo) {
 /// the deadline. Returns how many were cut off that way, so a caller can say
 /// the pass was cut short instead of inferring it from a clock it read later.
 pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
+    let max_dirty_scans = crate::tool_config::fleet_limits().max_dirty_scans;
     let targets: Vec<usize> = list
         .iter()
         .enumerate()
         .filter(|(_, info)| !info.is_bare)
         .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .take(max_dirty_scans)
         .collect();
     let entries: Vec<ParsedWorktree> = list
         .iter()
@@ -3259,7 +3262,7 @@ pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
                 note: Some(if info.is_bare {
                     "bare entry: no working tree to scan".to_string()
                 } else {
-                    format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit")
+                    format!("not scanned: past the {max_dirty_scans}-worktree scan limit")
                 }),
                 ..WorktreeScan::default()
             },
@@ -11110,6 +11113,46 @@ some-future-field whatever
             last.scan_note.as_deref(),
             Some(format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit").as_str())
         );
+    }
+
+    #[test]
+    fn hundred_worktrees_are_not_skipped_by_dirty_scan_cap() {
+        const { assert!(MAX_DIRTY_SCANS >= 100) };
+        let main = crate::test_support::git_repo();
+        let root = main.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let mut list: Vec<WorktreeInfo> = (0..100)
+            .map(|i| WorktreeInfo {
+                path: root_str.clone(),
+                name: format!("wt-{i:03}"),
+                head: String::new(),
+                branch: Some(format!("feat/lane-{i:03}")),
+                is_bare: false,
+                is_detached: false,
+                is_main: i == 0,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: None,
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: StatusRead::NotRead,
+            })
+            .collect();
+        let deadline = ScanDeadline::after(Instant::now(), Duration::from_secs(30));
+        let cut = read_dirty(&mut list, &deadline);
+        assert_eq!(cut, 0);
+        let skipped = list
+            .iter()
+            .filter(|w| {
+                w.scan_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("scan limit"))
+            })
+            .count();
+        assert_eq!(skipped, 0, "all 100 worktrees must fit within 128 cap");
+        assert_eq!(list.iter().filter(|w| w.dirty_files.is_some()).count(), 100);
     }
 
     /// The scans run in the class the listing was asked for. Under rayon they
