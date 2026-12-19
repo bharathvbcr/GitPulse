@@ -183,6 +183,15 @@ struct StoredRow {
     /// Absent on rows written before it existed; older builds ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_row_id: Option<String>,
+    /// Portable repository ID (`repo:<uuid>`) anchored in `<common_git_dir>/waylode-repo-id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_id: Option<String>,
+    /// `start_dir` relative to the repository checkout root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_dir_rel: Option<String>,
+    /// `cwd` relative to the repository checkout root (`.` for repo root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd_rel: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -645,6 +654,19 @@ impl SessionLedger {
             }
             resumes_row_id = Some(reopen_id.to_owned());
         }
+        let start_dir_clean = spec.start_dir.filter(|s| !s.is_empty() && s != ".");
+        let repo_root_path = Path::new(&spec.repo_path);
+        let repo_id = crate::portable_repo_id::read_for_checkout(repo_root_path);
+        let cwd_rel =
+            crate::portable_repo_id::repo_relative_path(repo_root_path, Path::new(&spec.cwd));
+        let start_dir_rel = start_dir_clean.as_deref().and_then(|s| {
+            let p = Path::new(s);
+            if p.is_absolute() {
+                crate::portable_repo_id::repo_relative_path(repo_root_path, p)
+            } else {
+                Some(s.to_owned())
+            }
+        });
         let row = StoredRow {
             v: LEDGER_SCHEMA_VERSION,
             row_id: row_id.clone(),
@@ -652,7 +674,7 @@ impl SessionLedger {
             launcher,
             native_id,
             repo_path: spec.repo_path,
-            start_dir: spec.start_dir.filter(|s| !s.is_empty() && s != "."),
+            start_dir: start_dir_clean,
             cwd: spec.cwd,
             mode,
             started_at: now_ms(),
@@ -669,6 +691,9 @@ impl SessionLedger {
             resume_unconfirmed: resumes_row_id.is_some(),
             resumes_row_id,
             parent_row_id: spec.parent_row_id,
+            repo_id,
+            start_dir_rel,
+            cwd_rel,
         };
         let spawned_launcher = row.launcher.clone();
         let spawned_repo = row.repo_path.clone();
@@ -1292,10 +1317,11 @@ impl SessionLedger {
                     break;
                 }
                 Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
+                    let effective_cwd = resolve_effective_cwd(row);
                     let check = conversation::check_session_resumability_with(
                         &row.launcher,
                         row.native_id.as_deref(),
-                        Path::new(&row.cwd),
+                        Path::new(&effective_cwd),
                         |prov, sid| probe(prov, sid),
                     );
                     if !check.resumable {
@@ -1686,16 +1712,135 @@ fn project_corrupt_row(row_id: &str, detail: &str) -> SessionLedgerOffer {
     }
 }
 
+/// Resolve a row's effective working directory against the active checkout root
+/// for its portable `repo_id` when the stored `cwd` no longer exists (e.g. after
+/// a VM rebuild or checkout move), falling back to `row.cwd`.
+fn resolve_effective_cwd(row: &StoredRow) -> String {
+    if Path::new(&row.cwd).is_dir() {
+        return row.cwd.clone();
+    }
+    if let Some(repo_id) = row.repo_id.as_deref() {
+        for checkout in crate::repository_trust::approved_checkouts() {
+            if crate::portable_repo_id::read_for_checkout(&checkout).as_deref() == Some(repo_id) {
+                let rel = row.cwd_rel.as_deref().unwrap_or(".");
+                if let Some(resolved) =
+                    crate::portable_repo_id::resolve_relative_path(&checkout, rel, false)
+                {
+                    if let Some(text) = resolved.to_str() {
+                        return text.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    row.cwd.clone()
+}
+
+/// Rebind all persisted rows in a `terminal-sessions.v1.jsonl` file that match
+/// `repo_id` (or `legacy_repo_root`) to `new_repo_root`, resolving repo-relative
+/// `cwd_rel` and `start_dir_rel` against `new_repo_root`. Also backfills
+/// `repo_id`, `cwd_rel`, and `start_dir_rel` for legacy rows.
+pub(crate) fn rebind_jsonl_file_for_repo(
+    jsonl_path: &Path,
+    repo_id: &str,
+    legacy_repo_root: Option<&str>,
+    new_repo_root: &Path,
+) -> Result<usize, String> {
+    if !jsonl_path.is_file() {
+        return Ok(0);
+    }
+    let raw = std::fs::read_to_string(jsonl_path)
+        .map_err(|e| format!("cannot read {}: {e}", jsonl_path.display()))?;
+    let new_root_str = new_repo_root
+        .to_str()
+        .ok_or_else(|| "destination repository path is not valid UTF-8".to_owned())?;
+    let mut rebound = 0usize;
+    let mut out_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<StoredRow>(trimmed) {
+            Ok(mut row) => {
+                let matches_id = row.repo_id.as_deref() == Some(repo_id);
+                let matches_legacy = legacy_repo_root
+                    .is_some_and(|old| row.repo_path == old || row.cwd.starts_with(old));
+                if matches_id || matches_legacy {
+                    let cwd_rel = row.cwd_rel.clone().or_else(|| {
+                        crate::portable_repo_id::repo_relative_path(
+                            Path::new(&row.repo_path),
+                            Path::new(&row.cwd),
+                        )
+                    });
+                    let start_dir_rel = row.start_dir_rel.clone().or_else(|| {
+                        row.start_dir.as_deref().and_then(|s| {
+                            let p = Path::new(s);
+                            if p.is_absolute() {
+                                crate::portable_repo_id::repo_relative_path(
+                                    Path::new(&row.repo_path),
+                                    p,
+                                )
+                            } else {
+                                Some(s.to_owned())
+                            }
+                        })
+                    });
+                    row.repo_id = Some(repo_id.to_owned());
+                    row.repo_path = new_root_str.to_owned();
+                    if let Some(ref rel) = cwd_rel {
+                        if let Some(resolved) = crate::portable_repo_id::resolve_relative_path(
+                            new_repo_root,
+                            rel,
+                            false,
+                        ) {
+                            if let Some(s) = resolved.to_str() {
+                                row.cwd = s.to_owned();
+                            }
+                        }
+                    } else {
+                        row.cwd = new_root_str.to_owned();
+                    }
+                    row.cwd_rel = cwd_rel.or_else(|| Some(".".to_owned()));
+                    if let Some(ref rel) = start_dir_rel {
+                        if rel == "." {
+                            row.start_dir = None;
+                        } else {
+                            row.start_dir = Some(rel.clone());
+                        }
+                    }
+                    row.start_dir_rel = start_dir_rel;
+                    rebound += 1;
+                }
+                let encoded = serde_json::to_string(&row)
+                    .map_err(|e| format!("cannot encode rebound session row: {e}"))?;
+                out_lines.push(encoded);
+            }
+            Err(_) => {
+                out_lines.push(line.to_owned());
+            }
+        }
+    }
+    let mut payload = out_lines.join("\n");
+    if !payload.is_empty() {
+        payload.push('\n');
+    }
+    std::fs::write(jsonl_path, payload)
+        .map_err(|e| format!("cannot write {}: {e}", jsonl_path.display()))?;
+    Ok(rebound)
+}
+
 fn project_valid_row<F>(row: &StoredRow, mut evaluate: F) -> SessionLedgerOffer
 where
     F: FnMut(&str, &str) -> conversation::ProviderResumability,
 {
+    let effective_cwd = resolve_effective_cwd(row);
     let status = match row.native_id.as_deref() {
         Some(sid) => evaluate(&row.launcher, sid),
         None => conversation::check_session_resumability_with(
             &row.launcher,
             None,
-            Path::new(&row.cwd),
+            Path::new(&effective_cwd),
             |_, _| conversation::Transcript::Absent,
         ),
     };
@@ -3428,6 +3573,9 @@ mod tests {
                 resume_unconfirmed: false,
                 resumes_row_id: None,
                 parent_row_id: None,
+                repo_id: None,
+                start_dir_rel: None,
+                cwd_rel: None,
             };
             lines.push(serde_json::to_string(&row).unwrap());
         }
@@ -3483,6 +3631,9 @@ mod tests {
             resume_unconfirmed: false,
             resumes_row_id: None,
             parent_row_id: None,
+            repo_id: None,
+            start_dir_rel: None,
+            cwd_rel: None,
         };
         let future = |n: usize| {
             format!(

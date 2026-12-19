@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod status;
+pub mod workspace;
 pub mod worktree;
 
 use std::ffi::OsString;
@@ -28,6 +29,9 @@ pub enum CliCommand {
     Daemon {
         serve_stdio: bool,
         repo: Option<String>,
+    },
+    Workspace {
+        action: workspace::WorkspaceAction,
     },
     Help(&'static str),
 }
@@ -79,6 +83,24 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const WORKSPACE_USAGE: &str = "\
+waylode workspace — Pack and unpack offline portable Waylode workspaces
+
+USAGE:
+    waylode workspace pack --out <archive> [--repo <path>] [--profile-dir <dir>] [--include-refs] [--json]
+    waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
+
+OPTIONS:
+    --out <archive>      Destination archive path (for pack)
+    --in <archive>       Source archive path (for unpack)
+    --repo <path>        Repository checkout path (defaults to current working directory)
+    --profile-dir <dir>  Override Waylode profile directory
+    --include-refs       Include local Git ref OIDs metadata (never bundles raw Git objects)
+    --force              Allow overwriting an existing live workspace during unpack
+    --json               Emit machine-readable JSON output
+    -h, --help           Print this help message
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -99,6 +121,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "workspace" => Some(parse_workspace(rest)),
         _ => None,
     }
 }
@@ -218,6 +241,157 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon { serve_stdio, repo })
 }
 
+fn parse_workspace(args: &[OsString]) -> Result<CliCommand, String> {
+    let Some(sub) = args.first().and_then(|a| a.to_str()) else {
+        return Ok(CliCommand::Help(WORKSPACE_USAGE));
+    };
+    if matches!(sub, "-h" | "--help") {
+        return Ok(CliCommand::Help(WORKSPACE_USAGE));
+    }
+    let rest = &args[1..];
+    match sub {
+        "pack" => {
+            let mut repo: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut profile_dir: Option<String> = None;
+            let mut include_refs = false;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i]
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 argument to `waylode workspace pack`".to_string())?;
+                match arg {
+                    "-h" | "--help" => return Ok(CliCommand::Help(WORKSPACE_USAGE)),
+                    "--include-refs" => include_refs = true,
+                    "--json" => json = true,
+                    "--repo" => {
+                        let val = rest
+                            .get(i + 1)
+                            .and_then(|v| v.to_str())
+                            .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                        repo = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--repo=") => {
+                        repo = Some(arg["--repo=".len()..].to_string());
+                    }
+                    "--out" => {
+                        let val = rest
+                            .get(i + 1)
+                            .and_then(|v| v.to_str())
+                            .ok_or_else(|| "`--out` requires a path argument".to_string())?;
+                        out = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--out=") => {
+                        out = Some(arg["--out=".len()..].to_string());
+                    }
+                    "--profile-dir" => {
+                        let val = rest.get(i + 1).and_then(|v| v.to_str()).ok_or_else(|| {
+                            "`--profile-dir` requires a path argument".to_string()
+                        })?;
+                        profile_dir = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--profile-dir=") => {
+                        profile_dir = Some(arg["--profile-dir=".len()..].to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option `{other}` for `waylode workspace pack`"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let out = out
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`waylode workspace pack` requires `--out <archive>`".to_string())?;
+            Ok(CliCommand::Workspace {
+                action: workspace::WorkspaceAction::Pack {
+                    repo,
+                    out,
+                    profile_dir,
+                    include_refs,
+                    json,
+                },
+            })
+        }
+        "unpack" => {
+            let mut archive: Option<String> = None;
+            let mut repo: Option<String> = None;
+            let mut profile_dir: Option<String> = None;
+            let mut force = false;
+            let mut json = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].to_str().ok_or_else(|| {
+                    "non-UTF-8 argument to `waylode workspace unpack`".to_string()
+                })?;
+                match arg {
+                    "-h" | "--help" => return Ok(CliCommand::Help(WORKSPACE_USAGE)),
+                    "--force" => force = true,
+                    "--json" => json = true,
+                    "--in" => {
+                        let val = rest
+                            .get(i + 1)
+                            .and_then(|v| v.to_str())
+                            .ok_or_else(|| "`--in` requires an archive path".to_string())?;
+                        archive = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--in=") => {
+                        archive = Some(arg["--in=".len()..].to_string());
+                    }
+                    "--repo" => {
+                        let val = rest
+                            .get(i + 1)
+                            .and_then(|v| v.to_str())
+                            .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                        repo = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--repo=") => {
+                        repo = Some(arg["--repo=".len()..].to_string());
+                    }
+                    "--profile-dir" => {
+                        let val = rest.get(i + 1).and_then(|v| v.to_str()).ok_or_else(|| {
+                            "`--profile-dir` requires a path argument".to_string()
+                        })?;
+                        profile_dir = Some(val.to_string());
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--profile-dir=") => {
+                        profile_dir = Some(arg["--profile-dir=".len()..].to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown option `{other}` for `waylode workspace unpack`"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            let archive = archive.filter(|s| !s.is_empty()).ok_or_else(|| {
+                "`waylode workspace unpack` requires `--in <archive>`".to_string()
+            })?;
+            Ok(CliCommand::Workspace {
+                action: workspace::WorkspaceAction::Unpack {
+                    archive,
+                    repo,
+                    profile_dir,
+                    force,
+                    json,
+                },
+            })
+        }
+        other => Err(format!(
+            "unknown subcommand `{other}` for `waylode workspace` (expected `pack` or `unpack`)"
+        )),
+    }
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -231,6 +405,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Workspace { action } => workspace::run(action),
     }
 }
 
@@ -355,6 +530,66 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_workspace_pack_and_unpack() {
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "pack",
+                "--repo",
+                "/tmp/a",
+                "--out",
+                "/tmp/a.waylode-pack",
+                "--include-refs",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Workspace {
+                action: workspace::WorkspaceAction::Pack {
+                    repo: Some("/tmp/a".into()),
+                    out: "/tmp/a.waylode-pack".into(),
+                    profile_dir: None,
+                    include_refs: true,
+                    json: true,
+                },
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "unpack",
+                "--in=/tmp/a.waylode-pack",
+                "--repo=/tmp/b",
+                "--profile-dir=/tmp/prof",
+                "--force"
+            ])),
+            Some(Ok(CliCommand::Workspace {
+                action: workspace::WorkspaceAction::Unpack {
+                    archive: "/tmp/a.waylode-pack".into(),
+                    repo: Some("/tmp/b".into()),
+                    profile_dir: Some("/tmp/prof".into()),
+                    force: true,
+                    json: false,
+                },
+            }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["workspace"])),
+            Some(Ok(CliCommand::Help(_)))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "pack"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "unpack"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "bogus"])),
             Some(Err(_))
         ));
     }
