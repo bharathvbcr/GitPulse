@@ -1,3 +1,4 @@
+pub mod binary;
 pub mod coarsen;
 pub mod lane_solver;
 pub mod ref_scope;
@@ -5,6 +6,10 @@ pub mod refs;
 pub mod session_cache;
 pub mod simplify;
 
+pub use binary::{
+    decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
+    GraphPayloadMeta, LaneSegment,
+};
 pub use coarsen::{
     coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
     SupernodeMetadata, DEFAULT_COARSEN_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,

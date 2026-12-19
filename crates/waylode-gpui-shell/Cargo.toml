@@ -28,6 +28,11 @@ gpui = { version = "=0.3.0", default-features = false }
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+waylode-gpui-views = { path = "../waylode-gpui-views", features = ["waylode-backend"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+waylode = { path = "../../src-tauri", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 gpui_platform = "=0.3.0"

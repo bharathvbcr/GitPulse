@@ -27,6 +27,7 @@
 mod common;
 
 use common::{interleave, Case, Report, Sample};
+use std::time::Instant;
 use waylode_lib::diff::word_diff::{compute_word_diff, DiffChunkKind};
 use waylode_lib::graph::{LaneSolver, RawCommitNode};
 
@@ -93,7 +94,10 @@ fn merge_heavy(cycles: usize) -> Vec<RawCommitNode> {
 
 fn solve_case<'a>(name: &str, commits: &'a [RawCommitNode]) -> Case<'a> {
     Case::new(name, move || {
-        let rows = LaneSolver::new(12).solve(commits);
+        let owned = commits.to_vec();
+        let started = Instant::now();
+        let rows = LaneSolver::new(12).solve(owned);
+        let elapsed = started.elapsed();
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         let merges = rows.iter().filter(|r| r.is_merge).count();
         let width = rows
@@ -103,6 +107,7 @@ fn solve_case<'a>(name: &str, commits: &'a [RawCommitNode]) -> Case<'a> {
             .map_or(0, |lane| u64::from(lane) + 1);
         std::hint::black_box(&rows);
         Sample::default()
+            .elapsed(elapsed)
             .counter("rows", rows.len() as u64)
             .counter("connections", connections as u64)
             .counter("merges", merges as u64)

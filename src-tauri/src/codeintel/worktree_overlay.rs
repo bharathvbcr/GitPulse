@@ -2032,6 +2032,49 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     })
 }
 
+/// Maps candidate file paths and symbol names to CSR node IDs purely in memory
+/// using the anchor repository's local DevMap store and CSR graph sidecar.
+/// Returns `None` when no `.devmap` index or CSR sidecar exists.
+pub(crate) fn map_candidate_scope_to_csr_nodes(
+    anchor: &Path,
+    candidate_files: &[String],
+    candidate_symbols: &[String],
+) -> Option<devmap_query::RoaringBitmap> {
+    if candidate_files.is_empty() && candidate_symbols.is_empty() {
+        return Some(devmap_query::RoaringBitmap::new());
+    }
+    let store = super::open_local_indexed_store(anchor).ok()?;
+    let csr_reader = store.open_latest_csr_sidecar().ok().flatten()?;
+    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let mut nodes = devmap_query::RoaringBitmap::new();
+    for rel_path in candidate_files {
+        let indexed_symbols: Vec<String> = store
+            .latest_symbols_for_file(rel_path)
+            .ok()
+            .flatten()
+            .map(|page| {
+                let mut names = Vec::with_capacity(page.rows.len() * 2);
+                for r in page.rows {
+                    if r.qualified_name != r.name {
+                        names.push(r.qualified_name);
+                    }
+                    names.push(r.name);
+                }
+                names
+            })
+            .unwrap_or_default();
+        for nid in csr_lookup.matching_nodes(rel_path, &indexed_symbols) {
+            nodes.insert(nid);
+        }
+    }
+    if !candidate_symbols.is_empty() {
+        for nid in csr_lookup.matching_nodes("", candidate_symbols) {
+            nodes.insert(nid);
+        }
+    }
+    Some(nodes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -382,6 +382,50 @@ pub fn commit_graph_slice(
     Ok(session.slice(start_row, count))
 }
 
+/// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.
+pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
+    let meta = crate::graph::GraphPayloadMeta {
+        head_id: payload.head_id.clone(),
+        refs: payload.refs.clone(),
+        has_more: payload.has_more,
+        warnings: payload.warnings.clone(),
+        notices: payload.notices.clone(),
+        mainline_id: payload.mainline_id.clone(),
+        mainline_name: payload.mainline_name.clone(),
+        graph_token: payload.graph_token.clone(),
+        unchanged: payload.unchanged,
+        window_unchanged: payload.window_unchanged,
+        handle: payload.handle.clone(),
+        total_rows: payload.total_rows,
+        max_lane: payload.max_lane,
+    };
+    crate::graph::encode_graph_binary(&payload.rows, &meta)
+}
+
+/// Decodes a `GPBG` v1 binary wire frame back into a [`CommitGraphPayload`].
+pub fn decode_commit_graph_payload(
+    bytes: &[u8],
+) -> Result<CommitGraphPayload, crate::graph::BinaryGraphError> {
+    let decoded = crate::graph::decode_graph_binary(bytes)?;
+    let rows = decoded.materialize_rows()?;
+    Ok(CommitGraphPayload {
+        rows,
+        head_id: decoded.meta.head_id,
+        refs: decoded.meta.refs,
+        has_more: decoded.meta.has_more,
+        warnings: decoded.meta.warnings,
+        notices: decoded.meta.notices,
+        mainline_id: decoded.meta.mainline_id,
+        mainline_name: decoded.meta.mainline_name,
+        graph_token: decoded.meta.graph_token,
+        unchanged: decoded.meta.unchanged,
+        window_unchanged: decoded.meta.window_unchanged,
+        handle: decoded.meta.handle,
+        total_rows: decoded.meta.total_rows,
+        max_lane: decoded.meta.max_lane,
+    })
+}
+
 /// One page of solved graph rows, with the refs that decorate them.
 ///
 /// `ref_scope` decides which refs seed the walk AND which refs get labelled —
@@ -415,16 +459,16 @@ pub async fn cmd_get_commit_graph(
     coarsen_mode: Option<CoarsenMode>,
     expanded_span_ids: Option<Vec<String>>,
     viewport_rows: Option<usize>,
-) -> Result<CommitGraphPayload, IpcError> {
+) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
     // (the long pole) is cancellable; the short probes beside it run on.
     let read = ReadScope::open(request_id.as_deref());
-    off_thread(move || {
+    let bytes = off_thread(move || {
         // In force on the pool thread; `commit_graph_page` carries it into the
         // walk, whether the walk runs beside the probes or after them.
         let _cancellable = read.enter();
-        commit_graph_page(
+        let payload = commit_graph_page(
             repo_path,
             max_commits,
             query,
@@ -435,9 +479,11 @@ pub async fn cmd_get_commit_graph(
             coarsen_mode,
             expanded_span_ids,
             viewport_rows,
-        )
+        )?;
+        Ok(encode_commit_graph_payload(&payload))
     })
-    .await
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// A token names a graph page by four hashes and the second it was issued.

@@ -37,6 +37,10 @@ research-patch-fusion = []
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PUSH_WATCHDOG=1` at runtime.
 research-push-watchdog = []
+# Stage 3 GPUI merge gate (`crates/waylode-gpui-views/STAGE3_REPORT.md`): keeps
+# `crates/waylode-gpui-views` isolated from default and headless builds until
+# Stages 1 & 2 receive owner sign-off.
+gpui-views = []
 
 [lib]
 name = "waylode_lib"
@@ -536,6 +540,12 @@ harness = false
 test = false
 
 [[bench]]
+name = "startup_boot"
+required-features = ["gui"]
+harness = false
+test = false
+
+[[bench]]
 name = "churn_spawns"
 required-features = ["gui"]
 harness = false
@@ -565,6 +575,11 @@ test = false
 
 [[bench]]
 name = "notify_stdin_bench"
+harness = false
+test = false
+
+[[bench]]
+name = "ledger_burst"
 harness = false
 test = false
 

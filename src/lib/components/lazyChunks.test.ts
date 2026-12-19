@@ -64,6 +64,8 @@ const DEFERRED = [
   "RepoPanel",
   "BranchList",
   "WorktreesPanel",
+  "RepoTabBarMenus",
+  "RepoGroupPicker",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -245,5 +247,30 @@ describe("entry-chunk budget: leaked modules stay out of the startup graph", () 
       .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
       .filter((path, index) => staticGpu.test(files[index].text) && !allowed.has(path));
     expect(importers).toEqual([]);
+  });
+});
+
+describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  const appCss = readFileSync(join(src, "app.css"), "utf8");
+
+  it("App.svelte defers post-first-paint boot wiring into lib/boot/postMountBoot", () => {
+    for (const mod of [
+      "runtime/idleShedderWiring",
+      "stores/resourceBudgetWiring",
+      "updates/updateCheck",
+      "health/githubAlerts",
+    ]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*${mod}["']`, "m");
+      expect(app, `${mod} is statically imported by App.svelte`).not.toMatch(staticImport);
+    }
+    expect(app).toContain('import("./lib/boot/postMountBoot")');
+    const staticBoot = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/boot\/postMountBoot["']/m;
+    expect(files.filter((file) => staticBoot.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
+
+  it("partitions Markdown and terminal block-chip CSS out of eager src/app.css", () => {
+    expect(appCss).not.toContain(".gp-markdown {");
+    expect(appCss).not.toContain(".gp-block-deco");
   });
 });

@@ -1,4 +1,4 @@
-//! `waylode workspace <export|import|rebind>` CLI subcommands.
+//! `waylode workspace <pack|unpack|export|import|rebind>` CLI subcommands.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -7,22 +7,32 @@ use waylode_lib::workspace::migrate::{
     export_workspace, import_workspace, rebind_workspace, ExportOptions, ImportOptions,
     RebindOptions,
 };
+use waylode_lib::workspace_pack::{pack_workspace, unpack_workspace, PackOptions, UnpackOptions};
 
 pub const WORKSPACE_USAGE: &str = "\
-waylode workspace - Offline workspace archive export, import, and host-path rebinding
+waylode workspace - Offline portable workspace pack/unpack and archive export, import, and rebinding
 
 USAGE:
+    waylode workspace pack --out <archive> [--repo <path>] [--profile-dir <dir>] [--include-refs] [--json]
+    waylode workspace unpack --in <archive> [--repo <path>] [--profile-dir <dir>] [--force] [--json]
     waylode workspace export --output <archive> [--repo <path>] [--config-dir <dir>] [--json]
     waylode workspace import --archive <archive> [--repo <path>] [--config-dir <dir>] [--json]
     waylode workspace rebind --old-root <path> --new-root <path> [--config-dir <dir>] [--json]
 
 SUBCOMMANDS:
+    pack      Pack a portable offline workspace archive keyed by portable repository ID
+    unpack    Verify and unpack a portable workspace archive into a checkout
     export    Bundle workbench, ledger, terminal sessions, stack lease, devmap, and trust records
     import    Verify archive checksums and SQLite integrity, then stage and install offline
     rebind    Rewrite host paths, recompute fnv1a64 keys, and re-stamp trust & stack leases
 
 OPTIONS:
-    --repo <path>        Repository root (defaults to current git checkout)
+    --repo <path>        Repository root (defaults to current working directory / git checkout)
+    --out <archive>      Destination archive path for `pack`
+    --in <archive>       Source archive path for `unpack`
+    --profile-dir <dir>  Override Waylode profile directory for `pack`/`unpack`
+    --include-refs       Include local Git ref OIDs metadata in `pack` (never bundles raw Git objects)
+    --force              Allow overwriting an existing live workspace during `unpack`
     --output <archive>   Output archive path for `export`
     --archive <archive>  Input archive path for `import`
     --old-root <path>    Previous absolute repository root path for `rebind`
@@ -34,6 +44,20 @@ OPTIONS:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceCommand {
+    Pack {
+        repo: Option<String>,
+        out: String,
+        profile_dir: Option<String>,
+        include_refs: bool,
+        json: bool,
+    },
+    Unpack {
+        archive: String,
+        repo: Option<String>,
+        profile_dir: Option<String>,
+        force: bool,
+        json: bool,
+    },
     Export {
         repo: Option<String>,
         output: String,
@@ -65,16 +89,18 @@ pub fn parse(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     let rest = &args[1..];
     match sub {
         "-h" | "--help" => Ok(WorkspaceCommand::Help(WORKSPACE_USAGE)),
+        "pack" => parse_pack(rest),
+        "unpack" => parse_unpack(rest),
         "export" => parse_export(rest),
         "import" => parse_import(rest),
         "rebind" => parse_rebind(rest),
         other => Err(format!(
-            "unknown subcommand `{other}` for `waylode workspace` (expected export, import, or rebind)"
+            "unknown subcommand `{other}` for `waylode workspace` (expected pack, unpack, export, import, or rebind)"
         )),
     }
 }
 
-fn take_value<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<String, String> {
+fn take_value(args: &[OsString], idx: &mut usize, flag: &str) -> Result<String, String> {
     let val = args
         .get(*idx + 1)
         .and_then(|v| v.to_str())
@@ -86,7 +112,7 @@ fn take_value<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<S
     Ok(val.to_string())
 }
 
-fn strip_eq_value<'a>(arg: &'a str, prefix: &str) -> Result<Option<String>, String> {
+fn strip_eq_value(arg: &str, prefix: &str) -> Result<Option<String>, String> {
     if let Some(val) = arg.strip_prefix(prefix) {
         if val.is_empty() {
             return Err(format!("`{prefix}` requires a non-empty value"));
@@ -94,6 +120,102 @@ fn strip_eq_value<'a>(arg: &'a str, prefix: &str) -> Result<Option<String>, Stri
         return Ok(Some(val.to_string()));
     }
     Ok(None)
+}
+
+fn parse_pack(args: &[OsString]) -> Result<WorkspaceCommand, String> {
+    let mut repo: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut profile_dir: Option<String> = None;
+    let mut include_refs = false;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode workspace pack`".to_string())?;
+        if matches!(arg, "-h" | "--help") {
+            return Ok(WorkspaceCommand::Help(WORKSPACE_USAGE));
+        } else if arg == "--include-refs" {
+            include_refs = true;
+        } else if arg == "--json" {
+            json = true;
+        } else if arg == "--repo" {
+            repo = Some(take_value(args, &mut i, "--repo")?);
+        } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
+            repo = Some(val);
+        } else if arg == "--out" {
+            out = Some(take_value(args, &mut i, "--out")?);
+        } else if let Some(val) = strip_eq_value(arg, "--out=")? {
+            out = Some(val);
+        } else if arg == "--profile-dir" {
+            profile_dir = Some(take_value(args, &mut i, "--profile-dir")?);
+        } else if let Some(val) = strip_eq_value(arg, "--profile-dir=")? {
+            profile_dir = Some(val);
+        } else {
+            return Err(format!(
+                "unknown option `{arg}` for `waylode workspace pack`"
+            ));
+        }
+        i += 1;
+    }
+    let out = out
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`waylode workspace pack` requires `--out <archive>`".to_string())?;
+    Ok(WorkspaceCommand::Pack {
+        repo,
+        out,
+        profile_dir,
+        include_refs,
+        json,
+    })
+}
+
+fn parse_unpack(args: &[OsString]) -> Result<WorkspaceCommand, String> {
+    let mut archive: Option<String> = None;
+    let mut repo: Option<String> = None;
+    let mut profile_dir: Option<String> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode workspace unpack`".to_string())?;
+        if matches!(arg, "-h" | "--help") {
+            return Ok(WorkspaceCommand::Help(WORKSPACE_USAGE));
+        } else if arg == "--force" {
+            force = true;
+        } else if arg == "--json" {
+            json = true;
+        } else if arg == "--in" {
+            archive = Some(take_value(args, &mut i, "--in")?);
+        } else if let Some(val) = strip_eq_value(arg, "--in=")? {
+            archive = Some(val);
+        } else if arg == "--repo" {
+            repo = Some(take_value(args, &mut i, "--repo")?);
+        } else if let Some(val) = strip_eq_value(arg, "--repo=")? {
+            repo = Some(val);
+        } else if arg == "--profile-dir" {
+            profile_dir = Some(take_value(args, &mut i, "--profile-dir")?);
+        } else if let Some(val) = strip_eq_value(arg, "--profile-dir=")? {
+            profile_dir = Some(val);
+        } else {
+            return Err(format!(
+                "unknown option `{arg}` for `waylode workspace unpack`"
+            ));
+        }
+        i += 1;
+    }
+    let archive = archive
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`waylode workspace unpack` requires `--in <archive>`".to_string())?;
+    Ok(WorkspaceCommand::Unpack {
+        archive,
+        repo,
+        profile_dir,
+        force,
+        json,
+    })
 }
 
 fn parse_export(args: &[OsString]) -> Result<WorkspaceCommand, String> {
@@ -227,6 +349,23 @@ fn parse_rebind(args: &[OsString]) -> Result<WorkspaceCommand, String> {
     })
 }
 
+fn resolve_pack_repo(repo: Option<&str>) -> Result<PathBuf, String> {
+    match repo {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => {
+            std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))
+        }
+    }
+}
+
+fn resolve_profile_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
+    match explicit {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => waylode_lib::tool_config::default_config_dir()
+            .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned()),
+    }
+}
+
 fn resolve_repo_root(repo: Option<&str>) -> Result<PathBuf, String> {
     if let Some(raw) = repo {
         Ok(PathBuf::from(raw))
@@ -265,6 +404,90 @@ pub fn run(cmd: WorkspaceCommand) -> i32 {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
             0
+        }
+        WorkspaceCommand::Pack {
+            repo,
+            out,
+            profile_dir,
+            include_refs,
+            json,
+        } => {
+            let result = (|| {
+                let repo_path = resolve_pack_repo(repo.as_deref())?;
+                let profile_dir = resolve_profile_dir(profile_dir.as_deref())?;
+                pack_workspace(&PackOptions {
+                    repo_path,
+                    out_path: PathBuf::from(out),
+                    profile_dir,
+                    include_refs,
+                })
+            })();
+            match result {
+                Ok(report) => {
+                    let mut stdout = std::io::stdout().lock();
+                    if json {
+                        let line = serde_json::to_string_pretty(&report)
+                            .unwrap_or_else(|_| "{}".to_owned());
+                        let _ = writeln!(stdout, "{line}");
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "Packed workspace {} ({} entries, {} bytes) -> {}",
+                            report.repo_id,
+                            report.entry_count,
+                            report.total_bytes,
+                            report.archive_path
+                        );
+                    }
+                    0
+                }
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr().lock(), "waylode workspace pack: {err}");
+                    1
+                }
+            }
+        }
+        WorkspaceCommand::Unpack {
+            archive,
+            repo,
+            profile_dir,
+            force,
+            json,
+        } => {
+            let result = (|| {
+                let dest_repo_path = resolve_pack_repo(repo.as_deref())?;
+                let profile_dir = resolve_profile_dir(profile_dir.as_deref())?;
+                unpack_workspace(&UnpackOptions {
+                    archive_path: PathBuf::from(archive),
+                    dest_repo_path,
+                    profile_dir,
+                    force,
+                })
+            })();
+            match result {
+                Ok(report) => {
+                    let mut stdout = std::io::stdout().lock();
+                    if json {
+                        let line = serde_json::to_string_pretty(&report)
+                            .unwrap_or_else(|_| "{}".to_owned());
+                        let _ = writeln!(stdout, "{line}");
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "Unpacked workspace {} into {} ({} entries restored, {} terminal rows rebound)",
+                            report.repo_id,
+                            report.dest_repo_path,
+                            report.restored_entries.len(),
+                            report.rebound_terminal_rows
+                        );
+                    }
+                    0
+                }
+                Err(err) => {
+                    let _ = writeln!(std::io::stderr().lock(), "waylode workspace unpack: {err}");
+                    1
+                }
+            }
         }
         WorkspaceCommand::Export {
             repo,
