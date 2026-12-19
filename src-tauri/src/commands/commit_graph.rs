@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
+use crate::graph::{global_graph_cache, CommitGraphSlice, LaneHint, SessionKey};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitGraphPayload {
@@ -59,6 +61,18 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// Session handle for server-side viewport slicing (`cmd_get_commit_graph_slice`).
+    /// Present when `viewport_rows` was requested and the solved graph was
+    /// retained in the bounded backend LRU cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Total solved rows in the cached session when viewport windowing is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    /// Highest occupied lane across the full solved graph, so the frontend can
+    /// size the gutter accurately from the initial viewport slice alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lane: Option<u32>,
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -232,13 +246,41 @@ pub fn assemble_commit_graph(
         default_branch,
         head_id,
         notes,
+        &HashMap::new(),
         &CoarsenOptions::default(),
         &crate::graph::LinearRunCollapseOptions::disabled(),
     )
 }
 
-/// Turns one page of raw history into the graph payload with optional
-/// linear-run collapsing before lane solving.
+/// [`assemble_commit_graph`] with prior `(commit_id -> column, color)` hints
+/// forwarded to [`LaneSolver::solve_with_hints`] for cross-reload continuity.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+) -> CommitGraphPayload {
+    assemble_commit_graph_full(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
+        &CoarsenOptions::default(),
+        &crate::graph::LinearRunCollapseOptions::disabled(),
+    )
+}
+
+/// [`assemble_commit_graph`] with both prior [`LaneHint`] continuity hints and
+/// explicit [`CoarsenOptions`].
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_with_options(
     raw_commits: Vec<RawCommitNode>,
@@ -248,12 +290,9 @@ pub fn assemble_commit_graph_with_options(
     default_branch: Option<&str>,
     head_id: Option<String>,
     notes: GraphNotes,
-    collapse_options: &crate::graph::LinearRunCollapseOptions,
+    lane_hints: &HashMap<String, LaneHint>,
+    coarsen: &CoarsenOptions,
 ) -> CommitGraphPayload {
-    let coarsen_off = CoarsenOptions {
-        mode: CoarsenMode::Off,
-        ..CoarsenOptions::default()
-    };
     assemble_commit_graph_full(
         raw_commits,
         max_commits,
@@ -262,8 +301,9 @@ pub fn assemble_commit_graph_with_options(
         default_branch,
         head_id,
         notes,
-        &coarsen_off,
-        collapse_options,
+        lane_hints,
+        coarsen,
+        &crate::graph::LinearRunCollapseOptions::disabled(),
     )
 }
 
@@ -272,7 +312,7 @@ pub fn assemble_commit_graph_with_options(
 /// When a query filter is active, [`simplify_history_reporting`] runs first
 /// and coarsening runs on the surviving graph only if it still satisfies
 /// `coarsen.should_activate`. Coarsening runs before
-/// [`LaneSolver::solve_with_mainline`] so every lane invariant holds on the
+/// [`LaneSolver::solve_with_hints`] so every lane invariant holds on the
 /// coarsened topology, and any collapsed-span disclosure is recorded in
 /// [`CommitGraphPayload::notices`].
 #[allow(clippy::too_many_arguments)]
@@ -294,13 +334,15 @@ pub fn assemble_commit_graph_with_coarsening(
         default_branch,
         head_id,
         notes,
+        &HashMap::new(),
         coarsen,
         &crate::graph::LinearRunCollapseOptions::disabled(),
     )
 }
 
-/// Full graph assembly supporting both supernode coarsening and virtualized
-/// linear-run collapsing before lane solving.
+/// Full graph assembly supporting prior [`LaneHint`] continuity hints,
+/// supernode coarsening, and virtualized linear-run collapsing before lane
+/// solving.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_full(
     mut raw_commits: Vec<RawCommitNode>,
@@ -310,6 +352,7 @@ pub fn assemble_commit_graph_full(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
     coarsen: &CoarsenOptions,
     collapse_options: &crate::graph::LinearRunCollapseOptions,
 ) -> CommitGraphPayload {
@@ -381,7 +424,7 @@ pub fn assemble_commit_graph_full(
         if let Some(note) = collapsed.notice() {
             notes.notices.push(note);
         }
-        let mut solved = LaneSolver::new(12).solve_with_mainline(collapsed.commits, &hint);
+        let mut solved = LaneSolver::new(12).solve_with_hints(collapsed.commits, &hint, lane_hints);
         if collapsed.run_metadata.len() == solved.len() {
             for (row, meta) in solved.iter_mut().zip(collapsed.run_metadata) {
                 row.collapsed_run = meta;
@@ -393,17 +436,17 @@ pub fn assemble_commit_graph_full(
             coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
         notes.notices.extend(coarsened.notice());
 
-        let mut solved = LaneSolver::new(12).solve_with_mainline(coarsened.commits, &hint);
+        let mut rows = LaneSolver::new(12).solve_with_hints(coarsened.commits, &hint, lane_hints);
         if !coarsened.supernodes.is_empty() {
-            for row in &mut solved {
+            for row in &mut rows {
                 if let Some(meta) = coarsened.supernodes.remove(&row.id) {
                     row.supernode = Some(meta);
                 }
             }
         }
-        solved
+        rows
     } else {
-        LaneSolver::new(12).solve_with_mainline(raw_commits, &hint)
+        LaneSolver::new(12).solve_with_hints(raw_commits, &hint, lane_hints)
     };
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
@@ -427,7 +470,43 @@ pub fn assemble_commit_graph_full(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
     }
+}
+
+/// Fetches a viewport slice `[start_row .. start_row + count]` from a cached
+/// solved commit-graph session, along with boundary active-lane state and
+/// exact crossing edges entering `start_row`.
+#[tauri::command(async)]
+pub async fn cmd_get_commit_graph_slice(
+    handle: String,
+    start_row: usize,
+    count: usize,
+) -> Result<CommitGraphSlice, IpcError> {
+    off_thread(move || commit_graph_slice(&handle, start_row, count)).await
+}
+
+/// Synchronous inner implementation of [`cmd_get_commit_graph_slice`], testable
+/// without spawning onto the Tauri blocking pool.
+pub fn commit_graph_slice(
+    handle: &str,
+    start_row: usize,
+    count: usize,
+) -> Result<CommitGraphSlice, CommandError> {
+    let session = {
+        let mut cache = global_graph_cache()
+            .lock()
+            .map_err(|_| CommandError::from("graph session cache lock poisoned"))?;
+        cache.get_by_handle(handle)
+    };
+    let Some(session) = session else {
+        return Err(CommandError::from(format!(
+            "graph session evicted: handle {handle} not found"
+        )));
+    };
+    Ok(session.slice(start_row, count))
 }
 
 /// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.
@@ -443,6 +522,9 @@ pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
         graph_token: payload.graph_token.clone(),
         unchanged: payload.unchanged,
         window_unchanged: payload.window_unchanged,
+        handle: payload.handle.clone(),
+        total_rows: payload.total_rows,
+        max_lane: payload.max_lane,
     };
     crate::graph::encode_graph_binary(&payload.rows, &meta)
 }
@@ -465,6 +547,9 @@ pub fn decode_commit_graph_payload(
         graph_token: decoded.meta.graph_token,
         unchanged: decoded.meta.unchanged,
         window_unchanged: decoded.meta.window_unchanged,
+        handle: decoded.meta.handle,
+        total_rows: decoded.meta.total_rows,
+        max_lane: decoded.meta.max_lane,
     })
 }
 
@@ -480,9 +565,13 @@ pub fn decode_commit_graph_payload(
 /// repository's state the answer is `unchanged`: no history walk, no lane
 /// solve, no rows on the wire. It only ever short-circuits — a page is always
 /// one lane solve over its whole window, never stitched from two.
+///
+/// `viewport_rows`, when `Some(n)`, retains the full solved graph in the
+/// bounded backend LRU cache and returns only the initial `0..n` slice on the
+/// wire alongside `handle`, `total_rows`, and `max_lane`.
 // The IPC arguments are flat, as for the other wide commands (cmd_add_worktree,
-// cmd_terminal_spawn): request_id (read cancellation) and known_token (graph
-// token) each joined a six-argument command.
+// cmd_terminal_spawn): request_id (read cancellation), known_token (graph
+// token), and viewport_rows (server-side viewport windowing) joined the command.
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_get_commit_graph(
@@ -500,6 +589,7 @@ pub async fn cmd_get_commit_graph(
     pinned_refs: Option<Vec<String>>,
     collapse_linear_runs: Option<bool>,
     expanded_runs: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
 ) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -523,6 +613,7 @@ pub async fn cmd_get_commit_graph(
             pinned_refs,
             collapse_linear_runs,
             expanded_runs,
+            viewport_rows,
         )?;
         Ok(encode_commit_graph_payload(&payload))
     })
@@ -762,6 +853,303 @@ pub(super) fn graph_stamp(repo_path: &str, ref_scope: RefScope) -> Option<u64> {
     .settled_fingerprint()
 }
 
+/// Maximum cached graph windows held across all repositories and worktrees.
+const MAX_WINDOW_CACHE_ENTRIES: usize = 64;
+/// Maximum total estimated bytes held in the per-view graph window cache.
+const MAX_WINDOW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum estimated bytes for a single cached window entry.
+const MAX_WINDOW_CACHE_ENTRY_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum total raw commit rows held across all cached windows.
+const MAX_WINDOW_CACHE_TOTAL_ROWS: usize = 150_000;
+/// Maximum incremental prefix commits spliced before falling back to a full walk.
+const SPLICE_PREFIX_CAP: usize = 512;
+
+/// Cached plain first-page window used for incremental `old-tips..new-tips`
+/// splicing and cross-reload `LaneHint` continuity.
+struct CachedGraphWindow {
+    raw_commits: Vec<RawCommitNode>,
+    tip_ids: Vec<String>,
+    history_rewrite_stamp: u64,
+    mainline_id: Option<String>,
+    lane_hints: HashMap<String, LaneHint>,
+    approx_bytes: usize,
+}
+
+struct WindowCacheEntry {
+    window: Arc<CachedGraphWindow>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct GraphWindowCache {
+    entries: HashMap<(u64, String), WindowCacheEntry>,
+    total_bytes: usize,
+    total_rows: usize,
+    clock: u64,
+}
+
+impl GraphWindowCache {
+    fn get(&mut self, view: u64, token: &str) -> Option<Arc<CachedGraphWindow>> {
+        let key = (view, token.to_string());
+        let entry = self.entries.get_mut(&key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.window))
+    }
+
+    fn insert(&mut self, view: u64, token: String, window: CachedGraphWindow) {
+        if window.approx_bytes > MAX_WINDOW_CACHE_ENTRY_BYTES
+            || window.raw_commits.len() > MAX_WINDOW_CACHE_TOTAL_ROWS
+        {
+            return;
+        }
+        let key = (view, token);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.window.approx_bytes);
+            self.total_rows = self
+                .total_rows
+                .saturating_sub(prev.window.raw_commits.len());
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let bytes = window.approx_bytes;
+        let rows = window.raw_commits.len();
+        self.entries.insert(
+            key,
+            WindowCacheEntry {
+                window: Arc::new(window),
+                last_used: self.clock,
+            },
+        );
+        self.total_bytes += bytes;
+        self.total_rows += rows;
+
+        while self.entries.len() > MAX_WINDOW_CACHE_ENTRIES
+            || self.total_bytes > MAX_WINDOW_CACHE_BYTES
+            || self.total_rows > MAX_WINDOW_CACHE_TOTAL_ROWS
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.window.approx_bytes);
+                self.total_rows = self
+                    .total_rows
+                    .saturating_sub(removed.window.raw_commits.len());
+            }
+        }
+    }
+}
+
+fn window_cache() -> &'static Mutex<GraphWindowCache> {
+    static CACHE: OnceLock<Mutex<GraphWindowCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(GraphWindowCache::default()))
+}
+
+fn window_cache_get(view: u64, token: &str) -> Option<Arc<CachedGraphWindow>> {
+    window_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(view, token)
+}
+
+fn window_cache_insert(view: u64, token: String, window: CachedGraphWindow) {
+    window_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(view, token, window);
+}
+
+/// Returns `(entries, total_bytes, total_rows)` currently held in the bounded
+/// commit-graph window cache, for diagnostics and bounds verification tests.
+pub fn graph_window_cache_stats() -> (usize, usize, usize) {
+    let guard = window_cache().lock().unwrap_or_else(|e| e.into_inner());
+    (guard.entries.len(), guard.total_bytes, guard.total_rows)
+}
+
+fn estimate_window_bytes(
+    raw_commits: &[RawCommitNode],
+    tip_ids: &[String],
+    lane_hints: &HashMap<String, LaneHint>,
+    token: &str,
+) -> usize {
+    let commit_bytes: usize = raw_commits
+        .iter()
+        .map(|c| {
+            std::mem::size_of::<RawCommitNode>()
+                + c.id.len()
+                + c.author_name.len()
+                + c.author_email.len()
+                + c.summary.len()
+                + c.parent_ids.len() * std::mem::size_of::<String>()
+                + c.parent_ids.iter().map(String::len).sum::<usize>()
+        })
+        .sum();
+    let tip_bytes: usize = tip_ids
+        .iter()
+        .map(|t| std::mem::size_of::<String>() + t.len())
+        .sum();
+    let hint_bytes: usize = lane_hints
+        .keys()
+        .map(|k| std::mem::size_of::<String>() + k.len() + std::mem::size_of::<LaneHint>() + 16)
+        .sum();
+    std::mem::size_of::<CachedGraphWindow>() + token.len() + commit_bytes + tip_bytes + hint_bytes
+}
+
+fn collect_tip_ids(refs: &[RefDecoration], head_id: Option<&str>) -> Vec<String> {
+    let mut tips: Vec<String> = refs
+        .iter()
+        .filter(|r| !r.commit_id.is_empty())
+        .map(|r| r.commit_id.clone())
+        .collect();
+    if let Some(head) = head_id.filter(|h| !h.is_empty()) {
+        tips.push(head.to_string());
+    }
+    tips.sort();
+    tips.dedup();
+    tips
+}
+
+fn build_lane_hints(rows: &[VisualCommitRow]) -> HashMap<String, LaneHint> {
+    let mut hints = HashMap::with_capacity(rows.len());
+    for row in rows {
+        hints.insert(
+            row.id.clone(),
+            LaneHint {
+                column: row.lane,
+                color: row.color_index,
+            },
+        );
+    }
+    hints
+}
+
+/// Attempts an incremental `old-tips..new-tips` walk and splices the prefix
+/// onto `cached.raw_commits`, trimmed to `fetch_limit`. Returns `None` on any
+/// precondition failure or ambiguity so the caller falls back to a cold full
+/// walk with guaranteed parity.
+#[allow(clippy::too_many_arguments)]
+fn try_incremental_splice(
+    repo_path: &str,
+    cached: &CachedGraphWindow,
+    new_tips: &[String],
+    refs: &[RefDecoration],
+    default_branch: Option<&str>,
+    head_id: Option<&str>,
+    max_commits: usize,
+    fetch_limit: usize,
+    rewrite_stamp_before: Option<u64>,
+) -> Option<Vec<RawCommitNode>> {
+    if rewrite_stamp_before != Some(cached.history_rewrite_stamp) {
+        return None;
+    }
+    if new_tips == cached.tip_ids.as_slice() {
+        return Some(cached.raw_commits.clone());
+    }
+    let old_tip_set: HashSet<&str> = cached.tip_ids.iter().map(String::as_str).collect();
+    let new_tip_set: HashSet<&str> = new_tips.iter().map(String::as_str).collect();
+    let added_tips: Vec<&str> = new_tips
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !old_tip_set.contains(t))
+        .collect();
+    let removed_tips: Vec<&str> = cached
+        .tip_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !new_tip_set.contains(t))
+        .collect();
+
+    if added_tips.is_empty() {
+        // Tips were only deleted or rewound to existing tips; fall back to
+        // a full walk so dropped commits never linger in the window.
+        return None;
+    }
+    if added_tips.len() > 1 {
+        // Multiple independent tips moved simultaneously; fall back to avoid
+        // any `--topo-order` interleaving ambiguity.
+        return None;
+    }
+
+    let prefix_cap = max_commits.min(SPLICE_PREFIX_CAP);
+    let prefix = GitReader::read_commit_history_range(
+        repo_path,
+        new_tips,
+        &cached.tip_ids,
+        prefix_cap.saturating_add(1),
+    )
+    .ok()?;
+    if prefix.len() > prefix_cap {
+        return None;
+    }
+    if prefix.is_empty() {
+        // The added tip was already reachable from `old_tips` (for example a
+        // new branch or tag pointing at an existing ancestor).
+        return removed_tips.is_empty().then(|| cached.raw_commits.clone());
+    }
+
+    let prefix_ids: HashSet<&str> = prefix.iter().map(|c| c.id.as_str()).collect();
+    let prefix_parents: HashSet<&str> = prefix
+        .iter()
+        .flat_map(|c| c.parent_ids.iter().map(String::as_str))
+        .collect();
+
+    // Every removed old tip must be directly reached by `prefix`, proving no
+    // tip was deleted, force-pushed away, or rebased.
+    if !removed_tips.iter().all(|t| prefix_parents.contains(t)) {
+        return None;
+    }
+
+    // Exact `--topo-order` parity check: when `cached.raw_commits` is
+    // non-empty, `prefix` must attach exclusively to `cached.raw_commits[0]`
+    // and its tip must be strictly newer than the previous top commit (or be
+    // the sole tip), guaranteeing `prefix ++ cached.raw_commits` matches cold
+    // `git log --topo-order` row-for-row.
+    if let Some(old_top) = cached.raw_commits.first() {
+        for commit in &prefix {
+            for parent in &commit.parent_ids {
+                if !prefix_ids.contains(parent.as_str()) && parent != &old_top.id {
+                    return None;
+                }
+            }
+        }
+        if new_tips.len() > 1 && prefix[0].timestamp <= old_top.timestamp {
+            return None;
+        }
+    }
+
+    let mut spliced = Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(cached.raw_commits.len())
+            .min(fetch_limit),
+    );
+    spliced.extend(prefix);
+    let remaining = fetch_limit.saturating_sub(spliced.len());
+    spliced.extend(cached.raw_commits.iter().take(remaining).cloned());
+
+    // Mainline anchor shift check: if a mainline was pinned before, it must
+    // still be the same commit or its forward extension through `prefix`.
+    if let Some(old_mainline) = cached.mainline_id.as_deref() {
+        let new_mainline = resolve_mainline_hint(refs, default_branch, head_id);
+        let chain = mainline_chain_ids(&spliced, &new_mainline.hint);
+        let prefix_len = spliced.len().saturating_sub(remaining);
+        let continuous = chain
+            .iter()
+            .take(prefix_len.saturating_add(1))
+            .any(|id| id == old_mainline);
+        if !continuous {
+            return None;
+        }
+    }
+
+    Some(spliced)
+}
+
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
 #[cfg(test)]
@@ -776,6 +1164,7 @@ pub(super) fn commit_graph_page(
     known_token: Option<String>,
     coarsen_mode: Option<CoarsenMode>,
     expanded_span_ids: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
     commit_graph_page_full(
         repo_path,
@@ -791,6 +1180,7 @@ pub(super) fn commit_graph_page(
         None,
         None,
         None,
+        viewport_rows,
     )
 }
 
@@ -825,11 +1215,12 @@ pub(super) fn commit_graph_page_with_options(
         pinned_refs,
         collapse_linear_runs,
         expanded_runs,
+        None,
     )
 }
 
 /// Full [`cmd_get_commit_graph`] execution on the calling thread with coarsening,
-/// bounded ref-scope, and linear-run collapse options.
+/// bounded ref-scope, linear-run collapse, and viewport windowing options.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page_full(
     repo_path: String,
@@ -845,6 +1236,7 @@ pub(super) fn commit_graph_page_full(
     pinned_refs: Option<Vec<String>>,
     collapse_linear_runs: Option<bool>,
     expanded_runs: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -921,16 +1313,35 @@ pub(super) fn commit_graph_page_full(
             &bounds,
             &collapse_opts,
         );
-        // The probes run before the walk only for a token that can still hold
-        // (same view, same stamp, unexpired): then the likeliest answer is
-        // `unchanged` and a walk started beside the probes would be wasted. Any
-        // other request, including one whose token is already stale, starts the
-        // walk at once and overlaps it with the probes, as it always has, so a
-        // stale token costs one comparison and nothing more than no token.
+        let cached_window = if tokenable && filter.is_empty() {
+            known_token
+                .as_deref()
+                .filter(|known| {
+                    split_token(known)
+                        .is_some_and(|parts| parts.view == hex(view) && token_fresh(parts.issued))
+                })
+                .and_then(|known| window_cache_get(view, known))
+        } else {
+            None
+        };
+        let rewrite_stamp_before = if tokenable && filter.is_empty() {
+            crate::engine::ref_cache::history_rewrite_fingerprint(Path::new(&repo_path))
+        } else {
+            None
+        };
+        let can_try_splice = cached_window
+            .as_ref()
+            .is_some_and(|cached| rewrite_stamp_before == Some(cached.history_rewrite_stamp));
+        // The probes run before the walk when a token can still hold
+        // (`unchanged` fast path) OR when a fresh cached window is eligible
+        // for incremental `old-tips..new-tips` splicing. Any other request,
+        // including one whose token is stale/unknown, starts the full walk at
+        // once beside the probes.
         let probe_first = known_token
             .as_deref()
             .zip(stamp_before)
-            .is_some_and(|(known, stamp)| token_may_hold(known, view, stamp));
+            .is_some_and(|(known, stamp)| token_may_hold(known, view, stamp))
+            || can_try_splice;
         // When bounded ref-scope mode may apply (`RefScope::Named`, no explicit
         // revision, not explicitly Unlimited), resolve the bounded decoration
         // listing before launching the history walk so walk set and decoration
@@ -1027,8 +1438,12 @@ pub(super) fn commit_graph_page_full(
                 None
             }
         };
-        let (refs, walk_refs) = match refs {
+        let (refs, walk_refs, tips_complete) = match refs {
             Ok(Ok(listing)) => {
+                let complete = listing.tags_dropped == 0
+                    && listing.other_dropped == 0
+                    && listing.branches_excluded == 0
+                    && listing.remotes_excluded == 0;
                 // A capped label set must not pass for a complete one: the
                 // rows are still drawn, so silence here would leave a chip
                 // missing with nothing to explain it. A notice rather than a
@@ -1040,14 +1455,14 @@ pub(super) fn commit_graph_page_full(
                 if let Some(note) = listing.truncation_warning() {
                     notes.notices.push(note);
                 }
-                (listing.decorations, listing.walk_refs)
+                (listing.decorations, listing.walk_refs, complete)
             }
             Ok(Err(err)) => {
                 notes.warnings.push(format!(
                     "ref decorations unavailable ({err}); branches/tags will not be labeled",
                     err = err.message()
                 ));
-                (Vec::new(), None)
+                (Vec::new(), None, false)
             }
             Err(_) => {
                 notes.warnings.push(
@@ -1055,7 +1470,7 @@ pub(super) fn commit_graph_page_full(
                      branches/tags will not be labeled"
                         .into(),
                 );
-                (Vec::new(), None)
+                (Vec::new(), None, false)
             }
         };
         // The default-branch probe only picks WHICH branch is kept straight;
@@ -1117,6 +1532,12 @@ pub(super) fn commit_graph_page_full(
             .flatten();
         if let (Some(known), Some((stamp, content))) = (known_token.as_deref(), current) {
             if token_names(known, view, stamp, content) {
+                let cached_meta = viewport_rows.and_then(|_| {
+                    global_graph_cache()
+                        .lock()
+                        .ok()
+                        .and_then(|mut cache| cache.touch_by_token(&repo_path, view, known))
+                });
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
@@ -1131,25 +1552,60 @@ pub(super) fn commit_graph_page_full(
                     graph_token: Some(known.to_string()),
                     unchanged: true,
                     window_unchanged: false,
+                    handle: cached_meta.as_ref().map(|s| s.handle.clone()),
+                    total_rows: cached_meta.as_ref().map(|s| s.rows.len()),
+                    max_lane: cached_meta.as_ref().map(|s| s.max_lane),
                 });
             }
         }
 
+        let tip_ids = if tokenable && filter.is_empty() && tips_complete {
+            Some(collect_tip_ids(&refs, head_id.as_deref()))
+        } else {
+            None
+        };
+
+        // Try the incremental `old-tips..new-tips` splice before falling back
+        // to the full history walk.
+        let spliced_raw = if history.is_none() && notes.warnings.is_empty() {
+            match (cached_window.as_deref(), tip_ids.as_deref()) {
+                (Some(cached), Some(new_tips)) => try_incremental_splice(
+                    &repo_path,
+                    cached,
+                    new_tips,
+                    &refs,
+                    default_branch.as_deref(),
+                    head_id.as_deref(),
+                    max_commits,
+                    fetch_limit,
+                    rewrite_stamp_before,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         // The walk runs on its own thread; a refusal there comes back in its
         // error with its kind, so a deferred history read is typed (and
         // retried) as it is when the walk runs inline.
-        let history = match history {
-            Some(history) => history,
-            None => std::thread::scope(|scope| {
-                let walk_refs_ref = walk_refs.as_deref();
-                scope.spawn(move || run_walk(walk_refs_ref)).join()
-            }),
+        let raw_commits = match spliced_raw {
+            Some(raw) => raw,
+            None => {
+                let history = match history {
+                    Some(history) => history,
+                    None => std::thread::scope(|scope| {
+                        let walk_refs_ref = walk_refs.as_deref();
+                        scope.spawn(move || run_walk(walk_refs_ref)).join()
+                    }),
+                };
+                let history = match history {
+                    Ok(history) => history,
+                    Err(_) => Err("history walker panicked".into()),
+                };
+                history?
+            }
         };
-        let history = match history {
-            Ok(history) => history,
-            Err(_) => Err("history walker panicked".into()),
-        };
-        let raw_commits = history?;
         // What the walk returned, before any lane is solved. Computed for the
         // plain uncoarsened/uncollapsed view only: a filter, active coarsening,
         // or active linear-run collapse produces notices and ref-dependent span
@@ -1184,6 +1640,40 @@ pub(super) fn commit_graph_page_full(
                     }
                     _ => None,
                 };
+                if let (Some(ref new_token), Some(cached), Some(new_tips), Some(rw_stamp)) = (
+                    &token,
+                    cached_window.as_deref(),
+                    tip_ids.as_ref(),
+                    rewrite_stamp_before,
+                ) {
+                    if crate::engine::ref_cache::history_rewrite_fingerprint(Path::new(&repo_path))
+                        == Some(rw_stamp)
+                    {
+                        let approx_bytes = estimate_window_bytes(
+                            &raw_commits,
+                            new_tips,
+                            &cached.lane_hints,
+                            new_token,
+                        );
+                        window_cache_insert(
+                            view,
+                            new_token.clone(),
+                            CachedGraphWindow {
+                                raw_commits,
+                                tip_ids: new_tips.clone(),
+                                history_rewrite_stamp: rw_stamp,
+                                mainline_id: cached.mainline_id.clone(),
+                                lane_hints: cached.lane_hints.clone(),
+                                approx_bytes,
+                            },
+                        );
+                    }
+                }
+                let handle = viewport_rows.and_then(|_| {
+                    global_graph_cache().lock().ok().and_then(|mut cache| {
+                        cache.update_token_for_view(&repo_path, view, known, token.clone())
+                    })
+                });
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
@@ -1196,9 +1686,21 @@ pub(super) fn commit_graph_page_full(
                     graph_token: token,
                     unchanged: false,
                     window_unchanged: true,
+                    handle,
+                    total_rows: None,
+                    max_lane: None,
                 });
             }
         }
+        let empty_hints = HashMap::new();
+        let prior_hints = cached_window
+            .as_deref()
+            .map_or(&empty_hints, |cached| &cached.lane_hints);
+        let raw_for_cache = if tokenable && filter.is_empty() && tips_complete {
+            Some(raw_commits.clone())
+        } else {
+            None
+        };
         let mut payload = assemble_commit_graph_full(
             raw_commits,
             max_commits,
@@ -1207,6 +1709,7 @@ pub(super) fn commit_graph_page_full(
             default_branch.as_deref(),
             head_id,
             notes,
+            prior_hints,
             &coarsen_options,
             &collapse_opts,
         );
@@ -1219,6 +1722,52 @@ pub(super) fn commit_graph_page_full(
             payload.graph_token = current.map(|(stamp, content)| {
                 issued_token(view, stamp, content, window.unwrap_or(0), issued)
             });
+            if let (Some(ref new_token), Some(raw_cached), Some(new_tips), Some(rw_stamp)) = (
+                &payload.graph_token,
+                raw_for_cache,
+                tip_ids,
+                rewrite_stamp_before,
+            ) {
+                if crate::engine::ref_cache::history_rewrite_fingerprint(Path::new(&repo_path))
+                    == Some(rw_stamp)
+                {
+                    let lane_hints = build_lane_hints(&payload.rows);
+                    let approx_bytes =
+                        estimate_window_bytes(&raw_cached, &new_tips, &lane_hints, new_token);
+                    window_cache_insert(
+                        view,
+                        new_token.clone(),
+                        CachedGraphWindow {
+                            raw_commits: raw_cached,
+                            tip_ids: new_tips,
+                            history_rewrite_stamp: rw_stamp,
+                            mainline_id: payload.mainline_id.clone(),
+                            lane_hints,
+                            approx_bytes,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(viewport_count) = viewport_rows {
+            let slice_count = viewport_count.max(1);
+            let total_rows = payload.rows.len();
+            if let Ok(mut cache) = global_graph_cache().lock() {
+                let full_rows = std::mem::take(&mut payload.rows);
+                let session = cache.insert(
+                    SessionKey {
+                        repo_path,
+                        view_key: view,
+                        graph_token: payload.graph_token.clone(),
+                    },
+                    full_rows,
+                );
+                let initial = session.slice(0, slice_count);
+                payload.rows = initial.rows;
+                payload.handle = Some(session.handle.clone());
+                payload.total_rows = Some(total_rows);
+                payload.max_lane = Some(session.max_lane);
+            }
         }
         Ok(payload)
     }

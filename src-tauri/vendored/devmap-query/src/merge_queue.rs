@@ -11,15 +11,16 @@
 //! returns `status = "degraded"`, `verified = false`, and `has_conflicts = None` so callers
 //! fall back safely to `git merge-tree` and FIFO ordering.
 
-use crate::change_risk::{
-    is_change_risk_enabled, load_change_risk_sidecar, ChangeRiskFeatures, SidecarLoadOutcome,
-};
 use crate::engine::StoreQueryEngine;
 use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use crate::overlay::{
     compare_dirty_bitmaps_with_csr_and_deltas, CsrDigestLookup, RoaringBitmap, SemanticSymbolLink,
     SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
     MAX_SEMANTIC_CONFLICTS_LIMIT,
+};
+use crate::semantic_conflict::{
+    analyze_pair_semantic_interference, collect_target_semantic_summary, semantic_conflict_mode,
+    SemanticConflictMode, SemanticInterferenceFinding, TargetSemanticSummary,
 };
 use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
@@ -124,6 +125,10 @@ pub struct MergeQueueConflictEdge {
     /// Optional 1-hop dependency direction (`"a_calls_b"`, `"b_calls_a"`, or `"bidirectional"`).
     #[serde(default)]
     pub dependency_direction: Option<String>,
+    /// Experimental static interference findings when `DEVMAP_EXP_SEMANTIC_CONFLICT` is enabled.
+    /// Omitted when the flag is unset or no static interference findings were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_interference_findings: Vec<SemanticInterferenceFinding>,
 }
 
 /// Per-target merge risk breakdown and placement in the recommended queue.
@@ -143,13 +148,6 @@ pub struct MergeQueueTargetRisk {
     pub batch_index: usize,
     /// 1-based rank in `recommended_order` (1 = lowest risk, land first).
     pub rank: usize,
-    /// Experimental tree-ensemble risk probability in basis points (0..=10000).
-    /// Omitted unless `DEVMAP_EXP_CHANGE_RISK` is enabled and a valid sidecar is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental_risk_bps: Option<u32>,
-    /// Top contributing split features when `DEVMAP_EXP_CHANGE_RISK` is active.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental_top_features: Option<Vec<String>>,
 }
 
 /// One zero-conflict compatible batch of targets that can be verified and landed together.
@@ -194,11 +192,11 @@ pub struct MergeQueuePlanReport {
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
     #[serde(default)]
     pub compatible_batches: Vec<CompatibleBatch>,
-    /// Experimental change-risk scorer status when `DEVMAP_EXP_CHANGE_RISK` is enabled
-    /// (`"active"`, `"degraded_missing_sidecar"`, `"degraded_cold_start"`, or
-    /// `"degraded_invalid_sidecar"`). Omitted when the flag is unset.
+    /// Experimental static semantic-conflict analyzer status when `DEVMAP_EXP_SEMANTIC_CONFLICT`
+    /// is enabled (`"active:hybrid"`, `"active:callgraph"`, `"active:alias"`, or
+    /// `"degraded_timeout"`). Omitted when the flag is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental_risk_status: Option<String>,
+    pub experimental_semantic_conflict_status: Option<String>,
 }
 
 impl MergeQueuePlanReport {
@@ -226,7 +224,7 @@ impl MergeQueuePlanReport {
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
             compatible_batches: Vec::new(),
-            experimental_risk_status: None,
+            experimental_semantic_conflict_status: None,
         }
     }
 }
@@ -476,22 +474,38 @@ pub(crate) fn plan_merge_queue_inner(
             .to_string(),
     );
 
-    let exp_outcome = if is_change_risk_enabled() {
-        Some(load_change_risk_sidecar(store, repo_root))
+    let sem_mode = semantic_conflict_mode();
+    let mut sem_timed_out = false;
+    let semantic_summaries: Option<Vec<TargetSemanticSummary>> = if sem_mode.is_enabled() {
+        let mut sums = Vec::with_capacity(precollected.len());
+        for t in &precollected {
+            let sum = collect_target_semantic_summary(repo_root, t, deadline);
+            if sum.timed_out {
+                sem_timed_out = true;
+                truncated = true;
+            }
+            sums.push(sum);
+        }
+        Some(sums)
     } else {
         None
     };
 
-    let mut report = plan_merge_queue_from_targets_with_change_risk(
+    let mut report = plan_merge_queue_from_targets_with_experiments(
         &precollected,
         &csr_reader,
         Some(base_sha),
         opts,
         diagnostic_note,
-        exp_outcome.as_ref(),
+        sem_mode,
+        semantic_summaries.as_deref(),
+        Some(deadline),
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
+    if sem_timed_out {
+        report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
+    }
     if report.truncated {
         // Fail-closed: a truncated plan cannot claim full verification.
         report.status = "degraded".to_string();
@@ -540,26 +554,31 @@ pub fn plan_merge_queue_from_targets(
     opts: &MergeQueuePlanOptions,
     diagnostic_note: Option<String>,
 ) -> MergeQueuePlanReport {
-    plan_merge_queue_from_targets_with_change_risk(
+    plan_merge_queue_from_targets_with_experiments(
         targets,
         csr,
         base_head_sha,
         opts,
         diagnostic_note,
+        SemanticConflictMode::Off,
+        None,
         None,
     )
 }
 
-/// Pure N-by-N merge-queue planner with optional experimental per-repo tree-ensemble
-/// risk scoring (`DEVMAP_EXP_CHANGE_RISK`). When `change_risk_sidecar` is `None`,
+/// Pure N-by-N merge-queue planner with the optional static semantic-conflict
+/// experiment (`DEVMAP_EXP_SEMANTIC_CONFLICT`). When the experiment is disabled,
 /// output is byte-identical to [`plan_merge_queue_from_targets`].
-pub fn plan_merge_queue_from_targets_with_change_risk(
+#[allow(clippy::too_many_arguments)]
+pub fn plan_merge_queue_from_targets_with_experiments(
     targets: &[PrecollectedMergeTarget],
     csr: &CsrGraphReader,
     base_head_sha: Option<String>,
     opts: &MergeQueuePlanOptions,
-    mut diagnostic_note: Option<String>,
-    change_risk_sidecar: Option<&SidecarLoadOutcome>,
+    diagnostic_note: Option<String>,
+    semantic_mode: SemanticConflictMode,
+    semantic_summaries: Option<&[TargetSemanticSummary]>,
+    deadline: Option<Instant>,
 ) -> MergeQueuePlanReport {
     let n = targets.len();
     let cap = opts.limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
@@ -613,6 +632,9 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
     // Directed edges: `prereq -> dependent` (callee lands before caller).
     let mut topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut any_truncated = targets.iter().any(|t| t.truncated);
+    let mut sem_timed_out = false;
+    let effective_deadline = deadline
+        .unwrap_or_else(|| Instant::now() + Duration::from_millis(DEFAULT_MERGE_QUEUE_BUDGET_MS));
 
     for i in 0..n {
         for j in (i + 1)..n {
@@ -651,10 +673,40 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
 
+            let semantic_interference_findings = if semantic_mode.is_enabled() {
+                if let Some(sums) = semantic_summaries {
+                    if let (Some(sum_a), Some(sum_b)) = (sums.get(i), sums.get(j)) {
+                        let pair_sem = analyze_pair_semantic_interference(
+                            a,
+                            sum_a,
+                            b,
+                            sum_b,
+                            csr,
+                            semantic_mode,
+                            cap,
+                            effective_deadline,
+                        );
+                        if pair_sem.timed_out {
+                            sem_timed_out = true;
+                            any_truncated = true;
+                        }
+                        pair_sem.findings
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let has_semantic_interference = !semantic_interference_findings.is_empty();
+
             if direct_symbol_count == 0
                 && path_add_add_count == 0
                 && caller_callee_count == 0
                 && !has_merge_tree_conflict
+                && !has_semantic_interference
             {
                 continue;
             }
@@ -678,8 +730,10 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
                 "path_add_add_collision"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
-            } else {
+            } else if has_merge_tree_conflict {
                 "git_merge_tree"
+            } else {
+                "semantic_interference"
             };
 
             conflict_adj[i].insert(j);
@@ -708,46 +762,13 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
                 caller_callee_edges: pair_report.caller_callee_links,
                 merge_tree_paths,
                 dependency_direction: direction,
+                semantic_interference_findings,
             });
             if pair_report.truncated {
                 any_truncated = true;
             }
         }
     }
-
-    // Resolve experimental change-risk model status (only when flag was enabled).
-    let (active_model, experimental_risk_status) = match change_risk_sidecar {
-        None => (None, None),
-        Some(SidecarLoadOutcome::Loaded(model)) => (Some(model), Some("active".to_string())),
-        Some(SidecarLoadOutcome::Missing) => {
-            append_diagnostic_note(
-                &mut diagnostic_note,
-                "DEVMAP_EXP_CHANGE_RISK enabled but change-risk sidecar is missing; falling back to default heuristic scorer",
-            );
-            (None, Some("degraded_missing_sidecar".to_string()))
-        }
-        Some(SidecarLoadOutcome::ColdStart {
-            labeled_fix_commits,
-            min_required,
-        }) => {
-            append_diagnostic_note(
-                &mut diagnostic_note,
-                &format!(
-                    "DEVMAP_EXP_CHANGE_RISK cold-start fallback ({labeled_fix_commits} labeled fix commits < threshold {min_required}); falling back to default heuristic scorer"
-                ),
-            );
-            (None, Some("degraded_cold_start".to_string()))
-        }
-        Some(SidecarLoadOutcome::Invalid(reason)) => {
-            append_diagnostic_note(
-                &mut diagnostic_note,
-                &format!(
-                    "DEVMAP_EXP_CHANGE_RISK sidecar invalid ({reason}); falling back to default heuristic scorer"
-                ),
-            );
-            (None, Some("degraded_invalid_sidecar".to_string()))
-        }
-    };
 
     // Score each target deterministically.
     struct ScoredTarget {
@@ -758,8 +779,6 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
         conflict_degree: usize,
         touched_symbols: usize,
         hot_file_overlap: usize,
-        experimental_risk_bps: Option<u32>,
-        experimental_top_features: Option<Vec<String>>,
     }
 
     let mut scored: Vec<ScoredTarget> = Vec::with_capacity(n);
@@ -782,73 +801,20 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
             }
         }
 
-        let default_risk_score = (t.blast_radius as u64)
+        let risk_score = (t.blast_radius as u64)
             .saturating_mul(10)
             .saturating_add((conflict_degree as u64).saturating_mul(25))
             .saturating_add((touched_symbols as u64).saturating_mul(3))
             .saturating_add((hot_overlap as u64).saturating_mul(15));
 
-        let default_risk_tier = if default_risk_score >= 80 || conflict_degree >= 2 {
+        let risk_tier = if risk_score >= 80 || conflict_degree >= 2 {
             "high"
-        } else if default_risk_score >= 20 || conflict_degree == 1 {
+        } else if risk_score >= 20 || conflict_degree == 1 {
             "medium"
         } else {
             "low"
-        };
-
-        let (risk_score, risk_tier, experimental_risk_bps, experimental_top_features) =
-            if let Some(model) = active_model {
-                let mut call_fan_in = 0usize;
-                if !t.dirty.is_empty() {
-                    for u in 0..csr.node_count() as u32 {
-                        for &dst in csr.outgoing_edges(u) {
-                            if dst != u && t.dirty.contains(dst) {
-                                call_fan_in = call_fan_in.saturating_add(1);
-                            }
-                        }
-                    }
-                }
-                let diff_dispersion = t
-                    .touched_files
-                    .len()
-                    .saturating_add(t.delta.added_files.len());
-                let features = ChangeRiskFeatures {
-                    blast_radius: t.blast_radius as f64,
-                    call_fan_in: call_fan_in as f64,
-                    touched_symbols: touched_symbols as f64,
-                    hot_file_overlap: hot_overlap as f64,
-                    diff_dispersion: diff_dispersion as f64,
-                    ..Default::default()
-                };
-                match model.score(&features) {
-                    Ok(eval) => {
-                        let top = eval
-                            .top_features
-                            .into_iter()
-                            .map(|c| format!("{} ({:+.3})", c.feature, c.contribution))
-                            .collect();
-                        (
-                            eval.risk_score,
-                            eval.risk_tier,
-                            Some(eval.risk_bps),
-                            Some(top),
-                        )
-                    }
-                    Err(_) => (
-                        default_risk_score,
-                        default_risk_tier.to_string(),
-                        None,
-                        None,
-                    ),
-                }
-            } else {
-                (
-                    default_risk_score,
-                    default_risk_tier.to_string(),
-                    None,
-                    None,
-                )
-            };
+        }
+        .to_string();
 
         scored.push(ScoredTarget {
             idx,
@@ -858,8 +824,6 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
             conflict_degree,
             touched_symbols,
             hot_file_overlap: hot_overlap,
-            experimental_risk_bps,
-            experimental_top_features,
         });
     }
 
@@ -971,13 +935,18 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
             hot_file_overlap: s.hot_file_overlap,
             batch_index: assigned_batch[s.idx],
             rank: pos + 1,
-            experimental_risk_bps: s.experimental_risk_bps,
-            experimental_top_features: s.experimental_top_features,
         })
         .collect();
 
     let has_conflicts = !conflict_matrix.is_empty();
     let status = if has_conflicts { "conflicts" } else { "clean" };
+    let experimental_semantic_conflict_status = if !semantic_mode.is_enabled() {
+        None
+    } else if sem_timed_out {
+        Some("degraded_timeout".to_string())
+    } else {
+        Some(format!("active:{}", semantic_mode.as_str()))
+    };
 
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
@@ -998,17 +967,7 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
         recommended_order,
         conflict_matrix,
         compatible_batches,
-        experimental_risk_status,
-    }
-}
-
-fn append_diagnostic_note(slot: &mut Option<String>, message: &str) {
-    match slot {
-        Some(existing) if !existing.is_empty() => {
-            existing.push_str("; ");
-            existing.push_str(message);
-        }
-        _ => *slot = Some(message.to_string()),
+        experimental_semantic_conflict_status,
     }
 }
 
@@ -1144,7 +1103,8 @@ mod tests {
         for &(src, dst) in edges {
             builder.add_edge(src, dst, 0);
         }
-        CsrGraphReader::from_bytes(builder.build()).expect("open CSR from bytes")
+        CsrGraphReader::from_bytes(builder.build().expect("build CSR"))
+            .expect("open CSR from bytes")
     }
 
     fn make_target(
@@ -1514,98 +1474,6 @@ mod tests {
         assert_eq!(default_report.targets[1].risk_score, 103);
     }
 
-    #[test]
-    fn experimental_change_risk_scores_with_model_and_falls_back_on_missing_or_cold_start() {
-        use crate::change_risk::{
-            ChangeRiskModel, DecisionTree, TreeNode, CHANGE_RISK_SCHEMA_VERSION,
-            DEFAULT_MIN_LABELED_FIXES,
-        };
-
-        let csr = build_csr(4, &[(0, 1)]);
-        let targets = vec![
-            make_target("t_small", &[2], &["src/small.rs"], &[], 1),
-            make_target("t_big", &[0], &["src/big.rs"], &[], 10),
-        ];
-        let opts = MergeQueuePlanOptions::default();
-        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
-
-        // 1. Missing sidecar falls back to baseline scores and reports degraded experimental status.
-        let missing = plan_merge_queue_from_targets_with_change_risk(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            Some(&SidecarLoadOutcome::Missing),
-        );
-        assert_eq!(
-            missing.experimental_risk_status.as_deref(),
-            Some("degraded_missing_sidecar")
-        );
-        assert_eq!(missing.targets, baseline.targets);
-        assert_eq!(missing.recommended_order, baseline.recommended_order);
-
-        // 2. Cold-start sidecar falls back to baseline scores and reports cold-start status.
-        let cold = plan_merge_queue_from_targets_with_change_risk(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            Some(&SidecarLoadOutcome::ColdStart {
-                labeled_fix_commits: 4,
-                min_required: DEFAULT_MIN_LABELED_FIXES,
-            }),
-        );
-        assert_eq!(
-            cold.experimental_risk_status.as_deref(),
-            Some("degraded_cold_start")
-        );
-        assert_eq!(cold.targets, baseline.targets);
-
-        // 3. Valid sidecar scores targets deterministically with top contributing features.
-        let model = ChangeRiskModel {
-            schema_version: CHANGE_RISK_SCHEMA_VERSION,
-            model_id: "mq-test-v1".to_string(),
-            repo_id: "example/repo".to_string(),
-            trained_at_commit: None,
-            feature_names: vec!["blast_radius".to_string()],
-            labeled_fix_commits: 50,
-            total_training_commits: 500,
-            min_labeled_fixes: DEFAULT_MIN_LABELED_FIXES,
-            base_score: 0.0,
-            learning_rate: 1.0,
-            trees: vec![DecisionTree {
-                nodes: vec![
-                    TreeNode::Split {
-                        feature_index: 0,
-                        threshold: 5.0,
-                        left: 1,
-                        right: 2,
-                    },
-                    TreeNode::Leaf { value: -1.5 },
-                    TreeNode::Leaf { value: 2.0 },
-                ],
-            }],
-        };
-        let active = plan_merge_queue_from_targets_with_change_risk(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            Some(&SidecarLoadOutcome::Loaded(model)),
-        );
-        assert_eq!(active.experimental_risk_status.as_deref(), Some("active"));
-        assert_eq!(active.recommended_order, vec!["t_small", "t_big"]);
-        assert!(active.targets[0].risk_score < active.targets[1].risk_score);
-        assert!(active.targets[0].experimental_risk_bps.is_some());
-        assert!(active.targets[1]
-            .experimental_top_features
-            .as_ref()
-            .is_some_and(|f| f.iter().any(|s| s.starts_with("blast_radius"))));
-    }
-
     #[cfg(feature = "parse")]
     fn run_git_ok(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -1837,6 +1705,91 @@ pub fn beta() -> i32 {
                 .any(|edge| edge.target_a == pr_c_sha || edge.target_b == pr_c_sha),
             "disjoint PR-C editing beta must not conflict: {:?}",
             report.conflict_matrix
+        );
+    }
+
+    #[test]
+    fn semantic_conflict_off_is_byte_identical_to_default_planner() {
+        let csr = build_csr(4, &[(0, 1), (1, 2)]);
+        let targets = vec![
+            make_target("left", &[0], &["src/a.rs"], &[], 1),
+            make_target("right", &[2], &["src/b.rs"], &[], 1),
+        ];
+        let opts = MergeQueuePlanOptions::default();
+        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        let with_off = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            SemanticConflictMode::Off,
+            None,
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&baseline).unwrap(),
+            serde_json::to_string(&with_off).unwrap()
+        );
+        assert!(with_off.experimental_semantic_conflict_status.is_none());
+        assert_eq!(with_off.status, "clean");
+    }
+
+    #[test]
+    fn semantic_conflict_hybrid_detects_2hop_and_fails_closed_on_expired_deadline() {
+        let csr = build_csr(4, &[(0, 1), (1, 2)]);
+        let targets = vec![
+            make_target("left", &[0], &["src/a.rs"], &[], 1),
+            make_target("right", &[2], &["src/b.rs"], &[], 1),
+        ];
+        let sums = vec![
+            TargetSemanticSummary {
+                target: "left".to_string(),
+                ..Default::default()
+            },
+            TargetSemanticSummary {
+                target: "right".to_string(),
+                ..Default::default()
+            },
+        ];
+        let opts = MergeQueuePlanOptions::default();
+
+        let hybrid = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            SemanticConflictMode::Hybrid,
+            Some(&sums),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert_eq!(hybrid.status, "conflicts");
+        assert_eq!(
+            hybrid.experimental_semantic_conflict_status.as_deref(),
+            Some("active:hybrid")
+        );
+        assert_eq!(hybrid.conflict_matrix.len(), 1);
+        assert_eq!(hybrid.conflict_matrix[0].relation, "semantic_interference");
+        assert!(!hybrid.conflict_matrix[0]
+            .semantic_interference_findings
+            .is_empty());
+
+        // Expired deadline marks truncated + degraded_timeout so caller fails closed.
+        let expired = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            SemanticConflictMode::Hybrid,
+            Some(&sums),
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        assert!(expired.truncated);
+        assert_eq!(
+            expired.experimental_semantic_conflict_status.as_deref(),
+            Some("degraded_timeout")
         );
     }
 

@@ -1424,12 +1424,20 @@ pub fn classify_confident_scope(language: &str, kind: SymbolKind) -> ConfidentSc
 /// [`ConfidentScope::FilePrivateFunction`]) unlocks `0.90` reporting only for
 /// candidates in that scope while keeping other scopes capped at `0.40` with a
 /// scope-specific [`CONFIDENT_TIER_UNPROVEN`] reason.
+///
+/// Off the list: **Rust**, delisted when its first labelled private corpus
+/// (GitPulse at `f1854185`, measured 2026-12-19) put 37 of its 38 0.9-tier
+/// rows false. The causes are resolver gaps listed in
+/// `testdata/accuracy/README.md` under "Known Rust dead-row gaps": field
+/// reads through `x.field` or a destructuring pattern, constants read only as
+/// inline format arguments, `#[cfg(test)]` helpers, and one missed method
+/// call. Rust confident-branch rows publish at 0.4 with
+/// `confident_tier_unproven` until the record says otherwise.
 pub const CONFIDENT_TIER_ELIGIBLE: &[(&str, &[ConfidentScope])] = &[
     ("go", &[ConfidentScope::AllUnexported]),
     ("java", &[ConfidentScope::FilePrivateFunction]),
     ("javascript", &[ConfidentScope::FilePrivateFunction]),
     ("python", &[ConfidentScope::FilePrivateFunction]),
-    ("rust", &[ConfidentScope::AllUnexported]),
     ("swift", &[ConfidentScope::FilePrivateFunction]),
     ("tsx", &[ConfidentScope::AllUnexported]),
     ("typescript", &[ConfidentScope::AllUnexported]),
@@ -5800,7 +5808,7 @@ mod tests {
 
     #[test]
     fn confident_tier_matrix_gates_full_partial_and_ineligible_languages() {
-        for full in ["go", "rust", "tsx", "typescript"] {
+        for full in ["go", "tsx", "typescript"] {
             for &scope in ConfidentScope::ALL {
                 assert!(
                     confident_tier_eligible(full, scope),
@@ -5828,6 +5836,19 @@ mod tests {
                 scope_reason.contains("scope `private_member`"),
                 "partial language must emit scope-specific reason: {scope_reason}"
             );
+        }
+        // Rust was delisted on its GitPulse corpus record (37 of 38 0.9-tier
+        // rows false): every scope is ineligible and carries the unproven reason.
+        for delisted in ["rust"] {
+            assert!(!confident_tier_eligible_any(delisted));
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    !confident_tier_eligible(delisted, scope),
+                    "delisted {delisted} must be ineligible for {scope}"
+                );
+                assert!(confident_tier_unproven_reason(delisted, scope)
+                    .starts_with(CONFIDENT_TIER_UNPROVEN));
+            }
         }
         // Call-blind languages (no Capability::Calls) must never be eligible for any scope.
         for call_blind in ["vbnet", "cfml", "cobol"] {

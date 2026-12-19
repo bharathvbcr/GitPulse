@@ -16,16 +16,23 @@
 //! starts), so no read is kept under a watch that could not yet see an event.
 
 use super::filter::EventFilter;
+use super::multiplexer::WorktreeWatchMultiplexer;
 use super::WatcherState;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 /// The watcher states whose sessions may vouch: at most the app's tab watches
-/// and its scan watches.
+/// and any standalone scan watches.
 fn installed() -> &'static Mutex<Vec<WatcherState>> {
     static INSTALLED: OnceLock<Mutex<Vec<WatcherState>>> = OnceLock::new();
     INSTALLED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Multiplexed watcher hubs whose worktree filters may vouch.
+fn installed_multiplexers() -> &'static Mutex<Vec<Arc<WorktreeWatchMultiplexer>>> {
+    static MUXES: OnceLock<Mutex<Vec<Arc<WorktreeWatchMultiplexer>>>> = OnceLock::new();
+    MUXES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Lets `state`'s live watches vouch for the worktrees they cover. Installing
@@ -40,6 +47,18 @@ pub(crate) fn install(state: &WatcherState) {
     }
 }
 
+/// Lets `mux`'s live multiplexed worktree watches vouch for the worktrees they
+/// cover (subject to verified recursive coverage). Installing the same hub
+/// twice is a no-op.
+pub(crate) fn install_multiplexer(mux: &Arc<WorktreeWatchMultiplexer>) {
+    let mut muxes = installed_multiplexers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !muxes.iter().any(|known| Arc::ptr_eq(known, mux)) {
+        muxes.push(Arc::clone(mux));
+    }
+}
+
 /// The live watch on one worktree root, as the status cell holds it.
 #[derive(Clone)]
 pub(crate) struct Voucher(Arc<EventFilter>);
@@ -51,10 +70,11 @@ impl std::fmt::Debug for Voucher {
 }
 
 /// The recursive watch whose root is `canonical` (a canonical worktree path),
-/// if a live one exists. Non-recursive watches (Linux, Windows) never vouch.
+/// if a live one with verified recursive coverage exists. Non-recursive or
+/// `ENOSPC`-degraded watches never vouch.
 pub(crate) fn voucher_for(canonical: &Path) -> Option<Voucher> {
     #[cfg(test)]
-    if let Some(filter) = test_seam::armed(canonical) {
+    if let Some(filter) = test_seam::armed(canonical).filter(|f| f.recursive()) {
         return Some(Voucher(filter));
     }
     let key = canonical.to_string_lossy();
@@ -62,9 +82,19 @@ pub(crate) fn voucher_for(canonical: &Path) -> Option<Voucher> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    states
+    if let Some(filter) = states
         .iter()
         .find_map(|state| state.filter_for(&key).filter(|filter| filter.recursive()))
+    {
+        return Some(Voucher(filter));
+    }
+    let muxes = installed_multiplexers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    muxes
+        .iter()
+        .find_map(|mux| mux.filter_for(&key).filter(|filter| filter.recursive()))
         .map(Voucher)
 }
 
@@ -165,13 +195,13 @@ pub(crate) mod test_seam {
     }
 
     /// A recursive watch on `root` for as long as the guard lives.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) struct Armed {
         root: PathBuf,
         pub(crate) filter: Arc<EventFilter>,
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     impl Drop for Armed {
         fn drop(&mut self) {
             self.filter.skip().end();
@@ -182,7 +212,7 @@ pub(crate) mod test_seam {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn arm(root: &Path) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
         let filter = EventFilter::new(Some(&root), Vec::new(), notify::RecursiveMode::Recursive);
@@ -191,6 +221,30 @@ pub(crate) mod test_seam {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(root.clone(), Arc::clone(&filter));
         Armed { root, filter }
+    }
+
+    /// Scoped test registration of a [`super::WorktreeWatchMultiplexer`] with
+    /// [`super::voucher_for`]; removes itself on drop so tests remain isolated.
+    pub(crate) struct MultiplexGuard {
+        mux: Arc<super::WorktreeWatchMultiplexer>,
+    }
+
+    impl Drop for MultiplexGuard {
+        fn drop(&mut self) {
+            super::installed_multiplexers()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|known| !Arc::ptr_eq(known, &self.mux));
+        }
+    }
+
+    pub(crate) fn install_test_multiplexer(
+        mux: &Arc<super::WorktreeWatchMultiplexer>,
+    ) -> MultiplexGuard {
+        super::install_multiplexer(mux);
+        MultiplexGuard {
+            mux: Arc::clone(mux),
+        }
     }
 }
 

@@ -54,6 +54,12 @@ pub struct GraphPayloadMeta {
     pub graph_token: Option<String>,
     pub unchanged: bool,
     pub window_unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lane: Option<u32>,
 }
 
 /// JSON tail serialized at the end of a `GPBG` frame (everything except the
@@ -67,6 +73,12 @@ struct MetaTail<'a> {
     mainline_id: Option<&'a str>,
     mainline_name: Option<&'a str>,
     graph_token: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_rows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_lane: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     supernodes: Vec<(u32, &'a SupernodeMetadata)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +101,12 @@ struct OwnedMetaTail {
     mainline_name: Option<String>,
     #[serde(default)]
     graph_token: Option<String>,
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    total_rows: Option<usize>,
+    #[serde(default)]
+    max_lane: Option<u32>,
     #[serde(default)]
     supernodes: Vec<(u32, SupernodeMetadata)>,
     #[serde(default)]
@@ -591,6 +609,9 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         mainline_id: meta.mainline_id.as_deref(),
         mainline_name: meta.mainline_name.as_deref(),
         graph_token: meta.graph_token.as_deref(),
+        handle: meta.handle.as_deref(),
+        total_rows: meta.total_rows,
+        max_lane: meta.max_lane,
         supernodes,
         collapsed_runs,
     };
@@ -1251,6 +1272,9 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
             graph_token: tail.graph_token,
             unchanged,
             window_unchanged,
+            handle: tail.handle,
+            total_rows: tail.total_rows,
+            max_lane: tail.max_lane,
         },
         row_count,
         conn_count,
@@ -1344,6 +1368,7 @@ mod tests {
             graph_token: Some("tok-123".to_string()),
             unchanged: false,
             window_unchanged: false,
+            ..Default::default()
         };
 
         let bytes = encode_graph_binary(&rows, &meta);
@@ -1471,6 +1496,7 @@ mod tests {
             graph_token: Some("tok-parity-1".to_string()),
             unchanged: false,
             window_unchanged: false,
+            ..Default::default()
         };
         let multi_bytes = encode_graph_binary(&multi_rows, &multi_meta);
 

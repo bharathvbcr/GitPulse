@@ -31,6 +31,7 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         known.map(str::to_string),
         None,
         None,
+        None,
     )
 }
 
@@ -95,6 +96,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             Some(token.clone()),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -106,6 +108,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
             None,
             None,
         )
@@ -125,6 +128,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             Some(token.clone()),
             Some(CoarsenMode::Off),
             None,
+            None,
         )
         .unwrap();
         assert!(!toggled_coarsen.unchanged, "coarsen_mode change");
@@ -139,6 +143,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             Some(token.clone()),
             None,
             Some(vec!["span:lin:0000000000000001".to_string()]),
+            None,
         )
         .unwrap();
         assert!(!expanded_span.unchanged, "expanded_span_ids change");
@@ -323,9 +328,9 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         );
         for (side, asks) in [("stale token", stale_asks), ("no token", none_asks)] {
             for (what, asks) in [("HEAD's branch", asks[0]), ("the configuration", asks[1])] {
-                assert!(
-                    (1..=2).contains(&asks),
-                    "{side}: {what} is asked by two threads, so one or two children, not {asks}"
+                assert_eq!(
+                    asks, 0,
+                    "{side}: {what} runs in-process via gix_pool, so 0 git children, not {asks}"
                 );
             }
         }
@@ -614,6 +619,7 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
                 None,
                 None,
             )

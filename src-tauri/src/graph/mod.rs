@@ -4,6 +4,7 @@ pub mod collapse;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
+pub mod session_cache;
 pub mod simplify;
 
 pub use binary::{
@@ -19,8 +20,8 @@ pub use collapse::{
     DEFAULT_COLLAPSE_THRESHOLD,
 };
 pub use lane_solver::{
-    mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
-    MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
+    mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneSolver, MainlineHint,
+    RawCommitNode, VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
 };
 pub use ref_scope::{
     bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,
@@ -30,6 +31,11 @@ pub use ref_scope::{
 pub use refs::{
     list_ref_decorations, list_ref_decorations_with_bounds, probe_hidden_history, RefDecoration,
     RefKind, RefListing, REFS_OTHER_CAP,
+};
+pub use session_cache::{
+    global_graph_cache, CommitGraphSlice, CrossingEdge, GraphHandle, GraphSessionCache, SessionKey,
+    SolvedGraphSession, DEFAULT_VIEWPORT_SLICE_ROWS, MAX_CACHED_GRAPH_BYTES,
+    MAX_CACHED_GRAPH_SESSIONS,
 };
 pub use simplify::{
     simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,

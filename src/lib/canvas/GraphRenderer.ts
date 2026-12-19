@@ -11,6 +11,7 @@ import {
   connectionTargetIndex,
 } from "./graphEdges";
 import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
+import type { CrossingEdge } from "../stores/graphStore";
 import { getLaneSegmentTable, upperBound } from "../graph/binaryGraph";
 
 export interface LaneConnection {
@@ -250,6 +251,16 @@ export interface RenderOptions {
    * Default false — direct renders draw every edge themselves.
    */
   skipLongConnectors?: boolean;
+  /**
+   * Crossing edges supplied by server-side viewport slicing (`cmd_get_commit_graph_slice`)
+   * for edges whose child sits above `rowOffset` and whose target lands in or crosses
+   * past the viewport.
+   */
+  crossingEdges?: readonly CrossingEdge[];
+  /** Absolute row index corresponding to `rows[0]` (default 0 for full arrays). */
+  rowOffset?: number;
+  /** Total solved rows in the full graph window (defaults to `rowOffset + rows.length`). */
+  totalRows?: number;
 }
 
 /** Outer radius of the hover/selection ring at a given animation strength. */
@@ -639,6 +650,7 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     avatarX: number | null = null,
+    rowOffset: number = 0,
   ): GraphHit | null {
     const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
       this.config;
@@ -647,13 +659,16 @@ export class GraphRenderer {
     const avatarCenterX =
       avatarX !== null && Number.isFinite(avatarX) ? avatarX : null;
     const avatar = avatarCenterX === null ? null : this.avatarStyle;
-    const lo = Math.max(0, startIndex);
-    const limit = Math.min(rows.length, Math.max(endIndex, startIndex));
+    const lo = Math.max(rowOffset, startIndex);
+    const limit = Math.min(rowOffset + rows.length, Math.max(endIndex, startIndex));
     const idx = Math.floor((y + scrollOffset) / rowHeight);
-    if (!Number.isFinite(idx) || idx < lo || idx >= limit) return null;
+    const localIdx = idx - rowOffset;
+    if (!Number.isFinite(idx) || idx < lo || idx >= limit || localIdx < 0 || localIdx >= rows.length) {
+      return null;
+    }
 
-    const row = rows[idx];
-    const live = liveLanesByRow(rows)[idx] ?? collectLiveLanes(row);
+    const row = rows[localIdx];
+    const live = liveLanesByRow(rows)[localIdx] ?? collectLiveLanes(row);
     const pill = this.supernodePillMetrics(row);
     const slop = Math.max(
       (row.is_merge ? mergeNodeRadius : nodeRadius) + 4,
@@ -669,7 +684,7 @@ export class GraphRenderer {
       if (logical === row.lane) continue;
       const laneX = this.getLaneX(logical);
       if (Math.abs(x - laneX) > slop) continue;
-      const occupant = findLaneOccupant(rows, idx, logical);
+      const occupant = findLaneOccupant(rows, localIdx, logical);
       if (occupant) return { kind: "lane", row: occupant, connectorTarget: null };
     }
 
@@ -682,7 +697,7 @@ export class GraphRenderer {
         probeLane >= 0 &&
         Math.abs(x - this.getLaneX(probeLane)) <= slop
       ) {
-        const inFlight = findClosingConnector(closingSpansByLane(rows), idx, probeLane);
+        const inFlight = findClosingConnector(closingSpansByLane(rows), localIdx, probeLane);
         if (inFlight && inFlight.child >= 0 && inFlight.child < rows.length) {
           return {
             kind: "connector",
@@ -712,9 +727,9 @@ export class GraphRenderer {
    * allocation keeps that equal to peak concurrent occupancy, so transient
    * holes never cost extra width beyond what the history genuinely needs.
    */
-  public measureWidth(rows: VisualCommitRow[]): number {
+  public measureWidth(rows: VisualCommitRow[], knownMaxLane?: number): number {
     const { originX, laneWidth, nodeRadius } = this.config;
-    const maxLane = maxOccupiedLane(rows);
+    const maxLane = Math.max(maxOccupiedLane(rows), knownMaxLane ?? 0);
     let maxRightExtent = nodeRadius;
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -827,9 +842,12 @@ export class GraphRenderer {
     // bounds verbatim. Extending further here would stack a second lookback
     // on top of the painter's and turn a priming regression into silent
     // over-draw instead of a caught failure.
-    const renderEnd = Math.min(rows.length, endIndex + 5);
-    let renderStart = startIndex;
-    if (!options.skipLongConnectors) {
+    const rowOffset = options.rowOffset ?? 0;
+    const sliceEnd = rowOffset + rows.length;
+    const totalRows = options.totalRows ?? sliceEnd;
+    const renderEnd = Math.min(sliceEnd, endIndex + 5);
+    let renderStart = Math.max(rowOffset, startIndex);
+    if (!options.skipLongConnectors && rowOffset === 0) {
       // Deepest child whose edge LANDS in the window…
       let deepest = deepestChildTargetingRange(
         buildIncomingEdgeIndex(rows),
@@ -845,6 +863,8 @@ export class GraphRenderer {
         }
       }
       renderStart = Math.min(Math.max(0, startIndex - LOOKBACK_ROWS), deepest);
+    } else if (!options.skipLongConnectors) {
+      renderStart = Math.max(rowOffset, startIndex - LOOKBACK_ROWS);
     }
 
     // 1. Pass-through lanes, drawn as one straight vertical per unbroken run.
@@ -857,32 +877,34 @@ export class GraphRenderer {
     if (!options.emphasisOnly) {
       const segTable = getLaneSegmentTable(rows);
       if (segTable !== null) {
-        const endSeg = upperBound(segTable.startRow, renderEnd);
+        const localStart = Math.max(0, startIndex - rowOffset);
+        const localEnd = Math.min(renderEnd - rowOffset, rows.length);
+        const endSeg = upperBound(segTable.startRow, localEnd);
         for (let s = endSeg - 1; s >= 0; s--) {
-          if (segTable.prefixMaxEnd[s] <= startIndex) break;
+          if (segTable.prefixMaxEnd[s] <= localStart) break;
           const segEnd = segTable.endRowExcl[s];
-          if (segEnd <= startIndex) continue;
-          const clampedStart = Math.max(startIndex, segTable.startRow[s]);
-          const clampedEnd = Math.min(renderEnd, segEnd, rows.length);
+          if (segEnd <= localStart) continue;
+          const clampedStart = Math.max(localStart, segTable.startRow[s]);
+          const clampedEnd = Math.min(localEnd, segEnd, rows.length);
           const lane = segTable.column[s];
           const colorIndex = segTable.color[s];
           const x = this.getLaneX(lane);
           let runStart = -1;
-          for (let i = clampedStart; i < clampedEnd; i++) {
-            if (segTable.laneOfRow(i) === lane) {
+          for (let localI = clampedStart; localI < clampedEnd; localI++) {
+            if (segTable.laneOfRow(localI) === lane) {
               if (runStart !== -1) {
                 scratchRuns.push(
                   acquireRun(
                     colorIndex,
                     x,
-                    calcY(runStart) - rowHeight / 2,
-                    calcY(i - 1) + rowHeight / 2,
+                    calcY(runStart + rowOffset) - rowHeight / 2,
+                    calcY(localI - 1 + rowOffset) + rowHeight / 2,
                   ),
                 );
                 runStart = -1;
               }
             } else if (runStart === -1) {
-              runStart = i;
+              runStart = localI;
             }
           }
           if (runStart !== -1) {
@@ -890,15 +912,16 @@ export class GraphRenderer {
               acquireRun(
                 colorIndex,
                 x,
-                calcY(runStart) - rowHeight / 2,
-                calcY(clampedEnd - 1) + rowHeight / 2,
+                calcY(runStart + rowOffset) - rowHeight / 2,
+                calcY(clampedEnd - 1 + rowOffset) + rowHeight / 2,
               ),
             );
           }
         }
       } else {
-        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-          const row = rows[i];
+        for (let i = Math.max(rowOffset, startIndex); i < renderEnd && i < sliceEnd; i++) {
+          const row = rows[i - rowOffset];
+          if (!row) continue;
           const yCenter = calcY(i);
           const yTop = yCenter - rowHeight / 2;
           const yBottom = yCenter + rowHeight / 2;
@@ -952,9 +975,40 @@ export class GraphRenderer {
     //    merged-in branch peels away just under its merge commit, and a lane
     //    that closes stays straight until it arrives at its parent — which is
     //    what makes a dense graph readable rather than a bundle of diagonals.
-    if (!options.emphasisOnly)
-      for (let i = renderStart; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
+    if (!options.emphasisOnly) {
+      // Crossing edges supplied by server-side viewport slicing: edges whose
+      // child row sits strictly above `rowOffset` and whose target lands in or
+      // crosses past this viewport.
+      if (options.crossingEdges && options.crossingEdges.length > 0) {
+        const appearance = theme.appearance ?? "dark";
+        for (const edge of options.crossingEdges) {
+          if (edge.child_row >= rowOffset) continue;
+          if (edge.target_row < startIndex) continue;
+          const yFrom = calcY(edge.child_row);
+          const yTo = calcY(edge.target_row);
+          if (
+            Math.max(yFrom, yTo) < -rowHeight ||
+            Math.min(yFrom, yTo) > viewportHeight + rowHeight
+          ) {
+            continue;
+          }
+          ctx.strokeStyle = getBranchColor(edge.color_index, appearance);
+          ctx.beginPath();
+          this.strokeConnector(
+            ctx,
+            this.getLaneX(edge.from_lane),
+            yFrom,
+            this.getLaneX(edge.to_lane),
+            yTo,
+            edge.is_merge,
+          );
+          ctx.stroke();
+        }
+      }
+
+      for (let i = renderStart; i < renderEnd && i < sliceEnd; i++) {
+        const row = rows[i - rowOffset];
+        if (!row) continue;
         const yFrom = calcY(i);
 
         for (const conn of row.connections) {
@@ -971,7 +1025,7 @@ export class GraphRenderer {
             continue;
           }
 
-          const targetRowIdx = connectionTargetIndex(i, conn.to_row_offset, rows.length);
+          const targetRowIdx = connectionTargetIndex(i, conn.to_row_offset, totalRows);
           if (targetRowIdx === null) continue;
 
           const yTo = calcY(targetRowIdx);
@@ -995,10 +1049,12 @@ export class GraphRenderer {
           ctx.stroke();
         }
       }
+    }
 
     // 3. Nodes.
-    for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-      const row = rows[i];
+    for (let i = Math.max(rowOffset, startIndex); i < renderEnd && i < sliceEnd; i++) {
+      const row = rows[i - rowOffset];
+      if (!row) continue;
       const y = calcY(i);
       if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
       const isSelected = selectedCommitId === row.id;
@@ -1077,8 +1133,9 @@ export class GraphRenderer {
     if (!options.emphasisOnly && options.showAvatars && options.avatarX !== null && options.avatarX !== undefined) {
       const avatarX = options.avatarX;
       if (Number.isFinite(avatarX)) {
-        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-          const row = rows[i];
+        for (let i = Math.max(rowOffset, startIndex); i < renderEnd && i < sliceEnd; i++) {
+          const row = rows[i - rowOffset];
+          if (!row) continue;
           const y = calcY(i);
           if (y < -rowHeight || y > viewportHeight + rowHeight) continue;
           this.drawAuthorAvatar(ctx, avatarX, y, this.avatarStyle.radius, this.avatarStyle.fontPx, theme, row, options.avatarImageFor?.(row) ?? null);
@@ -1108,19 +1165,22 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     viewportHeight?: number,
+    rowOffset: number = 0,
   ): void {
     if (!rows || rows.length === 0) return;
     const { rowHeight } = this.config;
     const viewHeight = viewportHeight ?? this.canvasHeight(ctx);
     const calcY = this.yForRow(scrollOffset);
+    const sliceEnd = rowOffset + rows.length;
 
     ctx.save();
     ctx.lineWidth = this.config.lineWidth;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     try {
-      for (let i = startIndex; i < endIndex && i < rows.length; i++) {
-        const row = rows[i];
+      for (let i = Math.max(rowOffset, startIndex); i < endIndex && i < sliceEnd; i++) {
+        const row = rows[i - rowOffset];
+        if (!row) continue;
         if (!row.connections.some((conn) => conn.is_dangling)) continue;
         const yFrom = calcY(i);
         // Same cull band as every other row-anchored mark.
@@ -1412,8 +1472,10 @@ export class GraphRenderer {
     const viewHeight = viewportHeight ?? this.canvasHeight(ctx);
     const calcY = this.yForRow(scrollOffset);
 
+    const rowOffset = options?.rowOffset ?? 0;
+    const sliceEnd = rowOffset + rows.length;
     const lo = Math.max(0, startIndex);
-    const hi = Math.min(rows.length, Math.max(endIndex, startIndex));
+    const hi = Math.min(options?.totalRows ?? sliceEnd, Math.max(endIndex, startIndex));
 
     // Every long edge whose span INTERSECTS the window — landing in it,
     // starting in it, or crossing clean through. Enumerating only edges
@@ -1431,10 +1493,36 @@ export class GraphRenderer {
       isMerge: boolean;
     };
     const edges: VisibleLongEdge[] = [];
+    if (options?.crossingEdges && options.crossingEdges.length > 0) {
+      for (const ce of options.crossingEdges) {
+        if (ce.child_row >= rowOffset) continue;
+        if (ce.child_row >= hi || ce.target_row < lo) continue;
+        const yFrom = calcY(ce.child_row);
+        const yTo = calcY(ce.target_row);
+        if (
+          Math.max(yFrom, yTo) < -rowHeight ||
+          Math.min(yFrom, yTo) > viewHeight + rowHeight
+        ) {
+          continue;
+        }
+        edges.push({
+          j: ce.child_row,
+          t: ce.target_row,
+          fromLane: ce.from_lane,
+          toLane: ce.to_lane,
+          yFrom,
+          yTo,
+          colorIndex: ce.color_index,
+          isMerge: ce.is_merge,
+        });
+      }
+    }
     for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
-      if (e.child >= hi || e.target < lo) continue;
-      const yFrom = calcY(e.child);
-      const yTo = calcY(e.target);
+      const childAbs = e.child + rowOffset;
+      const targetAbs = e.target + rowOffset;
+      if (childAbs >= hi || targetAbs < lo) continue;
+      const yFrom = calcY(childAbs);
+      const yTo = calcY(targetAbs);
       if (
         Math.max(yFrom, yTo) < -rowHeight ||
         Math.min(yFrom, yTo) > viewHeight + rowHeight
@@ -1442,8 +1530,8 @@ export class GraphRenderer {
         continue;
       }
       edges.push({
-        j: e.child,
-        t: e.target,
+        j: childAbs,
+        t: targetAbs,
         fromLane: e.fromLane,
         toLane: e.toLane,
         yFrom,
@@ -1496,7 +1584,10 @@ export class GraphRenderer {
       }
       const ordered = [...affected].sort((a, b) => a - b);
       for (const t of ordered) {
-        const row = rows[t];
+        const localIdx = t - rowOffset;
+        if (localIdx < 0 || localIdx >= rows.length) continue;
+        const row = rows[localIdx];
+        if (!row) continue;
         const x = this.getLaneX(row.lane);
         const y = calcY(t);
         if (y < -rowHeight || y > viewHeight + rowHeight) continue;

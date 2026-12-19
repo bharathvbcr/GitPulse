@@ -749,6 +749,65 @@ was checked"
     ))
 }
 
+/// Validate `semantic_conflicts` inputs at CLI, IPC, and MCP boundaries.
+///
+/// Enforces non-empty `target_a` and `target_b` and `limit` in
+/// `1..=MAX_SEMANTIC_CONFLICTS_LIMIT` (`1..=128`).
+pub fn validate_semantic_conflicts_inputs(
+    target_a: &str,
+    target_b: &str,
+    limit: usize,
+) -> Result<(), String> {
+    if target_a.trim().is_empty() || target_b.trim().is_empty() {
+        return Err("semantic_conflicts requires non-empty target_a and target_b".to_string());
+    }
+    if limit == 0 || limit > crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT {
+        return Err(format!(
+            "semantic_conflicts limit must be between 1 and {}, got {limit}",
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `merge_queue_plan` inputs at CLI, IPC, and MCP boundaries.
+///
+/// Enforces `1..=MAX_MERGE_QUEUE_TARGETS` (`1..=32`) non-empty targets,
+/// `max_targets` in `1..=MAX_MERGE_QUEUE_TARGETS` (`1..=32`), and `limit` in
+/// `1..=MAX_SEMANTIC_CONFLICTS_LIMIT` (`1..=128`).
+pub fn validate_merge_queue_plan_inputs(
+    targets: &[String],
+    max_targets: usize,
+    limit: usize,
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Err("merge_queue_plan requires at least one target".to_string());
+    }
+    if targets.len() > crate::merge_queue::MAX_MERGE_QUEUE_TARGETS {
+        return Err(format!(
+            "merge_queue_plan accepts at most {} targets, got {}",
+            crate::merge_queue::MAX_MERGE_QUEUE_TARGETS,
+            targets.len()
+        ));
+    }
+    if targets.iter().any(|t| t.trim().is_empty()) {
+        return Err("merge_queue_plan targets must be non-empty".to_string());
+    }
+    if max_targets == 0 || max_targets > crate::merge_queue::MAX_MERGE_QUEUE_TARGETS {
+        return Err(format!(
+            "merge_queue_plan max_targets must be between 1 and {}, got {max_targets}",
+            crate::merge_queue::MAX_MERGE_QUEUE_TARGETS
+        ));
+    }
+    if limit == 0 || limit > crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT {
+        return Err(format!(
+            "merge_queue_plan limit must be between 1 and {}, got {limit}",
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +908,68 @@ mod tests {
         let err = validate_output_against_schema("test_tool", &schema, &json!({}))
             .expect("unknown keyword must fail closed");
         assert!(err.contains("patternProperties"), "{err}");
+    }
+
+    #[test]
+    fn validate_semantic_conflicts_inputs_enforces_bounds() {
+        assert!(validate_semantic_conflicts_inputs("main", "HEAD", 1).is_ok());
+        assert!(validate_semantic_conflicts_inputs(
+            "main",
+            "HEAD",
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+        )
+        .is_ok());
+        assert!(validate_semantic_conflicts_inputs("", "HEAD", 16).is_err());
+        assert!(validate_semantic_conflicts_inputs("main", "   ", 16).is_err());
+        assert!(validate_semantic_conflicts_inputs("main", "HEAD", 0).is_err());
+        assert!(validate_semantic_conflicts_inputs(
+            "main",
+            "HEAD",
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_merge_queue_plan_inputs_enforces_bounds() {
+        let one = vec!["HEAD".to_string()];
+        assert!(validate_merge_queue_plan_inputs(&one, 1, 1).is_ok());
+
+        let max_targets: Vec<String> = (0..crate::merge_queue::MAX_MERGE_QUEUE_TARGETS)
+            .map(|i| format!("branch-{i}"))
+            .collect();
+        assert!(validate_merge_queue_plan_inputs(
+            &max_targets,
+            crate::merge_queue::MAX_MERGE_QUEUE_TARGETS,
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT
+        )
+        .is_ok());
+
+        // Empty targets or whitespace target
+        assert!(validate_merge_queue_plan_inputs(&[], 1, 16).is_err());
+        assert!(validate_merge_queue_plan_inputs(&["  ".to_string()], 1, 16).is_err());
+
+        // Too many targets (> 32)
+        let mut too_many = max_targets.clone();
+        too_many.push("branch-overflow".to_string());
+        assert!(validate_merge_queue_plan_inputs(&too_many, 32, 16).is_err());
+
+        // Out-of-range max_targets
+        assert!(validate_merge_queue_plan_inputs(&one, 0, 16).is_err());
+        assert!(validate_merge_queue_plan_inputs(
+            &one,
+            crate::merge_queue::MAX_MERGE_QUEUE_TARGETS + 1,
+            16
+        )
+        .is_err());
+
+        // Out-of-range limit
+        assert!(validate_merge_queue_plan_inputs(&one, 1, 0).is_err());
+        assert!(validate_merge_queue_plan_inputs(
+            &one,
+            1,
+            crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1
+        )
+        .is_err());
     }
 }

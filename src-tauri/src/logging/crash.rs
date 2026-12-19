@@ -1536,15 +1536,23 @@ pub struct SafeModeStatus {
     pub reason: Option<String>,
 }
 
-#[cfg(feature = "gui")]
-#[tauri::command]
-pub fn cmd_crash_safe_mode_status() -> SafeModeStatus {
+/// Returns the current crash-loop safe-mode status.
+///
+/// Shared by [`cmd_crash_safe_mode_status`] and `cmd_boot_snapshot` so both
+/// commands stay in exact parity.
+pub fn safe_mode_status() -> SafeModeStatus {
     SafeModeStatus {
         active: safe_mode(),
         reason: safe_mode().then(|| {
             "Waylode quit unexpectedly three times in five minutes, so mods and restored state were skipped.".to_string()
         }),
     }
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command]
+pub fn cmd_crash_safe_mode_status() -> SafeModeStatus {
+    safe_mode_status()
 }
 
 /// "Start normally": forgets the loop and takes mods out of safe mode. What

@@ -13,7 +13,7 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
@@ -46,10 +46,12 @@ pub mod github;
 pub mod grants;
 pub mod graph;
 pub mod harness;
+pub mod headless_credentials;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
 pub mod path_layout;
+pub mod plugin_bundle;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -665,6 +667,20 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if let Some(dir) = path_layout::runtime_dir() {
+                    if let desktop::instance::Claim::Primary(primary) =
+                        desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
+                    {
+                        let deliver_app = app.handle().clone();
+                        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+                            desktop::serve_agent_deliver(&deliver_app, request)
+                        }));
+                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                    }
+                }
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -715,6 +731,7 @@ pub fn run() {
             cmd_branch_stats,
             cmd_get_status,
             cmd_get_commit_graph,
+            cmd_get_commit_graph_slice,
             cmd_cancel_read,
             cmd_get_file_diff,
             cmd_get_commit_diff,
@@ -840,6 +857,9 @@ pub fn run() {
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_pr_check_annotations,
+            cmd_github_pr_preflight,
+            cmd_github_pr_order,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,
@@ -948,6 +968,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_boot_snapshot,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
@@ -1131,6 +1152,8 @@ pub fn run() {
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_promote,
+            engine::best_of_n::cmd_best_of_n_verify,
+            engine::best_of_n::cmd_best_of_n_compare,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
@@ -1145,6 +1168,7 @@ pub fn run() {
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
+            cmd_isolation_resign_and_push_lane,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,
@@ -1165,6 +1189,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                    primary.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
@@ -1172,3 +1200,7 @@ pub fn run() {
             desktop::handle_run_event(app, &event);
         });
 }
+
+#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
+static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+    std::sync::OnceLock::new();

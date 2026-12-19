@@ -16,7 +16,6 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
@@ -63,7 +62,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { elementHidden, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -102,6 +101,7 @@
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
+    seedToolConfig,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -187,6 +187,9 @@
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
+  import { fetchBootSnapshot, type BootSnapshot } from "./lib/boot/bootSnapshot";
+  import { markMainReady } from "./lib/boot/bootReady";
+  import { seedHostPlatform } from "./lib/stores/platformStore";
   import {
     ensureHarnessProbed,
     ensureToolsStatusProbed,
@@ -802,15 +805,17 @@
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
-    // unknown `git switch`. A probe shed under load says nothing either way
-    // and is not reported as a problem.
-    void repoStore.gitPreflight().then(
-      (preflight) => {
-        const problem = preflightProblem(preflight);
-        if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
-      },
-      (error) => diagnostics.warn("boot:git-preflight", error),
-    );
+    // unknown `git switch`. Deferred until after `cmd_main_ready` so spawning
+    // `git --version` does not contend with cold-launch first paint.
+    const runDeferredGitPreflight = () => {
+      void repoStore.gitPreflight().then(
+        (preflight) => {
+          const problem = preflightProblem(preflight);
+          if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
+        },
+        (error) => diagnostics.warn("boot:git-preflight", error),
+      );
+    };
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
 
@@ -862,7 +867,6 @@
     };
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolConfig();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1241,12 +1245,6 @@
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
     if (isTauri()) {
-      loadModsBoot()
-        .then((boot) => boot.startMods(track, reportMods))
-        .catch((error) => {
-          diagnostics.warn("boot:mods", error);
-          reportMods(modsFailureMessage("start", error));
-        });
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1413,11 +1411,30 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    let featuresSeededFromSnapshot = false;
+    let toolConfigSeededFromSnapshot = false;
+    const applyBootSnapshot = (snapshot: BootSnapshot) => {
+      if (snapshot.features.ok && snapshot.features.data) {
+        featureStore.hydrate(snapshot.features.data);
+        featuresSeededFromSnapshot = true;
+      } else if (snapshot.features.error) {
+        featureStore.recordError(snapshot.features.error);
+      }
+      if (snapshot.toolConfig.ok && snapshot.toolConfig.data) {
+        seedToolConfig(snapshot.toolConfig.data);
+        toolConfigSeededFromSnapshot = true;
+      }
+      if (snapshot.windowState.ok && snapshot.windowState.data) {
+        seedHostPlatform(snapshot.windowState.data.hostPlatform);
+      }
+    };
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
+        bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
+        applyBootSnapshot,
         takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreWorkspace: () => repoStore.restoreWorkspace({ deferBackground: true }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
@@ -1499,7 +1516,21 @@
 
     const schedulePostReadyWork = () => {
       if (listeners.disposed) return;
+      markMainReady();
       void repoStore.hydrateBackgroundTabs();
+      runDeferredGitPreflight();
+      if (!toolConfigSeededFromSnapshot) void refreshToolConfig();
+      if (!featuresSeededFromSnapshot) void featureStore.load();
+      if (isTauri()) {
+        loadModsBoot()
+          .then((boot) => {
+            if (!listeners.disposed) boot.startMods(track, reportMods);
+          })
+          .catch((error) => {
+            diagnostics.warn("boot:mods", error);
+            reportMods(modsFailureMessage("start", error));
+          });
+      }
       track(
         schedulePostReadyIdle(() => {
           if (listeners.disposed) return;
@@ -1542,8 +1573,6 @@
         schedulePostReadyWork();
       });
     }
-
-    void featureStore.load();
 
     return () => {
       listeners.dispose();

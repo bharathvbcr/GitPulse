@@ -311,7 +311,7 @@ fn a_commit_graph_walk_shed_on_its_helper_thread_reaches_the_frontend_as_a_defer
     let root = dir.path().to_string_lossy().to_string();
     let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
     let error = tauri::async_runtime::block_on(cmd_get_commit_graph(
-        root, 100, None, None, None, None, None, None, None, None, None, None, None, None,
+        root, 100, None, None, None, None, None, None, None, None, None, None, None, None, None,
     ))
     .err()
     .expect("the history walk is shed");
@@ -939,6 +939,7 @@ fn an_empty_repository_graph_is_a_notice_not_a_fault() {
             None,
             None,
             None,
+            None,
         ))
         .expect("empty repository graph must load"),
     );
@@ -977,6 +978,7 @@ fn an_unreadable_head_in_a_repository_with_commits_is_a_warning_not_no_commits()
         tauri::async_runtime::block_on(cmd_get_commit_graph(
             repo.path().to_string_lossy().into_owned(),
             100,
+            None,
             None,
             None,
             None,
@@ -1033,6 +1035,7 @@ fn an_orphan_branch_in_a_repository_with_commits_is_still_unborn() {
             None,
             None,
             None,
+            None,
         ))
         .expect("orphan graph must load"),
     );
@@ -1067,6 +1070,9 @@ fn commit_graph_payload_round_trips_warnings() {
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
     };
     let json = serde_json::to_string(&payload).unwrap();
     assert!(
