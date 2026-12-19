@@ -31,6 +31,11 @@ gui = [
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PATCH_FUSION=1` at runtime.
 research-patch-fusion = []
+# Study 008 opt-in research prototype for proactive collision push advisories
+# and deterministic stall/oscillation/drift watchdog.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_PUSH_WATCHDOG=1` at runtime.
+research-push-watchdog = []
 
 [lib]
 name = "waylode_lib"
@@ -368,6 +373,15 @@ required-features = ["research-patch-fusion"]
 [[test]]
 name = "research_patch_fusion"
 required-features = ["research-patch-fusion"]
+
+[[example]]
+name = "waylode-push-watchdog"
+path = "examples/waylode-push-watchdog.rs"
+required-features = ["research-push-watchdog"]
+
+[[test]]
+name = "research_push_watchdog"
+required-features = ["research-push-watchdog"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every
