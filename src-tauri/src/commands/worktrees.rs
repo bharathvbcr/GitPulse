@@ -747,7 +747,7 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -1929,7 +1929,13 @@ mod tests {
         crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
         crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
         std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt", ".waylode/ci.toml"]);
         crate::test_support::git_in(repo, &["commit", "-m", "init"]);
         let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2049,7 +2055,13 @@ mod tests {
         crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
         crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt", ".waylode/ci.toml"]);
         crate::test_support::git_in(repo, &["commit", "-m", "init"]);
         let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2129,5 +2141,84 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_refuses_unverified_on_main()
+    {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
+        );
+        std::fs::write(repo.join("u.txt"), "u\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "u.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "lane u"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+
+        // 1. Omitted verify_in_scratch defaults to true -> fails closed without CI manifests.
+        let omitted_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("batch returns isolated outcome");
+        assert!(!omitted_res.outcomes[0].ok);
+        assert_eq!(omitted_res.before_oid, omitted_res.after_oid);
+
+        // 2. Explicit verify_in_scratch: Some(false) on protected `main` is refused.
+        let explicit_false_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(source_oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("batch returns isolated outcome");
+        assert!(!explicit_false_res.outcomes[0].ok);
+        assert_eq!(
+            explicit_false_res.outcomes[0].error_code.as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(explicit_false_res.before_oid, explicit_false_res.after_oid);
     }
 }
