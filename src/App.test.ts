@@ -578,6 +578,37 @@ describe("title-bar overflow", () => {
   });
 });
 
+describe("coalesced boot snapshot and deferred startup wiring", () => {
+  const { script } = scriptAndTemplate(source);
+
+  it("coalesces static shell boot via fetchBootSnapshot and defers background tabs during restore", () => {
+    expect(script).toContain("bootSnapshot: isTauri() ? fetchBootSnapshot : undefined");
+    expect(script).toContain("applyBootSnapshot");
+    expect(script).toContain("repoStore.restoreWorkspace({ deferBackground: true })");
+  });
+
+  it("defers sidecar probes, mods boot, and background tab hydration until schedulePostReadyWork after cmd_main_ready", () => {
+    const onMountStart = script.indexOf("onMount(() => {");
+    expect(onMountStart).toBeGreaterThan(-1);
+    const onMountBody = script.slice(onMountStart);
+    const postReadyStart = onMountBody.indexOf("const schedulePostReadyWork = () => {");
+    expect(postReadyStart).toBeGreaterThan(-1);
+    const mainReadyCall = onMountBody.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    expect(mainReadyCall).toBeGreaterThan(postReadyStart);
+    const postReadyBody = onMountBody.slice(postReadyStart, mainReadyCall);
+
+    expect(postReadyBody).toContain("markMainReady()");
+    expect(postReadyBody).toContain("runDeferredGitPreflight()");
+    expect(postReadyBody).toContain("loadModsBoot()");
+    expect(postReadyBody).toContain("repoStore.hydrateBackgroundTabs()");
+    expect(postReadyBody).toContain("ensureHarnessProbed()");
+    expect(postReadyBody).toContain("ensureToolsStatusProbed()");
+
+    const afterMainReady = onMountBody.slice(mainReadyCall);
+    expect(afterMainReady).toContain("schedulePostReadyWork()");
+  });
+});
+
 describe("post-cmd_main_ready probe gating", () => {
   const { script } = scriptAndTemplate(source);
   const harnessBadgeSource = readFileSync(

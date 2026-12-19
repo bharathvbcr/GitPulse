@@ -94,6 +94,17 @@ pub struct DeadClusterReport {
     pub test_caller_count: Option<u32>,
 }
 
+/// One unreachable file with calibrated confidence and parent dead-cluster id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnreachableFileEntry {
+    pub path: String,
+    pub confidence: f32,
+    /// Parent dead cluster id (`None` when all declared symbols were peeled dead
+    /// without belonging to a dead cycle cluster).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<u32>,
+}
+
 /// The scan, with what it had to leave out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeadClusterScan {
@@ -114,6 +125,12 @@ pub struct DeadClusterScan {
     /// exempts anything exported or wired. A file with one live symbol does not
     /// qualify.
     pub unreachable_files: Vec<String>,
+    /// Per-file unreachable entries carrying calibrated confidence and parent
+    /// dead-cluster id. Empty on older persisted scans that only stored
+    /// `unreachable_files`; use [`Self::resolved_unreachable_files`] for
+    /// backward-compatible reading.
+    #[serde(default)]
+    pub unreachable_files_detailed: Vec<UnreachableFileEntry>,
     /// Clusters found but not reported, because of [`DEAD_CLUSTER_CAP`].
     pub truncated_clusters: usize,
     /// Whether the graph was too large to walk at all. See
@@ -157,6 +174,23 @@ impl DeadClusterScan {
                  so no component scan ran for this generation"
             )
         })
+    }
+
+    /// Return per-file unreachable entries, synthesizing conservative fallback
+    /// records for legacy persisted scans that recorded `unreachable_files`
+    /// without `unreachable_files_detailed`.
+    pub fn resolved_unreachable_files(&self) -> Vec<UnreachableFileEntry> {
+        if !self.unreachable_files_detailed.is_empty() || self.unreachable_files.is_empty() {
+            return self.unreachable_files_detailed.clone();
+        }
+        self.unreachable_files
+            .iter()
+            .map(|path| UnreachableFileEntry {
+                path: path.clone(),
+                confidence: DEAD_CLUSTER_CONFIDENCE,
+                cluster_id: None,
+            })
+            .collect()
     }
 }
 
@@ -459,10 +493,19 @@ pub(crate) fn dead_clusters_with_peeled(
     }
 
     if names.is_empty() {
-        let unreachable_files =
-            files_wholly_inside_clusters(extractions, &BTreeSet::new(), peeled_dead);
+        let unreachable_files_detailed = files_wholly_inside_clusters(
+            extractions,
+            &BTreeSet::new(),
+            peeled_dead,
+            &HashMap::new(),
+        );
+        let unreachable_files = unreachable_files_detailed
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         return DeadClusterScan {
             unreachable_files,
+            unreachable_files_detailed,
             ..Default::default()
         };
     }
@@ -603,6 +646,7 @@ pub(crate) fn dead_clusters_with_peeled(
     };
 
     let mut found: Vec<DeadClusterReport> = Vec::new();
+    let mut symbol_cluster_meta: HashMap<String, (u32, f32)> = HashMap::new();
     for pending in pending_clusters {
         let size = pending.member_names.len();
         let shown = size.min(DEAD_CLUSTER_MEMBER_CAP);
@@ -624,6 +668,9 @@ pub(crate) fn dead_clusters_with_peeled(
         } else {
             (DEAD_CLUSTER_CONFIDENCE, cluster_reason(size, shown))
         };
+        for member in &pending.member_names {
+            symbol_cluster_meta.insert(member.clone(), (pending.cluster_id, confidence));
+        }
         let (test_reachability, test_caller_count) = match &test_graph {
             Some(graph) => {
                 let member_refs: Vec<&str> =
@@ -660,12 +707,21 @@ pub(crate) fn dead_clusters_with_peeled(
     // dead symbols and clusters that were found, not on the ones that fit in
     // the report. Basing it on the truncated list would make a file's
     // reachability depend on how many other clusters happened to exist.
-    let unreachable_files =
-        files_wholly_inside_clusters(extractions, &clustered_symbols, peeled_dead);
+    let unreachable_files_detailed = files_wholly_inside_clusters(
+        extractions,
+        &clustered_symbols,
+        peeled_dead,
+        &symbol_cluster_meta,
+    );
+    let unreachable_files = unreachable_files_detailed
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
 
     DeadClusterScan {
         clusters: found,
         unreachable_files,
+        unreachable_files_detailed,
         truncated_clusters,
         refused_oversized_graph: false,
     }
@@ -681,41 +737,82 @@ pub(crate) fn dead_clusters_with_peeled(
 ///
 /// Parse-failed, call-blind, and non-candidate files (`!file_liveness().is_candidate()`)
 /// are excluded so broken, unextracted, or exempt files are never reported.
+///
+/// When a file's symbols span multiple dead clusters, the entry conservatively
+/// takes the minimum parent cluster confidence (breaking ties by lowest
+/// `cluster_id`).
 fn files_wholly_inside_clusters(
     extractions: &[Extraction],
     clustered: &BTreeSet<String>,
     peeled_dead: &BTreeSet<String>,
-) -> Vec<String> {
+    symbol_cluster_meta: &HashMap<String, (u32, f32)>,
+) -> Vec<UnreachableFileEntry> {
     if clustered.is_empty() && peeled_dead.is_empty() {
         return Vec::new();
     }
-    let mut unreachable: Vec<String> = extractions
-        .iter()
-        .filter(|ext| {
-            if !ext.file_liveness().is_candidate()
-                || crate::liveness::is_parse_failed_outcome(&ext.parse_outcome)
-                || ext.is_call_blind()
-            {
-                return false;
+    let mut by_path: std::collections::BTreeMap<String, UnreachableFileEntry> =
+        std::collections::BTreeMap::new();
+    for ext in extractions {
+        if !ext.file_liveness().is_candidate()
+            || crate::liveness::is_parse_failed_outcome(&ext.parse_outcome)
+            || ext.is_call_blind()
+        {
+            continue;
+        }
+        let declared: Vec<_> = ext
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind != devmap_extract::model::SymbolKind::File)
+            .collect();
+        if declared.is_empty() {
+            continue;
+        }
+        if !declared.iter().all(|symbol| {
+            clustered.contains(&symbol.qualified_name)
+                || peeled_dead.contains(&symbol.qualified_name)
+        }) {
+            continue;
+        }
+        let mut best: Option<(f32, u32)> = None;
+        for symbol in &declared {
+            if let Some(&(cid, conf)) = symbol_cluster_meta.get(&symbol.qualified_name) {
+                best = Some(match best {
+                    None => (conf, cid),
+                    Some((cur_conf, cur_cid)) => {
+                        if conf < cur_conf || (conf == cur_conf && cid < cur_cid) {
+                            (conf, cid)
+                        } else {
+                            (cur_conf, cur_cid)
+                        }
+                    }
+                });
             }
-            let mut declared = ext
-                .symbols
-                .iter()
-                .filter(|symbol| symbol.kind != devmap_extract::model::SymbolKind::File)
-                .peekable();
-            if declared.peek().is_none() {
-                return false;
-            }
-            declared.all(|symbol| {
-                clustered.contains(&symbol.qualified_name)
-                    || peeled_dead.contains(&symbol.qualified_name)
+        }
+        let entry = match best {
+            Some((confidence, cid)) => UnreachableFileEntry {
+                path: ext.file_path.clone(),
+                confidence,
+                cluster_id: Some(cid),
+            },
+            None => UnreachableFileEntry {
+                path: ext.file_path.clone(),
+                confidence: DEAD_CLUSTER_CONFIDENCE,
+                cluster_id: None,
+            },
+        };
+        by_path
+            .entry(ext.file_path.clone())
+            .and_modify(|existing| {
+                if entry.confidence < existing.confidence
+                    || (entry.confidence == existing.confidence
+                        && entry.cluster_id < existing.cluster_id)
+                {
+                    *existing = entry.clone();
+                }
             })
-        })
-        .map(|ext| ext.file_path.clone())
-        .collect();
-    unreachable.sort();
-    unreachable.dedup();
-    unreachable
+            .or_insert(entry);
+    }
+    by_path.into_values().collect()
 }
 
 fn cluster_reason(size: usize, shown: usize) -> String {
@@ -2014,7 +2111,7 @@ pub fn merge_partitioned_dead_clusters(
 
     // Step 4: Per-repo linear topological sweep over `sink_nodes` (already
     // ordered sources-before-sinks) and exact `unreachable_files` collection.
-    let mut unreachable_files: Vec<String> = Vec::new();
+    let mut pending_unreachable: Vec<(String, Vec<usize>)> = Vec::new();
     for (ridx, summary) in summaries.iter().enumerate() {
         let offset = repo_q_offset[ridx];
         let mut sink_fate = vec![GlobalFate::Live; summary.sink_nodes.len()];
@@ -2116,24 +2213,36 @@ pub fn merge_partitioned_dead_clusters(
 
         // Resolve `unreachable_files` for this repository.
         for file in &summary.candidate_files {
-            let all_dead = file.deps.iter().all(|dep| match *dep {
-                FileDeclDep::Quotient(local_q) => {
-                    q_fate[offset + local_q as usize] != GlobalFate::Live
+            let mut all_dead = true;
+            let mut cluster_indices: Vec<usize> = Vec::new();
+            for dep in &file.deps {
+                let fate = match *dep {
+                    FileDeclDep::Quotient(local_q) => q_fate[offset + local_q as usize],
+                    FileDeclDep::Sink(sid) => sink_fate[sid as usize],
+                };
+                match fate {
+                    GlobalFate::Live => {
+                        all_dead = false;
+                        break;
+                    }
+                    GlobalFate::PeeledDead => {}
+                    GlobalFate::DeadCluster(cidx) => cluster_indices.push(cidx),
                 }
-                FileDeclDep::Sink(sid) => sink_fate[sid as usize] != GlobalFate::Live,
-            });
+            }
             if all_dead {
-                unreachable_files.push(file.file_path.clone());
+                pending_unreachable.push((file.file_path.clone(), cluster_indices));
             }
         }
     }
 
     // Step 5: Assemble final `DeadClusterReport`s from global + local clusters.
-    let mut found: Vec<DeadClusterReport> = Vec::new();
+    let mut found_tagged: Vec<(Option<usize>, DeadClusterReport)> = Vec::new();
     for summary in summaries {
-        found.extend(summary.local_dead_clusters.iter().cloned());
+        for cluster in &summary.local_dead_clusters {
+            found_tagged.push((None, cluster.clone()));
+        }
     }
-    for p in pending_clusters {
+    for (pending_idx, p) in pending_clusters.into_iter().enumerate() {
         let shown = p.size.min(DEAD_CLUSTER_MEMBER_CAP);
         let (confidence, reason) = if p.is_qualified {
             (
@@ -2154,35 +2263,91 @@ pub fn merge_partitioned_dead_clusters(
         } else {
             crate::TestReachability::Unreferenced
         };
-        found.push(DeadClusterReport {
-            cluster_id: 0,
-            members: p.sample_members.into_iter().take(shown).collect(),
-            size: p.size,
-            confidence,
-            reason,
-            test_reachability: Some(test_reach),
-            test_caller_count: Some(test_count),
-        });
+        found_tagged.push((
+            Some(pending_idx),
+            DeadClusterReport {
+                cluster_id: 0,
+                members: p.sample_members.into_iter().take(shown).collect(),
+                size: p.size,
+                confidence,
+                reason,
+                test_reachability: Some(test_reach),
+                test_caller_count: Some(test_count),
+            },
+        ));
     }
 
-    found.sort_by(|left, right| {
+    found_tagged.sort_by(|(_, left), (_, right)| {
         right
             .size
             .cmp(&left.size)
             .then_with(|| left.members.cmp(&right.members))
     });
-    for (idx, cluster) in found.iter_mut().enumerate() {
+    let mut pending_cluster_meta: HashMap<usize, (u32, f32)> = HashMap::new();
+    let mut found: Vec<DeadClusterReport> = Vec::with_capacity(found_tagged.len());
+    for (idx, (pending_idx, mut cluster)) in found_tagged.into_iter().enumerate() {
         cluster.cluster_id = idx as u32;
+        if let Some(pidx) = pending_idx {
+            pending_cluster_meta.insert(pidx, (cluster.cluster_id, cluster.confidence));
+        }
+        found.push(cluster);
     }
     let truncated_clusters = found.len().saturating_sub(DEAD_CLUSTER_CAP);
     found.truncate(DEAD_CLUSTER_CAP);
 
-    unreachable_files.sort();
-    unreachable_files.dedup();
+    let mut unreachable_by_path: std::collections::BTreeMap<String, UnreachableFileEntry> =
+        std::collections::BTreeMap::new();
+    for (path, cluster_indices) in pending_unreachable {
+        let mut best: Option<(f32, u32)> = None;
+        for cidx in cluster_indices {
+            if let Some(&(cid, conf)) = pending_cluster_meta.get(&cidx) {
+                best = Some(match best {
+                    None => (conf, cid),
+                    Some((cur_conf, cur_cid)) => {
+                        if conf < cur_conf || (conf == cur_conf && cid < cur_cid) {
+                            (conf, cid)
+                        } else {
+                            (cur_conf, cur_cid)
+                        }
+                    }
+                });
+            }
+        }
+        let entry = match best {
+            Some((confidence, cid)) => UnreachableFileEntry {
+                path: path.clone(),
+                confidence,
+                cluster_id: Some(cid),
+            },
+            None => UnreachableFileEntry {
+                path: path.clone(),
+                confidence: DEAD_CLUSTER_CONFIDENCE,
+                cluster_id: None,
+            },
+        };
+        unreachable_by_path
+            .entry(path)
+            .and_modify(|existing| {
+                if entry.confidence < existing.confidence
+                    || (entry.confidence == existing.confidence
+                        && entry.cluster_id < existing.cluster_id)
+                {
+                    *existing = entry.clone();
+                }
+            })
+            .or_insert(entry);
+    }
+    let unreachable_files_detailed: Vec<UnreachableFileEntry> =
+        unreachable_by_path.into_values().collect();
+    let unreachable_files: Vec<String> = unreachable_files_detailed
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
 
     DeadClusterScan {
         clusters: found,
         unreachable_files,
+        unreachable_files_detailed,
         truncated_clusters,
         refused_oversized_graph: false,
     }
@@ -2252,5 +2417,18 @@ mod tests {
             .collect();
         let components = strongly_connected_components(&adjacency);
         assert_eq!(components.len(), n, "a chain is n singletons");
+    }
+
+    #[test]
+    fn resolved_unreachable_files_synthesizes_legacy_entries() {
+        let legacy = DeadClusterScan {
+            unreachable_files: vec!["src/legacy.py".to_string()],
+            ..Default::default()
+        };
+        let resolved = legacy.resolved_unreachable_files();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].path, "src/legacy.py");
+        assert_eq!(resolved[0].confidence, DEAD_CLUSTER_CONFIDENCE);
+        assert_eq!(resolved[0].cluster_id, None);
     }
 }

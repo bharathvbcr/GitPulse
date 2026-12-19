@@ -41,11 +41,13 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::fixture::{build_chain, git, git_process_profile, trust_repo};
 use common::{percentile, Report, Row};
+use waylode_lib::graph::VisualCommitRow;
 use waylode_lib::procguard::LockedSpawn;
 
 const BRANCHES: usize = 20;
@@ -62,8 +64,9 @@ enum Arm {
     NewHit,
     /// A well-formed token that names nothing real (another view and stamp).
     NewStale,
-    /// The genuine token the same repository issued before one ref moved.
-    NewMoved,
+    /// The genuine token the same repository issued before one ref moved
+    /// (incremental `old-tips..new-tips` splice with `LaneHint` continuity).
+    NewSpliced,
 }
 
 struct Obs {
@@ -120,9 +123,9 @@ fn call(
                 .to_string(),
         ),
         Arm::NewStale => Some(stale),
-        Arm::NewMoved => Some(
+        Arm::NewSpliced => Some(
             token
-                .expect("a moved-ref arm needs the token from before the move")
+                .expect("a spliced-ref arm needs the token from before the move")
                 .to_string(),
         ),
     };
@@ -135,6 +138,7 @@ fn call(
         None,
         None,
         known,
+        None,
         None,
         None,
     ))
@@ -159,7 +163,7 @@ fn call(
             );
             assert_eq!(decoded.row_count, 0);
         }
-        Arm::Old | Arm::NewStale | Arm::NewMoved => {
+        Arm::Old | Arm::NewStale | Arm::NewSpliced => {
             assert!(!decoded.meta.unchanged);
             assert_eq!(
                 decoded.row_count, window,
@@ -174,6 +178,45 @@ fn call(
     (decoded.meta.graph_token, wire)
 }
 
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> usize {
+    let mut crossings = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            crossings += rows[check_row]
+                .active_lanes
+                .iter()
+                .filter(|&&col| col > lo && col < hi)
+                .count();
+        }
+    }
+    crossings
+}
+
+fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> usize {
+    let prior: HashMap<&str, (u32, u32)> = before
+        .iter()
+        .map(|r| (r.id.as_str(), (r.lane, r.color_index)))
+        .collect();
+    after
+        .iter()
+        .filter(|r| {
+            prior
+                .get(r.id.as_str())
+                .is_some_and(|&(col, color)| col != r.lane || color != r.color_index)
+        })
+        .count()
+}
+
 fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
     let cpu_before = children_cpu_us();
     let started = Instant::now();
@@ -185,16 +228,17 @@ fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
     }
 }
 
-/// An APFS clone of `source` with timestamps kept (a copy stamped "now" would
-/// leave its ref directories inside the racy window and no token would issue).
+/// A clone of `source` with timestamps kept (a copy stamped "now" would leave
+/// its ref directories inside the racy window and no token would issue).
+/// Uses APFS clonefile on macOS and `--reflink=auto` on Linux.
 fn clone_repo(source: &Path, dest: &Path) -> String {
-    let status = std::process::Command::new("cp")
-        .arg("-cRp")
-        .arg(source)
-        .arg(dest)
-        .status_locked()
-        .expect("spawn cp");
-    assert!(status.success(), "cp -cRp failed");
+    let mut cmd = std::process::Command::new("cp");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-cRp");
+    #[cfg(not(target_os = "macos"))]
+    cmd.args(["-Rp", "--reflink=auto"]);
+    let status = cmd.arg(source).arg(dest).status_locked().expect("spawn cp");
+    assert!(status.success(), "cp clone_repo failed");
     trust_repo(dest);
     dest.to_str().expect("utf-8").to_string()
 }
@@ -255,7 +299,7 @@ impl Pair {
             Arm::Old => "old",
             Arm::NewHit => "new-hit",
             Arm::NewStale => "new-stale",
-            Arm::NewMoved => "new-moved",
+            Arm::NewSpliced => "new-spliced",
         }
     }
 }
@@ -269,12 +313,14 @@ fn arm_stats(label: &str, obs: &[Obs]) -> String {
     let cpu: Vec<f64> = obs.iter().map(|o| o.cpu_us as f64 / 1000.0).collect();
     let min = times.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = times.iter().cloned().fold(0.0, f64::max);
+    let spread = max - min;
     format!(
-        "{label:<22} n={:<3} median {:>9.2} ms  min {:>9.2}  max {:>9.2}  git child cpu median {:>8.2} ms",
+        "{label:<22} n={:<3} min {:>9.2} ms  median {:>9.2}  max {:>9.2}  spread {:>8.2}  git child cpu median {:>8.2} ms",
         times.len(),
-        median(&times),
         min,
+        median(&times),
         max,
+        spread,
         median(&cpu)
     )
 }
@@ -408,18 +454,100 @@ fn main() {
             );
             procs.len() as u64
         };
+        let moved_spawns = |arm: Arm| -> u64 {
+            let dest = temp
+                .path()
+                .join(format!("count-moved-{commits}-{}", Pair::label(arm)));
+            let path = clone_repo(&source, &dest);
+            let token = std::cell::RefCell::new(None);
+            let (_, procs) = git_process_profile(
+                || {
+                    std::thread::sleep(Duration::from_secs(4));
+                    *token.borrow_mut() = call(&path, window, Arm::Old, None, false).0;
+                    git(&dest, &["commit", "--allow-empty", "-q", "-m", "one more"]);
+                    std::thread::sleep(Duration::from_secs(4));
+                },
+                || call(&path, window, arm, token.borrow().as_deref(), false),
+            );
+            let _ = std::fs::remove_dir_all(&dest);
+            procs.len() as u64
+        };
         let counters = [
             ("cold old", spawns(Arm::Old, true)),
             ("cold new-stale", spawns(Arm::NewStale, true)),
             ("warm old", spawns(Arm::Old, false)),
             ("warm new-hit", spawns(Arm::NewHit, false)),
+            ("moved old", moved_spawns(Arm::Old)),
+            ("moved new-spliced", moved_spawns(Arm::NewSpliced)),
         ];
+
+        // Measure crossings and nodes moved on a single-commit ref move.
+        let (old_crossings, old_moved, spliced_crossings, spliced_moved) = {
+            let decode_resp = |resp: tauri::ipc::Response| {
+                let body = tauri::ipc::IpcResponse::body(resp)
+                    .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
+                let raw_bytes = match &body {
+                    tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+                    tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+                };
+                waylode_lib::commands::decode_commit_graph_payload(raw_bytes)
+                    .unwrap_or_else(|error| panic!("decode_commit_graph_payload failed: {error}"))
+            };
+            let dest = temp.path().join(format!("metrics-{commits}"));
+            let path = clone_repo(&source, &dest);
+            let before = decode_resp(
+                tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+                    path.clone(),
+                    window,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .expect("before load"),
+            );
+            let token = before.graph_token.clone();
+            git(&dest, &["commit", "--allow-empty", "-q", "-m", "one more"]);
+            std::thread::sleep(Duration::from_secs(4));
+            let after_old = decode_resp(
+                tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+                    path.clone(),
+                    window,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ))
+                .expect("after old"),
+            );
+            let after_spliced = decode_resp(
+                tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+                    path, window, None, None, None, None, None, token, None, None,
+                ))
+                .expect("after spliced"),
+            );
+            let _ = std::fs::remove_dir_all(&dest);
+            (
+                count_horizontal_crossings(&after_old.rows),
+                count_moved_nodes(&before.rows, &after_old.rows),
+                count_horizontal_crossings(&after_spliced.rows),
+                count_moved_nodes(&before.rows, &after_spliced.rows),
+            )
+        };
 
         let mut cold = Pair::new("cold", Arm::Old, Arm::NewStale);
         let mut cold_null = Pair::new("cold-null", Arm::Old, Arm::Old);
         let mut warm = Pair::new("warm", Arm::Old, Arm::NewHit);
         let mut warm_null = Pair::new("warm-null", Arm::Old, Arm::Old);
-        let mut moved = Pair::new("moved", Arm::Old, Arm::NewMoved);
+        let mut moved = Pair::new("moved", Arm::Old, Arm::NewSpliced);
         let mut moved_null = Pair::new("moved-null", Arm::Old, Arm::Old);
 
         for round in 0..rounds {
@@ -497,6 +625,9 @@ fn main() {
         for (name, n) in counters {
             println!("git processes, one untimed sample, {name}: {n}");
         }
+        println!(
+            "layout quality, one-commit ref move: old crossings={old_crossings} nodes_moved={old_moved}; new-spliced crossings={spliced_crossings} nodes_moved={spliced_moved}"
+        );
         stage_breakdown(&source, temp.path(), window, rounds, label);
         for pair in [&cold_null, &cold, &moved_null, &moved, &warm_null, &warm] {
             println!(

@@ -24,7 +24,7 @@ use crate::ipc_error::CommandError;
 use crate::secitem::GenericPasswords;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
@@ -105,26 +105,61 @@ const OUTPUT_CAP: usize = 16 * 1024;
 const MIN_KEY_LEN: usize = 20;
 const MAX_KEY_LEN: usize = 256;
 
-/// Whether this process has declared itself the Waylode app. Only the app's
-/// signed binary may read or write the key: the headless binaries
-/// (`waylode-mcp`, `wayloded`, `waylode-hook`, `waylode-ptyd`) are unsigned
-/// or differently signed, run inside agent lanes, and have no business with it.
-static KEY_OWNER: AtomicBool = AtomicBool::new(false);
+const OWNER_NONE: u8 = 0;
+const OWNER_DESKTOP: u8 = 1;
+const OWNER_HEADLESS: u8 = 2;
 
-/// Why a process that is not the app is refused the key. Names the way out for
+/// Explicit credential-ownership capability boundary for this process:
+/// - `OWNER_NONE`: unprivileged helpers (`waylode-hook`, `waylode-ptyd`) and
+///   unprovisioned headless binaries; always refused with [`NOT_OWNER`].
+/// - `OWNER_DESKTOP`: the desktop app (`lib.rs::run`), declared via
+///   [`declare_key_owner`].
+/// - `OWNER_HEADLESS`: authorized headless entrypoints (`wayloded`,
+///   `waylode-mcp`) launched with a provisioned FD or validated sealed keyfile,
+///   declared via [`declare_headless_key_owner`].
+static KEY_OWNER: AtomicU8 = AtomicU8::new(OWNER_NONE);
+
+/// Why a process that is not the app (or an authorized headless entrypoint
+/// with provisioned credentials) is refused the key. Names the way out for
 /// a headless caller: the account registry, which needs no Keychain item.
 const NOT_OWNER: &str = "The Claude key saved in Waylode is available only to the Waylode app. \
 Set up ~/.anthropic-accounts, or run this from the app.";
 
-/// Declares this process the Waylode app, the one owner of the Claude key.
-/// Called once, by the app's entry point, and by nothing else (a contract test
-/// holds that), so a process that never reaches it cannot obtain a [`Keychain`].
+/// Declares this process the Waylode desktop app, the owner of the macOS
+/// Keychain Claude key. Called once, by the app's entry point, and by nothing
+/// else (a contract test holds that).
 pub(crate) fn declare_key_owner() {
-    KEY_OWNER.store(true, Ordering::SeqCst);
+    KEY_OWNER.store(OWNER_DESKTOP, Ordering::SeqCst);
 }
 
-/// Whether [`declare_key_owner`] ran in this process.
+/// Claims any inherited headless credential FD (`WAYLODE_CREDENTIAL_FD`) and,
+/// when a valid headless credential source (claimed FD or validated `0400`/`0600`
+/// sealed file) is provisioned, grants headless credential ownership to an
+/// authorized headless entrypoint (`wayloded`, `waylode-mcp`).
+///
+/// Unprivileged helpers (`waylode-hook`, `waylode-ptyd`) MUST NOT call this
+/// (enforced by contract test) and remain refused with [`NOT_OWNER`].
+pub fn declare_headless_key_owner() -> Result<bool, String> {
+    let claimed_fd = crate::headless_credentials::claim_fd()?;
+    let provisioned = claimed_fd || crate::headless_credentials::has_headless_claude_source();
+    if provisioned {
+        let _ = KEY_OWNER.compare_exchange(
+            OWNER_NONE,
+            OWNER_HEADLESS,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+    Ok(provisioned)
+}
+
+/// Whether [`declare_key_owner`] or [`declare_headless_key_owner`] granted
+/// credential ownership to this process.
 pub(crate) fn is_key_owner() -> bool {
+    KEY_OWNER.load(Ordering::SeqCst) != OWNER_NONE
+}
+
+fn key_owner_capability() -> u8 {
     KEY_OWNER.load(Ordering::SeqCst)
 }
 
@@ -220,17 +255,41 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
-fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+/// The program and item store of the login Keychain (macOS) or the headless
+/// Linux FD / sealed-file store, or `None` when unavailable.
+fn system_backend(cap: u8) -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
+        if cap == OWNER_HEADLESS {
+            return if crate::headless_credentials::has_headless_claude_source() {
+                Some((
+                    None,
+                    Arc::new(crate::headless_credentials::HeadlessGenericPasswords),
+                ))
+            } else {
+                None
+            };
+        }
         Some((
-            PathBuf::from("/usr/bin/security"),
+            Some(PathBuf::from("/usr/bin/security")),
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let _ = cap;
+        if crate::headless_credentials::has_headless_claude_source() {
+            Some((
+                None,
+                Arc::new(crate::headless_credentials::HeadlessGenericPasswords),
+            ))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cap;
         None
     }
 }
@@ -269,22 +328,24 @@ fn broker_key_for_item(item: Item<'_>) -> Result<String, CommandError> {
     Err(format!("Unsupported broker claude_key item '{}'", item.service).into())
 }
 
-/// The login Keychain: the app-owned item through an in-process store, and the
-/// legacy items through one `security` program — or, on headless Unix VMs,
-/// read-only access via the ephemeral credential broker.
+/// The login Keychain (macOS), headless FD/sealed-file credential store, or
+/// read-only ephemeral credential broker: the primary item through an
+/// in-process store, macOS legacy items through `security` when `program` is
+/// `Some`, or headless broker lookups when `broker` is `Some`.
 pub(crate) struct Keychain {
-    program: PathBuf,
+    program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
     broker: Option<crate::cred_broker::BrokerClient>,
 }
 
 impl Keychain {
-    /// The system's Keychain, for the Waylode app only: a process that has not
-    /// called [`declare_key_owner`] is refused before anything touches the
-    /// Keychain or spawns `security`. When an ephemeral credential broker is
-    /// configured on Unix, `wayloded` and `waylode-mcp` (via
-    /// [`crate::cred_broker::declare_broker_reader`]) are also authorized for
-    /// read-only broker lookups without relaxing desktop `KEY_OWNER` gating.
+    /// The system's Keychain (or provisioned headless store): a process that
+    /// has not declared desktop or headless credential ownership is refused
+    /// before anything touches the Keychain or spawns `security`. When an
+    /// ephemeral credential broker is configured on Unix, `wayloded` and
+    /// `waylode-mcp` (via [`crate::cred_broker::declare_broker_reader`]) are
+    /// also authorized for read-only broker lookups without relaxing desktop
+    /// `KEY_OWNER` gating.
     pub(crate) fn system() -> Result<Self, String> {
         #[cfg(unix)]
         if crate::cred_broker::is_configured() {
@@ -293,7 +354,8 @@ impl Keychain {
                 crate::cred_broker::BrokerClient::from_env(),
             );
         }
-        Self::system_as(is_key_owner(), system_backend)
+        let cap = key_owner_capability();
+        Self::system_as(cap != OWNER_NONE, || system_backend(cap))
     }
 
     fn system_broker(
@@ -304,7 +366,7 @@ impl Keychain {
             return Err(NOT_OWNER.into());
         }
         Ok(Self {
-            program: PathBuf::new(),
+            program: None,
             items: Arc::new(BrokerPlaceholderItems),
             broker: Some(client),
         })
@@ -315,21 +377,22 @@ impl Keychain {
     /// flag. `backend` is not called for a refusal.
     fn system_as(
         owner: bool,
-        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
+        backend: impl FnOnce() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)>,
     ) -> Result<Self, String> {
         if !owner {
             return Err(NOT_OWNER.into());
         }
         #[cfg(target_os = "macos")]
-        if let Some(why) = super::login_keychain::refusal() {
-            return Err(format!(
-                "The Claude API key cannot use the login Keychain: {why}"
-            ));
+        if key_owner_capability() != OWNER_HEADLESS {
+            if let Some(why) = super::login_keychain::refusal() {
+                return Err(format!(
+                    "The Claude API key cannot use the login Keychain: {why}"
+                ));
+            }
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
-        let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+        let (program, items) = backend().ok_or(
+            "Saving or loading a Claude API key requires the macOS Keychain or a provisioned headless credential source (WAYLODE_CREDENTIAL_FD / WAYLODE_CREDENTIALS_FILE).",
+        )?;
         Ok(Self {
             program,
             items,
@@ -345,13 +408,28 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((program, items)))
+        Self::system_as(owner, || Some((Some(program), items)))
+    }
+
+    /// Headless system Keychain constructor for tests (no legacy `security` binary).
+    #[cfg(all(test, unix))]
+    pub(crate) fn system_headless_for_test(owner: bool) -> Result<Self, String> {
+        Self::system_as(owner, || {
+            if crate::headless_credentials::has_headless_claude_source() {
+                Some((
+                    None,
+                    Arc::new(crate::headless_credentials::HeadlessGenericPasswords),
+                ))
+            } else {
+                None
+            }
+        })
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
         Self {
-            program,
+            program: Some(program),
             items,
             broker: None,
         }
@@ -382,6 +460,9 @@ impl Keychain {
     }
 
     fn remove_legacy_items(&self, item: Item<'_>) {
+        if self.program.is_none() {
+            return;
+        }
         for legacy in item.legacy {
             if let Err(error) = self.remove(item, legacy) {
                 log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
@@ -445,6 +526,9 @@ impl Keychain {
         }
         if let Some(secret) = self.load_service(item, item.service)? {
             return Ok(Some(secret));
+        }
+        if self.program.is_none() {
+            return Ok(None);
         }
         for legacy in item.legacy {
             let Some(secret) = self.load_service(item, legacy)? else {
@@ -544,6 +628,9 @@ impl Keychain {
         if self.item_exists_in(item, item.service)? {
             return Ok(true);
         }
+        if self.program.is_none() {
+            return Ok(false);
+        }
         for legacy in item.legacy {
             if self.item_exists_in(item, legacy)? {
                 return Ok(true);
@@ -592,10 +679,12 @@ impl Keychain {
             .into());
         }
         let mut first_err = self.remove(item, item.service).err();
-        for legacy in item.legacy {
-            if let Err(err) = self.remove(item, legacy) {
-                if first_err.is_none() {
-                    first_err = Some(err);
+        if self.program.is_some() {
+            for legacy in item.legacy {
+                if let Err(err) = self.remove(item, legacy) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
@@ -693,7 +782,10 @@ impl Keychain {
         stdin: Option<&[u8]>,
         secret: &str,
     ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
-        let mut command = Command::new(&self.program);
+        let Some(program) = &self.program else {
+            return Err("Legacy macOS Keychain lookup is unavailable in headless mode.".into());
+        };
+        let mut command = Command::new(program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
@@ -1488,5 +1580,93 @@ exit 2
         assert!(ask(Keychain::present).is_err());
         assert!(ask(Keychain::item_exists).is_err());
         assert!(mem.ops().is_empty());
+    }
+
+    /// Only authorized headless entrypoints (`wayloded`, `waylode-mcp`) may
+    /// declare headless credential ownership; unprivileged agent-lane helpers
+    /// (`waylode-hook`, `waylode-ptyd`) must never call it and remain refused
+    /// with `NOT_OWNER`.
+    #[test]
+    fn only_authorized_headless_binaries_declare_headless_key_owner() {
+        let call = ["declare_headless_key_", "owner("].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&src, &mut files);
+        let mut holders: Vec<String> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "claude_key.rs"))
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(&call))
+            .map(|path| path.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        holders.sort();
+        assert_eq!(
+            holders,
+            ["bin/waylode-mcp.rs", "bin/wayloded.rs"],
+            "only wayloded and waylode-mcp may declare headless credential ownership"
+        );
+        for forbidden in ["bin/waylode-hook.rs", "bin/waylode-ptyd.rs"] {
+            let content = std::fs::read_to_string(src.join(forbidden)).unwrap();
+            assert!(
+                !content.contains(&call),
+                "{forbidden} must remain denied from headless credential ownership"
+            );
+        }
+    }
+
+    /// Headless Linux FD and `0600` sealed keyfile provider loads Claude API
+    /// keys and setup tokens without macOS SecItems or D-Bus `secret-tool`,
+    /// while refusing non-owners with `NOT_OWNER`.
+    #[test]
+    fn headless_provider_loads_claude_key_and_setup_token_from_fd_and_sealed_file() {
+        let _guard = crate::test_support::env::env_serial();
+        crate::headless_credentials::reset_fd_secrets_for_test();
+
+        // Non-owner is refused even when FD secrets are seeded.
+        crate::headless_credentials::seed_fd_secrets_for_test(&[
+            (CLAUDE_KEY_ENV, KEY),
+            (SETUP_TOKEN_ENV, SETUP_TOKEN_VALUE),
+        ]);
+        let denied = Keychain::system_headless_for_test(false)
+            .err()
+            .expect("non-owner must be refused");
+        assert!(
+            denied.contains("available only to the Waylode app"),
+            "{denied}"
+        );
+
+        // Authorized headless owner reads both API key and setup token cleanly.
+        let kc = Keychain::system_headless_for_test(true).expect("headless owner should succeed");
+        assert_eq!(kc.load(), Ok(Some(KEY.to_string())));
+        assert_eq!(kc.present(), Ok(true));
+        assert_eq!(
+            kc.load_setup_token(None).unwrap().map(|s| s.to_string()),
+            Some(SETUP_TOKEN_VALUE.to_string())
+        );
+        assert_eq!(kc.setup_token_present(None), Ok(true));
+        // Headless store is read-only.
+        assert!(kc.save(KEY).is_err());
+
+        // Sealed 0600 keyfile fallback works when FD is empty.
+        crate::headless_credentials::reset_fd_secrets_for_test();
+        let dir = tempfile::TempDir::new().unwrap();
+        let keyfile = dir.path().join("creds.json");
+        std::fs::write(
+            &keyfile,
+            format!(
+                r#"{{"ANTHROPIC_API_KEY":"{KEY}","CLAUDE_CODE_OAUTH_TOKEN":"{SETUP_TOKEN_VALUE}"}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&keyfile, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::env::set_var(crate::headless_credentials::CREDENTIALS_FILE_ENV, &keyfile);
+        let kc2 =
+            Keychain::system_headless_for_test(true).expect("0600 sealed file should succeed");
+        assert_eq!(kc2.load(), Ok(Some(KEY.to_string())));
+        assert_eq!(
+            kc2.load_setup_token(None).unwrap().map(|s| s.to_string()),
+            Some(SETUP_TOKEN_VALUE.to_string())
+        );
+        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
+        crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

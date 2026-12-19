@@ -3391,27 +3391,60 @@ done
 
     /// The caller's cancel flag ends the wait for a failed server's stderr. A
     /// descendant that left the server's process group (`perl` here, which
-    /// ships with macOS and every CI image) holds the pipe for 8 s; the
-    /// server exits after 1 s and the pass is cancelled after 0.4 s, so the
-    /// pass must return about when the server exits, not five seconds after.
-    /// Driven through the real `enrich_with_servers` path.
+    /// ships with macOS and every CI image) holds the pipe for 8 s. The pass is
+    /// cancelled once the server is running (it says so through a marker
+    /// file), and the server exits only after that, so the cancel always lands
+    /// while the pass is waiting on the server and never before it spawned
+    /// (which would answer `Cancelled` instead). From the cancel, the pass
+    /// must return about when the server exits, not when the descendant lets
+    /// go of the pipe. Driven through the real `enrich_with_servers` path.
     #[cfg(all(feature = "parse", unix))]
     #[test]
     fn cancelling_the_pass_ends_the_wait_for_a_descendants_stderr() {
+        let signals = super::uris_and_positions::Scratch::new("cancel-wait-signals");
+        let detached_marker = signals.0.join("detached");
+        let started_marker = signals.0.join("started");
+        let exit_marker = signals.0.join("exit");
+        // The descendant writes `detached` once it has left the server's
+        // process group, and the server reports itself started only then: a
+        // server that exited first would have its group, the descendant still
+        // in it, killed with it, and the pipe would close on its own. Each
+        // wait is bounded (60 s) so a test that died part-way cannot leave the
+        // server behind.
+        let script = format!(
+            "#!/bin/sh\n\
+             perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", $ARGV[0]) or die; close($f); \
+             exec \"sleep\", \"8\"' '{detached}' >/dev/null &\n\
+             i=0\n\
+             while [ ! -e '{detached}' ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done\n\
+             : > '{started}'\n\
+             i=0\n\
+             while [ ! -e '{exit}' ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done\n\
+             exit 3\n",
+            detached = detached_marker.display(),
+            started = started_marker.display(),
+            exit = exit_marker.display(),
+        );
         let cancel = AtomicBool::new(false);
-        let script = "#!/bin/sh\n\
-             perl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"8\"' >/dev/null &\n\
-             sleep 1\n\
-             exit 3\n";
-        let started = Instant::now();
-        let report = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(400));
+        let (report, cancelled_at) = std::thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !started_marker.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the server never started within 60 s"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
                 cancel.store(true, Ordering::Relaxed);
+                let cancelled_at = Instant::now();
+                std::fs::write(&exit_marker, b"").unwrap();
+                cancelled_at
             });
-            pass_against_a_server_script("cancel-wait", script, &cancel)
+            let report = pass_against_a_server_script("cancel-wait", &script, &cancel);
+            (report, canceller.join().expect("the canceller"))
         });
-        let elapsed = started.elapsed();
+        let elapsed = cancelled_at.elapsed();
         let reason = report.servers[0]
             .did_not_run
             .as_ref()

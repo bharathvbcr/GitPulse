@@ -164,7 +164,7 @@ pub async fn cmd_mods_safe_mode(
 /// shared-checkout guard, host-load and idle-memory modes, the MCP tool
 /// families) are deliberately absent: a file must never be able to switch one
 /// of them, so they are neither exported nor imported.
-const CONFIG_EXPORT_SCHEMA: &str = "waylode-tools-export/1";
+pub(crate) const CONFIG_EXPORT_SCHEMA: &str = "waylode-tools-export/1";
 
 #[tauri::command(async)]
 pub async fn cmd_config_export() -> Result<Value, IpcError> {
