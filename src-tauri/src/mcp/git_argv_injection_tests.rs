@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A caller-supplied string that reaches a git argument list must not be read by git as an
 //! option. Each read tool that takes a revision, branch or id is handed values git would act
 //! on (`--output=<file>` writes a file, `--ext-diff` runs a program) and the repository is

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Multi-agent fleet coordination benchmark across 10, 50, and 100 concurrent branches.
 //!
 //! Run with:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Secret scan of what a push sends, and the push gate on it.
 //!
 //! A push sends every commit reachable from the refs it updates that the

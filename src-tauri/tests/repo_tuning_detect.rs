@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The repository tuning detector, run against repositories real git wrote.
 //!
 //! Index versions, `index.skipHash`, linked worktrees, maintenance registration

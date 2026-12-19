@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { get } from "svelte/store";

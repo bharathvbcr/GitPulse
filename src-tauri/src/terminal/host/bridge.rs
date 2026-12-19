@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-ptyd connect`: stdio-to-socket bridge for remote terminal transport.
 //!
 //! Bridges a caller's stdin/stdout (for example, over `ssh <host> waylode-ptyd connect`)

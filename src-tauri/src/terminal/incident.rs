@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Mass-death incidents: one record when many sessions are killed from outside.
 //!
 //! On 2026-10-12 about twenty hosted agent sessions died within one second of

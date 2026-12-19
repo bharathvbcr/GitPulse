@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of the commit-graph write (b17/9cfa4874), each a
 //! regression test of the break it found.
 

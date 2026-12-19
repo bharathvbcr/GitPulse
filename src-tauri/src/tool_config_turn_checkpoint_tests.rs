@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `turn_checkpoints.enabled`: off by default, off when unreadable, and kept
 //! through a save of an unrelated setting.
 

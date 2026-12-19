@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
 import { BACKDROP_MOTION, BUILTIN_BACKDROP_IDS, builtinBackdropUrl } from "./backdrops";

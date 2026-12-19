@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Jira Cloud / Server external issue tracker `TaskSource` adapter.
 //!
 //! Works 100% locally / BYOK in Waylode Primary without sign-in or relay calls.

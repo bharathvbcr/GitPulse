@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Waylode's launcher for Claude Code's WorktreeCreate and WorktreeRemove hooks.
 #
 #   sh waylode-worktree.sh <waylode-hook binary> worktree-create|worktree-remove

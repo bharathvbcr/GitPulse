@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Codex Tier 1 `codex app-server` JSON-RPC stdio adapter inside `wayloded`.
 //!
 //! Hosting `codex app-server` threads directly in `wayloded` gives Codex the

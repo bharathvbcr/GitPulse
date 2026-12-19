@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The host-load exec probe's place in the spawn gate: bounded like any
 //! background child, but never shed by the verdict it feeds and never spending
 //! or refused by the git rate bucket.

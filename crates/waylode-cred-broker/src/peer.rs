@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Peer-credential (`SO_PEERCRED`) and caller-scoping policy enforcement.
 //!
 //! Every Unix domain socket connection is verified via kernel-supplied peer

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wire types for `cmd_launch_preflight`, mirroring the Rust structs in
  * `src-tauri/src/engine/agent_bus.rs` field-for-field.

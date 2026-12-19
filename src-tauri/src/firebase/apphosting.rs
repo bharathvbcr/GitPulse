@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! App Hosting backends, rollouts and the commit each one deployed.
 //!
 //! Every call here builds its exact argv — program name included — through one

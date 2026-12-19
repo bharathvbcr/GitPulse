@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Whether a board task has been verified, read from the evidence Manvi stores.
 //!
 //! An agent's `gitpulse_complete_task(done)` is a claim, not a result. Manvi's

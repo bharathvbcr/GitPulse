@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Regression guards from the adversarial pass on ft-e7c644de (lane L4,
 //! `l4-load-flakes`). Each holds a claim the lane's own comments make to the
 //! facts, and passes now that the claim is true.

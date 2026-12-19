@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Each session's output, on disk, so it can be read after the session is gone.
 //!
 //! The ring (`terminal::ring`) keeps the newest 512 KiB in memory for a view

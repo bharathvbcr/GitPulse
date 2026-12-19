@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Codex rollouts, read as a transcript source.
 //!
 //! Codex writes one JSONL file per thread under

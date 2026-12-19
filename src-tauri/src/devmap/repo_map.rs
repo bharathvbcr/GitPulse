@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitPulse-owned mirror of devmap's `repo_map.json`.
 //!
 //! Upstream builds that artifact as a hand-assembled `json!` payload

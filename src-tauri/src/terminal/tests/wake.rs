@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A hidden session's reader sits on what it has gathered for up to
 //! `HIDDEN_MAX_HOLD`. A tab that is shown meanwhile must not wait that out.
 use super::{init_test_repo, recording, wait_until};

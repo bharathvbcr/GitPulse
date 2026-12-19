@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reading a `notify` payload for the few fields it uses.
 //!
 //! A `PostToolUse` payload carries the tool's whole `tool_response`: a `cat` of

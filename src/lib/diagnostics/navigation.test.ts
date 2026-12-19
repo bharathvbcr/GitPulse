@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installNavigationDiagnostics, QUIET_MS, SETTLE_LIMIT_MS, SLOW_NAVIGATION_MS } from "./navigation";
 

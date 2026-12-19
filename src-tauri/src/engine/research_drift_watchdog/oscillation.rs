@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic rolling file-hash oscillation detector for Study 008.
 
 use super::FileHashSample;

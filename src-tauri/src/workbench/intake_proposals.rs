@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a person does with a proposal Manvi made: file it, or apply it.
 //!
 //! Manvi's `work.scan.gaps` and `work.enhancements.refine` only *propose*; the

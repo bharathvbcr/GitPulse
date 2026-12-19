@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A SIGTERM runs the registered shutdown hook before the procguard sweep, and
 //! the sweep takes the registered children with it.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A model of the glass stack, used to measure the material-intensity slider's
  * floor (design language §14: "light theme over a dark desktop is unmeasured").

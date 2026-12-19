@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Scale, budget, and fail-closed regression coverage for GitPulse Insights
 //! on 40+ worktree repositories (matching real multi-agent checkouts).
 

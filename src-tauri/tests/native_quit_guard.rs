@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! AppKit's real quit and crash paths, end to end, on the process main thread.
 //!
 //! Each scenario runs in its own child process, because an approved

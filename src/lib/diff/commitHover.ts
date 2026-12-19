@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What the history rail's hover card reads beyond the graph row: the commit
  * message's body and the commit's plain git note.

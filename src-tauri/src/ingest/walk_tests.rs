@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The corpus walk's honesty: what it reads, what it leaves out and says so,
 //! and when it may forget a transcript's offset.
 

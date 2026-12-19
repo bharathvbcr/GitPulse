@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Stress and gap probes for the agent-to-agent channel (agent_bus + agent_mailbox + the
 //! gitpulse_agent_* MCP tools). Each test states the behaviour the channel should have; a
 //! failure is a finding, printed with the measured numbers. The handler-level cases run the

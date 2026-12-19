@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-3 adversarial review of lane W3-L5: the forget invariant and the resume
 //! budget. A cursor may be forgotten only if its transcript is truly gone: a
 //! pass walked every place it could be, completely, and did not find it. Every

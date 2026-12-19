@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Per-VM ephemeral in-memory credential broker client (Unix domain socket or
 //! inherited `socketpair` FD).
 //!

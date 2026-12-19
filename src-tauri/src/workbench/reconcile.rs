@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Releasing run slots whose owner can no longer report.
 //!
 //! A run holds its checkout while it is `starting`, `running` or `unresolved`,

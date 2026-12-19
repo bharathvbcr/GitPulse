@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! App and process freezing (`SIGSTOP`/`SIGCONT`) for Keep Awake lid-closed mode.
 //!
 //! Safety and disjointness invariants:

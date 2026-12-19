@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live agent sessions, and the worktree each one is working in.
 //!
 //! Worktree layout (`.claude/worktrees/<slug>`) says where an agent *was

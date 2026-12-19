@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { CADENCE_CEILING_MS, LAG_HARD_MS } from "../runtime/loadCadence";
 import { TASK_RUN_POLL_MS, nextTaskRunPollDelay, type TaskRunPollInput } from "./runPoll";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the governor decides on besides the kernel's pressure level and the
 //! compressor's thrash flag: swap, the compressor's segment use, CPU load,
 //! thermal state, power source and free disk, each with a mode and thresholds

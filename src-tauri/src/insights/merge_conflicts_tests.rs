@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The pairwise merge read against real worktrees: two lanes' committed edits
 //! to the same lines conflict (one lane detached), disjoint edits are clean,
 //! the object database is untouched, and nothing that did not run reads clean.

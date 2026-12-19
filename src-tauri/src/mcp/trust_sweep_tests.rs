@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Two sweeps over every advertised MCP tool, pinned in both directions.
 //!
 //! Trust is decided per handler (`handle_tool_call` has no central gate), so the

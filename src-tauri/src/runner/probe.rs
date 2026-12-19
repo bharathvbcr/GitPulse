@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reading what `probe.v1.sh` printed.
 //!
 //! The probe is one fixed script on stdin to `sh -s`. Its output is bounded

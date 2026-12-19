@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Data-safety tests for lane integration in the object database: the target
 //! ref moves only when every checkout that has it can follow, and a checkout
 //! never ends up with HEAD, index and files disagreeing.

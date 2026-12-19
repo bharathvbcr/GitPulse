@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bidirectional Agent-to-Agent (A2A) MCP handlers (`waylode_agent_*`) and
 //! unattended `waylode_kickoff_agent` `spawn` bridge.
 //!

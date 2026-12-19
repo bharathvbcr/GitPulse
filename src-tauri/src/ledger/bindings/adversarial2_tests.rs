@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-2 adversarial review of worktree binding authority (lane W3-L4, B+).
 //!
 //! A test that asserts the SAFE outcome fails when the attack lands; its

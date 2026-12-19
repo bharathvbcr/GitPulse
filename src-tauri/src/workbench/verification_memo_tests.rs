@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the verdict memo may and may not answer from memory.
 //!
 //! Every test counts work, never time: `seam::walks` is how many times one

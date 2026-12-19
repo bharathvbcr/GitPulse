@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Decision 3 (DESIGN section 8): the reset-path wrap flags (EL, ECH, DCH, ICH, ED) are the
 //! engine's own; only the write path is corrected. These are the 25 soft-wrap variants of the
 //! bake-off (`.gitpulse/scratch/vt-bakeoff/xt/wrapvar.mjs`, bytes from `xt/wrapvar.tsv`): a

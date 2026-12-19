@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wire types for Firebase App Hosting payloads returned by the Tauri commands.
  * These are the serde field names as serialized by src-tauri; do not rename

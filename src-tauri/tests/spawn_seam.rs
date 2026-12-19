@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Every production subprocess must go through the gated seam in
 //! `engine::process` (and git commands through `engine::git_cli`).
 //!

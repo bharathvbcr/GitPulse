@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Where the MCP surface spends its time.
 //!
 //! Run with `cargo bench --manifest-path src-tauri/Cargo.toml --bench mcp_protocol`

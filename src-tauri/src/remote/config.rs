@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Configuration, tier gating, Enterprise BYOC policy bundles, single-owner
 //! relay lock (`wayloded-relay.lock`), Data Protection Keychain probe, and
 //! dynamic trusted-workspace discovery for `wayloded --relay`.

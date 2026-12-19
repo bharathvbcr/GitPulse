@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one owner of every `ssh` invocation the runner feature makes.
 //!
 //! Every call carries the same hard options on the command line: strict host

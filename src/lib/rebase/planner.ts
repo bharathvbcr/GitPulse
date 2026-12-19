@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
 export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";

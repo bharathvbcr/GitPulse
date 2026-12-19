@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Copy-on-Write directory and build-cache cloning.
 //!
 //! AI coding agents parallelize across linked worktrees, but duplicating

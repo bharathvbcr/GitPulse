@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Phase 1 of the GitPulse -> Waylode rename: the product name where a person
 // reads it, and nowhere else.
 //

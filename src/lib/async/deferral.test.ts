@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Contract: the deferral marker is the backend's, read from the Rust source
  * rather than written down twice. A drifted marker would turn every deferral

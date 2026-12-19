@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one-owner lock for `wayloded`.
 //!
 //! Nothing started, stopped or tracked the daemon: two copies ran silently

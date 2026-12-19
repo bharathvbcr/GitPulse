@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-process secret scanning over the credential table every gate shares.
 //!
 //! The detector is `dc_redact::find_secret`, the same per-line rule that

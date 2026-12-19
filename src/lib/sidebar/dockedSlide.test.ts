@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { DURATION_MS, EASING, EXIT_EASE, EXIT_MS } from "../motion/tokens";
 import { DOCKED_SLIDE_PROPERTIES, slideDocked } from "./dockedSlide";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use waylode_lib::procguard::LockedSpawn;
 mod common;
 use std::process::Command as StdCommand;

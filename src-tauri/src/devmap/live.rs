@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live index: `devmap build` off watcher `repo-changed` and repo activation.
 //!
 //! ## Gate

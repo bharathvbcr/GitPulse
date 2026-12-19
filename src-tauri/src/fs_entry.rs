@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Atomic publication of a filesystem entry without replacing an existing one.
 //! Shared by clone publication and conflict recovery; unsupported filesystems
 //! fail closed rather than falling back to a check followed by an overwrite.

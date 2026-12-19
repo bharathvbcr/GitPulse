@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Command timings on a generated 18-worktree repository: the insights
 //! snapshot, `list_worktrees` (the command's default `Listing` depth and the
 //! Worktrees panel's `Full` depth), language statistics, docs refresh, `catch_up`

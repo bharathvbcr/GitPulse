@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse_merge_tasks`: what a merge leaves on the board, every refusal
 //! writing nothing, and the invariant under interruption and contention —
 //! every source's work stays on a live card.

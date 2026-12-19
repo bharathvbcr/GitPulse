@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <p>Retry later if the network is down.</p>
 <h2>Reload behaviour</h2>
 <button class="gp-btn" onclick={go}>Try again</button>

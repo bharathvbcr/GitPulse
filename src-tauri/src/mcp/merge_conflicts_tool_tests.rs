@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode_merge_conflicts` as an agent meets it: advertised read-only, its
 //! answer matches its declared schema, the three states reach the wire, and the
 //! repository's object database is the same afterwards.

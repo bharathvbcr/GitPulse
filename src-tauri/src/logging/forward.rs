@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The frontend's route into the durable log.
 //!
 //! A webview's `console` and uncaught errors end with the window; a line sent

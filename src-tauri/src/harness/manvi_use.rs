@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Manvi's own choice of what it runs on: `manvi use`.
 //!
 //! Whether Manvi runs on the cloud (Claude through the Anthropic API) or on a

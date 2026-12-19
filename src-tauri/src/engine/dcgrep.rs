@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adapter for DevCouncil's `dcgrep` CLI in GitPulse's File Explorer.
 //!
 //! When a compatible `dcgrep` binary is available on the host (reporting

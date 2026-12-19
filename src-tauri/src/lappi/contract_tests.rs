@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Golden contract tests pinning GitPulse's Rust Lappi client and caller-record
 //! store against the canonical Lappi contract bundle mirrored from
 //! `DevCouncil/protocols/lappi/` into `contracts/`.

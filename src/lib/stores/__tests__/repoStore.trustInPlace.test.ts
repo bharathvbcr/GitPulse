@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Two owners the task sheet leans on instead of re-deriving store rules:
  * trusting a waiting checkout without moving the reader (trustTab), and

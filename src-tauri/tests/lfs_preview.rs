@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Headless-runnable integration tests and repeated-run timing checks for
 //! bounded local Git LFS object previews (`waylode_lib::engine::lfs`).
 

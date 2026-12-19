@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Link-preserving markdown rename.
 //!
 //! The vendored `rewrite_links_in` finds each link and asks a callback for the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of card 15 (S3-11 + S6-06), ledger half: the new
 //! indexes must not move any existing query off its old plan, the filtered
 //! read must bind every value, and the appends must not pay much for them.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { createFrameScheduler, type Caf, type Raf } from "../motion/frameScheduler";
 import type { ResizeCause } from "./resizeLog";
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp`, `wayloded`
  * and `waylode-ptyd` build with `--no-default-features`, which only holds while every

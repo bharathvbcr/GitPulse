@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for R2-02 (the grace after an ask keeps draining).
 //! Each test names the attack it makes; a failure is a break in
 //! `ask_and_drain` / `stop_and_reap_waiting`.

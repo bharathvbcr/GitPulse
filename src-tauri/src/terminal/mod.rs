@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Terminal execution module: PTY session management and bounded command execution.
 
 use crate::coverage_toolchain::{

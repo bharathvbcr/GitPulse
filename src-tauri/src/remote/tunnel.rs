@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Outbound-only zero-knowledge E2EE WebSocket relay tunnel (`wayloded --relay`).
 //!
 //! All Noise `IK` handshakes, 1024-bit sliding replay protection, `GPTF` v1

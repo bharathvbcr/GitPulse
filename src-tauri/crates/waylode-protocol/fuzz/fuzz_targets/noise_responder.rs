@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A Noise IK responder reads an attacker-chosen first message. It must never
 //! panic; a failure other than the pre-check length refusal poisons the handshake

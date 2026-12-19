@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { createFitScheduler, FIT_BURST_MAX_WAIT_MS, FIT_BURST_QUIET_MS, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
 

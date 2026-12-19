@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Split peers: tells the backend which terminal sessions share a split group, so the agents in
  * those panes can find each other on the A2A bus (`waylode_agent_peers split="mine"`,

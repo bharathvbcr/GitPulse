@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Mavi's typed model. Components read these shapes only; the agent's wire
  * format (Claude Code stream-json) stays inside `reduce.ts`.

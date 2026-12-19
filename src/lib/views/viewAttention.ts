@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { ViewTab } from "../repos/persist";
 import type { PolicyStatus } from "../stores/harnessStore";
 

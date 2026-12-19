@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hand-off between terminal output delivery and the headless screen parse.
 //!
 //! A tracked session (an orchestrated child or a plain shell) keeps a `vt100`

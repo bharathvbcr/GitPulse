@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The notification worker's sustained throughput: messages per second through
 //! the intake (`alerts::try_offer`), the 64-slot queue and the real worker loop.
 //!

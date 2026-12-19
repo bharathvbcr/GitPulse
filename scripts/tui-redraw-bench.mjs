@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The TUI-redraw bench for card ft-406d1f4a (xterm WebGL renderer). Run INSIDE
  * a GitPulse terminal session, so every byte takes the production path: real

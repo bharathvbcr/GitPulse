@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Periodic Manvi system steward (`harness::steward`).
 //!
 //! When Manvi is configured (`manvi use` cloud or local, or Manvi's built-in

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! LaunchAgent backstop (`dev.vbcr.waylode.awake.plist`) and atomic crash/expiry
 //! recovery transaction (`--awake-backstop`).
 //!

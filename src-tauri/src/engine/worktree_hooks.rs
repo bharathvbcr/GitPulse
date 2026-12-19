@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Declarative lifecycle hooks for GitPulse worktrees.
 //!
 //! Allows teams and workflows to configure lifecycle steps in `.gitpulse/hooks.toml`

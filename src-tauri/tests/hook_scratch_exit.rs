@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hook process's exit leaves no harness state directory behind.
 //!
 //! `gitpulse-hook` ends through `procguard::exit`, which runs no destructor, so

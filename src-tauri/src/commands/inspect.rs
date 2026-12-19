@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Read-only repository inspection: status, diffs, file content, blame, history search, language stats.
 
 use super::*;

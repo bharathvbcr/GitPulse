@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Production Rust backend for Lappi settings.
 //!
 //! Mirrors the `LappiBackend` trait in `crates/waylode-gpui-views/src/lappi_settings.rs`

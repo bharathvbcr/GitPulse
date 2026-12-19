@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Shared native watcher hub for Git `<common_dir>` directories.
 //!
 //! Linked worktrees of the same repository share one `<common_dir>` (where

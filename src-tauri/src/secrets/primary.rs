@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which engine answers a working-tree secrets scan.
 //!
 //! The in-process scanner (`crate::leak_scan::worktree`) is the primary one:

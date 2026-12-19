@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Where a board card sits in a task tree: its parent, and how many of its
 //! subtasks are done.
 //!

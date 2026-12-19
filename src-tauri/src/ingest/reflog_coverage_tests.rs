@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CARD 27 (ft-9d043f74...4671), S6-08 and S6-09: a failed record surfaces, and
 //! one catch-up covers the whole worktree family (every worktree's HEAD
 //! reflog and the default branch's own) with a bounded number of Git children.

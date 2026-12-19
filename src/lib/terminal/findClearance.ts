@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The find bar floats over the top of the grid, so a match the search scrolls
  * to row 0 or 1 would sit under the bar that is reporting it.

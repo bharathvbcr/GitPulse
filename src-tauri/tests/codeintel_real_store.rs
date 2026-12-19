@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Phase 5's claim, against DevCouncil's real code map.
 //!
 //! The spike proved the crates link and answer. This proves the module built on

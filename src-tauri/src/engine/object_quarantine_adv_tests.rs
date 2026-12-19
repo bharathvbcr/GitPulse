@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of `merge_tree_candidate`: inputs built to make a
 //! conflicted merge read as clean, or a conflicted path read wrongly, using
 //! plumbing so a file name may hold a newline or bytes that are not UTF-8.

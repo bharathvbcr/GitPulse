@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { wallClockBudget } from "../../testing/wallClock";
 import { AMBIGUOUS_PROPER_NOUNS, KNOWN_ACRONYMS, PROPER_NOUNS, isSentenceCase, toSentenceCase } from "./sentenceCase";

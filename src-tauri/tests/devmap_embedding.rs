@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Consumer contracts shared by the database, map and graph adapters.
 
 use waylode_lib::procguard::LockedSpawn;

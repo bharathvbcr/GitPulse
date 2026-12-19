@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The verdict, tested over the replay path: a real `host-load.v1` record
 //! written for a chosen sample, read back at a chosen age through the same
 //! `report` every consumer uses, so the four sensor states and the

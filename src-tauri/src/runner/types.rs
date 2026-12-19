@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The wire payloads of the `cmd_runner_*` commands, and the probe result the
 //! registry stores.
 

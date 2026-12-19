@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The error a command sends the frontend.
 //!
 //! A command used to reject with a bare string, and the frontend classified it

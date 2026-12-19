@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Wire types for the MANVI host plane (`manvi serve`).
 //!
 //! The transport is NDJSON in both directions: one request object per line on

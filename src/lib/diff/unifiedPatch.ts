@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure unified-diff parser shared across PR file diffs (`gh pr diff`) and
  * agent turn-checkpoint diffs (`diff_turn_checkpoint`).

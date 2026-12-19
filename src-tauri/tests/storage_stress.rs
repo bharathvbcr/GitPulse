@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration stress suite for the storage scanner (`crate::storage`).
 //!
 //! These tests build real repositories on disk and attack the scanner with

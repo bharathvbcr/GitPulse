@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How the reader cuts a program's output into messages, measured on a real
 //! PTY child that prints Claude-Code-like DEC 2026 frames
 //! (`ESC[?2026h ESC[H <text> ESC[?2026l`).

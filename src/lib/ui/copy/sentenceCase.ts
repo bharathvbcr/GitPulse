@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Sentence case for interface labels (UI_RULES §3: buttons, menus, tabs,
  * headings and tooltips are sentence case; proper nouns keep their case).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { isPermissionMode, type PermissionMode } from "./agentDefaults";
 import type { TerminalExitPayload } from "./runResult";
 import type { TerminalResume } from "./sessionLedger";

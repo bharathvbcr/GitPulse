@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure macOS classification, so callers that already hold a platform/UA pair
  * (the OS classifier below, and tests) get the same answer as the live check

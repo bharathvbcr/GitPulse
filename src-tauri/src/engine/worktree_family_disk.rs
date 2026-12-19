@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The worktree family Git last authenticated, remembered across processes.
 //!
 //! `AdmittedPair::authenticate` proves a checkout is a registered worktree with

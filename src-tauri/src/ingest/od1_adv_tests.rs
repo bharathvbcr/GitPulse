@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of OD 1 at the replay seam: what the ordinal-0 unique
 //! index does to a pass that holds two identical entries.
 

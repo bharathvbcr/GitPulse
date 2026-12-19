@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Real GTK3/WebKit smoke test. Linux CI runs this under Xvfb and a session bus.
 //! A missing display is a failure; the macOS/Windows branches are inapplicable.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The graph command as the app calls it (`cmd_get_commit_graph`, plus the
 //! JSON the IPC layer would write), with and without a revision token.
 //!

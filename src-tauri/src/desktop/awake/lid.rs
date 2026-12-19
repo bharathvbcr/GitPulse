@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Lid clamshell state, external display detection, 2 s debounce state machine,
 //! and explicit closed-lid system sleep (`IOPMSleepSystem`).
 

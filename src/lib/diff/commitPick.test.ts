@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { createCommitPicker, type CommitFilesRead } from "./commitPick";
 import type { CommitFileChange } from "../stores/graphStore";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which task a worktree is working on.
 //!
 //! A binding is not a setting stored in a config file — it is an *event*, and

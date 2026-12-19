@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Ref listings answered from the files they are a function of.
 //!
 //! Every watcher event used to re-run `for-each-ref`, `tag -l` and `stash list`

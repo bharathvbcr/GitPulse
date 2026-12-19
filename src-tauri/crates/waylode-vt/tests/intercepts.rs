@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The two behaviour intercepts, each against the raw engine and with its
 //! switch off (bake-off REPORT, check 2: SGR 21 and ESC[2J on the primary screen).
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded discovery across explicitly selected roots, including closed repos.
 use crate::ipc_error::CommandError;
 use std::collections::BTreeSet;

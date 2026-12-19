@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure TypeScript Agents plane projection extracted from `src/lib/agents/plane.ts`,
  * extended with `active_subagents` rollups, per-session `ApprovalChannel`,

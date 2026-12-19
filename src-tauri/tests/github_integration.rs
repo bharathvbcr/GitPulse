@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration coverage for the GitHub module's command construction.
 //!
 //! Every mutating GitHub operation is an argv handed to `gh`. That argv is the

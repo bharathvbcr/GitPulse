@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Credential plants drawn from a rule's own regex.
 //!
 //! The recall measurement (`recall_tests`) needs one plant per Kingfisher

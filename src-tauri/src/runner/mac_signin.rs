@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Using the Mac's Claude sign-in on a remote host the person opted in (spec 004
 //! T-54; "Which account a remote session uses").
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The Insights Secrets section's working-tree scan.
 //!
 //! [`scan_working_tree`] answers it with the in-process scanner

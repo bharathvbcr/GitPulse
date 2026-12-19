@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Typed agent-to-agent handoff and result envelopes, and the git and bus work behind them.
 //!
 //! A handoff is a request to take over work from a known commit (`base_oid`), optionally with

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { planeTerminals, repoAgentPill } from "./repoAttention";
 import { listing, PATHS, probe, project, snapshot, terminal, worktree } from "./__tests__/fixtures";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `WorktreeCreate` and `WorktreeRemove`: Claude Code's own worktrees, made and
 //! removed by GitPulse.
 //!

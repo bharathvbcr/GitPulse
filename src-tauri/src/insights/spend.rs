@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Solo AI Spend (`models.dev` pricing catalog) and Solo Runaway Circuit Breakers.
 //!
 //! Privacy & edition invariants (Waylode Primary):

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the person has approved on a remote host, kept on this Mac only
 //! (spec 004, `data-model.md` "RemoteApproval"). A separate kind beside
 //! repository trust: approving a repository here never approves a host, and

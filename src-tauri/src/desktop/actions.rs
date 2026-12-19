@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Menu / Finder action IDs shared between the native menu and the frontend.
 
 pub const CLEAR_RECENTS: &str = "clear-recents";

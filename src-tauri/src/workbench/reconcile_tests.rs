@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::{judge, manvi_owner, native_owner, sweep, sweep_pages, Verdict};
 use crate::engine::git_cli::{git_global, git_text};
 #[cfg(unix)]

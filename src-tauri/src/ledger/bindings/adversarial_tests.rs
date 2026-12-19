@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of worktree binding authority (lane W3-L4).
 //!
 //! Each test names the attack. A test that asserts a *bad* outcome is marked

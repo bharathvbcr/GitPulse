@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 pub(crate) use super::process::read_cancel;
 #[cfg(windows)]
 use super::process::simplified_windows_path;

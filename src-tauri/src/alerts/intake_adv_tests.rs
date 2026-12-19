@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on the intake: the order book's tombstones and bounds,
 //! the queue reservation, and whether every counter still reconciles when
 //! bells, hook reports and answers all arrive at once.

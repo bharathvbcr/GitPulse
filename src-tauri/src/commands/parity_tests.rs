@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The judged line is the run line, for every writer behind a `cmd_*` that
 //! builds its own argv: create/delete/rename branch, create/delete tag,
 //! publish release (tag, then push) and the two selective patch commands.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The agent-output review gate (`docs/AGENT_OUTPUT_REVIEW.md`).
 //!
 //! An agent attempt works on its own `gitpulse/<task>-<id>` branch. With the

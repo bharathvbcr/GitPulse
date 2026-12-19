@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What a thread has running right now that a turn's own rows do not show:
  * subagents still working, and the background tasks Claude Code lists.

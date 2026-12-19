@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Host revocation list cache and OS Keychain-backed trust anchors
 //! (Opus R3, board #15, and board #31).
 //!

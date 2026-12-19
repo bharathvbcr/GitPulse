@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { parseTagList, type BranchInfo, type TagInfo } from "../branches/types";
 import { ipcErrorKind } from "../ipc/invoke";
 import type { InvokeFn } from "../stores/graphStore";

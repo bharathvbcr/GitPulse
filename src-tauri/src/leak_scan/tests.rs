@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Engine and parser tests. Credential-shaped strings are assembled at run
 //! time so this file does not itself carry a token any scanner would stop.
 

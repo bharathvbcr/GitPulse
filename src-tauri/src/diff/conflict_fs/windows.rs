@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Windows replacement retains the displaced file until index publication.
 //! Ancestor handles deny deletion/rename, and every opened entry rejects reparse
 //! points. ReplaceFileW preserves metadata without ignoring ACL merge failures.

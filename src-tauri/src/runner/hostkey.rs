@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Host-key onboarding: the one explicit, person-confirmed way a fresh host's
 //! key gets pinned.
 //!

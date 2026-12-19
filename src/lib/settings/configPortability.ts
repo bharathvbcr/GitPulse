@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { get } from "svelte/store";
 import { normalizeEditorChoice, type EditorChoice } from "../desktop/editorChoice";
 import { notificationRoutingStore, type NotificationRoutingPrefs } from "../notifications/routing";

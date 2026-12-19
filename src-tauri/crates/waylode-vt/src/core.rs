@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `VtCore`: the engine, its parser and the counters the attach cut needs.
 
 use std::sync::atomic::{AtomicU64, Ordering};

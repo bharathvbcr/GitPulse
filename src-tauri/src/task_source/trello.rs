@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Trello external task board `TaskSource` adapter (100% local / BYOK, zero sign-in).
 
 use super::{

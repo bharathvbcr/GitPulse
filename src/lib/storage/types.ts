@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * TypeScript mirror of `crate::storage` (`src-tauri/src/storage/mod.rs`).
  * Field names stay snake_case across the IPC seam, matching every other

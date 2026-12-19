@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { BranchFolder, BranchInfo, BranchSection, TagInfo, BranchFilterTab } from "./types";
 
 const STALE_SECONDS = 90 * 24 * 60 * 60;

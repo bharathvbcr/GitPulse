@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The context tray: file ranges a person has set aside while reading, to hand
  * to an agent together (`Insert all`) instead of one send per range.

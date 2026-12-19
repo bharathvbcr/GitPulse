@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What to do with an attempt's worktree once its agent has stopped: review
  * what it changed, merge it into the repository's main checkout, or discard

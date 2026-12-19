@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Recovery lock (`<config>/awake/.recovery.lock`) serialized via `flock(2)`.
 //!
 //! # Invariants

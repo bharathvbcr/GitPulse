@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <div class="gp-slide-in">a named animation utility</div>
 <div class="animate-spin">a stock keyframe</div>
 <div class="transition-[transform,opacity]">compositor properties</div>

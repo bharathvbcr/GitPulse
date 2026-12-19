@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end: a Claude Code session and an Antigravity (agy) session in one
 //! repository find each other and talk, through the same binaries the hosts
 //! run. Hook calls spawn the real `waylode-hook` with each host's native

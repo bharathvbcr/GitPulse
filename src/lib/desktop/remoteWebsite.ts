@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Convert a Git transport URL to a browser URL without credentials or transport-only options. */
 export function remoteWebsite(raw: string | null): string | null {
   if (!raw || raw.length > 16384 || /[\s\u0000-\u001f\u007f]/.test(raw)) return null;

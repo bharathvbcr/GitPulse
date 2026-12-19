@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Package version-locked, SHA-256-verified Linux headless archives for Waylode
 # (`wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`) built with
 # `--no-default-features` (no WebKitGTK, GTK 3, or Tauri GUI).

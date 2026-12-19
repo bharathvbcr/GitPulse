@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Transcript sources: the agents whose session logs the ledger replays.
 //!
 //! The pass reads files; what makes a file a Claude Code transcript or a Codex

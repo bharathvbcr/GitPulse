@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-ptyd` single-client takeover handoff (Opus R5).
 //!
 //! `waylode-ptyd` enforces strictly **one** connected app at a time

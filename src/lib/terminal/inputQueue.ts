@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describeError } from "../ui/copy/describeFailure";
 
 /** Ordered user input. Never retry a write: it may have been partially accepted. */

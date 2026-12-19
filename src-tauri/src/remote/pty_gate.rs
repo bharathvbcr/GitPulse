@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `pty.input` RCE gate and read-only lossy PTY streaming buffer (Opus P0-7 / R7).
 //!
 //! All P-256 step-up signature, certificate, and mandatory revocation checks

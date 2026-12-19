@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { assertNoLockScreenApproveActions, type NotificationCategorySpec } from "../../plugins/with-nse";
 
 /** The slice of expo-notifications that approval presentation uses. */

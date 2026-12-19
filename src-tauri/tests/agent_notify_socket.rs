@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hook-to-app notification path, end to end, at the process boundary.
 //!
 //! Everything below the process is unit tested: the report's shape, the

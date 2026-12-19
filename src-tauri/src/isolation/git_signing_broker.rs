@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Scoped host-side Git signing broker for OS-sandboxed and container lanes.
 //!
 //! Security invariants:

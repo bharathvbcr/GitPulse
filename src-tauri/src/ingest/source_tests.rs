@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Transcript sources: what moving Claude behind the source trait must leave
 //! byte-identical, and what the Codex source must record.
 

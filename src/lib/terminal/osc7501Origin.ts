@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Who an `OSC 7501` agent status came from, decided before the tab shows it
  * (spec 004 [T-41]). The status names the tab's agent only when a local agent

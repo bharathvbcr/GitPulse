@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { setTerminalSessionLimit } from "../terminal/sessionLimit";
 import { writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";

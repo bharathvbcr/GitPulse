@@ -1,4 +1,6 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Cross-platform parsers and pressure scoring for Linux PSI (`/proc/pressure/*`)
 //! and cgroup v2 memory limits (`/sys/fs/cgroup/.../memory.{current,high,max}`).

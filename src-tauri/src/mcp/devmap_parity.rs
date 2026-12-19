@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! DevMap tool-name parity for `waylode-mcp` (legacy alias `gitpulse-mcp`).
 //!
 //! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the

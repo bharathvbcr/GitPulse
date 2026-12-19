@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How long the reader blocks a program on a full tty for a view that is not
 //! looking. A hidden session's own stall allowance is minutes long; a view
 //! that has already lagged must not be given all of it again.

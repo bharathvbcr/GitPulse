@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Waylode hook executable.
 //!
 //! One binary, dispatched by its first argument, reading the host's hook JSON

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 1: Provider-first containment strategy resolver.
 //!
 //! Avoids double-sandboxing and macOS Keychain lockouts by delegating to each

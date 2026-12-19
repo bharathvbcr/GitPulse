@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration contract tests for the durable terminal session ledger,
 //! cross-surface recovery offers, and single Rust resume-argv owner
 //! (`S2-03`, `S2-05`, `S2-07`).

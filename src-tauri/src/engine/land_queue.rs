@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Batched ODB landing queue and cross-process SQLite FIFO hot-file tickets.
 //!
 //! Coordinates concurrent branch lands per `(repo_common_dir, target_branch)`:

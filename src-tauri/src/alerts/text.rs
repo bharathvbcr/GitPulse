@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one place text from a program or a peer is made fit to show.
 //!
 //! What reaches the notification path is attacker-adjacent by construction:

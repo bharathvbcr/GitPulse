@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Main-window WebView hibernation, lazy `--background` boot helpers, and
 //! backend wake-queue state.
 //!

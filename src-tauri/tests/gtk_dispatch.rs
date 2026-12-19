@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Test the actual adapter linked by the patched TAO runtime, including shutdown
 // and main-thread ownership. No second implementation in the test fixture.

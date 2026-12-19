@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { COMMIT_FILTER_VIEW } from "../views/commitFilter";

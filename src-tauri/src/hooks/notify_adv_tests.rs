@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on the hook's half of the report protocol: replies from
 //! an old or hostile app, and the size of the report whatever text it carries.
 //!

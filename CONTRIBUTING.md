@@ -688,9 +688,26 @@ defined in the Apache-2.0 license, shall be dual-licensed as above
 separate Contributor License Agreement (CLA). Signing off a commit adds a
 `Signed-off-by:` line with your real name and email, certifying that you wrote
 the change or otherwise have the right to submit it under the project's
-open-source licenses. A pull request with an unsigned commit is asked to amend
-it (`git commit --amend -s --no-edit`, or `git rebase --signoff main` for
-several commits).
+open-source licenses. The `dco-check` CI workflow job (`bun run check:dco`)
+automatically verifies every pull request commit for a `Signed-off-by:` trailer
+and rejects unsigned commits until amended (`git commit --amend -s --no-edit`,
+or `git rebase --signoff main` for several commits).
+
+**SPDX headers & REUSE compliance:** Every new first-party source file must
+include standard SPDX copyright and license headers at the top of the file
+(after any `#!` shebang):
+
+```text
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+```
+
+(Use `#` in shell scripts, `/* ... */` in CSS, and `<!-- ... -->` in Svelte
+components.) Non-source files (assets, lockfiles, configs, fixtures, and
+vendored trees) are covered by `REUSE.toml`. The `reuse-lint` CI job runs
+`reuse lint` and `bun run check:license-boundary` on every pull request to
+verify REUSE 3.3 compliance and ensure no proprietary license headers enter the
+public repository.
 
 The Waylode name and logo are not covered by the MIT or Apache-2.0 licenses;
 see [TRADEMARKS.md](TRADEMARKS.md).

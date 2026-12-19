@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,

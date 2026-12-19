@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Agents plane: the agent checkouts, terminals and task attempts the
  * open repositories are holding, one row each.

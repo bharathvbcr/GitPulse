@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CI:local — run the repository's own CI pipeline on this machine.
 //!
 //! Mirrors `.github/workflows/ci.yml` step-for-step for the ecosystems a

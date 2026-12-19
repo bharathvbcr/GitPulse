@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3: Strict `.devcontainer/devcontainer.json` JSONC parser & Hardened Policy Gate.
 //!
 //! Aligned with DevCouncil's `EvaluateDevcontainer`:

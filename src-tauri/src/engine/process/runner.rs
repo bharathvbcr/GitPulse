@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded subprocess runner with deadlines, soft-stop grace, QoS tiering,
 //! and captured output bounds.
 

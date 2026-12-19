@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import ScrollCue from "../src/lib/components/ScrollCue.svelte";
   import type { OverflowHint } from "../src/lib/dom/overflowHint";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Minimal stable TypeScript types for the native `WaylodeCrypto` Expo Module (Opus M1–M4).
  * Aligned 100% with `src-tauri/crates/waylode-protocol/src/uniffi_api.rs` & `wire.rs` (board #18).

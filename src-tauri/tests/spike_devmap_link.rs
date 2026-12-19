@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! devmap in-process link test, originally validation spike S1.
 //!
 //! Proves that `devmap-query` and `devmap-store` compile cleanly alongside

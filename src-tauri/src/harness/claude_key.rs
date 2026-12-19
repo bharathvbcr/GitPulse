@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The Claude API key GitPulse hands Manvi when a person picks Claude as
 //! Manvi's model.
 //!

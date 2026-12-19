@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Canonical wire types for Waylode's unified control plane (`GPTF` v1).
 //!
 //! All field names and enum tags are frozen across:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3 Option A: Container Git Boundary.
 //!
 //! Containerized agents NEVER receive a read-write bind mount of the host repository's

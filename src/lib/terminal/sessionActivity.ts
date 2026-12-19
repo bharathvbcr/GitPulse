@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What each terminal session has been doing lately, for anything that wants
  * to watch an agent without looking at its terminal — the task's Agents pane.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Formal state-machine model and runtime invariant verifier for multi-agent
 //! `Waylode` worktree campaigns, re-exported from [`waylode_lib::engine::campaign_formal`]
 //! so the CLI (`waylode-worktree`) and MCP server (`waylode-mcp`) share one

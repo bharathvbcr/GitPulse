@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // ft-038e6ba5: a failed or pending task-catalog read must not look like an
 // empty catalog. The panel used to keep repoTasks = [] after a failed read and
 // pass it to the batch import, which then re-created every existing task.

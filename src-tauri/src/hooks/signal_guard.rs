@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The signal blast-radius guard: `command-gate`'s check on Bash commands that
 //! send signals.
 //!

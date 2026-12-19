@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one parser that turns raw PTY bytes into attention signals.
 //!
 //! Agent CLIs do not have a private channel to their terminal: everything they

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live end-to-end integration test exercising the real Go `gitpulse-relay`
 //! binary alongside Rust `wayloded`, `waylode-protocol`, `HostNoiseManager`,
 //! `RevocationCache`, `ApprovalBroker`, and `SteeringIngressGate` over real

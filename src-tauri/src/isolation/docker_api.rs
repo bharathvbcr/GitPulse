@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3: OCI CLI engine adapter for Docker, Podman, Kiri, OrbStack, Colima, and Rancher Desktop.
 //!
 //! Enforces:

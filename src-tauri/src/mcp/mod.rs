@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! MCP protocol surface for `gitpulse-mcp`.
 //!
 //! Speaks [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28)

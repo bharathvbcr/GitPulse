@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Runs `harness/terminal-scroll.html` in headless Chrome or in the system
  * WKWebView and prints, per arm, how a terminal scrolls through a 5,000-row

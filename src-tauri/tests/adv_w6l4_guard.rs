@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W6-L4 adversarial review of `tests/str_tail_slices.rs` (ft-181d43a9).
 //!
 //! The attacks run against the guard's real scanner (`tests/common/slice_guard.rs`). Tests named

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { derived, type Readable } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
 import { formatTimestamp, timestampTitle } from "./timestampStyle";

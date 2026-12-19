@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Offline workspace archive export, import, and host-path rebinding.
 //!
 //! Enables migrating Waylode VM state (`workbench.sqlite`, `ledger.sqlite`,

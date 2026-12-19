@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one teardown every way out of the app runs.
 //!
 //! Quitting from the menu, the Dock or a logout ends in `RunEvent::Exit`; a

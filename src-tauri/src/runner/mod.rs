@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Remote runners: BYOK OpenSSH machines & ephemeral Cloud VMs that take an
 //! agent session and send their work back cleanly through a local quarantine ref.
 //!

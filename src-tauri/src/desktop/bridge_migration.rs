@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bridge release migration handoff for core `GitPulse`.
 //!
 //! Writes an atomic `0600` receipt at `~/.config/waylode/migration-state.json`

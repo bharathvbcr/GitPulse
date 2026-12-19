@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Automated cross-repo edition & UI parity check between GitPulse (Primary OSS)
  * and GitPulse-labs (Labs), modeled on `scripts/check-schema-parity.mjs`.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opening a repository is the whole setup — proved against the real `devmap`.
 //!
 //! The unit tests behind this drive stub binaries, which is the right way to

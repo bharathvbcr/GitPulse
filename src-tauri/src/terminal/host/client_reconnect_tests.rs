@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reconnect tests for the host client, in a `*_tests.rs` file so the
 //! repository scans (`tests/supervised_threads.rs`, the sleep list in
 //! `tests/hermetic_contract.rs`) read them as test code.

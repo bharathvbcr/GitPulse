@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Comprehensive unit & integration tests for `crate::remote::*`,
 //! delegating all protocol crypto, Noise IK, sliding replay window, cert,
 //! revocation, approval, and steering verification to `waylode-protocol`.

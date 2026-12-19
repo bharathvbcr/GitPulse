@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which refs the commit graph is about — the single owner of that answer.
 //!
 //! The graph is read through its labels as much as its lanes, so a lane with

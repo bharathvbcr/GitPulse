@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic canonical JSON serialization and approval-binding digests.
 //!
 //! All platforms (Rust desktop/daemon, Go relay, iOS Swift/UniFFI, Android Kotlin/UniFFI)

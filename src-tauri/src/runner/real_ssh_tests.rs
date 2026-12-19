@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A real SSH server for the runner tests that must not use a double.
 //!
 //! [`RealHost`] starts a throwaway Ubuntu 24.04 container (podman) running a real

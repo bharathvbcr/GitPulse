@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Byte caps for what the ledger stores and what a page of it carries.
 //!
 //! Two different bounds live here because they answer one question, "how much

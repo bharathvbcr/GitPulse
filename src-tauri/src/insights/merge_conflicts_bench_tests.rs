@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Benchmark, not a correctness test: what one pair costs
 //! `gitpulse_merge_conflicts`, on a repository of 2,000 tracked files. Run by
 //! name, `cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Catching up on what happened while GitPulse was not watching.
 //!
 //! Correctness never depends on residency. Two sources are replayed on repo

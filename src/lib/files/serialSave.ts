@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export interface KeyedSerialQueue {
   run<T>(key: string, operation: () => Promise<T>): Promise<T>;
   /** Waits for the accepted operations on one key, a key set, or every key. */

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::a2a::{
     clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
     WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,

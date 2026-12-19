@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The user-clicked commit-graph write (Owner Decision 3): what a click does,
 //! what refuses it, what bounds it, and that nothing else can reach it.
 

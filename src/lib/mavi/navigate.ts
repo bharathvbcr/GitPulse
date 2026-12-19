@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Every way into Mavi from elsewhere in the app goes through here, so a
  * toast, the palette, the dock and the Live pulse column all land the same

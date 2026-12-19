@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Why the socket did not take a report: the closed set the reply carries.
 //!
 //! One enum owns every refusal, whether it comes from parsing (a report that is

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The environment variables that say a process runs under an agent.
 //!
 //! One owner for the names, so the places that strip them from a child and the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Compact little-endian columnar binary framing (`GPBG` v1) for commit graphs.
 //!
 //! Replaces JSON serialization of `CommitGraphPayload` (and per-row

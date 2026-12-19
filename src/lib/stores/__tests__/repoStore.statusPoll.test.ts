@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A status poll that keeps failing must say so. It used to swallow every
  * rejection, so a repository whose `git status` had stopped answering showed

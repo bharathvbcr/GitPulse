@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Adversarial coverage for the EXTRACTION_SCHEMA_VERSION parity row
 // (ft-576fb6dc). The cases marked BREAK were `it.fails` until they were fixed.
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";

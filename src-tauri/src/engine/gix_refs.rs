@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-process `for-each-ref`, `remote`, and `symbolic-ref` reads via `gix_pool`.
 //!
 //! Replaces hot subprocess reads across `git_reader`, `worktree`, and `remotes`

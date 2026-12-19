@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Every deny path of the fail-closed gate proxy, plus the happy path.
 //!
 //! The Mac-side signer lives here only because T-22 (the real signer) is a

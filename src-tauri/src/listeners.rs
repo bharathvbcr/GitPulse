@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Who owns the TCP listener behind a loopback connection.
 //!
 //! The neutral owner of the socket-table scan: `ai::http` asks it before it

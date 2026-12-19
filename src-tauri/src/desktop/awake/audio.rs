@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CoreAudio output muting and device-reconnect restoration for Keep Awake.
 //!
 //! When the MacBook lid closes, Waylode mutes the active audio output(s) and

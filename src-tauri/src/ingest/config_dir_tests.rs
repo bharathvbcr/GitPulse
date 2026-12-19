@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Transcripts under every Claude configuration directory, not only one.
 //!
 //! A person with several accounts keeps one directory per account

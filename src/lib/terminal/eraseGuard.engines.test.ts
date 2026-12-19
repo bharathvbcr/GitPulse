@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Input the guard must never eat. Each case is one an earlier version
  * dropped or doubled, checked against @xterm/xterm 6.0.0's own source:

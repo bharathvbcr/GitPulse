@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Manvi policy approval ticket transport (Opus §4 & R9).
 //!
 //! **Manvi remains the policy authority.** Waylode transports Manvi policy

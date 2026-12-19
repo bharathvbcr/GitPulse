@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Centralized Waylode directory layout (`PathLayout`) with Linux XDG separation.
 //!
 //! Three distinct roots separate user configuration, durable mutable state, and

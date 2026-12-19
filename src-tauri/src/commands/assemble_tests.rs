@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::engine::resolve_repo;
 use crate::graph::{MAINLINE_COLOR, MAINLINE_COLUMN};

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What a live terminal is doing, as `cmd_terminal_context` reports it, and
  * the two decisions made from it: where a tab opened beside it starts, and

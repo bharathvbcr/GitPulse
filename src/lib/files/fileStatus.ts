@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Working-tree status decorations and dashboard aggregates. Porcelain v1
  * codes are two characters (`XY`); untracked is `??`. Classification is

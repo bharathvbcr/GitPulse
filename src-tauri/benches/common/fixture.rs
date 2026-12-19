@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic fixtures, built once per run in a temp directory.
 //!
 //! Every fixture is a function of its arguments alone: file names, contents,

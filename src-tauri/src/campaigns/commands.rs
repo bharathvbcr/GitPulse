@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! IPC command adapters for Campaign DAGs and Replay Bundles.
 //!
 //! Declared `#[allow(dead_code)] pub async fn cmd_*` matching the Wave-3 IPC

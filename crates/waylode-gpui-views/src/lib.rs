@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Stage 3 native GPUI views for Waylode.
 //!
 //! This crate is intentionally isolated from `src-tauri/Cargo.toml` until owner

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { createHash, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
 import path from "node:path";
 import { expectedStagedNames, expectedUploadNames, signedInstallerNames, updateMetaName } from "./check-release-assets.mjs";

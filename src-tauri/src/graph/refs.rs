@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Ref decorations: which branches, tags and HEAD point at which commit.
 //!
 //! The graph is read as much through its labels as through its lanes — a lane

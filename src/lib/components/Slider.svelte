@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts" module>
   /** Decimal places `n` needs, up to the 12 a double holds exactly enough for a slider step. */
   function decimalsOf(n: number): number {

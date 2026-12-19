@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { safeText } from "../terminal/agentPromptText";
 import type { HealthTone } from "./summary";
 import type { AuditCoverage } from "./types";

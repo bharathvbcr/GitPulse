@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // ft-038e6ba5: wiring that has no mountable harness, pinned at the source.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";

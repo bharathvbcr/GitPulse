@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Runs `harness/terminal-glass.html` in headless Chrome or in the system
  * WKWebView and prints, per arm, how many runs left the WebGL terminal

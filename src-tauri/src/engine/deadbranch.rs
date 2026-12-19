@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deadbranch engine - safe stale branch cleanup, squash/rebase merge detection,
 //! pre-deletion backups, and restoration for GitPulse.
 //!

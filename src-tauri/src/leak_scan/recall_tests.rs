@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Recall of the commit secret scan, measured against Kingfisher and
 //! Betterleaks on one corpus.
 //!

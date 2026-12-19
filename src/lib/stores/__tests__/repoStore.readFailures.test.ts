@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // ft-038e6ba5: reads that fail must not look like empty or successful ones.
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What "send to agent" puts in front of an agent for a selection of a file:
  * a reference to it (`@path#Lx-Ly`), or the lines themselves in a fenced block.

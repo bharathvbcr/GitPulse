@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Policy verdicts: the harness's decision, rendered for a Git client.
 //!
 //! The one rule this module exists to keep is that a check which could not run

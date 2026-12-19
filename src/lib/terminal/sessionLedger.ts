@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Frontend client and reactive store for the durable backend session ledger
  * (`src-tauri/src/terminal/session_ledger.rs`, S2-03 & S2-05).

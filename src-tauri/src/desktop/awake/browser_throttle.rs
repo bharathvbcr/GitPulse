@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Chromium-based browser occlusion-throttling detection and safe relaunch.
 //!
 //! Scans running Chromium, Arc, Brave, Edge, Vivaldi, and Comet browsers for

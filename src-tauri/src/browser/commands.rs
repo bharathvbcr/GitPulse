@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The browser session commands. Each validates its input here, at the
 //! boundary, then runs on the main thread, where the panes live
 //! (`desktop::on_main_thread`, which also turns a panic there into an error

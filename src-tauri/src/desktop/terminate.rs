@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! AppKit's own quit requests: the app menu's Quit item (Cmd-Q), Dock → Quit,
 //! a Quit Apple event (`osascript -e 'quit app id "dev.vbcr.waylode"'`),
 //! and logout or restart.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one gate between the webview and "hand this path to the OS".
 //!
 //! Opening a path with its default application is the single most powerful

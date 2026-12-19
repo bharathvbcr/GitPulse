@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Remote control plane host modules for `wayloded --relay`.
 //!
 //! All Noise `IK` E2EE, 1024-bit sliding replay windows, Ed25519 WS signing,

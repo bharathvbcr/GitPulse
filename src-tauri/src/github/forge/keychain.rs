@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Non-interactive OS Keychain credential lookup for multi-forge and tracker tokens.
 //!
 //! Never triggers interactive OS unlock dialogs (guarded by

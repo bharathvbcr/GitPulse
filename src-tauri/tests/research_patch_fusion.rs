@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Headless-compatible integration tests for Study 007 (`research-patch-fusion`).
 //!
 //! Runs with `cargo test --no-default-features --features research-patch-fusion --test research_patch_fusion`.

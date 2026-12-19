@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! File saves must not modify other names sharing a destination inode.
 use waylode_lib::engine::git_cli::sandbox_write;
 mod common;

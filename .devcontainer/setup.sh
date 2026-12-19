@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # System and toolchain setup for the GitPulse dev container.
 #
 # Mirrors the Linux dependency list in ci.yml and CONTRIBUTING.md, plus the two

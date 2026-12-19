@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic stall, retry-loop, edit-oscillation, and scope-drift watchdog.
 //!
 //! Pure, zero-LLM, bit-for-bit deterministic evaluation backed by `BTreeMap` and

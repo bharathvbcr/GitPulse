@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end integration tests for `gitpulse_sessions` over `gitpulse-mcp`.
 //!
 //! Spawns real OS fake-agent processes (`claude` and `codex` copies of this

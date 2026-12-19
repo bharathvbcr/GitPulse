@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3: Container backend abstraction, runtime probing, bounded CLI runner, and safety invariants.
 //!
 //! All container backends MUST enforce:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Claude Code's `WorktreeCreate` / `WorktreeRemove`, end to end: the plugin's
 //! launcher (`plugins/gitpulse/hooks/gitpulse-worktree.sh`) running the real
 //! `gitpulse-hook` binary, as the shipped manifest does.

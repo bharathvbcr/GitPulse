@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Posting a task's verification verdict to GitHub as a commit status
  * (`devcouncil/verify`) and, when asked, a pull-request comment, through the

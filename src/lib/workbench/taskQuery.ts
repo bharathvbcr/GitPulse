@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The task search language — one parser for the Tasks board, the archive
  * dock and (through `repositoryMatches`) the navigator's find box.

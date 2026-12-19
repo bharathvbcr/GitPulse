@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // The headless build (`--no-default-features`) compiles the whole library but not the
 // desktop shell that calls much of it, so a lot is unreachable there by design.
 #![cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]

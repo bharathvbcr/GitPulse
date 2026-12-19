@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Local client tunnel over strict SSH (`runner::ssh` / `ViaTransport::Ssh`)
 //! driving remote `waylode daemon --serve-stdio` sessions with request-ID
 //! multiplexing, bounded timeouts, and exponential reconnect on transient drops.

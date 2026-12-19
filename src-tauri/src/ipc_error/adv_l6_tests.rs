@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of lane L6 (the commit graph's helper thread), restated
 //! for the typed command error: the refusal crosses the join in the error
 //! itself, so there is no hand-back to forget, leak or duplicate.

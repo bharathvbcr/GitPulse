@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `host-relief.v1.json`: what the pressure-relief supervisor is doing, as a
 //! file any GitPulse process can read.
 //!

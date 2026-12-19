@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Parity and edge-case oracle comparing GitPulse's in-process `gix` status
 //! (`engine::gix_status::porcelain_v1_z_for_test`) against
 //! `git -c core.fsmonitor=false -c core.quotepath=off status --porcelain=v1 -u -z`.

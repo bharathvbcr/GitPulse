@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Startup boot latency benchmark: compares both
 //! 1. Baseline synchronous pre-WebView disk setup (`ModRegistry::load` +
 //!    `repository_trust::migrate_store`) vs. deferred setup (`ModsState::empty_at`).

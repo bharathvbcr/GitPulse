@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The workbench half of the agent-output review gate: which run an attempt
 //! branch belongs to, what has been decided about the range it would land, and
 //! recording a person's decision. The Git half and the gate itself are in

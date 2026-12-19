@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial and stress coverage for the language-aware coverage scanner.
 //!
 //! Regression tests below are marked REGRESSION GUARD: each encodes a bug

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Built-in headless/live PTY benchmark harness (`--local-pty-bench --bench-runs <N> --agent`).
 //!
 //! Spawns a real OS PTY via `portable-pty` per run with a real child process

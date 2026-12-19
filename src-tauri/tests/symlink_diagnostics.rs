@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Regressions from the diagnostics report: Git entries and filesystem targets
 //! have different semantics. Real Git fixtures prove the distinction.
 mod common;

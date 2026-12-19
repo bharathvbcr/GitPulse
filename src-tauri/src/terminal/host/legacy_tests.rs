@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The legacy client against hosts that misbehave in every way a real one can,
 //! and against a real protocol-4 host. `PROTOCOL` is 4 today, so "the current
 //! protocol" is a parameter here: a socket named `ptyd-v4.sock` is the previous

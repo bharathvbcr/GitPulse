@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Minimal, stable FFI / UniFFI-ready surface (Opus M4).
 //!
 //! Deliberately flat primitive/string/byte signatures so this module can be

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { invoke } from "../ipc/invoke";
 import type { LaunchPreflightParams, LaunchPreflightVerdict } from "./preflightTypes";
 import type { CollisionRisk, InsightsSnapshot, McpInfo } from "./types";

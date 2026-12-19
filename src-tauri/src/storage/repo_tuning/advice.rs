@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Recommendations and the apply plan, on top of the detector's report.
 //!
 //! Everything here is pure: a report and the git version in, offers and plans

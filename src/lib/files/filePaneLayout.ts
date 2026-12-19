@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export const FILE_EXPLORER_WIDTH = 288;
 export const FILE_DASHBOARD_WIDTH = 320;
 export const FILE_EDITOR_MIN_WIDTH = 420;

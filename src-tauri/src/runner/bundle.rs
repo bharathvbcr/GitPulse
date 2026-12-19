@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Pure local git/bundle/scratch-fetch and quarantine review primitives for `runner/`.
 //!
 //! Self-contained Primary implementation with zero edition feature-gating

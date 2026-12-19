@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The sampling thread: one tick every [`CADENCE_MS`], in the app process.
 //!
 //! Each tick elects (or keeps) the writer, samples the host and the process

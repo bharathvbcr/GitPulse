@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The graph's revision token: a reload that nothing has changed is answered
 //! without a history walk, lane solve or row on the wire, and the token never
 //! answers for a state or a view it was not issued for.

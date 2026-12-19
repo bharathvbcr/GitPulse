@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One budget for the whole catch-up, and one flight per repository.
 //!
 //! The pass's five-second deadline used to be polled only by the transcript

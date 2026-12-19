@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { debounce, type Debounced } from "../async/debounce";
 import { invalidateSharedReads } from "../ipc/invoke";
 import { createForegroundBinding, readHiddenDocument } from "../runtime/foreground";

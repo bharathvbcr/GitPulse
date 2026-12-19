@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Linked-worktree support.
 //!
 //! AI coding agents parallelize by checking a task out into its own worktree,

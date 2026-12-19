@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native GPUI replacement for `LappiSettings.svelte`.
 //!
 //! Preserves the exact two-switch privacy contract of Waylode's Lappi settings:

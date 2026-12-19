@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Read-only view of the harness's grant ledger.
 //!
 //! A grant is how a soft denial becomes an allow: someone argued for a write

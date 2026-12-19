@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `Host::knows` against a terminal host that is hung, not yet adopted, or
 //! has reported an exit. The host here is a fake on a real socket: the real
 //! `server::serve` answers too promptly to be hung on demand.

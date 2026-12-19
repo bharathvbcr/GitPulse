@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The `Handler` wrapper. Every method of `vte::ansi::Handler` is forwarded to
 //! the engine (the trait gives each a no-op default, so a method missed here
 //! would silently drop behaviour; `tests/forwarding_contract.rs` pins the list

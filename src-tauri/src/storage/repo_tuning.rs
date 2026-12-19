@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Repository tuning advisor: a read-only detector, measured thresholds, and
 //! the plan for the one user-clicked action that may write git config.
 //!

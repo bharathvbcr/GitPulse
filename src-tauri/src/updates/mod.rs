@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opt-in release check for Waylode itself.
 //!
 //! This module answers one question — "is there a newer published Waylode

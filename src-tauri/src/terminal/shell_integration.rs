@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Optional shell-integration bootstrap (`OSC 7` working-directory reporting and
 //! `OSC 133` FinalTerm semantic prompt/command/exit markers) for interactive
 //! `zsh`, `bash`, and `fish` sessions spawned by Waylode.

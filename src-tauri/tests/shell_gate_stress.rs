@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial stress for the two things this audit changed: the shell-open
 //! containment gate, and the char-boundary class that crashed the app.
 //!

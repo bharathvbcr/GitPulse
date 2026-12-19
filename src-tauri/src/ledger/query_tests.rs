@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Filtered, ordered ledger reads: every filter is served by an index, a
 //! newest-first read stops at its limit, and the page says whether more follow.
 

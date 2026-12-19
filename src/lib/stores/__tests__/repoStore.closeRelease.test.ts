@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Three routes close tabs (closeTab, closeOtherTabs, closeTabsToTheRight).
  * Each must end in the one release routine: the per-tab records the hydrate,

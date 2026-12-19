@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Study 007 research prototype: deterministic edit-atom patch fusion with
 //! quarantined tree materialization and opt-in cross-candidate verification.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The unix sockets GitPulse listens on, and the one way to bind them.
 //!
 //! Two endpoints live in the profile directory: the agent hook bridge

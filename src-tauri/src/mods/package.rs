@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::schema::{is_safe_relative_path, validate_manifest_json, ModManifest};
 use crate::engine::git_writer::{CloneOptions, GitWriter};
 use std::fs;

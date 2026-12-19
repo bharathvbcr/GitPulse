@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Measures what the WebGL hold buys on a show (`gpuRenderer.ts`): the time
  * from a hidden terminal becoming visible to its first draw, with the context

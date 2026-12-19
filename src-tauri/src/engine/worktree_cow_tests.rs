@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What `try_add_worktree_cow_macos` may clone and what git must check out.
 //!
 //! A clone is only right when the donor's working-tree bytes are exactly what

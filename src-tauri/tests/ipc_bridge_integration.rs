@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end coverage of the IPC bridge itself.
 //!
 //! Every other test calls command functions directly, which skips the part the

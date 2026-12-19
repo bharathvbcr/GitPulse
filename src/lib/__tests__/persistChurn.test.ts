@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // ft-0ff882a6: synchronous persistence per console.warn, and per unchanged patch.
 // The first two cases are the second audit's reproductions, kept verbatim in
 // what they assert; against the unmodified code they reported 100 writes and

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import BlameViewer from "../src/lib/components/BlameViewer.svelte";
   import RepoMapPanel from "../src/lib/components/RepoMapPanel.svelte";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end headless integration tests for the DevMap merge-queue planner
 //! wired into `LandQueueRegistry` and the `waylode-mcp` server.
 

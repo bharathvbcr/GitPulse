@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Overview has one overall load deadline, including every secondary probe. */
 export const WORK_TIMEOUT_MS = 20_000;
 

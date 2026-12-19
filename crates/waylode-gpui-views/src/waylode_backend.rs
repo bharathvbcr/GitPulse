@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Production [`LappiBackend`] adapter backed by `waylode_lib`.
 //!
 //! Reads live Lappi telemetry (`LAPPI_COLLECT=0`, local socket path, and

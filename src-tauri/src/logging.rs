@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use serde::Serialize;
 use std::collections::VecDeque;

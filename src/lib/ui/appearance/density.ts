@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The global density preference (design language §7): three steps, stamped on
  * `html[data-density]` and read by the `--gp-row-h` / `--gp-header-h` /

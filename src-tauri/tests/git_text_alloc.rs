@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! F-10: captured git output that is valid UTF-8 is decoded in place.
 //!
 //! Counts the bytes the calling thread allocates, so a test can say whether a

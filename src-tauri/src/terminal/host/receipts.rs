@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Each session's start and exit, on disk, until an app has recorded the exit.
 //!
 //! The host outlives the app; an agent can finish while no app is running. Its

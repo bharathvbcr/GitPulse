@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse-hook notify` as a process: what it does with stdin.
 //!
 //! These run the real binary against a socket that records what it is sent.

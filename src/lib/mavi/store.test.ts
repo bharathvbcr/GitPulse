@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Mavi store against a fake host. The host's own rules (one live thread
  * per worktree, phases, sequence numbers) are the Rust side's to test; this

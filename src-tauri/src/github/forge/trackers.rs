@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! External issue tracker importers (**Linear GraphQL** & **Jira REST v3**) mapped into
 //! Waylode's workbench task-board **schema 17** (`work_items` + `work_issue_sync` + `work_outbox`).
 //!

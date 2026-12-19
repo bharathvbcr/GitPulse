@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded file claims for one repository.
 //!
 //! A claim says who intends to edit a path, or who the edit hook just let

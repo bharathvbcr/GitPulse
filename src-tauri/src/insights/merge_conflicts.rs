@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Would the lanes' committed work merge? The pairwise `merge-tree` read behind
 //! `gitpulse_merge_conflicts`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wording for host load: what the status bar and the Health section say
  * about the sampler's readings (`stores/hostLoadStore.ts`).

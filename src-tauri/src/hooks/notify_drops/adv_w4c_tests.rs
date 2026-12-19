@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W4c adversary attacks on the drop record's existing-file tightening
 //! (ft-f70ee2bb item 1) and on ctime as the rotation time (item 2).
 //!

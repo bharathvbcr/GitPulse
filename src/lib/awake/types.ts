@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * TypeScript wire contracts and defaults for macOS lid-closed Keep Awake
  * (`src-tauri/src/desktop/awake/model.rs` and `Thermal` in `sysload/sensor.rs`).

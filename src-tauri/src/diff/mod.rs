@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 pub mod conflict;
 mod conflict_fs;
 pub(crate) use conflict_fs::{content_token, write_regular_expecting, Expect, WriteFailure};

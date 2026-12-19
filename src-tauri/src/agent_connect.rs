@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Connect installed coding agents (Claude Code, Codex, Antigravity, Cursor)
 //! to the Waylode MCP server.
 //!

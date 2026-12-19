@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { TaskScope } from "./types";
 
 /** Most ids one `cmd_task_scopes` call accepts; `tasks::MAX_SCOPE_IDS` in Rust. */

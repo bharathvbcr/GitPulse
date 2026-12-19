@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The real `gitpulse-hook`, driven against a `git` that stalls: the hook has
 //! one deadline under the host's timeout and leaves no child behind.
 //!

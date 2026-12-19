@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial: channels in `hooks` that put untrusted text in front of a
 //! reader without going through `alerts::text`, the one owner.
 

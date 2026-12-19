@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The working-tree scan against real repositories: what it reads, what it
 //! leaves to the ignore rules, and that every input it could not read is a
 //! reported skip rather than a clean result.

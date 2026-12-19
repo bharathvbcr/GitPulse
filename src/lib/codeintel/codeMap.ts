@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The one seam through which GitPulse consumes DevCouncil's shared code-map
  * package (vendored at `src-tauri/vendored/devmap-query/assets/code-map/src`).

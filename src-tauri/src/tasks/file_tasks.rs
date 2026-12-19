@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reader for Markdown task briefs kept in a repository's `tasks/` folder.
 //!
 //! A brief is interchange, not storage. The task board renders workbench

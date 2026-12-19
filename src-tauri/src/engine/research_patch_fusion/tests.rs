@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::atoms::{
     apply_atoms_to_content, extract_test_atoms, parse_unified_diff, CandidatePatch,
 };

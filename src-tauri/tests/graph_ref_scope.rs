@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The graph must not draw a lane it cannot name.
 //!
 //! Reproduces the topology that exposed the defect: an agent harness (cmux)

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hook-report protocol as a peer sees it, over the real socket and the
 //! real hub: the reply tells the truth about the report, every refusal carries
 //! a reason from the closed set, and a report's own `seq` orders it.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Portable repository identity anchored in local Git metadata.
 //!
 //! A repository's portable ID (`repo:<uuid-v4>` or `repo:root:<sha256>`) lives

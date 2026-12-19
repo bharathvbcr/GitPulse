@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A child this process spawned must not be running after this process is not.
 //!
 //! Both cases below were measured before they were fixed, and both look

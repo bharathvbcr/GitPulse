@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A confirmation the OS draws, which webview script cannot answer.
 //!
 //! The in-app modals that precede a trust grant or a tool-path change are the

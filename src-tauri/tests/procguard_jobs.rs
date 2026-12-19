@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Windows: a child this process owns must not be running after this process
 //! is not, and a program a person opened must be.
 //!

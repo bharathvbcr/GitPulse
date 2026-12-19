@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Canonical way to hand a repository file to the OS — "open with the default
  * app" and "reveal in the file manager".

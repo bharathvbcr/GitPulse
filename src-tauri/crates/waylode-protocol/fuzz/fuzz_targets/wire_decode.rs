@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Every wire type is decoded from untrusted bytes by serde_json. Decoding must
 //! never panic, and anything that decodes must survive an encode/decode round trip.

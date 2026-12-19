@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Remote management: the "cloud" half of a repository's identity.
 //!
 //! Before this module the client could `fetch`, `pull` and `push`, but could

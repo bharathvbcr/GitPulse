@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Context one Mavi thread shares with another, so two conversations running
  * side by side can build on each other without the reader copying text

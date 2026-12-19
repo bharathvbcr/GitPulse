@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-ptyd` — the process that holds Waylode's terminals.
 //!
 //! On Unix the app starts it unconditionally (in a session of its own) and

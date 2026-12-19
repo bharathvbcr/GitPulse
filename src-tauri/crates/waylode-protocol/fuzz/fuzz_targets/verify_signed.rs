@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The signed-approval and signed-steering verifiers take JSON text from the
 //! network. They must never panic, and they must accept nothing but the genuine

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { invoke } from "../ipc/invoke";
 import { copyText } from "../desktop/clipboard";
 import { APP_BUILD_ID, APP_VERSION, formatDiagnosticFailure, redactDiagnosticText } from "../diagnostics/diagnostics";

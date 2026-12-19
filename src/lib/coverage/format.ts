@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export function coverageBarColor(percentage: number): string {
   const pct = Number.isFinite(percentage) && percentage >= 0 ? percentage : 0;
   if (pct >= 80) return "rgb(var(--c-ok))";

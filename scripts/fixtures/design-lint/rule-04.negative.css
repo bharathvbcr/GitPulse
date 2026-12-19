@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 /* Token definitions own their literal; masks are alpha, not paint. */
 :root {
   --c-bg: rgb(11 14 23);

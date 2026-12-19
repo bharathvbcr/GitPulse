@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial round 2 against the typed command error (ft-5c1313c9, then
 //! ft-b595921a). Each test pins a defect found by review of the thread-local
 //! record this replaced, restated for the error that now carries its own kind:

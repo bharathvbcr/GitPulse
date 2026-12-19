@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 /* The tokens are defined with literals; the rules that use them do not repeat them. */
 :root {
   --gp-dur-fast: 140ms;

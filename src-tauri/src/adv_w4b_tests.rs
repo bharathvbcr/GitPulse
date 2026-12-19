@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for lane W4b (the macOS background band entered in the
 //! child before exec, ft-b597add5). Test-only.
 //!
