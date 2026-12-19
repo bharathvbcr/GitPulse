@@ -9,6 +9,7 @@ pub mod docker_api;
 pub mod effective;
 pub mod egress_proxy;
 pub mod git_boundary;
+pub mod landlock;
 pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
