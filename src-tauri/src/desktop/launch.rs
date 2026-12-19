@@ -79,7 +79,7 @@ pub enum Launch {
 /// Decides this launch's role. Call first thing in `run`, on the main thread,
 /// before Tauri touches AppKit.
 pub fn establish() -> Launch {
-    let Some(dir) = crate::tool_config::default_config_dir() else {
+    let Some(dir) = crate::path_layout::runtime_dir() else {
         log::error!(target: "desktop", "single-instance guard did not run: the profile directory cannot be resolved");
         return unless_already_running();
     };

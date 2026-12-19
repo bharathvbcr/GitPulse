@@ -1753,7 +1753,7 @@ mod tests {
             .set("HOME", home.path())
             .remove("XDG_CONFIG_HOME")
             .remove("XDG_CACHE_HOME");
-        let config = crate::tool_config::default_config_dir().expect("config dir");
+        let config = crate::path_layout::config_dir().expect("config dir");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
         let state = WorkbenchState(std::sync::Arc::new(Inner::default()));

@@ -1,0 +1,2152 @@
+//! Offline workspace archive export, import, and host-path rebinding.
+//!
+//! Enables migrating Waylode VM state (`workbench.sqlite`, `ledger.sqlite`,
+//! `terminal-sessions.v1.jsonl`, `stack_lease.json` + `base.sqlite`,
+//! `devmap.sqlite`, and `repository-trust-v1/` records) across VM rebuilds or
+//! root-path moves completely offline with zero network calls and zero Labs
+//! entitlement checks.
+//!
+//! All rewrites are staged in a private temporary directory, validated for
+//! schema compatibility, checksums, SQLite integrity, and private directory
+//! ownership, and swapped into place atomically only after every check passes.
+
+use devmap_extract::paths::stack_lease_path;
+use devmap_query::stacked::{FileRecord, StackLease, STACK_FORMAT_VERSION};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Current portable archive manifest format version.
+pub const ARCHIVE_FORMAT_VERSION: u32 = 1;
+const MANIFEST_ENTRY_NAME: &str = "manifest.json";
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SUPPORTED_WORKBENCH_VERSION: i64 = 19;
+const EXPECTED_TERMINAL_LEDGER_VERSION: u64 = 1;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// Public options and reports
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    pub repo_root: PathBuf,
+    pub config_dir: PathBuf,
+    pub output_archive: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportReport {
+    pub ok: bool,
+    pub archive_path: String,
+    pub source_repo_root: String,
+    pub entries_exported: usize,
+    pub total_bytes: u64,
+    pub included_stores: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportOptions {
+    pub archive_path: PathBuf,
+    pub repo_root: PathBuf,
+    pub config_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub ok: bool,
+    pub archive_path: String,
+    pub repo_root: String,
+    pub source_repo_root: String,
+    pub entries_imported: usize,
+    pub restored_stores: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RebindOptions {
+    pub old_root: PathBuf,
+    pub new_root: PathBuf,
+    pub config_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RebindReport {
+    pub ok: bool,
+    pub old_root: String,
+    pub new_root: String,
+    pub workbench_rows_updated: usize,
+    pub ledger_event_rows_updated: usize,
+    pub ledger_snapshot_rows_updated: usize,
+    pub ledger_worktree_keys_updated: usize,
+    pub terminal_rows_updated: usize,
+    pub stack_lease_rebound: bool,
+    pub devmap_stores_rebound: usize,
+    pub trust_repo_grants_restamped: usize,
+    pub trust_legacy_grants_restamped: usize,
+    pub trust_folder_grants_restamped: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Archive manifest types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreKind {
+    WorkbenchSqlite,
+    LedgerSqlite,
+    TerminalSessionsJsonl,
+    StackLeaseJson,
+    StackBaseSqlite,
+    StackBaseCsr,
+    StackDeltaSqlite,
+    DevmapSqlite,
+    TrustRecord,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManifestEntry {
+    pub archive_path: String,
+    pub kind: StoreKind,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaVersions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_writer: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_format: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_sessions: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveManifest {
+    pub format_version: u32,
+    pub exported_at_unix: u64,
+    pub source_repo_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_lease_rel_path: Option<String>,
+    #[serde(default)]
+    pub schema_versions: SchemaVersions,
+    pub entries: Vec<ManifestEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// RAII private staging directory
+// ---------------------------------------------------------------------------
+
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn create(parent: &Path, label: &str) -> Result<Self, String> {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create staging parent {}: {e}", parent.display()))?;
+        let pid = std::process::id();
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".waylode-{label}-{pid}-{seq}"));
+        fs::create_dir(&dir)
+            .map_err(|e| format!("cannot create staging directory {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot restrict staging directory {}: {e}", dir.display()))?;
+        }
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+
+/// Exports all present Waylode workspace stores for `opts.repo_root` and
+/// `opts.config_dir` into a portable, checksum-verified offline archive.
+pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
+    let repo_root = canonicalize_git_repo(&opts.repo_root)?;
+    let repo_root_str = path_to_utf8(&repo_root, "repository root")?;
+
+    let archive_parent = opts
+        .output_archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = StagingDir::create(archive_parent, "export-stage")?;
+
+    let mut manifest = ArchiveManifest {
+        format_version: ARCHIVE_FORMAT_VERSION,
+        exported_at_unix: now_unix_secs(),
+        source_repo_root: repo_root_str.clone(),
+        devmap_rel_path: None,
+        stack_lease_rel_path: None,
+        schema_versions: SchemaVersions::default(),
+        entries: Vec::new(),
+    };
+
+    // Map archive_path -> staged local file path to bundle.
+    let mut staged_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut included_stores: Vec<String> = Vec::new();
+
+    // 1. workbench.sqlite
+    let workbench_src = opts.config_dir.join("workbench.sqlite");
+    if workbench_src.is_file() {
+        let staged = staging.path().join("workbench.sqlite");
+        snapshot_sqlite(&workbench_src, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        let ver = read_workbench_version(&staged)?;
+        manifest.schema_versions.workbench = Some(ver);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "profile/workbench.sqlite".to_string(),
+            kind: StoreKind::WorkbenchSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("profile/workbench.sqlite".to_string(), staged));
+        included_stores.push("workbench.sqlite".to_string());
+    }
+
+    // 2. ledger.sqlite
+    let ledger_src = repo_root.join(".devcouncil").join("ledger.sqlite");
+    if ledger_src.is_file() {
+        let staged = staging.path().join("ledger.sqlite");
+        snapshot_sqlite(&ledger_src, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        let ver = read_sqlite_user_version(&staged)?;
+        manifest.schema_versions.ledger_writer = Some(ver);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "repo/ledger.sqlite".to_string(),
+            kind: StoreKind::LedgerSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("repo/ledger.sqlite".to_string(), staged));
+        included_stores.push("ledger.sqlite".to_string());
+    }
+
+    // 3. terminal-sessions.v1.jsonl
+    let term_src = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+    if term_src.is_file() {
+        let staged = staging.path().join("terminal-sessions.v1.jsonl");
+        fs::copy(&term_src, &staged)
+            .map_err(|e| format!("cannot copy {}: {e}", term_src.display()))?;
+        validate_terminal_sessions_jsonl(&staged)?;
+        manifest.schema_versions.terminal_sessions = Some(EXPECTED_TERMINAL_LEDGER_VERSION);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "profile/terminal-sessions.v1.jsonl".to_string(),
+            kind: StoreKind::TerminalSessionsJsonl,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("profile/terminal-sessions.v1.jsonl".to_string(), staged));
+        included_stores.push("terminal-sessions.v1.jsonl".to_string());
+    }
+
+    // 4. stack_lease.json (+ base.sqlite, optional base.sqlite.csr, optional delta.sqlite)
+    let lease_src = stack_lease_path(&repo_root);
+    if lease_src.is_file() {
+        let lease = StackLease::read_from(&lease_src)
+            .map_err(|e| format!("cannot read stack lease {}: {e}", lease_src.display()))?;
+        manifest.schema_versions.stack_format = Some(lease.format_version);
+        let rel = lease_src
+            .strip_prefix(&repo_root)
+            .map_err(|e| format!("stack lease is not inside repo root: {e}"))?;
+        manifest.stack_lease_rel_path = Some(rel_path_to_posix(rel)?);
+
+        let staged_lease = staging.path().join("stack_lease.json");
+        fs::copy(&lease_src, &staged_lease)
+            .map_err(|e| format!("cannot copy {}: {e}", lease_src.display()))?;
+        let (size_bytes, sha256) = hash_file(&staged_lease)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "repo/stack/stack_lease.json".to_string(),
+            kind: StoreKind::StackLeaseJson,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("repo/stack/stack_lease.json".to_string(), staged_lease));
+
+        let lease_parent = lease_src
+            .parent()
+            .ok_or_else(|| "stack lease has no parent directory".to_string())?;
+        let stack_dir = lease_parent.join("stack");
+        let base_src = stack_dir.join("base.sqlite");
+        if base_src.is_file() {
+            let staged_base = staging.path().join("base.sqlite");
+            fs::copy(&base_src, &staged_base)
+                .map_err(|e| format!("cannot copy {}: {e}", base_src.display()))?;
+            let (size_bytes, sha256) = hash_file(&staged_base)?;
+            if sha256 != lease.base.sha256 {
+                return Err(format!(
+                    "base.sqlite sha256 mismatch during export (expected {}, got {sha256})",
+                    lease.base.sha256
+                ));
+            }
+            devmap_store::seed::verify_staged_integrity(&staged_base)
+                .map_err(|e| format!("base.sqlite failed integrity check: {e}"))?;
+            manifest.entries.push(ManifestEntry {
+                archive_path: "repo/stack/base.sqlite".to_string(),
+                kind: StoreKind::StackBaseSqlite,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push(("repo/stack/base.sqlite".to_string(), staged_base));
+        }
+
+        let csr_src = stack_dir.join("base.sqlite.csr");
+        if csr_src.is_file() {
+            let staged_csr = staging.path().join("base.sqlite.csr");
+            fs::copy(&csr_src, &staged_csr)
+                .map_err(|e| format!("cannot copy {}: {e}", csr_src.display()))?;
+            let (size_bytes, sha256) = hash_file(&staged_csr)?;
+            if let Some(expected_csr) = &lease.csr {
+                if sha256 != expected_csr.sha256 {
+                    return Err(format!(
+                        "base.sqlite.csr sha256 mismatch during export (expected {}, got {sha256})",
+                        expected_csr.sha256
+                    ));
+                }
+            }
+            manifest.entries.push(ManifestEntry {
+                archive_path: "repo/stack/base.sqlite.csr".to_string(),
+                kind: StoreKind::StackBaseCsr,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push(("repo/stack/base.sqlite.csr".to_string(), staged_csr));
+        }
+
+        let delta_src = lease_parent.join("delta.sqlite");
+        if delta_src.is_file() {
+            let staged_delta = staging.path().join("delta.sqlite");
+            snapshot_sqlite(&delta_src, &staged_delta)?;
+            verify_sqlite_integrity(&staged_delta)?;
+            let (size_bytes, sha256) = hash_file(&staged_delta)?;
+            manifest.entries.push(ManifestEntry {
+                archive_path: "repo/stack/delta.sqlite".to_string(),
+                kind: StoreKind::StackDeltaSqlite,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push(("repo/stack/delta.sqlite".to_string(), staged_delta));
+        }
+        included_stores.push("stack_lease.json".to_string());
+    }
+
+    // 5. devmap.sqlite
+    if let Some((devmap_src, rel_posix)) = find_devmap_sqlite(&repo_root) {
+        let staged = staging.path().join("devmap.sqlite");
+        snapshot_sqlite(&devmap_src, &staged)?;
+        devmap_store::seed::verify_staged_integrity(&staged)
+            .map_err(|e| format!("devmap.sqlite failed integrity check: {e}"))?;
+        let ver = read_devmap_schema_version(&staged)?;
+        manifest.schema_versions.devmap = Some(ver);
+        manifest.devmap_rel_path = Some(rel_posix);
+        let (size_bytes, sha256) = hash_file(&staged)?;
+        manifest.entries.push(ManifestEntry {
+            archive_path: "repo/devmap.sqlite".to_string(),
+            kind: StoreKind::DevmapSqlite,
+            size_bytes,
+            sha256,
+        });
+        staged_files.push(("repo/devmap.sqlite".to_string(), staged));
+        included_stores.push("devmap.sqlite".to_string());
+    }
+
+    // 6. repository-trust-v1/
+    let trust_dir = opts.config_dir.join("repository-trust-v1");
+    if trust_dir.is_dir() {
+        let mut names: Vec<String> = Vec::new();
+        for entry_res in fs::read_dir(&trust_dir)
+            .map_err(|e| format!("cannot read trust store {}: {e}", trust_dir.display()))?
+        {
+            let entry = entry_res.map_err(|e| format!("cannot read trust entry: {e}"))?;
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("cannot inspect trust record {name}: {e}"))?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        if !names.is_empty() {
+            let trust_stage_dir = staging.path().join("trust");
+            fs::create_dir_all(&trust_stage_dir)
+                .map_err(|e| format!("cannot create trust staging dir: {e}"))?;
+            for name in names {
+                let src = trust_dir.join(&name);
+                let bytes = fs::read(&src)
+                    .map_err(|e| format!("cannot read trust record {}: {e}", src.display()))?;
+                crate::repository_trust::validate_trust_record_bytes(&name, &bytes)?;
+                let dst = trust_stage_dir.join(&name);
+                fs::write(&dst, &bytes)
+                    .map_err(|e| format!("cannot stage trust record {name}: {e}"))?;
+                let (size_bytes, sha256) = hash_file(&dst)?;
+                let archive_path = format!("profile/repository-trust-v1/{name}");
+                manifest.entries.push(ManifestEntry {
+                    archive_path: archive_path.clone(),
+                    kind: StoreKind::TrustRecord,
+                    size_bytes,
+                    sha256,
+                });
+                staged_files.push((archive_path, dst));
+            }
+            included_stores.push("repository-trust-v1/".to_string());
+        }
+    }
+
+    // Write manifest.json into staging, then pack into a temporary tar archive
+    // beside opts.output_archive and atomically rename into place.
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize archive manifest: {e}"))?;
+    let manifest_path = staging.path().join(MANIFEST_ENTRY_NAME);
+    fs::write(&manifest_path, &manifest_bytes)
+        .map_err(|e| format!("failed to write staged manifest: {e}"))?;
+
+    let tmp_archive = staging.path().join("archive.tar");
+    {
+        let mut out = File::create(&tmp_archive)
+            .map_err(|e| format!("cannot create temporary archive: {e}"))?;
+        write_tar_entry(&mut out, MANIFEST_ENTRY_NAME, &manifest_path)?;
+        for (archive_path, local_path) in &staged_files {
+            write_tar_entry(&mut out, archive_path, local_path)?;
+        }
+        finish_tar(&mut out)?;
+        out.sync_all()
+            .map_err(|e| format!("cannot sync temporary archive: {e}"))?;
+    }
+
+    let total_bytes = fs::metadata(&tmp_archive)
+        .map_err(|e| format!("cannot stat temporary archive: {e}"))?
+        .len();
+    atomic_install_file(&tmp_archive, &opts.output_archive, Some(0o600))?;
+
+    Ok(ExportReport {
+        ok: true,
+        archive_path: opts.output_archive.to_string_lossy().into_owned(),
+        source_repo_root: repo_root_str,
+        entries_exported: manifest.entries.len(),
+        total_bytes,
+        included_stores,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+
+/// Verifies archive checksums and SQLite integrity in a private staging
+/// directory, then atomically installs the restored workspace stores onto the
+/// destination VM. Leaves live state untouched if any check fails.
+pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
+    let repo_root = canonicalize_git_repo(&opts.repo_root)?;
+    let repo_root_str = path_to_utf8(&repo_root, "repository root")?;
+
+    let stage_parent = opts
+        .config_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = StagingDir::create(stage_parent, "import-stage")?;
+
+    // 1. Read & unpack tar archive into staging with strict validation.
+    let extracted = extract_tar_archive(&opts.archive_path, staging.path())?;
+
+    // 2. Parse manifest.json and verify format_version.
+    let manifest_file = extracted
+        .get(MANIFEST_ENTRY_NAME)
+        .ok_or_else(|| "archive is missing manifest.json".to_string())?;
+    let manifest_meta =
+        fs::metadata(manifest_file).map_err(|e| format!("cannot stat extracted manifest: {e}"))?;
+    if manifest_meta.len() > MAX_MANIFEST_BYTES {
+        return Err("archive manifest.json exceeds maximum allowed size".to_string());
+    }
+    let manifest_bytes =
+        fs::read(manifest_file).map_err(|e| format!("cannot read extracted manifest: {e}"))?;
+    let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("corrupt archive manifest.json: {e}"))?;
+    if manifest.format_version != ARCHIVE_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported archive format_version {} (expected {ARCHIVE_FORMAT_VERSION})",
+            manifest.format_version
+        ));
+    }
+
+    // 3. Verify every manifest entry exists, matches size + sha256, and there
+    //    are no unmanifested extra files in the archive.
+    let mut expected_paths: HashSet<&str> = HashSet::with_capacity(manifest.entries.len() + 1);
+    expected_paths.insert(MANIFEST_ENTRY_NAME);
+    for entry in &manifest.entries {
+        if !expected_paths.insert(entry.archive_path.as_str()) {
+            return Err(format!(
+                "duplicate manifest entry for {}",
+                entry.archive_path
+            ));
+        }
+        let local = extracted
+            .get(&entry.archive_path)
+            .ok_or_else(|| format!("archive is missing manifested file {}", entry.archive_path))?;
+        let (actual_size, actual_sha) = hash_file(local)?;
+        if actual_size != entry.size_bytes {
+            return Err(format!(
+                "size mismatch for {} (manifest {} bytes, actual {} bytes)",
+                entry.archive_path, entry.size_bytes, actual_size
+            ));
+        }
+        if actual_sha != entry.sha256 {
+            return Err(format!(
+                "checksum mismatch for {} (expected {}, got {actual_sha})",
+                entry.archive_path, entry.sha256
+            ));
+        }
+    }
+    for archive_path in extracted.keys() {
+        if !expected_paths.contains(archive_path.as_str()) {
+            return Err(format!("archive contains unmanifested file {archive_path}"));
+        }
+    }
+
+    // 4. Validate integrity and format of every staged store BEFORE touching
+    //    any live destination file.
+    let mut install_plan: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
+    let mut restored_stores: Vec<String> = Vec::new();
+    let mut saw_trust = false;
+    let mut saw_stack = false;
+
+    for entry in &manifest.entries {
+        let staged_path = &extracted[&entry.archive_path];
+        match entry.kind {
+            StoreKind::WorkbenchSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                let ver = read_workbench_version(staged_path)?;
+                if !(1..=MAX_SUPPORTED_WORKBENCH_VERSION).contains(&ver) {
+                    return Err(format!(
+                        "unsupported workbench.sqlite schema version {ver} (supported 1..={MAX_SUPPORTED_WORKBENCH_VERSION})"
+                    ));
+                }
+                let dst = opts.config_dir.join("workbench.sqlite");
+                install_plan.push((staged_path.clone(), dst, Some(0o600), true));
+                restored_stores.push("workbench.sqlite".to_string());
+            }
+            StoreKind::LedgerSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                let ver = read_sqlite_user_version(staged_path)?;
+                if !(1..=crate::ledger::WRITER_VERSION).contains(&ver) {
+                    return Err(format!(
+                        "unsupported ledger.sqlite writer version {ver} (supported 1..={})",
+                        crate::ledger::WRITER_VERSION
+                    ));
+                }
+                let dst = repo_root.join(".devcouncil").join("ledger.sqlite");
+                install_plan.push((staged_path.clone(), dst, None, true));
+                restored_stores.push("ledger.sqlite".to_string());
+            }
+            StoreKind::TerminalSessionsJsonl => {
+                validate_terminal_sessions_jsonl(staged_path)?;
+                let dst = opts
+                    .config_dir
+                    .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                restored_stores.push("terminal-sessions.v1.jsonl".to_string());
+            }
+            StoreKind::StackLeaseJson => {
+                let _ = StackLease::read_from(staged_path)
+                    .map_err(|e| format!("invalid stack_lease.json in archive: {e}"))?;
+                let dst =
+                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
+                install_plan.push((staged_path.clone(), dst, None, false));
+                saw_stack = true;
+            }
+            StoreKind::StackBaseSqlite => {
+                devmap_store::seed::verify_staged_integrity(staged_path)
+                    .map_err(|e| format!("corrupt base.sqlite in archive: {e}"))?;
+                let lease_dst =
+                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
+                let dst = lease_dst
+                    .parent()
+                    .ok_or_else(|| "invalid stack lease destination".to_string())?
+                    .join("stack")
+                    .join("base.sqlite");
+                install_plan.push((staged_path.clone(), dst, Some(0o444), true));
+                saw_stack = true;
+            }
+            StoreKind::StackBaseCsr => {
+                let lease_dst =
+                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
+                let dst = lease_dst
+                    .parent()
+                    .ok_or_else(|| "invalid stack lease destination".to_string())?
+                    .join("stack")
+                    .join("base.sqlite.csr");
+                install_plan.push((staged_path.clone(), dst, Some(0o444), false));
+                saw_stack = true;
+            }
+            StoreKind::StackDeltaSqlite => {
+                verify_sqlite_integrity(staged_path)?;
+                let lease_dst =
+                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
+                let dst = lease_dst
+                    .parent()
+                    .ok_or_else(|| "invalid stack lease destination".to_string())?
+                    .join("delta.sqlite");
+                install_plan.push((staged_path.clone(), dst, None, true));
+                saw_stack = true;
+            }
+            StoreKind::DevmapSqlite => {
+                devmap_store::seed::verify_staged_integrity(staged_path)
+                    .map_err(|e| format!("corrupt devmap.sqlite in archive: {e}"))?;
+                let ver = read_devmap_schema_version(staged_path)?;
+                if ver > devmap_store::CURRENT_SCHEMA_VERSION {
+                    return Err(format!(
+                        "unsupported devmap.sqlite schema version {ver} (max supported {})",
+                        devmap_store::CURRENT_SCHEMA_VERSION
+                    ));
+                }
+                let dst = resolve_devmap_dest(&repo_root, manifest.devmap_rel_path.as_deref())?;
+                install_plan.push((staged_path.clone(), dst, None, true));
+                restored_stores.push("devmap.sqlite".to_string());
+            }
+            StoreKind::TrustRecord => {
+                let file_name = entry
+                    .archive_path
+                    .strip_prefix("profile/repository-trust-v1/")
+                    .ok_or_else(|| format!("invalid trust archive path {}", entry.archive_path))?;
+                if file_name.contains('/') || file_name.is_empty() || file_name.starts_with('.') {
+                    return Err(format!("invalid trust record file name {file_name:?}"));
+                }
+                let bytes = fs::read(staged_path)
+                    .map_err(|e| format!("cannot read staged trust record {file_name}: {e}"))?;
+                crate::repository_trust::validate_trust_record_bytes(file_name, &bytes)?;
+                let dst = opts.config_dir.join("repository-trust-v1").join(file_name);
+                install_plan.push((staged_path.clone(), dst, Some(0o600), false));
+                saw_trust = true;
+            }
+        }
+    }
+
+    if saw_stack {
+        restored_stores.push("stack_lease.json".to_string());
+    }
+    if saw_trust {
+        restored_stores.push("repository-trust-v1/".to_string());
+    }
+
+    // 5. Commit phase: atomically swap all validated staged files into place.
+    for (staged_path, dst_path, mode, is_sqlite) in &install_plan {
+        if *is_sqlite {
+            // If replacing a sealed 0444 base.sqlite, make parent dir writable (it is)
+            // and atomic rename replaces read-only files cleanly on Unix.
+            atomic_install_file(staged_path, dst_path, *mode)?;
+            remove_sqlite_sidecars(dst_path);
+        } else {
+            atomic_install_file(staged_path, dst_path, *mode)?;
+        }
+    }
+
+    Ok(ImportReport {
+        ok: true,
+        archive_path: opts.archive_path.to_string_lossy().into_owned(),
+        repo_root: repo_root_str,
+        source_repo_root: manifest.source_repo_root,
+        entries_imported: manifest.entries.len(),
+        restored_stores,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Rebind
+// ---------------------------------------------------------------------------
+
+/// Rebinds all Waylode workspace stores from `opts.old_root` to `opts.new_root`
+/// (including same-path VM rebuilds where `old_root == new_root`).
+///
+/// Every store rewrite is staged in a private temporary directory, schema-checked,
+/// integrity-checked, and (for trust grants) ownership/permission-checked BEFORE
+/// any live destination file is modified.
+pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
+    if opts.old_root.as_os_str().is_empty() || !opts.old_root.is_absolute() {
+        return Err(format!(
+            "`--old-root` must be an absolute path, got {}",
+            opts.old_root.display()
+        ));
+    }
+    if opts.new_root.as_os_str().is_empty() || !opts.new_root.is_absolute() {
+        return Err(format!(
+            "`--new-root` must be an absolute path, got {}",
+            opts.new_root.display()
+        ));
+    }
+
+    let new_root = canonicalize_git_repo(&opts.new_root)?;
+    let old_root = normalize_lexical_path(&opts.old_root);
+    let old_root_str = path_to_utf8(&old_root, "old root")?;
+    let new_root_str = path_to_utf8(&new_root, "new root")?;
+    let new_common_git_dir = resolve_common_git_dir_offline(&new_root)?;
+
+    let stage_parent = opts
+        .config_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = StagingDir::create(stage_parent, "rebind-stage")?;
+
+    let mut report = RebindReport {
+        ok: false,
+        old_root: old_root_str.clone(),
+        new_root: new_root_str.clone(),
+        workbench_rows_updated: 0,
+        ledger_event_rows_updated: 0,
+        ledger_snapshot_rows_updated: 0,
+        ledger_worktree_keys_updated: 0,
+        terminal_rows_updated: 0,
+        stack_lease_rebound: false,
+        devmap_stores_rebound: 0,
+        trust_repo_grants_restamped: 0,
+        trust_legacy_grants_restamped: 0,
+        trust_folder_grants_restamped: 0,
+    };
+
+    // Pending atomic swaps: (staged_file, live_dst, optional_mode, is_sqlite)
+    let mut staged_swaps: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
+
+    // 1. workbench.sqlite
+    let workbench_live = opts.config_dir.join("workbench.sqlite");
+    if workbench_live.exists() {
+        let staged = staging.path().join("workbench.sqlite");
+        snapshot_sqlite(&workbench_live, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        let updated = rebind_workbench_staged(&staged, &old_root, &new_root, &new_common_git_dir)?;
+        verify_sqlite_integrity(&staged)?;
+        report.workbench_rows_updated = updated;
+        staged_swaps.push((staged, workbench_live, Some(0o600), true));
+    }
+
+    // 2. ledger.sqlite
+    let ledger_live = new_root.join(".devcouncil").join("ledger.sqlite");
+    if ledger_live.exists() {
+        let staged = staging.path().join("ledger.sqlite");
+        snapshot_sqlite(&ledger_live, &staged)?;
+        verify_sqlite_integrity(&staged)?;
+        let counts = rebind_ledger_staged(&staged, &old_root, &new_root)?;
+        verify_sqlite_integrity(&staged)?;
+        report.ledger_event_rows_updated = counts.events_updated;
+        report.ledger_snapshot_rows_updated = counts.snapshots_updated;
+        report.ledger_worktree_keys_updated = counts.worktree_keys_updated;
+        staged_swaps.push((staged, ledger_live, None, true));
+    }
+
+    // 3. terminal-sessions.v1.jsonl
+    let term_live = opts
+        .config_dir
+        .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+    if term_live.exists() {
+        let staged = staging.path().join("terminal-sessions.v1.jsonl");
+        let updated = rebind_terminal_sessions_staged(&term_live, &staged, &old_root, &new_root)?;
+        report.terminal_rows_updated = updated;
+        staged_swaps.push((staged, term_live, Some(0o600), false));
+    }
+
+    // 4. stack_lease.json (+ base.sqlite verification and optional rebind)
+    let lease_live = stack_lease_path(&new_root);
+    let staged_stack = if lease_live.exists() {
+        Some(prepare_rebind_stack_lease(
+            &lease_live,
+            staging.path(),
+            &old_root,
+            &new_root,
+        )?)
+    } else {
+        None
+    };
+
+    // 5. devmap.sqlite (check both canonical .devcouncil/codeintel/ and .devmap/)
+    for (idx, devmap_live) in find_all_devmap_sqlites(&new_root).into_iter().enumerate() {
+        let staged = staging.path().join(format!("devmap-{idx}.sqlite"));
+        snapshot_sqlite(&devmap_live, &staged)?;
+        devmap_store::seed::verify_staged_integrity(&staged)
+            .map_err(|e| format!("devmap.sqlite integrity check failed: {e}"))?;
+        let ver = read_devmap_schema_version(&staged)?;
+        if ver > devmap_store::CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported devmap.sqlite schema version {ver} (max supported {})",
+                devmap_store::CURRENT_SCHEMA_VERSION
+            ));
+        }
+        devmap_store::seed::rebind_staged(&staged, &new_root)
+            .map_err(|e| format!("devmap.sqlite rebind_staged failed: {e}"))?;
+        devmap_store::seed::verify_staged_integrity(&staged)
+            .map_err(|e| format!("rebound devmap.sqlite failed integrity check: {e}"))?;
+        report.devmap_stores_rebound += 1;
+        staged_swaps.push((staged, devmap_live, None, true));
+    }
+
+    // 6. repository-trust-v1/ (staged validation + private ownership check)
+    let trust_root = opts.config_dir.join("repository-trust-v1");
+    let staged_trust =
+        crate::repository_trust::stage_rebind_trust_store(&trust_root, &old_root, &new_root)?;
+    report.trust_repo_grants_restamped = staged_trust.repo_grants_restamped;
+    report.trust_legacy_grants_restamped = staged_trust.legacy_grants_restamped;
+    report.trust_folder_grants_restamped = staged_trust.folder_grants_restamped;
+
+    // -----------------------------------------------------------------------
+    // Atomic commit phase: every validation check above has passed.
+    // -----------------------------------------------------------------------
+    for (staged, live_dst, mode, is_sqlite) in &staged_swaps {
+        atomic_install_file(staged, live_dst, *mode)?;
+        if *is_sqlite {
+            remove_sqlite_sidecars(live_dst);
+        }
+    }
+
+    if let Some(stack_plan) = staged_stack {
+        commit_rebind_stack_lease(stack_plan)?;
+        report.stack_lease_rebound = true;
+    }
+
+    crate::repository_trust::commit_staged_trust_rebind(&trust_root, &staged_trust)?;
+
+    report.ok = true;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Store-specific rebind helpers
+// ---------------------------------------------------------------------------
+
+fn rebind_workbench_staged(
+    staged_db: &Path,
+    old_root: &Path,
+    new_root: &Path,
+    new_common_git_dir: &Path,
+) -> Result<usize, String> {
+    let ver = read_workbench_version(staged_db)?;
+    if !(1..=MAX_SUPPORTED_WORKBENCH_VERSION).contains(&ver) {
+        return Err(format!(
+            "unsupported workbench.sqlite schema version {ver} (supported 1..={MAX_SUPPORTED_WORKBENCH_VERSION}); refusing to rebind"
+        ));
+    }
+
+    let mut conn = Connection::open(staged_db)
+        .map_err(|e| format!("cannot open staged workbench.sqlite: {e}"))?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")
+        .map_err(|e| format!("cannot configure staged workbench.sqlite: {e}"))?;
+
+    // Fail closed if a future schema added unrecognized columns to work_repositories.
+    let cols = read_table_columns(&conn, "work_repositories")?;
+    for col in &cols {
+        if !matches!(col.as_str(), "id" | "revision" | "body" | "identity_key") {
+            return Err(format!(
+                "unrecognized column {col:?} in workbench.sqlite work_repositories; refusing to rebind"
+            ));
+        }
+    }
+
+    let old_git_default = old_root.join(".git");
+    let new_common_str = path_to_utf8(new_common_git_dir, "common git dir")?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("cannot begin workbench transaction: {e}"))?;
+
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, body FROM work_repositories")
+            .map_err(|e| format!("cannot query work_repositories: {e}"))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("cannot read work_repositories: {e}"))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot collect work_repositories: {e}"))?
+    };
+
+    let mut updated = 0usize;
+    let mut seen_identities: HashSet<String> = HashSet::new();
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+
+    for (id, body_str) in rows {
+        let mut body: serde_json::Value = serde_json::from_str(&body_str)
+            .map_err(|e| format!("corrupt JSON in work_repositories row {id}: {e}"))?;
+        let current_identity = body
+            .get("identity_key")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+
+        let next_identity = if let Some(ref ident) = current_identity {
+            if let Some(raw_path) = ident.strip_prefix("local:") {
+                let p = Path::new(raw_path);
+                if p == old_git_default {
+                    Some(format!("local:{new_common_str}"))
+                } else if let Some(rewritten) = rewrite_path_prefix(p, old_root, new_root) {
+                    let s = path_to_utf8(&rewritten, "rewritten identity_key path")?;
+                    Some(format!("local:{s}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let effective = next_identity
+            .as_deref()
+            .or(current_identity.as_deref())
+            .unwrap_or_default()
+            .to_string();
+        if !effective.is_empty() && !seen_identities.insert(effective.clone()) {
+            return Err(format!(
+                "rebind would create duplicate work_repositories.identity_key {effective:?}"
+            ));
+        }
+
+        if let Some(new_ident) = next_identity {
+            if current_identity.as_deref() != Some(new_ident.as_str()) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "identity_key".to_string(),
+                        serde_json::Value::String(new_ident),
+                    );
+                }
+                let encoded = serde_json::to_string(&body)
+                    .map_err(|e| format!("failed to serialize workbench row {id}: {e}"))?;
+                rewrites.push((id, encoded));
+            }
+        }
+    }
+
+    for (id, new_body) in rewrites {
+        tx.execute(
+            "UPDATE work_repositories SET body = ?1 WHERE id = ?2",
+            rusqlite::params![new_body, id],
+        )
+        .map_err(|e| format!("failed to update work_repositories row {id}: {e}"))?;
+        updated += 1;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit workbench rebind: {e}"))?;
+    conn.close()
+        .map_err(|(_, e)| format!("failed to close staged workbench.sqlite: {e}"))?;
+    Ok(updated)
+}
+
+struct LedgerRebindCounts {
+    events_updated: usize,
+    snapshots_updated: usize,
+    worktree_keys_updated: usize,
+}
+
+fn rebind_ledger_staged(
+    staged_db: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<LedgerRebindCounts, String> {
+    let writer_ver = read_sqlite_user_version(staged_db)?;
+    if !(1..=crate::ledger::WRITER_VERSION).contains(&writer_ver) {
+        return Err(format!(
+            "unsupported ledger.sqlite writer version {writer_ver} (supported 1..={}); refusing to rebind",
+            crate::ledger::WRITER_VERSION
+        ));
+    }
+
+    let mut conn = Connection::open(staged_db)
+        .map_err(|e| format!("cannot open staged ledger.sqlite: {e}"))?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(|e| format!("cannot configure staged ledger.sqlite: {e}"))?;
+
+    // Check events schema_version values and fail closed if any unknown version exists.
+    {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT schema_version FROM events")
+            .map_err(|e| format!("cannot inspect events.schema_version: {e}"))?;
+        let versions: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("cannot read events.schema_version: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot collect events.schema_version: {e}"))?;
+        for v in versions {
+            if v != crate::ledger::SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported ledger event schema_version {v} (expected {}); refusing to rebind",
+                    crate::ledger::SCHEMA_VERSION
+                ));
+            }
+        }
+    }
+
+    // Fail closed if events added unrecognized *_path columns.
+    for col in read_table_columns(&conn, "events")? {
+        if col.ends_with("_path") && !matches!(col.as_str(), "repo_path" | "worktree_path") {
+            return Err(format!(
+                "unrecognized path column {col:?} in ledger.sqlite events; refusing to rebind"
+            ));
+        }
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("cannot begin ledger transaction: {e}"))?;
+
+    // Collect every distinct old -> new path pair to recompute fnv1a64 worktree_keys.
+    let mut key_map: BTreeMap<String, String> = BTreeMap::new();
+    let old_root_key = crate::ledger::transcript_key(old_root);
+    let new_root_key = crate::ledger::transcript_key(new_root);
+    if old_root_key != new_root_key {
+        key_map.insert(old_root_key, new_root_key);
+    }
+
+    let mut counts = LedgerRebindCounts {
+        events_updated: 0,
+        snapshots_updated: 0,
+        worktree_keys_updated: 0,
+    };
+
+    // Rewrite events.repo_path and events.worktree_path
+    let event_rows: Vec<(i64, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, repo_path, worktree_path FROM events")
+            .map_err(|e| format!("cannot query ledger events: {e}"))?;
+        let mapped = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| format!("cannot read ledger events: {e}"))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot collect ledger events: {e}"))?
+    };
+
+    for (id, repo_path, worktree_path) in event_rows {
+        let mut new_repo = repo_path.clone();
+        let mut changed = false;
+        if let Some(rewritten) = rewrite_path_prefix(Path::new(&repo_path), old_root, new_root) {
+            let s = path_to_utf8(&rewritten, "rewritten event repo_path")?;
+            if s != repo_path {
+                record_key_mapping(&mut key_map, Path::new(&repo_path), &rewritten);
+                new_repo = s;
+                changed = true;
+            }
+        }
+        let mut new_wt = worktree_path.clone();
+        if let Some(ref wt) = worktree_path {
+            if let Some(rewritten) = rewrite_path_prefix(Path::new(wt), old_root, new_root) {
+                let s = path_to_utf8(&rewritten, "rewritten event worktree_path")?;
+                if s != *wt {
+                    record_key_mapping(&mut key_map, Path::new(wt), &rewritten);
+                    new_wt = Some(s);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            tx.execute(
+                "UPDATE events SET repo_path = ?1, worktree_path = ?2 WHERE id = ?3",
+                rusqlite::params![new_repo, new_wt, id],
+            )
+            .map_err(|e| format!("failed to update ledger event {id}: {e}"))?;
+            counts.events_updated += 1;
+        }
+    }
+
+    // Rewrite pulse_snapshots.repo_path (and fleet / land_identities tables if present)
+    counts.snapshots_updated +=
+        rewrite_repo_path_column(&tx, "pulse_snapshots", old_root, new_root, &mut key_map)?;
+    for table in [
+        "fleet_metrics",
+        "fleet_history",
+        "fleet_languages",
+        "land_identities",
+    ] {
+        if table_exists(&tx, table)? {
+            let _ = rewrite_repo_path_column(&tx, table, old_root, new_root, &mut key_map)?;
+        }
+    }
+
+    // Recompute fnv1a64 worktree_key values across all four cursor/watermark tables.
+    for table in [
+        "transcript_cursors",
+        "reflog_watermarks",
+        "catch_up_state",
+        "transcript_baselines",
+    ] {
+        if table_exists(&tx, table)? {
+            for (old_key, new_key) in &key_map {
+                let sql = format!("UPDATE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
+                let changed = tx
+                    .execute(&sql, rusqlite::params![new_key, old_key])
+                    .map_err(|e| format!("failed to update {table}.worktree_key: {e}"))?;
+                counts.worktree_keys_updated += changed;
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit ledger rebind: {e}"))?;
+    conn.close()
+        .map_err(|(_, e)| format!("failed to close staged ledger.sqlite: {e}"))?;
+    Ok(counts)
+}
+
+fn record_key_mapping(key_map: &mut BTreeMap<String, String>, old_path: &Path, new_path: &Path) {
+    let old_k = crate::ledger::transcript_key(old_path);
+    let new_k = crate::ledger::transcript_key(new_path);
+    if old_k != new_k {
+        key_map.insert(old_k, new_k);
+    }
+}
+
+fn rewrite_repo_path_column(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    old_root: &Path,
+    new_root: &Path,
+    key_map: &mut BTreeMap<String, String>,
+) -> Result<usize, String> {
+    if !table_exists(tx, table)? {
+        return Ok(0);
+    }
+    let distinct: Vec<String> = {
+        let sql = format!("SELECT DISTINCT repo_path FROM {table}");
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|e| format!("cannot query {table}.repo_path: {e}"))?;
+        let mapped = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("cannot read {table}.repo_path: {e}"))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("cannot collect {table}.repo_path: {e}"))?
+    };
+    let mut total = 0usize;
+    for old_val in distinct {
+        if let Some(rewritten) = rewrite_path_prefix(Path::new(&old_val), old_root, new_root) {
+            let new_val = path_to_utf8(&rewritten, "rewritten repo_path")?;
+            if new_val != old_val {
+                record_key_mapping(key_map, Path::new(&old_val), &rewritten);
+                let sql = format!("UPDATE {table} SET repo_path = ?1 WHERE repo_path = ?2");
+                total += tx
+                    .execute(&sql, rusqlite::params![new_val, old_val])
+                    .map_err(|e| format!("failed to update {table}.repo_path: {e}"))?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn validate_terminal_sessions_jsonl(path: &Path) -> Result<(), String> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("corrupt JSONL in {} line {}: {e}", path.display(), idx + 1))?;
+        let ver = val.get("v").and_then(serde_json::Value::as_u64);
+        if ver != Some(EXPECTED_TERMINAL_LEDGER_VERSION) {
+            return Err(format!(
+                "unsupported terminal-sessions.v1.jsonl schema version {ver:?} at line {} (expected {EXPECTED_TERMINAL_LEDGER_VERSION})",
+                idx + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn rebind_terminal_sessions_staged(
+    live_path: &Path,
+    staged_path: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<usize, String> {
+    let content = fs::read_to_string(live_path)
+        .map_err(|e| format!("cannot read {}: {e}", live_path.display()))?;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut updated_rows = 0usize;
+
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "corrupt JSONL in {} line {}: {e}",
+                live_path.display(),
+                idx + 1
+            )
+        })?;
+        let ver = val.get("v").and_then(serde_json::Value::as_u64);
+        if ver != Some(EXPECTED_TERMINAL_LEDGER_VERSION) {
+            return Err(format!(
+                "unsupported terminal-sessions.v1.jsonl schema version {ver:?} at line {} (expected {EXPECTED_TERMINAL_LEDGER_VERSION}); refusing to rebind",
+                idx + 1
+            ));
+        }
+
+        let Some(obj) = val.as_object_mut() else {
+            return Err(format!(
+                "expected JSON object at {} line {}",
+                live_path.display(),
+                idx + 1
+            ));
+        };
+
+        let mut row_changed = false;
+        for field in ["repo_path", "start_dir", "cwd"] {
+            if let Some(current) = obj.get(field).and_then(serde_json::Value::as_str) {
+                if let Some(rewritten) = rewrite_path_prefix(Path::new(current), old_root, new_root)
+                {
+                    let new_str = path_to_utf8(&rewritten, field)?;
+                    if new_str != current {
+                        obj.insert(field.to_string(), serde_json::Value::String(new_str));
+                        row_changed = true;
+                    }
+                }
+            }
+        }
+        if row_changed {
+            updated_rows += 1;
+        }
+        let encoded = serde_json::to_string(&val)
+            .map_err(|e| format!("failed to serialize terminal session row {}: {e}", idx + 1))?;
+        out_lines.push(encoded);
+    }
+
+    let mut rendered = out_lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    fs::write(staged_path, rendered.as_bytes())
+        .map_err(|e| format!("cannot write staged terminal sessions: {e}"))?;
+    Ok(updated_rows)
+}
+
+// ---------------------------------------------------------------------------
+// Stack lease rebinding
+// ---------------------------------------------------------------------------
+
+struct StagedStackRebind {
+    lease_live: PathBuf,
+    base_live: PathBuf,
+    csr_live: Option<PathBuf>,
+    staged_rebound_base: Option<PathBuf>,
+    updated_lease: StackLease,
+}
+
+fn prepare_rebind_stack_lease(
+    lease_live: &Path,
+    staging_dir: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<StagedStackRebind, String> {
+    let mut lease = StackLease::read_from(lease_live)
+        .map_err(|e| format!("cannot read stack lease {}: {e}", lease_live.display()))?;
+    if lease.format_version != STACK_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported stack_lease.json format_version {} (expected {STACK_FORMAT_VERSION})",
+            lease.format_version
+        ));
+    }
+
+    let lease_parent = lease_live
+        .parent()
+        .ok_or_else(|| "stack lease has no parent directory".to_string())?;
+    let stack_dir = lease_parent.join("stack");
+    let base_live = stack_dir.join("base.sqlite");
+    if !base_live.is_file() {
+        return Err(format!(
+            "stack lease {} references missing base.sqlite at {}",
+            lease_live.display(),
+            base_live.display()
+        ));
+    }
+
+    // Verify base.sqlite sha256 matches recorded lease.base.sha256 BEFORE any rebind.
+    let (_, actual_base_sha) = hash_file(&base_live)?;
+    if actual_base_sha != lease.base.sha256 {
+        return Err(format!(
+            "base.sqlite sha256 mismatch (lease expects {}, disk holds {actual_base_sha}); refusing to rebind stack_lease.json",
+            lease.base.sha256
+        ));
+    }
+    devmap_store::seed::verify_staged_integrity(&base_live)
+        .map_err(|e| format!("base.sqlite failed SQLite integrity check: {e}"))?;
+
+    // Verify optional CSR sidecar sha256 if declared in lease.
+    let csr_live = if let Some(ref csr_rec) = lease.csr {
+        let csr_path = stack_dir.join("base.sqlite.csr");
+        if !csr_path.is_file() {
+            return Err(format!(
+                "stack lease declares CSR sidecar but {} is missing",
+                csr_path.display()
+            ));
+        }
+        let (_, actual_csr_sha) = hash_file(&csr_path)?;
+        if actual_csr_sha != csr_rec.sha256 {
+            return Err(format!(
+                "base.sqlite.csr sha256 mismatch (lease expects {}, disk holds {actual_csr_sha})",
+                csr_rec.sha256
+            ));
+        }
+        Some(csr_path)
+    } else {
+        None
+    };
+
+    // Rewrite source_repo_root and worktree_root.
+    let old_source_root = lease.source_repo_root.clone();
+    if let Some(rewritten) =
+        rewrite_path_prefix(Path::new(&lease.source_repo_root), old_root, new_root)
+    {
+        lease.source_repo_root = path_to_utf8(&rewritten, "rewritten source_repo_root")?;
+    }
+    if let Some(rewritten) =
+        rewrite_path_prefix(Path::new(&lease.worktree_root), old_root, new_root)
+    {
+        lease.worktree_root = path_to_utf8(&rewritten, "rewritten worktree_root")?;
+    } else if old_root == new_root {
+        lease.worktree_root = path_to_utf8(new_root, "worktree_root")?;
+    }
+
+    // If source_repo_root changed, devmap-query's `check_lease_matches_base`
+    // compares `lease.source_repo_root` against `generations.repo_root` inside
+    // `base.sqlite`. Rebind a staged copy of `base.sqlite` to the new source
+    // root so `StackedStore::open` admits it cleanly.
+    let staged_rebound_base = if lease.source_repo_root != old_source_root {
+        let staged_base = staging_dir.join("stack-base.sqlite");
+        fs::copy(&base_live, &staged_base)
+            .map_err(|e| format!("cannot stage base.sqlite for rebind: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged_base, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot make staged base.sqlite writable: {e}"))?;
+        }
+        let target_source = PathBuf::from(&lease.source_repo_root);
+        let rebind_root = if target_source.exists() {
+            target_source
+        } else {
+            new_root.to_path_buf()
+        };
+        devmap_store::seed::rebind_staged(&staged_base, &rebind_root)
+            .map_err(|e| format!("failed to rebind staged base.sqlite: {e}"))?;
+        devmap_store::seed::verify_staged_integrity(&staged_base)
+            .map_err(|e| format!("rebound base.sqlite failed integrity check: {e}"))?;
+        let (_, new_sha) = hash_file(&staged_base)?;
+        lease.base.sha256 = new_sha;
+        Some(staged_base)
+    } else {
+        None
+    };
+
+    Ok(StagedStackRebind {
+        lease_live: lease_live.to_path_buf(),
+        base_live,
+        csr_live,
+        staged_rebound_base,
+        updated_lease: lease,
+    })
+}
+
+fn commit_rebind_stack_lease(mut plan: StagedStackRebind) -> Result<(), String> {
+    if let Some(ref staged_base) = plan.staged_rebound_base {
+        atomic_install_file(staged_base, &plan.base_live, Some(0o444))?;
+        remove_sqlite_sidecars(&plan.base_live);
+    }
+
+    // Stat the placed base.sqlite (and optional CSR) AFTER any rename so
+    // ctime_ns, mtime_ns, ino, dev, and len match the live file exactly.
+    let base_file = File::open(&plan.base_live).map_err(|e| {
+        format!(
+            "cannot open placed base.sqlite {}: {e}",
+            plan.base_live.display()
+        )
+    })?;
+    plan.updated_lease.base =
+        compute_file_record(&base_file, plan.updated_lease.base.sha256.clone())?;
+
+    if let (Some(ref csr_live), Some(ref mut csr_rec)) =
+        (&plan.csr_live, &mut plan.updated_lease.csr)
+    {
+        let csr_file = File::open(csr_live)
+            .map_err(|e| format!("cannot open base.sqlite.csr {}: {e}", csr_live.display()))?;
+        *csr_rec = compute_file_record(&csr_file, csr_rec.sha256.clone())?;
+    }
+
+    let bytes = serde_json::to_vec_pretty(&plan.updated_lease)
+        .map_err(|e| format!("failed to serialize stack_lease.json: {e}"))?;
+    atomic_write_bytes(&plan.lease_live, &bytes, None)?;
+    Ok(())
+}
+
+/// Computes `FileRecord` metadata using the exact same platform stat fields as
+/// `devmap_query::stacked::file_record`.
+fn compute_file_record(file: &File, sha256: String) -> Result<FileRecord, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat file for FileRecord: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = |secs: i64, nsec: i64| {
+            u64::try_from(secs)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::try_from(nsec).unwrap_or(0))
+        };
+        Ok(FileRecord {
+            sha256,
+            len: meta.len(),
+            mtime_ns: nanos(meta.mtime(), meta.mtime_nsec()),
+            ctime_ns: nanos(meta.ctime(), meta.ctime_nsec()),
+            ino: meta.ino(),
+            dev: meta.dev(),
+            ino_hi: 0,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let (dev, ino, ino_hi) = devmap_extract::safe_fs::FileIdentity::of_file(file)
+            .map_err(|e| format!("cannot read file identity: {e}"))?
+            .parts();
+        Ok(FileRecord {
+            sha256,
+            len: meta.len(),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            ino,
+            dev,
+            ino_hi,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite & path helpers
+// ---------------------------------------------------------------------------
+
+fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_conn = Connection::open_with_flags(
+        src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open SQLite store {}: {e}", src.display()))?;
+    src_conn
+        .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| format!("cannot enable defensive mode on {}: {e}", src.display()))?;
+    src_conn
+        .execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(|e| format!("cannot disable trusted_schema on {}: {e}", src.display()))?;
+
+    let dst_str = path_to_utf8(dst, "staged SQLite snapshot path")?;
+    let _ = fs::remove_file(dst);
+    src_conn
+        .execute("VACUUM INTO ?1", [dst_str.as_str()])
+        .map_err(|e| format!("SQLite snapshot failed for {}: {e}", src.display()))?;
+    src_conn
+        .close()
+        .map_err(|(_, e)| format!("cannot close source SQLite {}: {e}", src.display()))?;
+    Ok(())
+}
+
+fn verify_sqlite_integrity(path: &Path) -> Result<(), String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        format!(
+            "cannot open SQLite {} for integrity check: {e}",
+            path.display()
+        )
+    })?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| format!("cannot enable defensive mode on {}: {e}", path.display()))?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA cell_size_check = ON;")
+        .map_err(|e| {
+            format!(
+                "cannot configure integrity pragmas on {}: {e}",
+                path.display()
+            )
+        })?;
+    let outcome: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| format!("SQLite quick_check failed on {}: {e}", path.display()))?;
+    if !outcome.eq_ignore_ascii_case("ok") {
+        return Err(format!(
+            "SQLite integrity check failed on {}: {outcome}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_workbench_version(path: &Path) -> Result<i64, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open workbench.sqlite {}: {e}", path.display()))?;
+    conn.query_row("SELECT version FROM work_meta WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+    .map_err(|e| format!("cannot read work_meta.version in {}: {e}", path.display()))
+}
+
+fn read_sqlite_user_version(path: &Path) -> Result<i64, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open SQLite {}: {e}", path.display()))?;
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| format!("cannot read PRAGMA user_version in {}: {e}", path.display()))
+}
+
+fn read_devmap_schema_version(path: &Path) -> Result<i32, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("cannot open devmap.sqlite {}: {e}", path.display()))?;
+    let from_meta: rusqlite::Result<i32> = conn.query_row(
+        "SELECT CAST(value AS INTEGER) FROM store_meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get(0),
+    );
+    if let Ok(v) = from_meta {
+        return Ok(v);
+    }
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| {
+            format!(
+                "cannot read devmap schema version in {}: {e}",
+                path.display()
+            )
+        })
+}
+
+fn read_table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("cannot inspect table {table}: {e}"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("cannot read columns for {table}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cannot collect columns for {table}: {e}"))?;
+    Ok(cols)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("cannot check table {table}: {e}"))?;
+    Ok(count > 0)
+}
+
+fn remove_sqlite_sidecars(db_path: &Path) {
+    let base = db_path.as_os_str().to_os_string();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = base.clone();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn canonicalize_git_repo(path: &Path) -> Result<PathBuf, String> {
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve repository path {}: {e}", path.display()))?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "repository path {} is not a directory",
+            canon.display()
+        ));
+    }
+    let _ = resolve_common_git_dir_offline(&canon)?;
+    Ok(canon)
+}
+
+/// Resolves a repository's canonical common Git directory purely from `.git`
+/// metadata on disk without spawning `git` or executing any repository hooks.
+fn resolve_common_git_dir_offline(repo_root: &Path) -> Result<PathBuf, String> {
+    let dot_git = repo_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).map_err(|_| {
+        format!(
+            "{} is not a valid Git repository (missing .git)",
+            repo_root.display()
+        )
+    })?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+            .canonicalize()
+            .map_err(|e| format!("cannot canonicalize {}: {e}", dot_git.display()))?
+    } else if meta.is_file() {
+        let text = fs::read_to_string(&dot_git)
+            .map_err(|e| format!("cannot read gitfile {}: {e}", dot_git.display()))?;
+        let raw = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("malformed gitfile {}", dot_git.display()))?;
+        let p = Path::new(raw);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_root.join(p)
+        };
+        joined
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve gitdir {}: {e}", joined.display()))?
+    } else {
+        return Err(format!(
+            "{} has an unsupported .git entry",
+            repo_root.display()
+        ));
+    };
+
+    if !git_dir.join("HEAD").is_file() {
+        return Err(format!(
+            "{} is not a valid Git directory (missing HEAD)",
+            git_dir.display()
+        ));
+    }
+
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        let rel = fs::read_to_string(&commondir_file)
+            .map_err(|e| format!("cannot read {}: {e}", commondir_file.display()))?;
+        let trimmed = rel.trim();
+        let common = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            git_dir.join(trimmed)
+        };
+        common
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve commondir {}: {e}", common.display()))
+    } else {
+        Ok(git_dir)
+    }
+}
+
+fn find_devmap_sqlite(repo_root: &Path) -> Option<(PathBuf, String)> {
+    let candidates = [
+        (
+            ".devcouncil/codeintel/devmap.sqlite",
+            repo_root.join(".devcouncil/codeintel/devmap.sqlite"),
+        ),
+        (
+            ".devmap/devmap.sqlite",
+            repo_root.join(".devmap/devmap.sqlite"),
+        ),
+    ];
+    for (rel, path) in candidates {
+        if path.is_file() {
+            return Some((path, rel.to_string()));
+        }
+    }
+    None
+}
+
+fn find_all_devmap_sqlites(repo_root: &Path) -> Vec<PathBuf> {
+    [
+        repo_root.join(".devcouncil/codeintel/devmap.sqlite"),
+        repo_root.join(".devmap/devmap.sqlite"),
+    ]
+    .into_iter()
+    .filter(|p| p.is_file())
+    .collect()
+}
+
+fn resolve_devmap_dest(repo_root: &Path, rel_override: Option<&str>) -> Result<PathBuf, String> {
+    let rel = rel_override.unwrap_or(".devcouncil/codeintel/devmap.sqlite");
+    validate_safe_rel_path(rel)?;
+    Ok(repo_root.join(rel))
+}
+
+fn resolve_stack_lease_dest(
+    repo_root: &Path,
+    rel_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(rel) = rel_override {
+        validate_safe_rel_path(rel)?;
+        Ok(repo_root.join(rel))
+    } else {
+        Ok(stack_lease_path(repo_root))
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
+    let tail = path.strip_prefix(old_root).ok()?;
+    if tail.as_os_str().is_empty() {
+        Some(new_root.to_path_buf())
+    } else {
+        Some(new_root.join(tail))
+    }
+}
+
+fn path_to_utf8(path: &Path, label: &str) -> Result<String, String> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("{label} is not valid UTF-8: {}", path.display()))
+}
+
+fn rel_path_to_posix(rel: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s = s
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 relative path component".to_string())?;
+                parts.push(s);
+            }
+            _ => return Err(format!("unsafe relative path {}", rel.display())),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("unsafe relative archive path {rel:?}"));
+    }
+    for comp in Path::new(rel).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!("unsafe path component in {rel:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> Result<(u64, String), String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("cannot open {} for hashing: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {} for hashing: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok((total, hex))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Copies `staged_src` into a sibling temp file in `dst`'s parent directory,
+/// fsyncs, applies optional permissions, and atomically renames into `dst`.
+fn atomic_install_file(staged_src: &Path, dst: &Path, mode: Option<u32>) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "cannot create destination directory {}: {e}",
+            parent.display()
+        )
+    })?;
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".waylode-swap-{pid}-{seq}"));
+    let copy_res = (|| -> Result<(), String> {
+        let mut src = File::open(staged_src)
+            .map_err(|e| format!("cannot open staged file {}: {e}", staged_src.display()))?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = opts
+            .open(&tmp)
+            .map_err(|e| format!("cannot create swap file {}: {e}", tmp.display()))?;
+        std::io::copy(&mut src, &mut out)
+            .map_err(|e| format!("cannot copy staged file into {}: {e}", tmp.display()))?;
+        out.sync_all()
+            .map_err(|e| format!("cannot sync swap file {}: {e}", tmp.display()))?;
+        drop(out);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(m))
+                .map_err(|e| format!("cannot set permissions on {}: {e}", tmp.display()))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        fs::rename(&tmp, dst)
+            .map_err(|e| format!("cannot atomically replace {}: {e}", dst.display()))?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    copy_res
+}
+
+fn atomic_write_bytes(dst: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".waylode-write-{pid}-{seq}"));
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode.unwrap_or(0o600));
+        }
+        let mut out = opts
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temp file {}: {e}", tmp.display()))?;
+        out.write_all(bytes)
+            .and_then(|()| out.sync_all())
+            .map_err(|e| format!("cannot write temp file {}: {e}", tmp.display()))?;
+        drop(out);
+        fs::rename(&tmp, dst)
+            .map_err(|e| format!("cannot atomically replace {}: {e}", dst.display()))?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust POSIX ustar tar writer & strict reader (zero extra dependencies)
+// ---------------------------------------------------------------------------
+
+fn write_tar_entry(out: &mut File, archive_path: &str, local_path: &Path) -> Result<(), String> {
+    validate_safe_rel_path(archive_path)?;
+    let meta = fs::metadata(local_path)
+        .map_err(|e| format!("cannot stat {} for archive: {e}", local_path.display()))?;
+    let size = meta.len();
+    if size > MAX_ENTRY_BYTES {
+        return Err(format!(
+            "entry {archive_path} ({size} bytes) exceeds archive cap"
+        ));
+    }
+
+    let mut header = [0u8; 512];
+    let path_bytes = archive_path.as_bytes();
+    if path_bytes.len() <= 100 {
+        header[..path_bytes.len()].copy_from_slice(path_bytes);
+    } else {
+        // Split into ustar prefix (<=155) and name (<=100) at a '/'.
+        let split_idx = archive_path
+            .rfind('/')
+            .ok_or_else(|| format!("archive path too long for tar header: {archive_path}"))?;
+        let prefix = &archive_path.as_bytes()[..split_idx];
+        let name = &archive_path.as_bytes()[split_idx + 1..];
+        if prefix.len() > 155 || name.len() > 100 {
+            return Err(format!(
+                "archive path too long for tar header: {archive_path}"
+            ));
+        }
+        header[..name.len()].copy_from_slice(name);
+        header[345..345 + prefix.len()].copy_from_slice(prefix);
+    }
+
+    write_octal_field(&mut header[100..108], 0o600);
+    write_octal_field(&mut header[108..116], 0);
+    write_octal_field(&mut header[116..124], 0);
+    write_octal_field(&mut header[124..136], size);
+    write_octal_field(&mut header[136..148], 0);
+    header[148..156].fill(b' ');
+    header[156] = b'0'; // regular file
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+
+    let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let chksum_str = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chksum_str.as_bytes());
+
+    out.write_all(&header)
+        .map_err(|e| format!("failed to write tar header for {archive_path}: {e}"))?;
+
+    let mut src = File::open(local_path)
+        .map_err(|e| format!("failed to open {} for archiving: {e}", local_path.display()))?;
+    let copied = std::io::copy(&mut src, out)
+        .map_err(|e| format!("failed to write tar payload for {archive_path}: {e}"))?;
+    if copied != size {
+        return Err(format!("size changed while archiving {archive_path}"));
+    }
+
+    let rem = (size % 512) as usize;
+    if rem != 0 {
+        let pad = [0u8; 512];
+        out.write_all(&pad[..512 - rem])
+            .map_err(|e| format!("failed to write tar padding for {archive_path}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn finish_tar(out: &mut File) -> Result<(), String> {
+    let eof = [0u8; 1024];
+    out.write_all(&eof)
+        .map_err(|e| format!("failed to write tar EOF blocks: {e}"))
+}
+
+fn write_octal_field(slot: &mut [u8], value: u64) {
+    let width = slot.len() - 1;
+    let formatted = format!("{value:0width$o}");
+    let bytes = formatted.as_bytes();
+    let start = bytes.len().saturating_sub(width);
+    slot[..width].copy_from_slice(&bytes[start..]);
+    slot[width] = 0;
+}
+
+fn extract_tar_archive(
+    archive_path: &Path,
+    staging_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut file = File::open(archive_path)
+        .map_err(|e| format!("cannot open archive {}: {e}", archive_path.display()))?;
+    let mut extracted = BTreeMap::new();
+    let mut header = [0u8; 512];
+    let mut entry_count = 0usize;
+
+    loop {
+        if !read_exact_or_eof(&mut file, &mut header)? {
+            return Err(format!(
+                "truncated archive {}: unexpected EOF before tar trailer",
+                archive_path.display()
+            ));
+        }
+
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+            ));
+        }
+
+        // Verify header checksum.
+        let expected_sum = parse_octal_field(&header[148..156])?;
+        let mut check_buf = header;
+        check_buf[148..156].fill(b' ');
+        let actual_sum: u64 = check_buf.iter().map(|&b| u64::from(b)).sum();
+        if actual_sum != expected_sum {
+            return Err(format!(
+                "corrupt tar header checksum in archive {}",
+                archive_path.display()
+            ));
+        }
+
+        // Only regular files are permitted.
+        let typeflag = header[156];
+        if typeflag != b'0' && typeflag != 0 {
+            return Err(format!(
+                "refusing unsupported tar entry type {typeflag:#x} in archive"
+            ));
+        }
+
+        let name = read_c_string(&header[0..100])?;
+        let prefix = read_c_string(&header[345..500])?;
+        let archive_rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        validate_safe_rel_path(&archive_rel)?;
+
+        if extracted.contains_key(&archive_rel) {
+            return Err(format!("duplicate archive entry {archive_rel:?}"));
+        }
+
+        let size = parse_octal_field(&header[124..136])?;
+        if size > MAX_ENTRY_BYTES {
+            return Err(format!(
+                "archive entry {archive_rel:?} exceeds maximum size ({MAX_ENTRY_BYTES} bytes)"
+            ));
+        }
+
+        let dst = staging_dir.join("extracted").join(&archive_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create extraction dir {}: {e}", parent.display()))?;
+        }
+
+        {
+            let mut out = File::create(&dst)
+                .map_err(|e| format!("cannot create extracted file {}: {e}", dst.display()))?;
+            let mut limited = (&mut file).take(size);
+            let copied = std::io::copy(&mut limited, &mut out)
+                .map_err(|e| format!("cannot extract {archive_rel:?}: {e}"))?;
+            if copied != size {
+                return Err(format!(
+                    "truncated archive {}: entry {archive_rel:?} ended early ({copied} of {size} bytes)",
+                    archive_path.display()
+                ));
+            }
+        }
+
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let mut pad = [0u8; 512];
+            if !read_exact_or_eof(&mut file, &mut pad[..512 - rem])? {
+                return Err(format!(
+                    "truncated archive {}: missing padding after {archive_rel:?}",
+                    archive_path.display()
+                ));
+            }
+        }
+
+        extracted.insert(archive_rel, dst);
+    }
+
+    Ok(extracted)
+}
+
+fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool, String> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let n = reader
+            .read(&mut buf[read_total..])
+            .map_err(|e| format!("failed reading archive: {e}"))?;
+        if n == 0 {
+            return Ok(false);
+        }
+        read_total += n;
+    }
+    Ok(true)
+}
+
+fn read_c_string(bytes: &[u8]) -> Result<String, String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end])
+        .map(ToOwned::to_owned)
+        .map_err(|_| "non-UTF-8 tar header field".to_string())
+}
+
+fn parse_octal_field(bytes: &[u8]) -> Result<u64, String> {
+    let s = read_c_string(bytes)?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(trimmed, 8)
+        .map_err(|e| format!("invalid octal value {trimmed:?} in tar header: {e}"))
+}
+
+/// Checks whether `trust_root` admits `repo_path` via a repository grant or
+/// trusted folder without consulting process-global session state.
+pub fn verify_persisted_trust_at(
+    trust_root: &Path,
+    repo_path: &Path,
+) -> Result<crate::repository_trust::TrustScope, String> {
+    crate::repository_trust::check_persisted_trust_at(trust_root, repo_path)
+}

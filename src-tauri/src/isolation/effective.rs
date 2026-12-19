@@ -254,7 +254,7 @@ pub fn effective_isolation_policy_from_dir(
 
 /// Resolves the active isolation policy along with any verified posture floor.
 pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy, String> {
-    let config_dir = crate::tool_config::default_config_dir();
+    let config_dir = crate::path_layout::config_dir();
     effective_isolation_policy_from_dir(config_dir.as_deref())
 }
 
