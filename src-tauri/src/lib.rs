@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
