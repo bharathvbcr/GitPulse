@@ -787,6 +787,7 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: Some("127.0.0.1:4444".into()),
                 degraded_reason: None,
+                slirp4netns_verified: false,
             }),
         };
         let wire_iso = serde_json::to_string(&Envelope {

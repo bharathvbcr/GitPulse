@@ -495,6 +495,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    slirp4netns_verified: false,
                 },
             })
         }
@@ -536,6 +537,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
+                    slirp4netns_verified: false,
                 },
             })
         }
@@ -577,6 +579,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: None,
+                    slirp4netns_verified: false,
                 },
             })
         }
@@ -611,6 +614,7 @@ pub fn resolve_contained_strategy(
                     provider: Some(norm),
                     egress_proxy_addr: None,
                     degraded_reason: None,
+                    slirp4netns_verified: false,
                 },
             })
         }
