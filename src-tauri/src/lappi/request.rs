@@ -19,6 +19,11 @@ pub const COMMIT_TYPE_QUESTION: &str =
     "Which conventional commit type describes this staged change?";
 pub const COMMIT_TYPE_SLOT: &str = "commit_type";
 
+pub const PR_TRIAGE_TASK: &str = "gitpulse.pr_triage";
+pub const PR_TRIAGE_QUESTION: &str = "Which review priority fits this pull request triage summary?";
+pub const PR_TRIAGE_SLOT: &str = "triage_priority";
+pub const PR_TRIAGE_PRIORITIES: &[&str] = &["low", "medium", "high", "critical"];
+
 /// Field order is the order `docs/schema-api.md` shows a request in. A derived
 /// struct keeps it whatever features `serde_json` was built with.
 #[derive(Serialize)]
@@ -42,27 +47,27 @@ struct ChoiceSlot<'a> {
     options: &'a [&'a str],
 }
 
-/// The request line for `diff` (the staged unified diff, as bytes), or why it
-/// is not sent.
-///
-/// `context_b64` is standard, padded base64 of exactly these bytes and
-/// `context_len` is their count, so a payload truncated in transit that still
-/// decodes is refused by the agent rather than answered. A line over the
-/// agent's cap is not built for sending at all.
-pub fn commit_type_request(diff: &[u8], record_id: &str) -> Result<Vec<u8>, NotAskedReason> {
+fn build_choice_request(
+    task: &'static str,
+    question: &'static str,
+    slot_name: &'static str,
+    options: &[&str],
+    context: &[u8],
+    record_id: &str,
+) -> Result<Vec<u8>, NotAskedReason> {
     let request = Request {
         schema_version: SCHEMA_VERSION,
-        task: COMMIT_TYPE_TASK,
-        context_b64: base64::engine::general_purpose::STANDARD.encode(diff),
-        context_len: diff.len(),
-        question: COMMIT_TYPE_QUESTION,
+        task,
+        context_b64: base64::engine::general_purpose::STANDARD.encode(context),
+        context_len: context.len(),
+        question,
         slots: [ChoiceSlot {
-            name: COMMIT_TYPE_SLOT,
+            name: slot_name,
             kind: "choice",
-            options: KNOWN_TYPES,
+            options,
         }],
         route: "generic",
-        example_id: format!("{APP}:{COMMIT_TYPE_TASK}:{record_id}"),
+        example_id: format!("{APP}:{task}:{record_id}"),
         metadata: serde_json::Map::new(),
     };
     // Serialising a struct of strings, integers and an empty map does not fail;
@@ -72,6 +77,37 @@ pub fn commit_type_request(diff: &[u8], record_id: &str) -> Result<Vec<u8>, NotA
         return Err(NotAskedReason::OverPayloadCap);
     }
     Ok(line)
+}
+
+/// The request line for `diff` (the staged unified diff, as bytes), or why it
+/// is not sent.
+///
+/// `context_b64` is standard, padded base64 of exactly these bytes and
+/// `context_len` is their count, so a payload truncated in transit that still
+/// decodes is refused by the agent rather than answered. A line over the
+/// agent's cap is not built for sending at all.
+pub fn commit_type_request(diff: &[u8], record_id: &str) -> Result<Vec<u8>, NotAskedReason> {
+    build_choice_request(
+        COMMIT_TYPE_TASK,
+        COMMIT_TYPE_QUESTION,
+        COMMIT_TYPE_SLOT,
+        KNOWN_TYPES,
+        diff,
+        record_id,
+    )
+}
+
+/// The versioned request line for `gitpulse.pr_triage` over bounded, redacted
+/// local triage context bytes, or why it is not sent.
+pub fn pr_triage_request(context: &[u8], record_id: &str) -> Result<Vec<u8>, NotAskedReason> {
+    build_choice_request(
+        PR_TRIAGE_TASK,
+        PR_TRIAGE_QUESTION,
+        PR_TRIAGE_SLOT,
+        PR_TRIAGE_PRIORITIES,
+        context,
+        record_id,
+    )
 }
 
 #[cfg(test)]
@@ -94,6 +130,44 @@ mod tests {
             )
         );
         assert!(!text.contains('\n'), "a request is one line");
+    }
+
+    #[test]
+    fn pr_triage_request_matches_schema_version_one_contract() {
+        let context = br#"{"risk":"high","files":3}"#;
+        let line = pr_triage_request(context, "fedcba9876543210fedcba9876543210")
+            .expect("small triage context is sent");
+        let text = String::from_utf8(line).expect("a JSON line is UTF-8");
+        assert!(!text.contains('\n'), "a request is one line");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["task"], PR_TRIAGE_TASK);
+        assert_eq!(value["context_len"], context.len());
+        assert_eq!(value["question"], PR_TRIAGE_QUESTION);
+        assert_eq!(value["slots"][0]["name"], PR_TRIAGE_SLOT);
+        assert_eq!(value["slots"][0]["type"], "choice");
+        assert_eq!(
+            value["slots"][0]["options"],
+            serde_json::json!(["low", "medium", "high", "critical"])
+        );
+        assert_eq!(value["route"], "generic");
+        assert_eq!(
+            value["example_id"],
+            "gitpulse:gitpulse.pr_triage:fedcba9876543210fedcba9876543210"
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value["context_b64"].as_str().expect("base64 string"))
+            .expect("canonical base64");
+        assert_eq!(decoded, context);
+    }
+
+    #[test]
+    fn pr_triage_request_over_payload_cap_is_refused() {
+        let context = vec![b'a'; MAX_PAYLOAD_BYTES / 4 * 3 + 1];
+        assert_eq!(
+            pr_triage_request(&context, "00000000000000000000000000000000"),
+            Err(NotAskedReason::OverPayloadCap)
+        );
     }
 
     #[test]

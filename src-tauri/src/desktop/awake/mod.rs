@@ -84,7 +84,7 @@ pub fn is_session_active() -> bool {
 pub fn global() -> Arc<AwakeManager> {
     GLOBAL_MANAGER
         .get_or_init(|| {
-            let config_dir = crate::tool_config::default_config_dir()
+            let config_dir = crate::path_layout::state_dir()
                 .unwrap_or_else(|| std::env::temp_dir().join("waylode-awake"));
             Arc::new(AwakeManager::new(config_dir))
         })
@@ -2340,7 +2340,7 @@ pub fn run_session_cli(args: &[std::ffi::OsString]) -> i32 {
         let duration_secs = parsed.duration_secs;
         let auto_agents = parsed.auto_agents;
         let screen_awake = parsed.screen_awake;
-        if let Some(dir) = crate::tool_config::default_config_dir() {
+        if let Some(dir) = crate::path_layout::runtime_dir() {
             if let Some(owner) = crate::desktop::instance::reach_owner(&dir, Duration::from_secs(2))
             {
                 let req_id = format!("cli-awake-{}", now_unix_ms());
@@ -2396,7 +2396,7 @@ pub fn run_session_cli(args: &[std::ffi::OsString]) -> i32 {
 
 /// Reads persisted `session.json` status when no live GUI instance is running (`waylode --session status`).
 pub fn status_from_disk() -> AwakeSnapshot {
-    let Some(config_dir) = crate::tool_config::default_config_dir() else {
+    let Some(config_dir) = crate::path_layout::state_dir() else {
         return AwakeSnapshot::default();
     };
     let dir = awake_dir(&config_dir);

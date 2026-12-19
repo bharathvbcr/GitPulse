@@ -7,9 +7,16 @@
    * branch must already be on GitHub, and when it is not, gh's refusal is
    * what the reader sees. Sending goes through `confirmAndRunPrAction`.
    */
+  import { untrack } from "svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { verdictLabel } from "../../stores/harnessStore";
   import { confirmAndRunPrAction } from "../../github/prActions";
+  import {
+    composerDraftStore,
+    confirmDiscardDraft,
+    prCreateDraftKey,
+    type PullRequestCreateDraft,
+  } from "../../stores/composerDraftStore";
 
   let {
     repoPath,
@@ -28,15 +35,65 @@
     onCancel: () => void;
   } = $props();
 
-  let title = $state("");
-  let body = $state("");
-  // Seeded once from the repository's default branch; the reader owns it after.
-  let base = $state((() => defaultBase)());
-  let draft = $state(false);
+  const initialDraftKey = untrack(() => prCreateDraftKey(repoPath, headBranch));
+  const initialDraft = composerDraftStore.get<PullRequestCreateDraft>(initialDraftKey);
+
+  let title = $state(initialDraft?.title ?? "");
+  let body = $state(initialDraft?.body ?? "");
+  // Seeded once from the saved draft or repository's default branch; the reader owns it after.
+  let base = $state(untrack(() => initialDraft?.base ?? defaultBase));
+  let draft = $state(initialDraft?.draft ?? false);
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  const draftKey = $derived(prCreateDraftKey(repoPath, headBranch));
+  let hydratedDraftKey = initialDraftKey;
+
+  $effect(() => {
+    const key = draftKey;
+    if (key === hydratedDraftKey) return;
+    hydratedDraftKey = key;
+    const saved = composerDraftStore.get<PullRequestCreateDraft>(key);
+    if (saved && saved.kind === "pr-create") {
+      title = saved.title;
+      body = saved.body;
+      base = saved.base;
+      draft = saved.draft;
+    } else {
+      title = "";
+      body = "";
+      base = untrack(() => defaultBase);
+      draft = false;
+    }
+  });
+
+  $effect(() => {
+    const key = draftKey;
+    if (hydratedDraftKey !== key) return;
+    if (title !== "" || body !== "" || base !== defaultBase || draft) {
+      composerDraftStore.set(key, { kind: "pr-create", title, body, base, draft });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
+
   const ready = $derived(!!headBranch && title.trim().length > 0 && base.trim().length > 0 && base.trim() !== headBranch);
+
+  async function handleCancel() {
+    const ok = await confirmDiscardDraft({
+      dirty: title.trim().length > 0 || body.trim().length > 0,
+      title: "Discard pull request draft?",
+      message: "Your unsaved pull request title and description will be discarded.",
+      confirmLabel: "Discard draft",
+    });
+    if (!ok) return;
+    composerDraftStore.delete(draftKey);
+    title = "";
+    body = "";
+    base = defaultBase;
+    draft = false;
+    onCancel();
+  }
 
   async function submit() {
     if (!ready || busy) return;
@@ -50,6 +107,10 @@
         { headBranch },
       );
       if (!result) return;
+      composerDraftStore.delete(draftKey);
+      title = "";
+      body = "";
+      draft = false;
       onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
     } catch (err) {
       const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
@@ -74,7 +135,7 @@
     <div class="flex items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>
       <span class="flex-1"></span>
-      <button type="button" class="gp-btn" data-size="sm" onclick={onCancel} disabled={busy}>Cancel</button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCancel()} disabled={busy}>Cancel</button>
       <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>Open pull request…</button>
     </div>
   {/if}

@@ -27,6 +27,22 @@ pub(crate) fn load_non_interactive(
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
 
+    #[cfg(unix)]
+    if crate::cred_broker::is_configured() {
+        if !crate::cred_broker::is_authorized_reader() {
+            return Err("Forge token broker access is not authorized for this binary".to_string());
+        }
+        let Some(secret) = crate::cred_broker::fetch_forge_token(service, account)? else {
+            return Ok(None);
+        };
+        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
+        return if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Zeroizing::new(trimmed)))
+        };
+    }
+
     #[cfg(target_os = "macos")]
     {
         if crate::harness::login_keychain::refusal().is_some() {

@@ -6,7 +6,7 @@ pub mod watcher;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
 static SAFE_MODE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -58,17 +58,174 @@ pub fn mods_root_dir() -> Result<PathBuf, String> {
     Ok(parent.join("mods"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadState {
+    Pending,
+    Loading,
+    Ready,
+}
+
+struct LoadReadyGuard {
+    state: Arc<(Mutex<LoadState>, Condvar)>,
+}
+
+impl Drop for LoadReadyGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = LoadState::Ready;
+        cvar.notify_all();
+    }
+}
+
+/// Shareable handle for background population and command-side waiting on the
+/// deferred mod registry load.
+#[derive(Clone)]
+pub struct ModsLoader {
+    pub registry: Arc<Mutex<registry::ModRegistry>>,
+    load_state: Arc<(Mutex<LoadState>, Condvar)>,
+}
+
+impl ModsLoader {
+    /// Populates the mod registry from disk if it has not already been loaded.
+    /// Disk I/O runs without holding the registry mutex; a drop guard ensures
+    /// waiters are always woken even if loading panics.
+    pub fn populate_from_disk(&self) {
+        let should_load = {
+            let (lock, _) = &*self.load_state;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *state == LoadState::Pending {
+                *state = LoadState::Loading;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_load {
+            return;
+        }
+        let _guard = LoadReadyGuard {
+            state: Arc::clone(&self.load_state),
+        };
+        let root = {
+            let reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.root_dir.clone()
+        };
+        let loaded = registry::ModRegistry::load(&root);
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *reg = loaded;
+    }
+
+    /// Blocks until the mod registry has been populated from disk. If no
+    /// background load has started yet (`Pending`), populates synchronously as
+    /// a deadlock-free fallback.
+    pub fn ensure_loaded(&self) {
+        let need_sync_load = {
+            let (lock, cvar) = &*self.load_state;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *state {
+                LoadState::Ready => return,
+                LoadState::Pending => {
+                    *state = LoadState::Loading;
+                    true
+                }
+                LoadState::Loading => {
+                    while *state == LoadState::Loading {
+                        state = cvar
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    false
+                }
+            }
+        };
+        if need_sync_load {
+            let _guard = LoadReadyGuard {
+                state: Arc::clone(&self.load_state),
+            };
+            let root = {
+                let reg = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                reg.root_dir.clone()
+            };
+            let loaded = registry::ModRegistry::load(&root);
+            let mut reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *reg = loaded;
+        }
+    }
+
+    /// Returns true once disk population has completed.
+    pub fn is_loaded(&self) -> bool {
+        let (lock, _) = &*self.load_state;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == LoadState::Ready
+    }
+}
+
 pub struct ModsState {
     pub registry: Arc<Mutex<registry::ModRegistry>>,
     pub watcher: Mutex<Option<watcher::ModWatcher>>,
+    load_state: Arc<(Mutex<LoadState>, Condvar)>,
 }
 
 impl ModsState {
+    /// Creates an empty `ModsState` without performing disk I/O. The desktop
+    /// shell manages this before creating the main WebView and populates it
+    /// asynchronously on a background thread via [`ModsLoader::populate_from_disk`].
+    pub fn empty() -> Self {
+        let root = mods_root_dir().unwrap_or_else(|_| std::env::temp_dir().join("waylode-mods"));
+        Self::empty_at(root)
+    }
+
+    /// Creates an empty `ModsState` rooted at `root` without touching disk.
+    pub fn empty_at(root: PathBuf) -> Self {
+        Self {
+            registry: Arc::new(Mutex::new(registry::ModRegistry::empty(root))),
+            watcher: Mutex::new(None),
+            load_state: Arc::new((Mutex::new(LoadState::Pending), Condvar::new())),
+        }
+    }
+
     pub fn load_default() -> Self {
         let root = mods_root_dir().unwrap_or_else(|_| std::env::temp_dir().join("waylode-mods"));
         Self {
             registry: Arc::new(Mutex::new(registry::ModRegistry::load(&root))),
             watcher: Mutex::new(None),
+            load_state: Arc::new((Mutex::new(LoadState::Ready), Condvar::new())),
         }
+    }
+
+    pub fn loader(&self) -> ModsLoader {
+        ModsLoader {
+            registry: Arc::clone(&self.registry),
+            load_state: Arc::clone(&self.load_state),
+        }
+    }
+
+    pub fn populate_from_disk(&self) {
+        self.loader().populate_from_disk();
+    }
+
+    pub fn ensure_loaded(&self) {
+        self.loader().ensure_loaded();
     }
 }
