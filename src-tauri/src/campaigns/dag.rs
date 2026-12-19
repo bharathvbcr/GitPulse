@@ -769,6 +769,113 @@ impl CampaignDagSupervisor {
         }
     }
 
+    /// Cancels a `Pending` or `Running` node (e.g., after coordinator intervention
+    /// on a watchdog alert), releasing its write leases, blocking transitive
+    /// dependents, and recording a `node_cancelled` bulletin entry.
+    pub fn cancel_node(
+        &mut self,
+        node_id: &str,
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Result<BulletinEntry, CampaignDagError> {
+        let idx = self
+            .dag
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id)
+            .ok_or_else(|| CampaignDagError::UnknownNode(node_id.to_string()))?;
+
+        let status = self.dag.nodes[idx].status;
+        if !matches!(status, NodeStatus::Pending | NodeStatus::Running) {
+            return Err(CampaignDagError::InvalidTransition {
+                node_id: node_id.to_string(),
+                from: status,
+                expected: NodeStatus::Running,
+            });
+        }
+
+        let _ = self.controller.release_lane_leases(node_id);
+        let msg = reason.unwrap_or_else(|| "cancelled by coordinator".to_string());
+        {
+            let node_mut = &mut self.dag.nodes[idx];
+            node_mut.status = NodeStatus::Cancelled;
+            node_mut.error = Some(msg.clone());
+            node_mut.finished_at_ms = Some(now_ms);
+        }
+        self.propagate_blocked(node_id);
+        self.dag.updated_at_ms = now_ms;
+        let entry = self
+            .controller
+            .post_bulletin(node_id, "node_cancelled", &msg)?;
+        Ok(entry)
+    }
+
+    /// Runs the Study 008 deterministic watchdog across all `Running` nodes in
+    /// this campaign DAG and posts structured `watchdog_alert` entries onto the
+    /// hash-chained campaign bulletin for coordinator inspection or intervention.
+    ///
+    /// Double-gated behind `--features research-drift-watchdog` and
+    /// `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1`.
+    #[cfg(feature = "research-drift-watchdog")]
+    pub fn sweep_watchdog(
+        &mut self,
+        observations: &[NodeWatchdogObservation],
+        now_ms: u64,
+        config: &crate::engine::research_drift_watchdog::WatchdogConfig,
+    ) -> Result<CampaignWatchdogSweep, crate::engine::research_drift_watchdog::WatchdogError> {
+        use crate::engine::research_drift_watchdog::{
+            evaluate_lanes_sweep, require_runtime_flag, LaneWatchdogInput, WatchdogError,
+        };
+        require_runtime_flag()?;
+        config.validate()?;
+
+        let obs_by_node: BTreeMap<&str, &NodeWatchdogObservation> = observations
+            .iter()
+            .map(|o| (o.node_id.as_str(), o))
+            .collect();
+
+        let mut inputs = Vec::new();
+        for node in &self.dag.nodes {
+            if node.status != NodeStatus::Running {
+                continue;
+            }
+            let obs = obs_by_node.get(node.id.as_str()).copied();
+            let last_heartbeat_ms = obs
+                .and_then(|o| o.last_heartbeat_ms)
+                .or(node.started_at_ms)
+                .unwrap_or(0);
+            inputs.push(LaneWatchdogInput {
+                subject_id: node.id.clone(),
+                branch: obs.and_then(|o| o.branch.clone()),
+                last_heartbeat_ms,
+                consecutive_retries: obs.map_or(0, |o| o.consecutive_retries),
+                file_hash_history: obs.map_or_else(Vec::new, |o| o.file_hash_history.clone()),
+                touched_files: obs.map_or_else(Vec::new, |o| o.touched_files.clone()),
+                sparse_cone: obs.map_or_else(Vec::new, |o| o.sparse_cone.clone()),
+                lease_scopes: node.lease_scopes.clone(),
+            });
+        }
+
+        let report = evaluate_lanes_sweep(&inputs, now_ms, config)?;
+        let mut bulletin_entries = Vec::with_capacity(report.alerts.len());
+        for alert in &report.alerts {
+            let payload = serde_json::to_string(alert)
+                .map_err(|e| WatchdogError::Campaign(format!("serialize watchdog alert: {e}")))?;
+            let entry = self
+                .controller
+                .post_bulletin(&alert.subject_id, "watchdog_alert", &payload)
+                .map_err(|e| WatchdogError::Campaign(format!("{e:?}")))?;
+            bulletin_entries.push(entry);
+        }
+        if !bulletin_entries.is_empty() {
+            self.dag.updated_at_ms = now_ms;
+        }
+        Ok(CampaignWatchdogSweep {
+            report,
+            bulletin_entries,
+        })
+    }
+
     /// Records a heartbeat for a running DAG node (Study 008 deterministic watchdog).
     #[cfg(feature = "research-push-watchdog")]
     pub fn record_node_heartbeat(
@@ -921,6 +1028,34 @@ impl CampaignDagSupervisor {
     pub fn is_node_watchdog_paused(&self, node_id: &str) -> bool {
         self.watchdog_paused_nodes.contains_key(node_id)
     }
+}
+
+/// Per-node runtime observation supplied to [`CampaignDagSupervisor::sweep_watchdog`].
+#[cfg(feature = "research-drift-watchdog")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeWatchdogObservation {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_retries: u32,
+    #[serde(default)]
+    pub file_hash_history: Vec<crate::engine::research_drift_watchdog::FileHashSample>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub sparse_cone: Vec<String>,
+}
+
+/// Result of a [`CampaignDagSupervisor::sweep_watchdog`] pass, pairing the
+/// read-only sweep report with the hash-chained campaign bulletin entries posted.
+#[cfg(feature = "research-drift-watchdog")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignWatchdogSweep {
+    pub report: crate::engine::research_drift_watchdog::WatchdogSweepReport,
+    pub bulletin_entries: Vec<BulletinEntry>,
 }
 
 /// Resolves `<git-common-dir>/gitpulse/campaigns/<dag_id>.json` safely.
