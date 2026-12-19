@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '5,10p' "$0"
       exit 0
       ;;
     *)
@@ -86,7 +86,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 BIN_DIR="$REPO_ROOT/src-tauri/target/$TARGET/release"
-STAGE_NAME="waylode-headless-${VERSION}-${TARGET}"
+SAFE_VERSION="$(printf '%s' "$VERSION" | sed 's/[^A-Za-z0-9._+-]/-/g')"
+STAGE_NAME="waylode-headless-${SAFE_VERSION}-${TARGET}"
 ARCHIVE_NAME="${STAGE_NAME}.tar.gz"
 
 mkdir -p "$OUT_DIR"
