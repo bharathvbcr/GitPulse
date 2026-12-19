@@ -647,12 +647,22 @@ pub(crate) fn revision_namespaces(repo: &Path, rev: &str) -> Vec<String> {
 /// the namespace chosen from the first read may not be the one the answer names,
 /// so that answer is computed and not kept.
 pub(crate) fn git_text_head(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
+    head_with(repo, args, || git_cli::git_text_shared(repo, args))
+}
+
+/// [`git_text_head`] with a caller-supplied producer (e.g. an in-process
+/// `gix_pool` reader with CLI fallback) so `HEAD`-scoped cache hits, stamping,
+/// and invalidation semantics stay identical without spawning `git`.
+pub(crate) fn head_with<F>(repo: &Path, args: &[&str], compute: F) -> Result<String, CommandError>
+where
+    F: FnOnce() -> Result<String, CommandError>,
+{
     let (namespaces, first) = head_namespaces(repo);
     let namespaces: Vec<&str> = namespaces.iter().map(String::as_str).collect();
     let stamp = stamp(repo, &namespaces);
     let steady = namespaces == [ALL_REFS] || head_namespaces(repo).1 == first;
     through_stamped(repo, args, stamp.as_ref().filter(|_| steady), || {
-        git_cli::git_text_shared(repo, args).map(|text| (text, true))
+        compute().map(|text| (text, true))
     })
 }
 
@@ -1434,7 +1444,11 @@ mod tests {
                 .filter(|argv| argv.iter().any(|arg| arg.contains(needle)))
                 .count()
         };
-        assert_eq!(count("%(HEAD)"), 1, "branch listing");
+        assert_eq!(
+            count("%(HEAD)"),
+            0,
+            "branch listing runs in-process via gix_pool"
+        );
         assert_eq!(
             count("%(refname:short)%00%(objectname)%00%(contents"),
             1,
@@ -1453,11 +1467,15 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(exact(&["rev-parse", "HEAD"]), 1, "head id");
+        assert_eq!(
+            exact(&["rev-parse", "HEAD"]),
+            0,
+            "head id runs in-process via gix_pool"
+        );
         assert_eq!(
             exact(&["symbolic-ref", "--quiet", "HEAD"]),
-            1,
-            "current branch"
+            0,
+            "current branch runs in-process via gix_pool"
         );
         assert_eq!(count("--max-count="), 1, "hidden-history probe");
     }

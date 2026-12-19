@@ -68,10 +68,10 @@ fn a_snapshot_with_no_head_and_no_base_moved_spawns_no_rev_list() {
     let after_cold_rl = head_reads(&root);
     let after_cold_batch = batched_reads(&root);
     // Main is on the base commit (0 reads); the two branch lanes resolve
-    // together in one batched `for-each-ref` and zero `rev-list` spawns.
+    // in-process via `gix_pool` with zero `for-each-ref` and zero `rev-list` spawns.
     assert_eq!(
-        after_cold_batch, 1,
-        "a cold snapshot resolves all branch HEADs in one batched for-each-ref"
+        after_cold_batch, 0,
+        "a cold snapshot resolves all branch HEADs in-process without spawning for-each-ref"
     );
     assert_eq!(
         after_cold_rl, 0,
@@ -105,8 +105,8 @@ fn many_branch_worktrees_measure_divergence_in_one_batched_spawn() {
     let cold = snapshot(repo);
     assert_eq!(
         batched_reads(&root),
-        1,
-        "one batched for-each-ref for all 12 branches"
+        0,
+        "in-process gix resolves all 12 branch HEADs with zero for-each-ref spawns"
     );
     assert_eq!(
         head_reads(&root),
@@ -243,9 +243,15 @@ fn a_moved_base_remeasures_every_head() {
     commit_in(&root, "base.txt");
     let moved = snapshot(repo);
 
-    assert!(
-        (batched_reads(&root) - before_batch) + (head_reads(&root) - before_rl) >= 1,
-        "the cache served a stale base"
+    assert_eq!(
+        batched_reads(&root),
+        before_batch,
+        "remeasurement runs in-process without spawning for-each-ref"
+    );
+    assert_eq!(
+        head_reads(&root),
+        before_rl,
+        "remeasurement does not fall back to per-HEAD rev-list"
     );
     assert_eq!(row(&moved, &linked[0]).behind, Some(1), "{moved:?}");
     assert_eq!(row(&moved, &linked[1]).behind, Some(1), "{moved:?}");

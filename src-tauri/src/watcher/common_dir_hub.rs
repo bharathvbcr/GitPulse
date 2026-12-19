@@ -15,6 +15,7 @@
 //! delivered to every live subscriber.
 
 use super::debouncer::{degrade_paths_non_recursive, is_inotify_watch_limit_error, Forwarder};
+use super::filter::EventFilter;
 use crate::supervisor::lock_or_recover;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
@@ -23,6 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+/// Default coalescing window for rapid shared-ref bursts (`packed-refs`,
+/// `refs/heads/*`, `refs/remotes/*`) routed into multiplexed worktree filters.
+pub(crate) const DEFAULT_REF_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 /// Coalescing window for rapid shared-ref bursts (`packed-refs`, `reftable/`,
 /// `refs/tags/*`, `refs/remotes/*`) delivered to active UI tab subscribers.
 pub(crate) const SHARED_REF_COALESCE_WINDOW: Duration = Duration::from_millis(150);
@@ -331,11 +335,55 @@ pub(crate) fn classify_common_dir_event(
     }
 }
 
+/// Coalesces rapid bursts of identical shared-ref events (`refs/heads/*`,
+/// `packed-refs`, `refs/remotes/*`) within a bounded window so multiplexed
+/// worktree subscribers wake once per burst instead of once per raw write.
+///
+/// The first event for a key always passes immediately so `PollSkip` epochs
+/// advance without delay; only duplicate bursts inside `window` are suppressed.
+pub(crate) struct RefEventCoalescer {
+    window: Duration,
+    last_seen: Mutex<HashMap<String, Instant>>,
+}
+
+impl RefEventCoalescer {
+    pub(crate) fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn should_deliver(&self, key: &str, now: Instant) -> bool {
+        if self.window.is_zero() {
+            return true;
+        }
+        let mut guard = lock_or_recover(&self.last_seen);
+        if let Some(prev) = guard.get(key) {
+            if now.saturating_duration_since(*prev) < self.window {
+                return false;
+            }
+        }
+        // Cap map size to prevent unbounded growth from transient branch names.
+        if guard.len() >= 256 && !guard.contains_key(key) {
+            let window = self.window;
+            guard.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+        }
+        guard.insert(key.to_string(), now);
+        true
+    }
+}
+
 /// Delivery sink for a [`HubEntry`] subscriber. Production uses
-/// `Weak<Forwarder>`; benchmarks use `Weak<AtomicU64>`; unit tests can inject
-/// a lightweight closure sink.
+/// `Weak<Forwarder>` or `Weak<EventFilter>` (for multiplexed scan watches);
+/// benchmarks use `Weak<AtomicU64>`; unit tests can inject a lightweight
+/// closure sink.
 pub(crate) enum SubscriberSink {
     Forwarder(Weak<Forwarder>),
+    Filter {
+        filter: Weak<EventFilter>,
+        coalescer: Arc<RefEventCoalescer>,
+    },
     Counter(Weak<AtomicU64>),
     #[cfg(test)]
     Callback(Weak<dyn Fn(Result<Event, notify::Error>) + Send + Sync>),
@@ -345,6 +393,10 @@ impl SubscriberSink {
     fn clone_weak(&self) -> Self {
         match self {
             Self::Forwarder(w) => Self::Forwarder(w.clone()),
+            Self::Filter { filter, coalescer } => Self::Filter {
+                filter: filter.clone(),
+                coalescer: Arc::clone(coalescer),
+            },
             Self::Counter(w) => Self::Counter(w.clone()),
             #[cfg(test)]
             Self::Callback(w) => Self::Callback(w.clone()),
@@ -354,17 +406,40 @@ impl SubscriberSink {
     fn is_alive(&self) -> bool {
         match self {
             Self::Forwarder(w) => w.strong_count() > 0,
+            Self::Filter { filter, .. } => filter.strong_count() > 0,
             Self::Counter(w) => w.strong_count() > 0,
             #[cfg(test)]
             Self::Callback(w) => w.strong_count() > 0,
         }
     }
 
-    fn deliver(&self, res: Result<Event, notify::Error>) -> bool {
+    fn deliver(&self, res: Result<Event, notify::Error>, now: Instant) -> bool {
         match self {
             Self::Forwarder(w) => {
                 if let Some(forwarder) = w.upgrade() {
                     forwarder.deliver(res);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Filter { filter, coalescer } => {
+                if let Some(filter) = filter.upgrade() {
+                    let allow = match &res {
+                        Ok(ev) if !ev.need_rescan() && !ev.paths.is_empty() => {
+                            let key = ev
+                                .paths
+                                .iter()
+                                .map(|p| p.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join("\0");
+                            coalescer.should_deliver(&key, now)
+                        }
+                        _ => true,
+                    };
+                    if allow {
+                        let _ = filter.admit(&res);
+                    }
                     true
                 } else {
                     false
@@ -587,7 +662,7 @@ impl HubEntry {
                 Ok(event) => Ok(event.clone()),
                 Err(err) => Err(notify::Error::generic(&err.to_string())),
             };
-            if sink.deliver(cloned) {
+            if sink.deliver(cloned, now) {
                 stats.delivered += 1;
                 stats.active_tab_delivered += 1;
             }
@@ -597,7 +672,7 @@ impl HubEntry {
                 Ok(event) => Ok(event.clone()),
                 Err(err) => Err(notify::Error::generic(&err.to_string())),
             };
-            if sink.deliver(cloned) {
+            if sink.deliver(cloned, now) {
                 stats.delivered += 1;
                 stats.parked_scan_delivered += 1;
             }
@@ -693,6 +768,61 @@ impl CommonDirHub {
         interest: Arc<RwLock<RefInterest>>,
         priority: SubscriberPriority,
     ) -> Result<CommonDirSubscription, String> {
+        self.subscribe_sink(
+            common_dir,
+            SubscriberSink::Forwarder(Arc::downgrade(forwarder)),
+            interest,
+            priority,
+            true,
+        )
+    }
+
+    /// Subscribes a multiplexed worktree's [`EventFilter`] to `<common_dir>`,
+    /// filtering loose and remote branch writes by `interest` and coalescing
+    /// rapid ref bursts before advancing the worktree's `PollSkip` epoch.
+    pub(crate) fn subscribe_filter(
+        self: &Arc<Self>,
+        common_dir: &Path,
+        filter: &Arc<EventFilter>,
+        interest: Arc<RwLock<RefInterest>>,
+        coalesce_window: Duration,
+        start_native: bool,
+    ) -> Result<CommonDirSubscription, String> {
+        self.subscribe_sink(
+            common_dir,
+            SubscriberSink::Filter {
+                filter: Arc::downgrade(filter),
+                coalescer: Arc::new(RefEventCoalescer::new(coalesce_window)),
+            },
+            interest,
+            SubscriberPriority::ParkedScan,
+            start_native,
+        )
+    }
+
+    /// Dispatches a synthetic event to the entry for `common_dir` (if any).
+    /// Used by unit tests to verify `CommonDirHub` routing and coalescing
+    /// without relying on OS event timing.
+    #[cfg(test)]
+    pub(crate) fn dispatch_event(&self, common_dir: &Path, res: Result<Event, notify::Error>) {
+        let key = Self::canonical_key(common_dir);
+        let entry = {
+            let map = lock_or_recover(&self.entries);
+            map.get(&key).cloned()
+        };
+        if let Some(entry) = entry {
+            entry.handle_event(res);
+        }
+    }
+
+    fn subscribe_sink(
+        self: &Arc<Self>,
+        common_dir: &Path,
+        sink: SubscriberSink,
+        interest: Arc<RwLock<RefInterest>>,
+        priority: SubscriberPriority,
+        start_native: bool,
+    ) -> Result<CommonDirSubscription, String> {
         let key = Self::canonical_key(common_dir);
         let entry = {
             let mut map = lock_or_recover(&self.entries);
@@ -702,21 +832,18 @@ impl CommonDirHub {
             )
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        entry.add_subscriber_with_priority(
-            id,
-            SubscriberSink::Forwarder(Arc::downgrade(forwarder)),
-            interest,
-            priority,
-        );
-        if let Err(err) = entry.start_watcher() {
-            let empty = entry.remove_subscriber(id);
-            if empty {
-                let mut map = lock_or_recover(&self.entries);
-                if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
-                    map.remove(&key);
+        entry.add_subscriber_with_priority(id, sink, interest, priority);
+        if start_native {
+            if let Err(err) = entry.start_watcher() {
+                let empty = entry.remove_subscriber(id);
+                if empty {
+                    let mut map = lock_or_recover(&self.entries);
+                    if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                        map.remove(&key);
+                    }
                 }
+                return Err(err);
             }
-            return Err(err);
         }
         Ok(CommonDirSubscription {
             hub: Arc::clone(self),

@@ -1,5 +1,8 @@
-//! Pre-WebView startup latency benchmark: baseline synchronous disk setup vs.
-//! post-fix deferred setup.
+//! Startup boot latency benchmark: compares both
+//! 1. Baseline synchronous pre-WebView disk setup (`ModRegistry::load` +
+//!    `repository_trust::migrate_store`) vs. deferred setup (`ModsState::empty_at`).
+//! 2. Baseline uncoalesced static boot reads (6 separate IPC-equivalent builders)
+//!    vs. coalesced `cmd_boot_snapshot` (`build_boot_snapshot_standalone`).
 //!
 //! Run with:
 //! `cargo bench --manifest-path src-tauri/Cargo.toml --bench startup_boot -- --smoke`
@@ -10,13 +13,21 @@
 
 mod common;
 
-use common::{interleave, Case, Report, Sample};
+use common::{interleave, require_no_failed_facets, Case, Report, Sample};
 use std::fs;
+use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
+use waylode_lib::commands::boot::{
+    build_boot_snapshot_standalone, build_user_config_snapshot, safe_mode_status,
+    BootWindowStateSnapshot,
+};
+use waylode_lib::desktop::{accessibility, take_pending_open_from_state, DesktopState};
+use waylode_lib::host_platform::HostPlatform;
 use waylode_lib::mods::registry::ModRegistry;
 use waylode_lib::mods::ModsState;
 use waylode_lib::repository_trust;
+use waylode_lib::tool_config;
 
 const FIXTURE_MODS: usize = 8;
 const FIXTURE_TRUST_RECORDS: usize = 16;
@@ -58,7 +69,7 @@ fn measure_noise_floor_ns() -> u128 {
     (0..32)
         .map(|_| {
             let t0 = Instant::now();
-            std::hint::black_box(0u64);
+            black_box(0u64);
             t0.elapsed().as_nanos()
         })
         .min()
@@ -75,8 +86,10 @@ fn main() {
 
     let noise_floor_ns = measure_noise_floor_ns();
     report.note(format!(
-        "4-tab cold launch pre-WebView setup fixture ({FIXTURE_MODS} mods, {FIXTURE_TRUST_RECORDS} trust entries); timer noise floor = {noise_floor_ns} ns"
+        "4-tab cold launch pre-WebView setup ({FIXTURE_MODS} mods, {FIXTURE_TRUST_RECORDS} trust entries) + cmd_boot_snapshot coalescing; timer noise floor = {noise_floor_ns} ns"
     ));
+
+    let desktop = DesktopState::default();
 
     let mods_for_baseline = mods_dir.clone();
     let trust_for_baseline = trust_dir.clone();
@@ -85,7 +98,7 @@ fn main() {
         let reg = ModRegistry::load(&mods_for_baseline);
         let _ = repository_trust::migrate_store(&trust_for_baseline);
         let elapsed = started.elapsed();
-        std::hint::black_box(&reg.root_dir);
+        black_box(&reg.root_dir);
         Sample::default()
             .counter("sync_disk_tasks", 2)
             .counter("fixture_mods", FIXTURE_MODS as u64)
@@ -99,7 +112,7 @@ fn main() {
         let started = Instant::now();
         let state = ModsState::empty_at(mods_for_postfix.clone());
         let elapsed = started.elapsed();
-        std::hint::black_box(&state);
+        black_box(&state);
         Sample::default()
             .counter("sync_disk_tasks", 0)
             .counter("fixture_mods", FIXTURE_MODS as u64)
@@ -108,8 +121,49 @@ fn main() {
             .elapsed(elapsed)
     });
 
+    // Baseline: 6 separate IPC-equivalent static boot reads.
+    let baseline_ipc = Case::new("baseline_uncoalesced_boot", || {
+        let safe = safe_mode_status();
+        let pending = take_pending_open_from_state(&desktop);
+        let tools = tool_config::view().expect("tool_config::view");
+        let features = tool_config::features_view();
+        let window_state = BootWindowStateSnapshot {
+            host_platform: HostPlatform::detect(),
+            accessibility_display: accessibility::current_without_observer(),
+            idle_memory: desktop.hibernation.status(),
+        };
+        let user_cfg = build_user_config_snapshot().expect("build_user_config_snapshot");
+
+        let bytes = serde_json::to_vec(&safe).unwrap().len()
+            + serde_json::to_vec(&pending).unwrap().len()
+            + serde_json::to_vec(&tools).unwrap().len()
+            + serde_json::to_vec(&features).unwrap().len()
+            + serde_json::to_vec(&window_state).unwrap().len()
+            + serde_json::to_vec(&user_cfg).unwrap().len();
+        black_box(bytes);
+
+        Sample::default()
+            .counter("ipc_count", 6)
+            .metric("payload_bytes", bytes as f64)
+    });
+
+    // Coalesced: 1 IPC (`cmd_boot_snapshot` builder).
+    let coalesced_ipc = Case::new("coalesced_boot_snapshot", || {
+        let snapshot = build_boot_snapshot_standalone(&desktop);
+        let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        let passed = require_no_failed_facets("coalesced_boot_snapshot", &value);
+        assert_eq!(passed, 6, "all 6 boot snapshot sections must succeed");
+
+        let bytes = serde_json::to_vec(&snapshot).unwrap().len();
+        black_box(bytes);
+
+        Sample::default()
+            .counter("ipc_count", 1)
+            .metric("payload_bytes", bytes as f64)
+    });
+
     let rows = interleave(
-        vec![baseline, post_fix],
+        vec![baseline, post_fix, baseline_ipc, coalesced_ipc],
         report.opts.samples(20),
         report.opts.warmup(3),
     );
