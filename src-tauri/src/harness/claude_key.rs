@@ -235,21 +235,79 @@ fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
     }
 }
 
+/// No-op [`GenericPasswords`] placeholder used when [`Keychain`] is backed by
+/// the read-only ephemeral credential broker (never called).
+struct BrokerPlaceholderItems;
+
+impl GenericPasswords for BrokerPlaceholderItems {
+    fn read(&self, _service: &str, _account: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("local Keychain item store is unused when backed by the credential broker".into())
+    }
+    fn exists(&self, _service: &str, _account: &str) -> Result<bool, String> {
+        Err("local Keychain item store is unused when backed by the credential broker".into())
+    }
+    fn add(&self, _service: &str, _account: &str, _secret: &[u8]) -> Result<(), String> {
+        Err("ephemeral credential broker secrets are read-only".into())
+    }
+    fn delete(&self, _service: &str, _account: &str) -> Result<(), String> {
+        Err("ephemeral credential broker secrets are read-only".into())
+    }
+}
+
+/// Maps a Claude [`Item`] to its key name in the broker's `claude_key` scope.
+fn broker_key_for_item(item: Item<'_>) -> Result<String, CommandError> {
+    if item.service == SERVICE {
+        return Ok("api_key".to_string());
+    }
+    if item.service == SETUP_TOKEN_SERVICE {
+        return Ok("setup_token".to_string());
+    }
+    let prefix = format!("{SETUP_TOKEN_SERVICE}.");
+    if let Some(account) = item.service.strip_prefix(&prefix) {
+        return Ok(format!("setup_token:{account}"));
+    }
+    Err(format!("Unsupported broker claude_key item '{}'", item.service).into())
+}
+
 /// The login Keychain: the app-owned item through an in-process store, and the
-/// legacy items through one `security` program.
+/// legacy items through one `security` program — or, on headless Unix VMs,
+/// read-only access via the ephemeral credential broker.
 pub(crate) struct Keychain {
     program: PathBuf,
     items: Arc<dyn GenericPasswords>,
+    broker: Option<crate::cred_broker::BrokerClient>,
 }
 
 impl Keychain {
     /// The system's Keychain, for the Waylode app only: a process that has not
     /// called [`declare_key_owner`] is refused before anything touches the
-    /// Keychain or spawns `security`. This is the one constructor of a system
-    /// [`Keychain`], so every caller (the spawn path, the status probes, the
-    /// settings commands) is gated here and nowhere else.
+    /// Keychain or spawns `security`. When an ephemeral credential broker is
+    /// configured on Unix, `wayloded` and `waylode-mcp` (via
+    /// [`crate::cred_broker::declare_broker_reader`]) are also authorized for
+    /// read-only broker lookups without relaxing desktop `KEY_OWNER` gating.
     pub(crate) fn system() -> Result<Self, String> {
+        #[cfg(unix)]
+        if crate::cred_broker::is_configured() {
+            return Self::system_broker(
+                crate::cred_broker::is_authorized_reader(),
+                crate::cred_broker::BrokerClient::from_env(),
+            );
+        }
         Self::system_as(is_key_owner(), system_backend)
+    }
+
+    fn system_broker(
+        authorized: bool,
+        client: crate::cred_broker::BrokerClient,
+    ) -> Result<Self, String> {
+        if !authorized {
+            return Err(NOT_OWNER.into());
+        }
+        Ok(Self {
+            program: PathBuf::new(),
+            items: Arc::new(BrokerPlaceholderItems),
+            broker: Some(client),
+        })
     }
 
     /// [`Self::system`] with the owner decision and the backend passed in, so a
@@ -272,7 +330,11 @@ impl Keychain {
         // operation is refused rather than silently storing nothing.
         let (program, items) =
             backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
-        Ok(Self { program, items })
+        Ok(Self {
+            program,
+            items,
+            broker: None,
+        })
     }
 
     /// [`Self::system`] as `owner` would see it, over a fake program and item
@@ -287,8 +349,20 @@ impl Keychain {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn system_with_broker(
+        authorized: bool,
+        client: crate::cred_broker::BrokerClient,
+    ) -> Result<Self, String> {
+        Self::system_broker(authorized, client)
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
-        Self { program, items }
+        Self {
+            program,
+            items,
+            broker: None,
+        }
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
@@ -303,6 +377,13 @@ impl Keychain {
     /// Remove cannot be undone by them. Failing to remove one does not fail
     /// the save.
     fn save_item(&self, item: Item<'_>, secret: &str) -> Result<(), CommandError> {
+        if self.broker.is_some() {
+            return Err(format!(
+                "The {} is served read-only by the ephemeral credential broker; rotate it via the broker.",
+                item.what
+            )
+            .into());
+        }
         self.store(item, secret)?;
         self.remove_legacy_items(item);
         Ok(())
@@ -351,6 +432,25 @@ impl Keychain {
     /// app-owned item, and legacy items are deleted only once the copy reads
     /// back. Any step of that move can fail without losing the secret.
     fn load_item(&self, item: Item<'_>) -> Result<Option<Zeroizing<String>>, CommandError> {
+        if let Some(broker) = &self.broker {
+            let key = broker_key_for_item(item)?;
+            let Some(raw) = broker.fetch_claude_key(&key).map_err(|e| {
+                format!(
+                    "Could not read the {} from the credential broker: {e}",
+                    item.what
+                )
+            })?
+            else {
+                return Ok(None);
+            };
+            let secret = (item.validate)(&raw).map_err(|_| {
+                format!(
+                    "The credential broker item for the {} does not hold a valid key.",
+                    item.what
+                )
+            })?;
+            return Ok(Some(Zeroizing::new(secret.to_string())));
+        }
         if let Some(secret) = self.load_service(item, item.service)? {
             return Ok(Some(secret));
         }
@@ -437,6 +537,16 @@ impl Keychain {
     }
 
     fn item_exists_for(&self, item: Item<'_>) -> Result<bool, CommandError> {
+        if let Some(broker) = &self.broker {
+            let key = broker_key_for_item(item)?;
+            return broker.exists_claude_key(&key).map_err(|e| {
+                format!(
+                    "Could not check the {} in the credential broker: {e}",
+                    item.what
+                )
+                .into()
+            });
+        }
         // Secrets not yet moved to the app-owned item still count: the check
         // must not report one missing just because nothing has read it yet.
         if self.item_exists_in(item, item.service)? {
@@ -482,6 +592,13 @@ impl Keychain {
     }
 
     fn delete_item(&self, item: Item<'_>) -> Result<(), CommandError> {
+        if self.broker.is_some() {
+            return Err(format!(
+                "The {} is served read-only by the ephemeral credential broker; rotate or stop the broker to revoke it.",
+                item.what
+            )
+            .into());
+        }
         let mut first_err = self.remove(item, item.service).err();
         for legacy in item.legacy {
             if let Err(err) = self.remove(item, legacy) {
