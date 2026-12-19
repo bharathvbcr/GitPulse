@@ -1,15 +1,5 @@
-<script module lang="ts">
-  /**
-   * The startup probe runs once per app session, not once per mount: the badge
-   * moves between the status bar and the title bar as the surface changes, and
-   * each move is a fresh mount that must not repeat the loopback sweep.
-   */
-  let startupProbed = false;
-</script>
-
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { whenMainReady } from "../boot/bootReady";
+  import { ensureHarnessProbed } from "../boot/postReady";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -44,21 +34,6 @@
 
   const instanceId = $props.id();
   let chipEl = $state<HTMLButtonElement | null>(null);
-
-  onMount(() => {
-    // One probe at startup, deferred until `cmd_main_ready` has settled so the
-    // loopback sweep and AI status probe never contend with cold-launch first
-    // paint or active-tab hydration.
-    if (startupProbed) return;
-    startupProbed = true;
-    let disposed = false;
-    void whenMainReady().then(() => {
-      if (!disposed) void harnessStore.refresh();
-    });
-    return () => {
-      disposed = true;
-    };
-  });
 
   /**
    * The menu's navigation items open the card that owns their subject: the
@@ -113,6 +88,7 @@
 
   function toggleMenu() {
     open = !open;
+    if (open) ensureHarnessProbed();
     if (open && onCloud) void loadCloudCredential();
   }
 

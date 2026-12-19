@@ -1,50 +1,128 @@
-//! Startup boot timing harness: compares baseline uncoalesced static boot
-//! calls (6 separate IPC-equivalent builders + synchronous `ModsState::load_default`)
-//! against the coalesced `cmd_boot_snapshot` builder (`build_boot_snapshot_standalone`
-//! + `ModsState::deferred`).
+//! Startup boot latency benchmark: compares both
+//! 1. Baseline synchronous pre-WebView disk setup (`ModRegistry::load` +
+//!    `repository_trust::migrate_store`) vs. deferred setup (`ModsState::empty_at`).
+//! 2. Baseline uncoalesced static boot reads (6 separate IPC-equivalent builders)
+//!    vs. coalesced `cmd_boot_snapshot` (`build_boot_snapshot_standalone`).
 //!
 //! Run with:
 //! `cargo bench --manifest-path src-tauri/Cargo.toml --bench startup_boot -- --smoke`
+//!
+//! Uses `common::interleave` (rotating A/B rounds) and `common::Report`
+//! (min-of-N, p50, p95, max, spread, host-load snapshot, and deterministic work
+//! counters) against a hermetic fixture with installed mods and trust records.
 
 mod common;
 
 use common::{interleave, require_no_failed_facets, Case, Report, Sample};
+use std::fs;
 use std::hint::black_box;
+use std::path::Path;
+use std::time::Instant;
 use waylode_lib::commands::boot::{
     build_boot_snapshot_standalone, build_user_config_snapshot, safe_mode_status,
     BootWindowStateSnapshot,
 };
 use waylode_lib::desktop::{accessibility, take_pending_open_from_state, DesktopState};
 use waylode_lib::host_platform::HostPlatform;
+use waylode_lib::mods::registry::ModRegistry;
 use waylode_lib::mods::ModsState;
+use waylode_lib::repository_trust;
 use waylode_lib::tool_config;
+
+const FIXTURE_MODS: usize = 8;
+const FIXTURE_TRUST_RECORDS: usize = 16;
+
+fn seed_mods_fixture(mods_dir: &Path) {
+    fs::create_dir_all(mods_dir).expect("create mods fixture dir");
+    fs::write(
+        mods_dir.join("state.json"),
+        r#"{"enabled":{},"consent_hashes":{}}"#,
+    )
+    .expect("write state.json");
+    for i in 0..FIXTURE_MODS {
+        let dir = mods_dir.join(format!("mod-{i:02}"));
+        fs::create_dir_all(&dir).expect("create mod dir");
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"schema":"waylode-mod/1","id":"mod-{i:02}","name":"Bench Mod {i}","version":"0.1.0","css_file":"style.css"}}"#
+            ),
+        )
+        .expect("write manifest.json");
+        fs::write(
+            dir.join("style.css"),
+            format!(":root {{ --bench-mod-{i}: 1; }}\n"),
+        )
+        .expect("write style.css");
+    }
+}
+
+fn seed_trust_fixture(trust_dir: &Path) {
+    fs::create_dir_all(trust_dir).expect("create trust fixture dir");
+    for i in 0..FIXTURE_TRUST_RECORDS {
+        let path = trust_dir.join(format!("bench-record-{i:02}.json"));
+        fs::write(&path, r#"{"not_a_grant":true}"#).expect("write trust fixture file");
+    }
+}
+
+fn measure_noise_floor_ns() -> u128 {
+    (0..32)
+        .map(|_| {
+            let t0 = Instant::now();
+            black_box(0u64);
+            t0.elapsed().as_nanos()
+        })
+        .min()
+        .unwrap_or(0)
+}
 
 fn main() {
     let mut report = Report::new("startup_boot");
-    let rounds = report.opts.samples(15);
-    let warmup = report.opts.warmup(3);
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mods_dir = temp.path().join("mods");
+    let trust_dir = temp.path().join("repository-trust-v1");
+    seed_mods_fixture(&mods_dir);
+    seed_trust_fixture(&trust_dir);
 
-    report.note(
-        "Interleaved A/B comparison of baseline uncoalesced static boot reads (6 IPCs + sync ModsState::load_default) vs coalesced cmd_boot_snapshot (1 IPC + ModsState::deferred).",
-    );
+    let noise_floor_ns = measure_noise_floor_ns();
+    report.note(format!(
+        "4-tab cold launch pre-WebView setup ({FIXTURE_MODS} mods, {FIXTURE_TRUST_RECORDS} trust entries) + cmd_boot_snapshot coalescing; timer noise floor = {noise_floor_ns} ns"
+    ));
 
     let desktop = DesktopState::default();
 
-    // Noise floor: measure an empty closure so readers can separate real work
-    // from harness/clock overhead.
-    let noise_case = Case::new("noise_floor", || {
-        let x = black_box(42u64);
+    let mods_for_baseline = mods_dir.clone();
+    let trust_for_baseline = trust_dir.clone();
+    let baseline = Case::new("baseline: sync pre-WebView setup", move || {
+        let started = Instant::now();
+        let reg = ModRegistry::load(&mods_for_baseline);
+        let _ = repository_trust::migrate_store(&trust_for_baseline);
+        let elapsed = started.elapsed();
+        black_box(&reg.root_dir);
         Sample::default()
-            .counter("ipc_count", 0)
-            .metric("sentinel", x as f64)
-    })
-    .ungated();
+            .counter("sync_disk_tasks", 2)
+            .counter("fixture_mods", FIXTURE_MODS as u64)
+            .counter("fixture_trust_entries", FIXTURE_TRUST_RECORDS as u64)
+            .metric("noise_floor_ns", noise_floor_ns as f64)
+            .elapsed(elapsed)
+    });
 
-    // Baseline: 6 separate IPC-equivalent static boot reads + sync ModsState::load_default.
-    let baseline_case = Case::new("baseline_uncoalesced_boot", || {
-        let mods = ModsState::load_default();
-        assert!(mods.is_loaded());
+    let mods_for_postfix = mods_dir.clone();
+    let post_fix = Case::new("post-fix: deferred pre-WebView setup", move || {
+        let started = Instant::now();
+        let state = ModsState::empty_at(mods_for_postfix.clone());
+        let elapsed = started.elapsed();
+        black_box(&state);
+        Sample::default()
+            .counter("sync_disk_tasks", 0)
+            .counter("fixture_mods", FIXTURE_MODS as u64)
+            .counter("fixture_trust_entries", FIXTURE_TRUST_RECORDS as u64)
+            .metric("noise_floor_ns", noise_floor_ns as f64)
+            .elapsed(elapsed)
+    });
 
+    // Baseline: 6 separate IPC-equivalent static boot reads.
+    let baseline_ipc = Case::new("baseline_uncoalesced_boot", || {
         let safe = safe_mode_status();
         let pending = take_pending_open_from_state(&desktop);
         let tools = tool_config::view().expect("tool_config::view");
@@ -66,15 +144,11 @@ fn main() {
 
         Sample::default()
             .counter("ipc_count", 6)
-            .counter("sync_mods_loaded", 1)
             .metric("payload_bytes", bytes as f64)
     });
 
-    // Coalesced: 1 IPC (`cmd_boot_snapshot` builder) + deferred `ModsState::deferred()`.
-    let coalesced_case = Case::new("coalesced_boot_snapshot", || {
-        let mods = ModsState::deferred();
-        assert!(!mods.is_loaded());
-
+    // Coalesced: 1 IPC (`cmd_boot_snapshot` builder).
+    let coalesced_ipc = Case::new("coalesced_boot_snapshot", || {
         let snapshot = build_boot_snapshot_standalone(&desktop);
         let value = serde_json::to_value(&snapshot).expect("snapshot serializes");
         let passed = require_no_failed_facets("coalesced_boot_snapshot", &value);
@@ -85,32 +159,14 @@ fn main() {
 
         Sample::default()
             .counter("ipc_count", 1)
-            .counter("sync_mods_loaded", 0)
             .metric("payload_bytes", bytes as f64)
     });
 
     let rows = interleave(
-        vec![noise_case, baseline_case, coalesced_case],
-        rounds,
-        warmup,
+        vec![baseline, post_fix, baseline_ipc, coalesced_ipc],
+        report.opts.samples(20),
+        report.opts.warmup(3),
     );
-
-    // Emit explicit spread summary so min-of-N, spread, noise floor, and IPC
-    // count are immediately readable alongside the standard Report table.
-    for row in &rows {
-        let spread_ns = row.max().as_nanos().saturating_sub(row.min().as_nanos());
-        let ipcs = row.counters.get("ipc_count").copied().unwrap_or(0);
-        report.note(format!(
-            "{}: min={:.2?}, p50={:.2?}, max={:.2?}, spread={:.2?}, ipc_count={}",
-            row.name,
-            row.min(),
-            row.p50(),
-            row.max(),
-            std::time::Duration::from_nanos(u64::try_from(spread_ns).unwrap_or(u64::MAX)),
-            ipcs,
-        ));
-    }
-
     report.extend(rows);
     report.finish();
 }

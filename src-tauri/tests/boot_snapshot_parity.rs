@@ -5,7 +5,6 @@
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
-use std::sync::Arc;
 use waylode_lib::commands::boot::{
     build_boot_snapshot_standalone, build_boot_snapshot_with, build_user_config_snapshot,
     safe_mode_status, BootWindowStateSnapshot,
@@ -13,10 +12,6 @@ use waylode_lib::commands::boot::{
 use waylode_lib::desktop::{accessibility, take_pending_open_from_state, DesktopState};
 use waylode_lib::host_platform::HostPlatform;
 use waylode_lib::mods::ModsState;
-use waylode_lib::repository_trust::{
-    arm_deferred_migration, ensure_migrated_if_armed, is_deferred_migration_armed,
-    reset_deferred_migration_for_test,
-};
 use waylode_lib::tool_config;
 
 #[test]
@@ -179,23 +174,25 @@ fn boot_snapshot_isolates_per_section_errors() {
 
 #[test]
 fn mods_state_deferred_avoids_sync_disk_load_until_warmed() {
-    let state = ModsState::deferred();
+    let dir = tempfile::tempdir().expect("tempdir for mods state test");
+    let state = ModsState::empty_at(dir.path().to_path_buf());
+    let loader = state.loader();
     assert!(
-        !state.is_loaded(),
-        "ModsState::deferred() must not load mod registry synchronously before window creation"
+        !loader.is_loaded(),
+        "ModsState::empty_at() must not load mod registry synchronously before window creation"
     );
 
-    let root = state.warm();
+    state.populate_from_disk();
     assert!(
-        state.is_loaded(),
-        "ModsState::warm() must populate the registry on demand / in post-window setup"
+        loader.is_loaded(),
+        "ModsState::populate_from_disk() must populate the registry in post-window setup"
     );
-    assert!(!root.as_os_str().is_empty());
 }
 
 #[test]
 fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
     let lib_rs = include_str!("../src/lib.rs");
+    let startup_rs = include_str!("../src/startup.rs");
 
     let run_fn_start = lib_rs
         .find("pub fn run()")
@@ -207,14 +204,14 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
     let before_window = &lib_rs[run_fn_start..build_win_pos];
     let after_window = &lib_rs[build_win_pos..];
 
-    // Pre-window setup must use deferred mods + armed trust barrier and must
+    // Pre-window setup must use empty mods + armed trust barrier and must
     // NOT run synchronous disk-heavy startup work before the window is built.
     assert!(
-        before_window.contains("ModsState::deferred()"),
-        "run() must manage ModsState::deferred() before window creation"
+        before_window.contains("ModsState::empty()"),
+        "run() must manage ModsState::empty() before window creation"
     );
     assert!(
-        before_window.contains("repository_trust::arm_deferred_migration()"),
+        before_window.contains("repository_trust::begin_async_migration()"),
         "run() must arm the repository_trust once-barrier before window creation"
     );
     assert!(
@@ -237,48 +234,11 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
     // Post-window setup must be spawned after window creation and must run
     // the deferred tasks off the main thread.
     assert!(
-        after_window.contains("spawn_post_window_setup("),
+        after_window.contains("startup::spawn_post_webview_tasks("),
         "run() must spawn post-window setup after build_main_window_with_visibility"
     );
-    let post_fn_start = lib_rs
-        .find("fn spawn_post_window_setup")
-        .expect("lib.rs defines spawn_post_window_setup");
-    let post_fn_body = &lib_rs[post_fn_start..];
-    assert!(post_fn_body.contains("agy_plugin::apply_from_settings()"));
-    assert!(post_fn_body.contains(".warm()"));
-    assert!(post_fn_body.contains("ModWatcher::start"));
-    assert!(post_fn_body.contains("repository_trust::persistent_root()"));
-}
-
-#[test]
-fn repository_trust_once_barrier_synchronizes_concurrent_callers() {
-    reset_deferred_migration_for_test();
-    assert!(!is_deferred_migration_armed());
-
-    let tmp = tempfile::tempdir().expect("tempdir for trust barrier test");
-    let root = Arc::new(tmp.path().join("trust-root"));
-    std::fs::create_dir_all(root.as_ref()).expect("create trust root");
-
-    // Unarmed calls are strict no-ops (headless read-only invariant).
-    ensure_migrated_if_armed(root.as_ref());
-    assert!(!is_deferred_migration_armed());
-
-    // Arm the barrier and race 4 threads through ensure_migrated_if_armed.
-    arm_deferred_migration();
-    assert!(is_deferred_migration_armed());
-
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let dir = Arc::clone(&root);
-        handles.push(std::thread::spawn(move || {
-            ensure_migrated_if_armed(dir.as_ref());
-        }));
-    }
-    for handle in handles {
-        handle.join().expect("barrier thread joins cleanly");
-    }
-
-    // Subsequent calls return immediately via the fast-path atomic check.
-    ensure_migrated_if_armed(root.as_ref());
-    reset_deferred_migration_for_test();
+    assert!(startup_rs.contains("agy_plugin::apply_from_settings"));
+    assert!(startup_rs.contains("populate_from_disk()"));
+    assert!(startup_rs.contains("ModWatcher::start"));
+    assert!(startup_rs.contains("repository_trust::run_async_migration"));
 }

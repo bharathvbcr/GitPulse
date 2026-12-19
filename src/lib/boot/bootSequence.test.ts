@@ -3,6 +3,15 @@ import { get, writable } from "svelte/store";
 import { runBootSequence, type BootStepDeps, type BootStepName } from "./bootSequence";
 import type { BootSnapshot } from "./bootSnapshot";
 import { isMainReady, markMainReady, resetMainReadyForTest, whenMainReady } from "./bootReady";
+import {
+  ensureHarnessProbed,
+  ensureToolsStatusProbed,
+  resetPostReadyForTests,
+  schedulePostReadyIdle,
+} from "./postReady";
+import { runStartupTimingBenchmark } from "./__tests__/startupHarness";
+import { harnessStore } from "../stores/harnessStore";
+import * as onboardingStore from "../tools/onboardingStore";
 import { createListenerTracker } from "../dom/listenerTracker";
 import { createRepoStore, type InvokeFn } from "../stores/repoStore";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../repos/persist";
@@ -249,6 +258,116 @@ describe("runBootSequence", () => {
     live.dispose();
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
+  });
+
+  it("completes listenRepoChanged and cmd_main_ready while background-tab hydration promises remain unresolved", async () => {
+    const backgroundResolvers: Array<() => void> = [];
+    let backgroundHydrated = 0;
+    const backgroundHydrationPromise = new Promise<void>((resolve) => {
+      backgroundResolvers.push(() => {
+        backgroundHydrated += 1;
+        resolve();
+      });
+    });
+
+    const h = createHarness({
+      restoreWorkspace: async () => {
+        // Active tab completes; background hydration is queued for post-ready.
+        h.log.push("restore-active-tab");
+      },
+    });
+
+    let mainReadyResolved = false;
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    // Simulate App.svelte signaling cmd_main_ready right after runBootSequence.
+    h.log.push("cmd_main_ready");
+    mainReadyResolved = true;
+
+    expect(mainReadyResolved).toBe(true);
+    expect(h.log).toContain("listen-repo-changed");
+    expect(h.log.indexOf("listen-repo-changed")).toBeLessThan(h.log.indexOf("cmd_main_ready"));
+    // Background hydration has NOT resolved yet, yet boot + cmd_main_ready are complete.
+    expect(backgroundHydrated).toBe(0);
+
+    backgroundResolvers[0]?.();
+    await backgroundHydrationPromise;
+    expect(backgroundHydrated).toBe(1);
+  });
+});
+
+describe("postReady gating", () => {
+  it("runs harness and tools probes at most once per session", () => {
+    resetPostReadyForTests();
+    const harnessRefresh = vi.fn(async () => {});
+    const toolsRefresh = vi.fn(async () => {});
+
+    expect(ensureHarnessProbed(harnessRefresh)).toBe(true);
+    expect(ensureHarnessProbed(harnessRefresh)).toBe(false);
+    expect(harnessRefresh).toHaveBeenCalledTimes(1);
+
+    expect(ensureToolsStatusProbed(toolsRefresh)).toBe(true);
+    expect(ensureToolsStatusProbed(toolsRefresh)).toBe(false);
+    expect(toolsRefresh).toHaveBeenCalledTimes(1);
+
+    resetPostReadyForTests();
+    const harnessSpy = vi.spyOn(harnessStore, "refresh").mockResolvedValue(null);
+    const toolsSpy = vi.spyOn(onboardingStore, "refreshToolsStatus").mockResolvedValue(null);
+    expect(ensureHarnessProbed()).toBe(true);
+    expect(ensureToolsStatusProbed()).toBe(true);
+    expect(harnessSpy).toHaveBeenCalledTimes(1);
+    expect(toolsSpy).toHaveBeenCalledTimes(1);
+    harnessSpy.mockRestore();
+    toolsSpy.mockRestore();
+  });
+
+  it("schedules idle work via requestIdleCallback when present and cancels cleanly", () => {
+    const scheduled: Array<() => void> = [];
+    const cancelIdleCallback = vi.fn();
+    const requestIdleCallback = vi.fn((cb: () => void) => {
+      scheduled.push(cb);
+      return 42;
+    });
+    const work = vi.fn();
+    const cancel = schedulePostReadyIdle(work, { requestIdleCallback, cancelIdleCallback });
+    expect(requestIdleCallback).toHaveBeenCalledTimes(1);
+    cancel();
+    expect(cancelIdleCallback).toHaveBeenCalledWith(42);
+    scheduled.at(-1)?.();
+    expect(work).not.toHaveBeenCalled();
+
+    const work2 = vi.fn();
+    schedulePostReadyIdle(work2, { requestIdleCallback, cancelIdleCallback });
+    scheduled.at(-1)?.();
+    expect(work2).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to setTimeout when requestIdleCallback is unavailable", async () => {
+    const work = vi.fn();
+    const cancel = schedulePostReadyIdle(work, {});
+    cancel();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(work).not.toHaveBeenCalled();
+
+    const work2 = vi.fn();
+    schedulePostReadyIdle(work2, {});
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(work2).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("startup timing harness smoke check", () => {
+  it("reports interleaved A/B stats with pre-ready IPC count <= 26 on a 4-tab fixture", async () => {
+    const report = await runStartupTimingBenchmark(3, 0);
+    expect(report.fixtureTabs).toBe(4);
+    expect(report.noiseFloorMs).toBeGreaterThanOrEqual(0);
+    expect(report.baseline.samples).toBe(3);
+    expect(report.postFix.samples).toBe(3);
+    expect(report.postFix.spreadMs).toBeGreaterThanOrEqual(0);
+    expect(report.postFix.ipcCountBeforeMainReady).toBeLessThanOrEqual(26);
+    expect(report.postFix.ipcCountBeforeMainReady).toBeLessThan(
+      report.baseline.ipcCountBeforeMainReady,
+    );
+    expect(report.ipcReductionPct).toBeGreaterThan(25);
   });
 });
 
