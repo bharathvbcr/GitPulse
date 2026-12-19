@@ -35,6 +35,11 @@ export interface DiffSelectionSpec {
   filePath: string | null;
   commitId: string | null;
   /**
+   * 1-based merge parent index for a "commit" selection when viewing Parent 2+.
+   * Omitted is null (Parent 1), which resets parent selection on commit or kind changes.
+   */
+  commitParentIndex?: number | null;
+  /**
    * The comparison's base, for a "compare" selection. Omitted is null, which
    * is how every other kind of selection clears a comparison it replaces.
    */
@@ -85,6 +90,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
     target: {
       filePath: string | null;
       commitId: string | null;
+      commitParentIndex: number | null;
       compareBase: string | null;
       isStaged: boolean;
       ignoreWhitespace: boolean;
@@ -93,6 +99,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
     const unchanged =
       session.selectedFilePath === target.filePath &&
       session.selectedCommitId === target.commitId &&
+      (session.selectedCommitParentIndex ?? null) === target.commitParentIndex &&
       session.selectedCompareBase === target.compareBase &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
@@ -136,9 +143,11 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const ignoreWhitespace = session.selectedIgnoreWhitespace;
       const token = selectionGeneration.next();
       const compareBase = spec.compareBase ?? null;
+      const commitParentIndex = spec.commitParentIndex ?? null;
       beginFetch(session, {
         filePath: spec.filePath,
         commitId: spec.commitId,
+        commitParentIndex,
         compareBase,
         isStaged: spec.isStaged,
         ignoreWhitespace,
@@ -146,6 +155,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       const target = {
         selectedFilePath: spec.filePath,
         selectedCommitId: spec.commitId,
+        selectedCommitParentIndex: commitParentIndex,
         selectedCompareBase: compareBase,
         selectedIsStaged: spec.isStaged,
         selectionKind: spec.kind,
@@ -177,7 +187,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
           selectedDiffTruncationReason: diff.truncation_reason ?? null,
           selectedDiffPending: false,
           selectedDiffError: null,
-          ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),
+          selectedIgnoreWhitespace: ignoreWhitespace,
           ...history(current),
         }));
       } catch (err: unknown) {

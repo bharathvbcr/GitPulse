@@ -1002,7 +1002,7 @@ pub fn maybe_run() -> Option<i32> {
 }
 
 fn run(program: &str, args: &[OsString]) -> i32 {
-    let config = crate::tool_config::default_config_dir();
+    let config = crate::path_layout::state_dir();
     let own_exe = std::env::current_exe().unwrap_or_default();
     let mut skip: Vec<PathBuf> = Vec::new();
     if let Some(config) = &config {

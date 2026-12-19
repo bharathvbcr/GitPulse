@@ -1,13 +1,11 @@
-//! Prebuilt release install rung: download, verify signature/checksum, install.
+//! Prebuilt release install rung: download, verify checksum, install.
 //!
-//! A signature or checksum mismatch is a **refusal** — never a fallback to
-//! running the binary anyway. What may be installed is decided in this
-//! repository, not by an untrusted server: [`PINNED_RELEASES`] carries the
-//! verified compile-time baseline, and [`TRUSTED_MANIFEST_VERIFYING_KEYS`]
-//! anchors Ed25519-signed `waylode-sidecar-manifest.json` release manifests so
-//! Waylode can adopt newer schema-compatible releases without a desktop rebuild.
-//! An unsigned `.sha256` file served beside the archive proves nothing, so it
-//! is never consulted. A platform with no pin or verified manifest is
+//! A checksum mismatch is a **refusal** — never a fallback to running the
+//! binary anyway. What may be installed is decided in this repository, not by
+//! the server: [`PINNED_RELEASES`] names the exact version, asset and SHA-256
+//! of each prebuilt. A `releases/latest` redirect or a `.sha256` file served
+//! beside the archive proves nothing (whoever can replace the archive can
+//! replace its checksum), so neither is consulted. A platform with no pin is
 //! unavailable with a reason, and the source installs remain.
 
 use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
@@ -36,23 +34,6 @@ const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// failed every download before it started.
 const DOWNLOAD_CAP: usize = 256 * 1024 * 1024;
 const DOWNLOAD_OUTPUT_CAP: usize = 64 * 1024;
-/// Maximum size of a fetched `waylode-sidecar-manifest.json` document.
-const MANIFEST_DOWNLOAD_CAP: usize = 256 * 1024;
-/// Supported schema version of `SignedReleaseManifest`.
-pub const SIGNED_MANIFEST_SCHEMA_VERSION: u32 = 1;
-/// Release asset filename for the Ed25519-signed sidecar manifest.
-pub const SIDECAR_MANIFEST_FILENAME: &str = "waylode-sidecar-manifest.json";
-
-/// Embedded set of active Ed25519 verifying (public) keys (base64-encoded
-/// 32-byte raw public keys) trusted to sign `waylode-sidecar-manifest.json`.
-///
-/// Storing a list allows maintainers to rotate
-/// `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` by adding the new public key before
-/// retiring the old one without breaking existing desktop installs.
-///
-/// Empty until the production release signing keypair is provisioned in CI;
-/// verification fails closed when no trusted keys are configured.
-pub const TRUSTED_MANIFEST_VERIFYING_KEYS: &[&str] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +50,17 @@ pub enum ReleaseAvailability {
         reason: String,
     },
 }
+
+/// All five first-class prebuilt target triples supported by Waylode's
+/// sidecar release distribution (macOS arm64/x64, static Linux musl x64/arm64,
+/// and Windows x64 MSVC).
+pub const SUPPORTED_TARGET_TRIPLES: [&str; 5] = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+];
 
 /// Target triple fragment used in release asset names.
 pub fn platform_target() -> &'static str {
@@ -101,6 +93,26 @@ pub fn platform_target() -> &'static str {
     )))]
     {
         "unsupported"
+    }
+}
+
+/// Ordered target-triple candidates for `target`, allowing static Linux `musl`
+/// builds to fall back to `gnu` (and vice versa) when resolving release assets.
+pub fn target_triple_candidates(target: &str) -> Vec<&str> {
+    match target {
+        "x86_64-unknown-linux-musl" => {
+            vec!["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+        }
+        "x86_64-unknown-linux-gnu" => {
+            vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+        }
+        "aarch64-unknown-linux-musl" => {
+            vec!["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"]
+        }
+        "aarch64-unknown-linux-gnu" => {
+            vec!["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
+        }
+        other => vec![other],
     }
 }
 
@@ -138,9 +150,9 @@ fn platform_supported_for_target(tool: ExternalTool, target: &str) -> Result<(),
     Ok(())
 }
 
-/// How a pinned or signed-manifest release asset is packaged. Declared by the
-/// pin or signed manifest, never guessed from the file name or bytes: the
-/// digest vouches for the asset, and the pin/manifest vouches for what it is.
+/// How a pinned release asset is packaged. Declared by the pin, never guessed
+/// from the file name or the bytes: the digest vouches for the asset, and the
+/// pin vouches for what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetFormat {
     /// `.tar.gz`, unpacked with `tar -xzf`; the binary is found inside.
@@ -157,18 +169,71 @@ pub enum AssetFormat {
 impl AssetFormat {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "tar.gz" => Ok(Self::TarGz),
-            "tar.xz" => Ok(Self::TarXz),
+            "tar.gz" | "tar_gz" | "tgz" => Ok(Self::TarGz),
+            "tar.xz" | "tar_xz" | "txz" => Ok(Self::TarXz),
             "zip" => Ok(Self::Zip),
             "raw" => Ok(Self::Raw),
-            other => Err(format!("unsupported release asset format: {other:?}")),
+            other => Err(format!("unsupported asset format '{other}'")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
+            Self::Zip => "zip",
+            Self::Raw => "raw",
         }
     }
 }
 
-/// One target asset entry inside a [`SignedReleaseManifest`].
+/// Supported schema version of [`SignedReleaseManifest`].
+pub const SIGNED_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Filename of the Ed25519-signed sidecar release manifest attached to
+/// DevCouncil and Manvi GitHub Releases.
+pub const SIDECAR_MANIFEST_FILENAME: &str = "waylode-sidecar-manifest.json";
+
+/// Maximum accepted size of a fetched `waylode-sidecar-manifest.json` file.
+const MANIFEST_FETCH_CAP: usize = 256 * 1024;
+
+/// Embedded set of active Ed25519 verifying (public) keys (base64-encoded
+/// 32-byte raw public keys) trusted to sign `waylode-sidecar-manifest.json`.
+///
+/// Storing a list allows maintainers to rotate
+/// `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` by adding the new public key before
+/// retiring the old one without breaking existing desktop installs.
+///
+/// Empty until the production release signing keypair is provisioned in CI;
+/// verification fails closed when no trusted keys are configured.
+pub const TRUSTED_MANIFEST_VERIFYING_KEYS: &[&str] = &[];
+
+/// One compiled-in Ed25519 public verifying key trusted to sign
+/// `waylode-sidecar-manifest.json` release manifests.
+///
+/// Private signing keys live exclusively in CI secrets
+/// (`WAYLODE_RELEASE_MANIFEST_SIGNING_KEY`) and are never committed to any
+/// repository. Supporting a slice enables active + rotation key transitions
+/// without breaking existing installations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarVerifyingKey {
+    /// Human-readable key identifier for diagnostics and key rotation.
+    pub id: &'static str,
+    /// Raw 32-byte Ed25519 public verifying key.
+    pub bytes: [u8; 32],
+}
+
+/// Compiled-in production Ed25519 verifying keys (active and optional rotation
+/// keys) for `waylode-sidecar-manifest.json`.
+///
+/// Populate with the public key(s) corresponding to the CI secret
+/// `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY`. While empty, remote signed-manifest
+/// resolution fails closed without making network requests.
+pub const PRODUCTION_SIDECAR_VERIFYING_KEYS: &[SidecarVerifyingKey] = &[];
+
+/// One target entry inside a [`SignedReleaseManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SignedManifestAsset {
+pub struct ManifestAssetEntry {
     pub target: String,
     pub asset_name: String,
     pub asset_url: String,
@@ -176,77 +241,221 @@ pub struct SignedManifestAsset {
     pub format: String,
 }
 
-/// Ed25519-signed release manifest (`waylode-sidecar-manifest.json`) published
-/// by DevCouncil (`devmap`) and Manvi (`manvi`) release workflows.
+/// Alias for [`ManifestAssetEntry`] used by cross-repo manifest consumers.
+pub type SignedManifestAsset = ManifestAssetEntry;
+
+/// Signed prebuilt sidecar release manifest for `devmap` or `manvi`.
+///
+/// Carries explicit schema-parity metadata so Waylode never downloads or
+/// installs a prebuilt binary whose store/workbench schema disagrees with the
+/// vendored readers compiled into this build.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignedReleaseManifest {
     pub schema_version: u32,
     pub tool: String,
     pub version: String,
     #[serde(default)]
-    pub devmap_store_schema: Option<u32>,
+    pub devmap_store_schema: Option<i32>,
     #[serde(default)]
     pub dc_store_schema: Option<u32>,
     #[serde(default)]
     pub workbench_schema: Option<u32>,
     pub signature: String,
-    pub assets: Vec<SignedManifestAsset>,
+    pub assets: Vec<ManifestAssetEntry>,
 }
 
-/// Build the canonical UTF-8 payload signed by `generate-sidecar-manifest.mjs`
-/// in DevCouncil and Manvi. Must remain byte-for-byte identical to
-/// `canonicalSidecarManifestPayload` in both Node.js generators.
+/// Result of resolving a prebuilt binary across pinned releases and an optional
+/// signed release manifest, with explicit fallback reason when compilers/source
+/// install rungs must be used instead.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseResolution {
+    pub availability: ReleaseAvailability,
+    pub source: String,
+    pub requires_toolchain_fallback: bool,
+}
+
+/// Verified prebuilt asset metadata including its declared archive format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedPrebuilt {
+    asset_url: String,
+    version: String,
+    sha256: String,
+    asset_name: String,
+    format: AssetFormat,
+}
+
+/// Deterministic canonical payload signed by the release signing key for a
+/// [`SignedReleaseManifest`].
+///
+/// Byte-for-byte identical to `canonicalSidecarManifestPayload` in
+/// `DevCouncil/scripts/generate-sidecar-manifest.mjs` and
+/// `Manvi/scripts/generate-sidecar-manifest.mjs`.
 pub fn canonical_sidecar_manifest_payload(manifest: &SignedReleaseManifest) -> Vec<u8> {
-    let mut sorted: Vec<&SignedManifestAsset> = manifest.assets.iter().collect();
-    sorted.sort_by(|a, b| {
+    let mut entries: Vec<&ManifestAssetEntry> = manifest.assets.iter().collect();
+    entries.sort_by(|a, b| {
         a.target
             .cmp(&b.target)
-            .then_with(|| a.asset_name.cmp(&b.asset_name))
+            .then(a.asset_name.cmp(&b.asset_name))
     });
-    let fmt_opt = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_default();
-    let mut out = String::new();
-    let _ = writeln!(out, "waylode-sidecar-manifest-v{}", manifest.schema_version);
-    let _ = writeln!(out, "tool={}", manifest.tool.trim());
-    let _ = writeln!(out, "version={}", manifest.version.trim());
-    let _ = writeln!(
-        out,
-        "devmap_store_schema={}",
-        fmt_opt(manifest.devmap_store_schema)
+    let mut out = format!(
+        "waylode-sidecar-manifest-v{}\ntool={}\nversion={}\ndevmap_store_schema={}\ndc_store_schema={}\nworkbench_schema={}\n",
+        manifest.schema_version,
+        manifest.tool.trim(),
+        manifest.version.trim(),
+        manifest
+            .devmap_store_schema
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        manifest
+            .dc_store_schema
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        manifest
+            .workbench_schema
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
     );
-    let _ = writeln!(out, "dc_store_schema={}", fmt_opt(manifest.dc_store_schema));
-    let _ = writeln!(
-        out,
-        "workbench_schema={}",
-        fmt_opt(manifest.workbench_schema)
-    );
-    for entry in sorted {
-        let _ = writeln!(
-            out,
-            "asset={}|{}|{}|{}|{}",
+    for entry in entries {
+        out.push_str(&format!(
+            "asset={}|{}|{}|{}|{}\n",
             entry.target.trim(),
             entry.asset_name.trim(),
             entry.format.trim().to_ascii_lowercase(),
             entry.asset_url.trim(),
             entry.sha256.trim().to_ascii_lowercase(),
-        );
+        ));
     }
     out.into_bytes()
 }
 
-/// Target triples accepted on `host_target`, in preference order.
-///
-/// Linux `gnu` hosts accept static `*-unknown-linux-musl` binaries (as Manvi
-/// publishes) in addition to `*-unknown-linux-gnu` binaries (as DevCouncil
-/// publishes), preferring an exact `gnu` match when both are present.
-fn compatible_targets(host_target: &str) -> Vec<&str> {
-    match host_target {
-        "x86_64-unknown-linux-gnu" => {
-            vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+/// Verifies the Ed25519 signature over [`canonical_sidecar_manifest_payload`]
+/// against a slice of trusted verifying keys (active + rotation keys) using
+/// strict Ed25519 verification (`verify_strict`). Returns the matching key ID
+/// on success, or fails closed on empty/invalid keys or signature mismatch.
+pub fn verify_sidecar_manifest_signature_with_keys(
+    manifest: &SignedReleaseManifest,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> Result<&'static str, String> {
+    if manifest.schema_version != SIGNED_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported sidecar manifest schema_version {} (expected {SIGNED_MANIFEST_SCHEMA_VERSION})",
+            manifest.schema_version
+        ));
+    }
+    if verifying_keys.is_empty() {
+        return Err("no trusted sidecar manifest verifying keys configured".to_string());
+    }
+    let sig_bytes = BASE64_STANDARD
+        .decode(manifest.signature.trim())
+        .map_err(|e| format!("invalid base64 sidecar manifest signature: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "sidecar manifest Ed25519 signature must decode to 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let payload = canonical_sidecar_manifest_payload(manifest);
+
+    let mut parsed_any = false;
+    for candidate in verifying_keys {
+        let Ok(key) = VerifyingKey::from_bytes(&candidate.bytes) else {
+            continue;
+        };
+        parsed_any = true;
+        if key.verify_strict(&payload, &sig).is_ok() {
+            return Ok(candidate.id);
         }
-        "aarch64-unknown-linux-gnu" => {
-            vec!["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
+    }
+    if !parsed_any {
+        return Err("invalid sidecar verifying key table".to_string());
+    }
+    Err("sidecar release manifest Ed25519 signature mismatch".to_string())
+}
+
+/// Verifies the Ed25519 signature over [`canonical_sidecar_manifest_payload`]
+/// against a single 32-byte verifying key.
+pub fn verify_sidecar_manifest_signature(
+    manifest: &SignedReleaseManifest,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), String> {
+    let key = [SidecarVerifyingKey {
+        id: "inline",
+        bytes: *verifying_key_bytes,
+    }];
+    verify_sidecar_manifest_signature_with_keys(manifest, &key).map(|_| ())
+}
+
+/// Verifies that a sidecar release's declared schema versions match the
+/// vendored `devmap-store` / `dc-store` / `workbench` schemas compiled into
+/// this build.
+pub fn verify_schema_parity(
+    tool: ExternalTool,
+    manifest: &SignedReleaseManifest,
+) -> Result<(), String> {
+    let min_devmap = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
+    let cur_devmap = devmap_store::schema::CURRENT_SCHEMA_VERSION;
+    let expected_dc = dc_store::SCHEMA_VERSION;
+    let expected_wb = dc_store::workbench::WORKBENCH_SCHEMA;
+
+    match tool {
+        ExternalTool::Devmap => {
+            let Some(schema) = manifest.devmap_store_schema else {
+                return Err(
+                    "devmap release manifest omitted devmap_store_schema; refusing unverified binary"
+                        .to_string(),
+                );
+            };
+            if schema < min_devmap || schema > cur_devmap {
+                return Err(format!(
+                    "incompatible devmap_store_schema {schema} (Waylode supports {min_devmap}..={cur_devmap})"
+                ));
+            }
+            if let Some(dc) = manifest.dc_store_schema {
+                if dc != expected_dc {
+                    return Err(format!(
+                        "incompatible dc_store_schema {dc} (Waylode requires {expected_dc})"
+                    ));
+                }
+            }
+            if let Some(wb) = manifest.workbench_schema {
+                if i64::from(wb) != expected_wb {
+                    return Err(format!(
+                        "incompatible workbench_schema {wb} (Waylode requires {expected_wb})"
+                    ));
+                }
+            }
+            Ok(())
         }
-        other => vec![other],
+        ExternalTool::Manvi => {
+            let Some(schema) = manifest.dc_store_schema else {
+                return Err(
+                    "manvi release manifest omitted dc_store_schema; refusing unverified binary"
+                        .to_string(),
+                );
+            };
+            if schema != expected_dc {
+                return Err(format!(
+                    "manvi release dc_store schema {schema} does not match this build's schema {expected_dc}"
+                ));
+            }
+            let Some(workbench_schema) = manifest.workbench_schema else {
+                return Err(
+                    "manvi release manifest omitted workbench_schema; refusing unverified binary"
+                        .to_string(),
+                );
+            };
+            if i64::from(workbench_schema) != expected_wb {
+                return Err(format!(
+                    "manvi release workbench_schema {workbench_schema} does not match this build's workbench schema {expected_wb}"
+                ));
+            }
+            if let Some(schema) = manifest.devmap_store_schema {
+                if schema < min_devmap || schema > cur_devmap {
+                    return Err(format!(
+                        "incompatible devmap_store_schema {schema} (Waylode supports {min_devmap}..={cur_devmap})"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -271,75 +480,8 @@ fn is_safe_asset_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-fn validate_manifest_schemas(
-    manifest: &SignedReleaseManifest,
-    tool: ExternalTool,
-) -> Result<(), String> {
-    let min_devmap = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
-    let cur_devmap = devmap_store::schema::CURRENT_SCHEMA_VERSION;
-    let expected_dc = dc_store::SCHEMA_VERSION;
-    let expected_wb = dc_store::workbench::WORKBENCH_SCHEMA;
-
-    match tool {
-        ExternalTool::Devmap => {
-            let schema = manifest
-                .devmap_store_schema
-                .ok_or_else(|| "devmap manifest missing devmap_store_schema".to_string())?;
-            let schema_i32 = i32::try_from(schema)
-                .map_err(|_| format!("devmap_store_schema {schema} out of range"))?;
-            if schema_i32 < min_devmap || schema_i32 > cur_devmap {
-                return Err(format!(
-                    "incompatible devmap_store_schema {schema_i32} (Waylode supports {min_devmap}..={cur_devmap})"
-                ));
-            }
-            if let Some(dc) = manifest.dc_store_schema {
-                if dc != expected_dc {
-                    return Err(format!(
-                        "incompatible dc_store_schema {dc} (Waylode requires {expected_dc})"
-                    ));
-                }
-            }
-            if let Some(wb) = manifest.workbench_schema {
-                if i64::from(wb) != expected_wb {
-                    return Err(format!(
-                        "incompatible workbench_schema {wb} (Waylode requires {expected_wb})"
-                    ));
-                }
-            }
-        }
-        ExternalTool::Manvi => {
-            let dc = manifest
-                .dc_store_schema
-                .ok_or_else(|| "manvi manifest missing dc_store_schema".to_string())?;
-            if dc != expected_dc {
-                return Err(format!(
-                    "incompatible dc_store_schema {dc} (Waylode requires {expected_dc})"
-                ));
-            }
-            let wb = manifest
-                .workbench_schema
-                .ok_or_else(|| "manvi manifest missing workbench_schema".to_string())?;
-            if i64::from(wb) != expected_wb {
-                return Err(format!(
-                    "incompatible workbench_schema {wb} (Waylode requires {expected_wb})"
-                ));
-            }
-            if let Some(schema) = manifest.devmap_store_schema {
-                let schema_i32 = i32::try_from(schema)
-                    .map_err(|_| format!("devmap_store_schema {schema} out of range"))?;
-                if schema_i32 < min_devmap || schema_i32 > cur_devmap {
-                    return Err(format!(
-                        "incompatible devmap_store_schema {schema_i32} (Waylode supports {min_devmap}..={cur_devmap})"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_manifest_asset(
-    asset: &SignedManifestAsset,
+fn validate_allowlisted_manifest_asset(
+    asset: &ManifestAssetEntry,
     tool: ExternalTool,
     version: &str,
 ) -> Result<AssetFormat, String> {
@@ -396,12 +538,12 @@ pub fn verify_signed_manifest_with_keys(
     if !is_valid_release_tag(version) {
         return Err(format!("invalid manifest release tag: {version:?}"));
     }
-    validate_manifest_schemas(manifest, expected_tool)?;
+    verify_schema_parity(expected_tool, manifest)?;
     if manifest.assets.is_empty() {
         return Err("signed manifest contains no assets".to_string());
     }
     for asset in &manifest.assets {
-        validate_manifest_asset(asset, expected_tool, version)?;
+        validate_allowlisted_manifest_asset(asset, expected_tool, version)?;
     }
 
     let sig_bytes = BASE64_STANDARD
@@ -453,8 +595,8 @@ pub fn parse_and_verify_manifest(
 pub fn select_manifest_asset<'a>(
     manifest: &'a SignedReleaseManifest,
     host_target: &str,
-) -> Option<&'a SignedManifestAsset> {
-    for candidate in compatible_targets(host_target) {
+) -> Option<&'a ManifestAssetEntry> {
+    for candidate in target_triple_candidates(host_target) {
         if let Some(asset) = manifest
             .assets
             .iter()
@@ -464,6 +606,250 @@ pub fn select_manifest_asset<'a>(
         }
     }
     None
+}
+
+/// Resolve the best prebuilt release for `tool` on `host_target` from a
+/// compile-time `table` and an optional already-verified [`SignedReleaseManifest`].
+///
+/// A verified signed manifest is preferred when it supplies a version `>=` the
+/// pinned baseline (or when no pin exists). A manifest older than a compiled-in
+/// pin is refused rather than silently downgrading.
+#[cfg(test)]
+fn resolve_release_from_sources(
+    table: &[PinnedRelease],
+    manifest: Option<&SignedReleaseManifest>,
+    tool: ExternalTool,
+    host_target: &str,
+) -> Result<ResolvedPrebuilt, String> {
+    platform_supported_for_target(tool, host_target)?;
+
+    let pinned = pinned_for_candidates(table, tool, host_target).map(|pin| ResolvedPrebuilt {
+        asset_url: pinned_asset_url(tool, pin),
+        version: pin.version.to_string(),
+        sha256: pin.sha256.to_ascii_lowercase(),
+        asset_name: pin.asset_name.to_string(),
+        format: pin.format,
+    });
+
+    if let Some(m) = manifest {
+        if let Some(asset) = select_manifest_asset(m, host_target) {
+            let format = AssetFormat::parse(&asset.format)?;
+            let manifest_candidate = ResolvedPrebuilt {
+                asset_url: asset.asset_url.trim().to_string(),
+                version: m.version.trim().to_string(),
+                sha256: asset.sha256.trim().to_ascii_lowercase(),
+                asset_name: asset.asset_name.trim().to_string(),
+                format,
+            };
+            if let Some(ref pin) = pinned {
+                if refuse_downgrade(Some(&pin.version), &manifest_candidate.version).is_err() {
+                    return Ok(pin.clone());
+                }
+            }
+            return Ok(manifest_candidate);
+        }
+    }
+
+    pinned.ok_or_else(|| {
+        format!(
+            "no pinned or verified signed prebuilt {} release for {host_target}",
+            tool.as_str()
+        )
+    })
+}
+
+fn validate_manifest_asset(
+    entry: &ManifestAssetEntry,
+) -> Result<(String, String, AssetFormat), String> {
+    if !entry.asset_url.starts_with("https://")
+        || entry
+            .asset_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "release asset URL '{}' must be a clean https:// URL",
+            entry.asset_url
+        ));
+    }
+    let parsed_url = url::Url::parse(&entry.asset_url)
+        .map_err(|e| format!("malformed release asset URL: {e}"))?;
+    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+        return Err("release asset URL must not contain userinfo".to_string());
+    }
+    let sha256 = entry.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "release asset SHA-256 '{}' is not a 64-char hex digest",
+            entry.sha256
+        ));
+    }
+    let format = AssetFormat::parse(&entry.format)?;
+    Ok((parsed_url.to_string(), sha256, format))
+}
+
+fn resolve_manifest_prebuilt_with_keys(
+    manifest: &SignedReleaseManifest,
+    tool: ExternalTool,
+    target: &str,
+    installed_version: Option<&str>,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> Result<ResolvedPrebuilt, String> {
+    if target == "unsupported" || target.trim().is_empty() {
+        return Err(format!(
+            "no prebuilt {} release for this platform",
+            tool.as_str()
+        ));
+    }
+    if matches!(tool, ExternalTool::Manvi) && target.contains("windows") {
+        return Err(
+            "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
+                .to_string(),
+        );
+    }
+    if manifest.tool.trim() != tool.as_str() {
+        return Err(format!(
+            "manifest is for '{}', not '{}'",
+            manifest.tool,
+            tool.as_str()
+        ));
+    }
+    verify_sidecar_manifest_signature_with_keys(manifest, verifying_keys)?;
+    verify_schema_parity(tool, manifest)?;
+    refuse_downgrade(installed_version, &manifest.version)?;
+
+    let candidates = target_triple_candidates(target);
+    let found = candidates.iter().find_map(|candidate| {
+        manifest
+            .assets
+            .iter()
+            .find(|asset| asset.target == *candidate)
+    });
+    let Some(entry) = found else {
+        return Err(format!(
+            "signed manifest for {} {} has no prebuilt asset for {target}",
+            tool.as_str(),
+            manifest.version
+        ));
+    };
+
+    let (asset_url, sha256, format) = validate_manifest_asset(entry)?;
+    Ok(ResolvedPrebuilt {
+        asset_url,
+        version: manifest.version.clone(),
+        sha256,
+        asset_name: entry.asset_name.clone(),
+        format,
+    })
+}
+
+/// Resolves a prebuilt asset for `tool` and `target` from a signed manifest
+/// verified against `verifying_keys` (active + rotation keys), enforcing
+/// platform rules, Ed25519 signature, schema parity, non-downgrade,
+/// HTTPS-only URL, and 64-hex SHA-256.
+pub fn resolve_manifest_release_with_keys(
+    manifest: &SignedReleaseManifest,
+    tool: ExternalTool,
+    target: &str,
+    installed_version: Option<&str>,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> ReleaseAvailability {
+    match resolve_manifest_prebuilt_with_keys(
+        manifest,
+        tool,
+        target,
+        installed_version,
+        verifying_keys,
+    ) {
+        Ok(resolved) => ReleaseAvailability::Available {
+            asset_url: resolved.asset_url,
+            version: resolved.version,
+            sha256: resolved.sha256,
+            asset_name: resolved.asset_name,
+        },
+        Err(reason) => ReleaseAvailability::Unavailable { reason },
+    }
+}
+
+/// Resolves a prebuilt asset for `tool` and `target` from a signed manifest,
+/// enforcing platform rules, Ed25519 signature, schema parity, non-downgrade,
+/// HTTPS-only URL, and 64-hex SHA-256.
+pub fn resolve_manifest_release(
+    manifest: &SignedReleaseManifest,
+    tool: ExternalTool,
+    target: &str,
+    installed_version: Option<&str>,
+    verifying_key_bytes: &[u8; 32],
+) -> ReleaseAvailability {
+    let key = [SidecarVerifyingKey {
+        id: "inline",
+        bytes: *verifying_key_bytes,
+    }];
+    resolve_manifest_release_with_keys(manifest, tool, target, installed_version, &key)
+}
+
+/// Resolves a prebuilt release by consulting `pinned` first, then an optional
+/// verified `signed_manifest`, and returning a structured fallback verdict when
+/// neither yields a verified compatible prebuilt.
+pub fn resolve_with_fallback(
+    pinned: &[PinnedRelease],
+    signed_manifest: Option<(&SignedReleaseManifest, &[u8; 32])>,
+    tool: ExternalTool,
+    target: &str,
+    installed_version: Option<&str>,
+) -> ReleaseResolution {
+    if matches!(tool, ExternalTool::Manvi) && target.contains("windows") {
+        return ReleaseResolution {
+            availability: ReleaseAvailability::Unavailable {
+                reason: "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
+                    .to_string(),
+            },
+            source: "platform_unsupported".to_string(),
+            requires_toolchain_fallback: true,
+        };
+    }
+
+    if let Some(pin) = pinned_for_candidates(pinned, tool, target) {
+        if let Err(reason) = refuse_downgrade(installed_version, pin.version) {
+            return ReleaseResolution {
+                availability: ReleaseAvailability::Unavailable { reason },
+                source: "pinned_table".to_string(),
+                requires_toolchain_fallback: false,
+            };
+        }
+        return ReleaseResolution {
+            availability: ReleaseAvailability::Available {
+                asset_url: pinned_asset_url(tool, pin),
+                version: pin.version.to_string(),
+                sha256: pin.sha256.to_ascii_lowercase(),
+                asset_name: pin.asset_name.to_string(),
+            },
+            source: "pinned_table".to_string(),
+            requires_toolchain_fallback: false,
+        };
+    }
+
+    if let Some((manifest, key)) = signed_manifest {
+        let availability = resolve_manifest_release(manifest, tool, target, installed_version, key);
+        let requires_toolchain_fallback =
+            matches!(availability, ReleaseAvailability::Unavailable { .. });
+        return ReleaseResolution {
+            availability,
+            source: "signed_manifest".to_string(),
+            requires_toolchain_fallback,
+        };
+    }
+
+    ReleaseResolution {
+        availability: ReleaseAvailability::Unavailable {
+            reason: format!(
+                "no verified prebuilt {} release for {target}; falling back to toolchain or local checkout install",
+                tool.as_str()
+            ),
+        },
+        source: "fallback_toolchain".to_string(),
+        requires_toolchain_fallback: true,
+    }
 }
 
 /// One prebuilt this build of GitPulse will install: a release tag, the asset
@@ -488,12 +874,14 @@ pub struct PinnedRelease {
 /// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
 /// no published release is compatible yet, so the table is empty:
 ///
-/// - devmap: the latest release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
+/// BEGIN GENERATED: gitpulse-release-rs-compat
+/// - devmap: the latest published release, v0.2.3, writes store schema 22 and this
+///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 3.
+/// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
+///   build's profile is dc-store 11 / workbench 19, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
+/// END GENERATED: gitpulse-release-rs-compat
 ///
 /// Pin a tool once a release that reads the current schemas is published,
 /// downloaded and checked; until then the rung reports itself unavailable and
@@ -506,15 +894,20 @@ fn pinned_for<'a>(
     tool: ExternalTool,
     target: &str,
 ) -> Option<&'a PinnedRelease> {
-    for candidate in compatible_targets(target) {
-        if let Some(pin) = table
-            .iter()
-            .find(|pin| pin.tool == tool.as_str() && pin.target == candidate)
-        {
-            return Some(pin);
-        }
-    }
-    None
+    table
+        .iter()
+        .find(|pin| pin.tool == tool.as_str() && pin.target == target)
+}
+
+/// The pin for `tool` matching any candidate triple in [`target_triple_candidates`].
+fn pinned_for_candidates<'a>(
+    table: &'a [PinnedRelease],
+    tool: ExternalTool,
+    target: &str,
+) -> Option<&'a PinnedRelease> {
+    target_triple_candidates(target)
+        .into_iter()
+        .find_map(|cand| pinned_for(table, tool, cand))
 }
 
 /// Where `pin` is downloaded from: an exact tag, never `latest`.
@@ -524,6 +917,17 @@ fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
         repo_for(tool).trim_end_matches(".git"),
         pin.version,
         pin.asset_name
+    )
+}
+
+/// HTTPS URL of the signed `waylode-sidecar-manifest.json` for `tool`.
+/// Security comes from Ed25519 verification against [`PRODUCTION_SIDECAR_VERIFYING_KEYS`]
+/// plus schema-parity, non-downgrade, and SHA-256 checks — never from the redirect.
+pub fn sidecar_manifest_url(tool: ExternalTool) -> String {
+    format!(
+        "{}/releases/latest/download/{}",
+        repo_for(tool).trim_end_matches(".git"),
+        SIDECAR_MANIFEST_FILENAME
     )
 }
 
@@ -539,7 +943,7 @@ fn release_urls_in_for_target(
     if let Err(reason) = platform_supported_for_target(tool, target) {
         return ReleaseAvailability::Unavailable { reason };
     }
-    match pinned_for(table, tool, target) {
+    match pinned_for_candidates(table, tool, target) {
         Some(pin) => ReleaseAvailability::Available {
             asset_url: pinned_asset_url(tool, pin),
             version: pin.version.to_string(),
@@ -717,6 +1121,7 @@ fn parse_semver(text: &str) -> Option<SemVer> {
 
 /// `1.2.3` from the first `MAJOR.MINOR.PATCH` run in `text` (`v0.2.3`,
 /// `devmap 0.2.4 (store schema 26 …)`). Pre-release suffixes are ignored.
+#[allow(dead_code)]
 pub(crate) fn version_triple(text: &str) -> Option<(u32, u32, u32)> {
     parse_semver(text).map(|v| (v.major, v.minor, v.patch))
 }
@@ -737,152 +1142,127 @@ fn refuse_downgrade(installed: Option<&str>, pinned: &str) -> Result<(), String>
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedRelease {
-    asset_url: String,
-    version: String,
-    sha256: String,
-    asset_name: String,
-    format: AssetFormat,
-}
-
-impl ResolvedRelease {
-    fn into_availability(self) -> ReleaseAvailability {
-        ReleaseAvailability::Available {
-            asset_url: self.asset_url,
-            version: self.version,
-            sha256: self.sha256,
-            asset_name: self.asset_name,
-        }
-    }
-}
-
-/// Resolve the best prebuilt release for `tool` on `host_target` from a
-/// compile-time `table` and an optional already-verified [`SignedReleaseManifest`].
-///
-/// A verified signed manifest is preferred when it supplies a version `>=` the
-/// pinned baseline (or when no pin exists). A manifest older than a compiled-in
-/// pin is refused rather than silently downgrading.
-fn resolve_release_from_sources(
-    table: &[PinnedRelease],
-    manifest: Option<&SignedReleaseManifest>,
-    tool: ExternalTool,
-    host_target: &str,
-) -> Result<ResolvedRelease, String> {
-    platform_supported_for_target(tool, host_target)?;
-
-    let pinned = pinned_for(table, tool, host_target).map(|pin| ResolvedRelease {
-        asset_url: pinned_asset_url(tool, pin),
-        version: pin.version.to_string(),
-        sha256: pin.sha256.to_ascii_lowercase(),
-        asset_name: pin.asset_name.to_string(),
-        format: pin.format,
-    });
-
-    if let Some(m) = manifest {
-        if let Some(asset) = select_manifest_asset(m, host_target) {
-            let format = AssetFormat::parse(&asset.format)?;
-            let manifest_candidate = ResolvedRelease {
-                asset_url: asset.asset_url.trim().to_string(),
-                version: m.version.trim().to_string(),
-                sha256: asset.sha256.trim().to_ascii_lowercase(),
-                asset_name: asset.asset_name.trim().to_string(),
-                format,
-            };
-            if let Some(ref pin) = pinned {
-                if refuse_downgrade(Some(&pin.version), &manifest_candidate.version).is_err() {
-                    return Ok(pin.clone());
-                }
-            }
-            return Ok(manifest_candidate);
-        }
-    }
-
-    pinned.ok_or_else(|| {
-        format!(
-            "no pinned or verified signed prebuilt {} release for {host_target}",
-            tool.as_str()
-        )
-    })
-}
-
-fn manifest_latest_url(tool: ExternalTool) -> String {
-    format!(
-        "{}/releases/latest/download/{SIDECAR_MANIFEST_FILENAME}",
-        repo_for(tool)
-            .trim_end_matches(".git")
-            .trim_end_matches('/')
-    )
-}
-
-fn fetch_signed_manifest(tool: ExternalTool) -> Result<SignedReleaseManifest, String> {
-    if TRUSTED_MANIFEST_VERIFYING_KEYS.is_empty() {
-        return Err("no trusted manifest verifying keys configured".to_string());
-    }
-    let url = manifest_latest_url(tool);
-    let curl =
-        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
-    let mut cmd = Command::new(&curl);
-    let mut args: Vec<String> = ["-q", "-fsSL", "-L"].map(String::from).into();
+fn curl_fetch_manifest_args(url: &str, timeout: Duration) -> Vec<String> {
+    let max_secs = timeout.as_secs().max(1);
+    let connect_secs = max_secs.min(MAX_CURL_CONNECT_SECS);
+    let mut args: Vec<String> = ["-q", "-fsSL"].map(String::from).into();
     args.extend(CURL_HTTPS_ONLY.map(String::from));
     args.extend([
         "--max-redirs".to_string(),
         MAX_CURL_REDIRS.to_string(),
         "--connect-timeout".to_string(),
-        MAX_CURL_CONNECT_SECS.to_string(),
+        connect_secs.to_string(),
         "--max-time".to_string(),
-        DEFAULT_HEAD_TIMEOUT.as_secs().to_string(),
+        max_secs.to_string(),
         "--max-filesize".to_string(),
-        MANIFEST_DOWNLOAD_CAP.to_string(),
-        url,
+        MANIFEST_FETCH_CAP.to_string(),
+        url.to_string(),
     ]);
-    cmd.args(args);
-    #[cfg(test)]
-    NETWORK_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let run = process::run_bounded_capped(
-        cmd,
-        "curl fetch manifest",
-        DEFAULT_HEAD_TIMEOUT,
-        None,
-        MANIFEST_DOWNLOAD_CAP,
-    )
-    .map_err(|e| e.message().to_string())?;
-    let run = run
-        .require_complete("curl fetch manifest")
-        .map_err(|e| e.message().to_string())?;
-    if !run.success {
-        return Err(format!("manifest fetch failed (exit {})", run.status_code));
-    }
-    let text = String::from_utf8(run.stdout)
-        .map_err(|_| "fetched manifest is not valid UTF-8".to_string())?;
-    parse_and_verify_manifest(&text, tool, TRUSTED_MANIFEST_VERIFYING_KEYS)
+    args
 }
 
-fn probe_resolved_release(tool: ExternalTool) -> Result<ResolvedRelease, String> {
-    let manifest = fetch_signed_manifest(tool).ok();
-    let resolved =
-        resolve_release_from_sources(PINNED_RELEASES, manifest.as_ref(), tool, platform_target())?;
-    match http_head_ok(&resolved.asset_url) {
-        Ok(true) => Ok(resolved),
-        Ok(false) => Err(format!(
-            "release asset {} ({}) is not published at its URL",
-            resolved.asset_name, resolved.version
-        )),
-        Err(e) => Err(format!(
-            "could not check releases for {}: {}",
+fn fetch_signed_manifest(tool: ExternalTool) -> Result<SignedReleaseManifest, String> {
+    #[cfg(test)]
+    NETWORK_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let curl =
+        process::find_external_tool("curl").ok_or_else(|| "curl is not installed".to_string())?;
+    let url = sidecar_manifest_url(tool);
+    let mut cmd = Command::new(&curl);
+    cmd.args(curl_fetch_manifest_args(&url, DEFAULT_HEAD_TIMEOUT));
+    let run = process::run_bounded_capped(
+        cmd,
+        "curl sidecar manifest",
+        DEFAULT_HEAD_TIMEOUT,
+        None,
+        MANIFEST_FETCH_CAP,
+    )
+    .map_err(|e| format!("fetch sidecar manifest: {}", e.message()))?;
+    let run = run
+        .require_complete("curl sidecar manifest")
+        .map_err(|e| format!("fetch sidecar manifest: {}", e.message()))?;
+    if !run.success {
+        return Err(format!(
+            "could not fetch signed sidecar manifest for {} (curl exit {})",
             tool.as_str(),
-            e.message()
-        )),
+            run.status_code
+        ));
+    }
+    serde_json::from_slice(&run.stdout)
+        .map_err(|e| format!("invalid signed sidecar manifest JSON: {e}"))
+}
+
+fn resolve_prebuilt_with_keys(
+    table: &[PinnedRelease],
+    tool: ExternalTool,
+    target: &str,
+    installed_version: Option<&str>,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> Result<ResolvedPrebuilt, String> {
+    platform_supported_for_target(tool, target)?;
+    if let Some(pin) = pinned_for_candidates(table, tool, target) {
+        refuse_downgrade(installed_version, pin.version)?;
+        return Ok(ResolvedPrebuilt {
+            asset_url: pinned_asset_url(tool, pin),
+            version: pin.version.to_string(),
+            sha256: pin.sha256.to_ascii_lowercase(),
+            asset_name: pin.asset_name.to_string(),
+            format: pin.format,
+        });
+    }
+    if verifying_keys.is_empty() {
+        return Err(format!(
+            "no pinned prebuilt {} release for {target} and no production sidecar verifying keys configured",
+            tool.as_str()
+        ));
+    }
+    let manifest = fetch_signed_manifest(tool)?;
+    resolve_manifest_prebuilt_with_keys(&manifest, tool, target, installed_version, verifying_keys)
+}
+
+/// Probe whether a verified prebuilt release asset exists (pinned table first,
+/// then Ed25519-signed sidecar manifest verified against `verifying_keys`).
+/// Soft: a network failure is "unavailable", not an install error yet.
+pub fn probe_release_with_keys(
+    tool: ExternalTool,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> ReleaseAvailability {
+    let resolved = match resolve_prebuilt_with_keys(
+        PINNED_RELEASES,
+        tool,
+        platform_target(),
+        None,
+        verifying_keys,
+    ) {
+        Ok(resolved) => resolved,
+        Err(reason) => return ReleaseAvailability::Unavailable { reason },
+    };
+    match http_head_ok(&resolved.asset_url) {
+        Ok(true) => ReleaseAvailability::Available {
+            asset_url: resolved.asset_url,
+            version: resolved.version,
+            sha256: resolved.sha256,
+            asset_name: resolved.asset_name,
+        },
+        Ok(false) => ReleaseAvailability::Unavailable {
+            reason: format!(
+                "verified release asset {} ({}) is not published at its URL",
+                resolved.asset_name, resolved.version
+            ),
+        },
+        Err(e) => ReleaseAvailability::Unavailable {
+            reason: format!(
+                "could not check releases for {}: {e}",
+                tool.as_str(),
+                e = e.message()
+            ),
+        },
     }
 }
 
 /// Probe whether a release asset exists (HEAD / lightweight GET). Soft: a
 /// network failure is "unavailable", not an install error yet.
 pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
-    match probe_resolved_release(tool) {
-        Ok(resolved) => resolved.into_availability(),
-        Err(reason) => ReleaseAvailability::Unavailable { reason },
-    }
+    probe_release_with_keys(tool, PRODUCTION_SIDECAR_VERIFYING_KEYS)
 }
 
 /// Every network round trip this module has made, counted so a test can assert
@@ -1521,16 +1901,47 @@ pub fn install_work_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Download the pinned or verified signed-manifest asset, verify it against
-/// the expected digest (refuse on mismatch), refuse a downgrade, and install
+/// Download the verified prebuilt asset (from [`PINNED_RELEASES`] or an
+/// Ed25519-signed sidecar manifest verified against `verifying_keys`), check
+/// its SHA-256 digest (refuse on mismatch), refuse a downgrade, and install
 /// into the app bin dir.
-pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
-    let resolved = probe_resolved_release(tool).map_err(CommandError::from)?;
-
+pub fn install_prebuilt_with_keys(
+    tool: ExternalTool,
+    verifying_keys: &[SidecarVerifyingKey],
+) -> Result<PathBuf, CommandError> {
     let dest = app_bin_dir()?.join(binary_name(tool));
-    if dest.is_file() {
-        let installed = super::probe_version(&dest.display().to_string(), tool);
-        refuse_downgrade(installed.as_deref(), &resolved.version)?;
+    let installed = if dest.is_file() {
+        super::probe_version(&dest.display().to_string(), tool)
+    } else {
+        None
+    };
+
+    let resolved = resolve_prebuilt_with_keys(
+        PINNED_RELEASES,
+        tool,
+        platform_target(),
+        installed.as_deref(),
+        verifying_keys,
+    )
+    .map_err(CommandError::from)?;
+
+    match http_head_ok(&resolved.asset_url) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "verified release asset {} ({}) is not published at its URL",
+                resolved.asset_name, resolved.version
+            )
+            .into());
+        }
+        Err(e) => {
+            return Err(format!(
+                "could not check releases for {}: {}",
+                tool.as_str(),
+                e.message()
+            )
+            .into());
+        }
     }
 
     let work = app_bin_dir()?.join(format!(".download-{}", tool.as_str()));
@@ -1544,6 +1955,12 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
     unpack_asset(&archive, resolved.format, tool, &dest)?;
     let _ = fs::remove_dir_all(&work);
     Ok(dest)
+}
+
+/// Download the verified prebuilt asset, check its SHA-256 digest (refuse on
+/// mismatch), refuse a downgrade, and install into the app bin dir.
+pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
+    install_prebuilt_with_keys(tool, PRODUCTION_SIDECAR_VERIFYING_KEYS)
 }
 
 /// Test seam: write bytes and refuse when checksum disagrees.
@@ -2117,6 +2534,256 @@ mod tests {
         );
     }
 
+    /// Test-only Ed25519 public verifying key corresponding to the deterministic
+    /// test seed (`0x42` * 32) used by `DevCouncil/scripts/generate-sidecar-manifest.mjs`
+    /// and `Manvi/scripts/generate-sidecar-manifest.mjs` to produce the golden
+    /// fixtures under `fixtures/`. Never used in production.
+    const GOLDEN_TEST_VERIFYING_KEY: [u8; 32] = [
+        0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab,
+        0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81,
+        0xdb, 0x12,
+    ];
+
+    fn signed_sidecar_manifest(
+        signing: &ed25519_dalek::SigningKey,
+        tool: &str,
+        version: &str,
+        devmap_store_schema: Option<i32>,
+        dc_store_schema: Option<u32>,
+        workbench_schema: Option<u32>,
+    ) -> SignedReleaseManifest {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+
+        let assets = SUPPORTED_TARGET_TRIPLES
+            .iter()
+            .filter(|triple| !(tool == "manvi" && triple.contains("windows")))
+            .map(|triple| {
+                let (ext, format) = if triple.contains("windows") {
+                    ("zip", "zip")
+                } else if tool == "manvi" {
+                    ("bin", "raw")
+                } else {
+                    ("tar.xz", "tar.xz")
+                };
+                let asset_name = format!("{tool}-{version}-{triple}.{ext}");
+                ManifestAssetEntry {
+                    target: (*triple).to_string(),
+                    asset_url: format!(
+                        "https://github.com/bharathvbcr/DevCouncil/releases/download/{version}/{asset_name}"
+                    ),
+                    asset_name,
+                    sha256: "ab".repeat(32),
+                    format: format.to_string(),
+                }
+            })
+            .collect();
+
+        let mut manifest = SignedReleaseManifest {
+            schema_version: 1,
+            tool: tool.to_string(),
+            version: version.to_string(),
+            devmap_store_schema,
+            dc_store_schema,
+            workbench_schema,
+            signature: String::new(),
+            assets,
+        };
+        let payload = canonical_sidecar_manifest_payload(&manifest);
+        let sig = signing.sign(&payload);
+        manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        manifest
+    }
+
+    #[test]
+    fn golden_nodejs_signed_manifests_verify_in_rust_and_pass_schema_parity() {
+        let devmap_json = include_str!("fixtures/devmap-golden-manifest-v1.json");
+        let devmap_manifest: SignedReleaseManifest =
+            serde_json::from_str(devmap_json).expect("valid devmap golden manifest JSON");
+        assert_eq!(devmap_manifest.workbench_schema, Some(19));
+        verify_sidecar_manifest_signature(&devmap_manifest, &GOLDEN_TEST_VERIFYING_KEY)
+            .expect("Node.js-signed devmap manifest must verify in Rust");
+        verify_schema_parity(ExternalTool::Devmap, &devmap_manifest)
+            .expect("devmap golden manifest must pass schema parity");
+
+        // All 5 devmap targets (including linux-musl -> linux-gnu fallback and Windows .zip) resolve.
+        for triple in SUPPORTED_TARGET_TRIPLES {
+            let res = resolve_manifest_release(
+                &devmap_manifest,
+                ExternalTool::Devmap,
+                triple,
+                Some("0.2.3"),
+                &GOLDEN_TEST_VERIFYING_KEY,
+            );
+            assert!(
+                matches!(res, ReleaseAvailability::Available { .. }),
+                "expected devmap golden manifest to resolve for {triple}, got {res:?}"
+            );
+        }
+
+        let manvi_json = include_str!("fixtures/manvi-golden-manifest-v1.json");
+        let manvi_manifest: SignedReleaseManifest =
+            serde_json::from_str(manvi_json).expect("valid manvi golden manifest JSON");
+        assert_eq!(manvi_manifest.workbench_schema, Some(19));
+        verify_sidecar_manifest_signature(&manvi_manifest, &GOLDEN_TEST_VERIFYING_KEY)
+            .expect("Node.js-signed manvi manifest must verify in Rust");
+        verify_schema_parity(ExternalTool::Manvi, &manvi_manifest)
+            .expect("manvi golden manifest must pass schema parity");
+
+        // Unix targets (including linux-gnu host falling back to linux-musl raw binary) resolve.
+        for triple in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+        ] {
+            let res = resolve_manifest_release(
+                &manvi_manifest,
+                ExternalTool::Manvi,
+                triple,
+                Some("0.0.5"),
+                &GOLDEN_TEST_VERIFYING_KEY,
+            );
+            assert!(
+                matches!(res, ReleaseAvailability::Available { .. }),
+                "expected manvi golden manifest to resolve for {triple}, got {res:?}"
+            );
+        }
+        // Windows manvi remains intentionally excluded.
+        let win = resolve_manifest_release(
+            &manvi_manifest,
+            ExternalTool::Manvi,
+            "x86_64-pc-windows-msvc",
+            None,
+            &GOLDEN_TEST_VERIFYING_KEY,
+        );
+        assert!(matches!(
+            win,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("O_NOFOLLOW")
+        ));
+    }
+
+    #[test]
+    fn signed_manifest_rejects_tampered_workbench_schema_and_key_rotation_works() {
+        let active = ed25519_dalek::SigningKey::from_bytes(&[19u8; 32]);
+        let rotation = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let keys = [
+            SidecarVerifyingKey {
+                id: "active-2026",
+                bytes: active.verifying_key().to_bytes(),
+            },
+            SidecarVerifyingKey {
+                id: "rotation-2027",
+                bytes: rotation.verifying_key().to_bytes(),
+            },
+        ];
+
+        let manvi = signed_sidecar_manifest(
+            &rotation,
+            "manvi",
+            "v0.1.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
+        );
+        assert_eq!(
+            verify_sidecar_manifest_signature_with_keys(&manvi, &keys).unwrap(),
+            "rotation-2027"
+        );
+        assert!(
+            verify_sidecar_manifest_signature_with_keys(&manvi, &[]).is_err(),
+            "empty verifying key table must fail closed"
+        );
+
+        // Tampering workbench_schema invalidates signature.
+        let mut tampered = manvi.clone();
+        tampered.workbench_schema = Some(99);
+        assert!(verify_sidecar_manifest_signature_with_keys(&tampered, &keys).is_err());
+
+        // Re-signing with wrong workbench_schema fails verify_schema_parity.
+        let wrong_wb = signed_sidecar_manifest(
+            &active,
+            "manvi",
+            "v0.1.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            Some(17),
+        );
+        let rejected = resolve_manifest_release_with_keys(
+            &wrong_wb,
+            ExternalTool::Manvi,
+            "aarch64-apple-darwin",
+            None,
+            &keys,
+        );
+        assert!(matches!(
+            rejected,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("workbench_schema")
+        ));
+
+        // Omitting workbench_schema on manvi fails verify_schema_parity.
+        let missing_wb = signed_sidecar_manifest(
+            &active,
+            "manvi",
+            "v0.1.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            None,
+        );
+        let rejected_missing = resolve_manifest_release_with_keys(
+            &missing_wb,
+            ExternalTool::Manvi,
+            "aarch64-apple-darwin",
+            None,
+            &keys,
+        );
+        assert!(matches!(
+            rejected_missing,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("omitted workbench_schema")
+        ));
+    }
+
+    #[test]
+    fn resolve_with_fallback_and_manifest_curl_args_enforce_https_and_fallback_order() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[29u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+        let manvi_manifest = signed_sidecar_manifest(
+            &signing,
+            "manvi",
+            "v0.1.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
+        );
+
+        let from_manifest = resolve_with_fallback(
+            &[],
+            Some((&manvi_manifest, &verifying)),
+            ExternalTool::Manvi,
+            "x86_64-unknown-linux-gnu",
+            None,
+        );
+        assert_eq!(from_manifest.source, "signed_manifest");
+        assert!(!from_manifest.requires_toolchain_fallback);
+        assert!(matches!(
+            from_manifest.availability,
+            ReleaseAvailability::Available { .. }
+        ));
+
+        let args = curl_fetch_manifest_args(
+            &sidecar_manifest_url(ExternalTool::Devmap),
+            DEFAULT_HEAD_TIMEOUT,
+        );
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--max-filesize", &MANIFEST_FETCH_CAP.to_string()]));
+    }
+
     fn build_test_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central_dir = Vec::new();
@@ -2236,7 +2903,7 @@ mod tests {
                 schema_version: 1,
                 tool: "devmap".to_string(),
                 version: "v0.3.0-rc.1".to_string(),
-                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION as u32),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
                 dc_store_schema: Some(dc_store::SCHEMA_VERSION),
                 workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
                 signature: String::new(),
@@ -2297,8 +2964,7 @@ mod tests {
 
         // Incompatible devmap_store_schema fails.
         let mut old_schema = base();
-        old_schema.devmap_store_schema =
-            Some((devmap_store::schema::MIN_READER_SCHEMA_VERSION - 1) as u32);
+        old_schema.devmap_store_schema = Some(devmap_store::schema::MIN_READER_SCHEMA_VERSION - 1);
         sign_manifest_for_test(&mut old_schema, &key_a);
         let err = verify_signed_manifest_with_keys(&old_schema, ExternalTool::Devmap, &[&pub_a])
             .unwrap_err();
@@ -2368,7 +3034,7 @@ mod tests {
             assert_eq!(resolved_mv.asset_name, mv.asset_name);
         }
 
-        // Also verify pinned_for accepts musl pins on Linux gnu hosts.
+        // Also verify pinned_for_candidates accepts musl pins on Linux gnu hosts.
         let digest = "ef".repeat(32);
         let table = [PinnedRelease {
             tool: "manvi",
@@ -2378,7 +3044,7 @@ mod tests {
             format: AssetFormat::Raw,
             sha256: Box::leak(digest.into_boxed_str()),
         }];
-        let pin = pinned_for(&table, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
+        let pin = pinned_for_candidates(&table, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
             .expect("musl pin must match linux-gnu host");
         assert_eq!(pin.target, "x86_64-unknown-linux-musl");
     }

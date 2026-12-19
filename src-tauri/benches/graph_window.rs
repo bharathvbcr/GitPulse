@@ -42,8 +42,10 @@ mod common;
 
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{assemble_commit_graph, CommitGraphPayload, GraphNotes};
-use waylode_lib::graph::RawCommitNode;
+use waylode_lib::commands::{
+    assemble_commit_graph_with_coarsening, CommitGraphPayload, GraphNotes,
+};
+use waylode_lib::graph::{CoarsenMode, CoarsenOptions, RawCommitNode};
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
 
@@ -90,8 +92,12 @@ fn history(count: usize) -> Vec<RawCommitNode> {
     commits
 }
 
-fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
-    assemble_commit_graph(
+fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload {
+    let options = CoarsenOptions {
+        mode,
+        ..CoarsenOptions::default()
+    };
+    assemble_commit_graph_with_coarsening(
         commits.to_vec(),
         commits.len(),
         &CommitFilter::default(),
@@ -99,6 +105,7 @@ fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
         Some("main"),
         commits.first().map(|c| c.id.clone()),
         GraphNotes::default(),
+        &options,
     )
 }
 
@@ -110,11 +117,18 @@ fn main() {
         .iter()
         .map(|(label, count)| (*label, history(*count)))
         .collect();
-    let payloads: Vec<CommitGraphPayload> = fixtures.iter().map(|(_, c)| assemble(c)).collect();
+    let payloads: Vec<CommitGraphPayload> = fixtures
+        .iter()
+        .map(|(_, c)| assemble(c, CoarsenMode::Off))
+        .collect();
     let encoded: Vec<Vec<u8>> = payloads
         .iter()
         .map(|p| serde_json::to_vec(p).expect("serialize payload"))
         .collect();
+    let coarsened_100k_commits = &fixtures[2].1;
+    let coarsened_100k_payload = assemble(coarsened_100k_commits, CoarsenMode::Auto);
+    let coarsened_100k_bytes =
+        serde_json::to_vec(&coarsened_100k_payload).expect("serialize coarsened 100k payload");
     let unchanged = CommitGraphPayload {
         rows: Vec::new(),
         head_id: fixtures[0].1.first().map(|c| c.id.clone()),
@@ -134,7 +148,7 @@ fn main() {
         let payload = &payloads[index];
         let bytes = &encoded[index];
         cases.push(Case::new(format!("assemble {label}"), move || {
-            let payload = assemble(commits);
+            let payload = assemble(commits, CoarsenMode::Off);
             let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
             std::hint::black_box(&payload);
             Sample::default()
@@ -154,6 +168,27 @@ fn main() {
             Sample::default().counter("payload_bytes", bytes.len() as u64)
         }));
     }
+    cases.push(Case::new("assemble 100k coarsened", || {
+        let payload = assemble(coarsened_100k_commits, CoarsenMode::Auto);
+        let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&payload);
+        Sample::default()
+            .counter("rows", payload.rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+    cases.push(Case::new("serialize 100k coarsened", || {
+        let out = serde_json::to_vec(&coarsened_100k_payload).expect("serialize");
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", coarsened_100k_payload.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+    }));
+    cases.push(Case::new("decode 100k coarsened", || {
+        let value: serde_json::Value =
+            serde_json::from_slice(&coarsened_100k_bytes).expect("decode");
+        std::hint::black_box(&value);
+        Sample::default().counter("payload_bytes", coarsened_100k_bytes.len() as u64)
+    }));
     cases.push(Case::new("unchanged payload serialize", || {
         let out = serde_json::to_vec(&unchanged).expect("serialize");
         std::hint::black_box(&out);

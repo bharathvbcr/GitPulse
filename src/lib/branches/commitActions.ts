@@ -88,3 +88,42 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
   );
   return true;
 }
+
+/**
+ * Restores a single file's working-tree content from `commitId` (or from its
+ * parent commit when `parent` is true, to recover a file deleted in `commitId`).
+ *
+ * Captures the active repository target before any confirmation dialog so a
+ * tab switch cannot redirect the write. Checks `$repoStore.status` for
+ * uncommitted edits on `filePath` and asks for confirmation before overwriting.
+ * Resolves true when the file was restored.
+ */
+export async function restoreFileFromCommitAction(
+  commitId: string,
+  filePath: string,
+  parent: boolean = false,
+): Promise<boolean> {
+  if (!commitId || !filePath) return false;
+  const target = repoStore.captureTarget();
+  const isDirty = get(repoStore).status.some((entry) => entry.path === filePath);
+  if (isDirty) {
+    const label = shortHash(commitId, 8);
+    const confirmed = await askConfirm({
+      title: "Overwrite uncommitted changes?",
+      message: parent
+        ? `${filePath} has uncommitted changes. Restore the version before ${label} and overwrite your working-tree edits?`
+        : `${filePath} has uncommitted changes. Restore the version at ${label} and overwrite your working-tree edits?`,
+      confirmLabel: "Restore file",
+      destructive: true,
+    });
+    if (!confirmed) return false;
+  }
+  const outcome = await repoStore.restoreFileFromCommit(commitId, filePath, parent, target);
+  if (!reportFailure(outcome, "Couldn't restore the file")) return false;
+  toastStore.success(
+    parent
+      ? `Restored ${filePath} from before ${shortHash(commitId)}`
+      : `Restored ${filePath} from ${shortHash(commitId)}`,
+  );
+  return true;
+}
