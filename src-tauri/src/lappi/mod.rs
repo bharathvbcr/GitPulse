@@ -385,5 +385,7 @@ pub fn view() -> LappiView {
     }
 }
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(all(test, unix))]
 mod tests;
