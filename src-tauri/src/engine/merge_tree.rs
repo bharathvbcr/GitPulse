@@ -526,6 +526,10 @@ pub(crate) struct ScratchReport {
     pub verified: bool,
 }
 
+/// Default number of concurrent pooled scratch worktree slots under
+/// `<common>/gitpulse/verify-scratch/`.
+pub(crate) const DEFAULT_SCRATCH_POOL_CAPACITY: usize = 2;
+
 /// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
 ///
 /// With `verify: None` the candidate is only checked out: nothing ran, so
@@ -539,6 +543,26 @@ pub(crate) fn verify_in_scratch_with_free_space(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_pool_capacity(repo, candidate, verify, gate, free_space, 1)
+}
+
+/// Checks `candidate` out in a bounded pool of up to `pool_capacity`
+/// `flock`-guarded scratch worktrees under `<common>/gitpulse/verify-scratch/`,
+/// gated by `free_space` against [`LOW_DISK_FLOOR`].
+///
+/// Slot 0 uses `pool.lock` / `worktree` (preserving backwards compatibility),
+/// and additional slots `k >= 1` use `pool-{k}.lock` / `worktree-{k}`. When
+/// all slots are busy or disk headroom is below [`LOW_DISK_FLOOR`], falls back
+/// automatically to a clean detached `temp_dir()` checkout.
+pub(crate) fn verify_in_scratch_with_pool_capacity(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    pool_capacity: usize,
+) -> Result<ScratchReport, IntegrateFailure> {
+    let capacity = pool_capacity.max(1);
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
         return verify_in_detached_temp_dir(
@@ -579,11 +603,23 @@ pub(crate) fn verify_in_scratch_with_free_space(
         }
     }
 
-    let lock_path = pool_root.join("pool.lock");
-    let Some(_pool_guard) = try_acquire_pool_lock(&lock_path) else {
+    let mut acquired: Option<(usize, PoolLockGuard)> = None;
+    for slot in 0..capacity {
+        let lock_path = if slot == 0 {
+            pool_root.join("pool.lock")
+        } else {
+            pool_root.join(format!("pool-{slot}.lock"))
+        };
+        if let Some(guard) = try_acquire_pool_lock(&lock_path) {
+            acquired = Some((slot, guard));
+            break;
+        }
+    }
+
+    let Some((slot, _pool_guard)) = acquired else {
         log::warn!(
-            "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
-            lock_path.display()
+            "Cold scratch fallback (pool busy): all {capacity} scratch pool slot(s) under {} are held; using detached temp_dir for verify_in_scratch",
+            pool_root.display()
         );
         return verify_in_detached_temp_dir(
             repo,
@@ -599,7 +635,11 @@ pub(crate) fn verify_in_scratch_with_free_space(
     // ("could not create leading directories ... Invalid argument"): the pool
     // was never set up there and every verify fell back cold. Off Windows the
     // path is unchanged.
-    let pooled = pool_root.join("worktree");
+    let pooled = if slot == 0 {
+        pool_root.join("worktree")
+    } else {
+        pool_root.join(format!("worktree-{slot}"))
+    };
     let checkout_dir = match pooled.to_str() {
         Some(text) => PathBuf::from(plain_path_text(text)),
         None => pooled,

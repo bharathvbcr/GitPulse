@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Reserved ref prefix under which conflict proposals are persisted.
@@ -350,17 +350,139 @@ impl FileResolutionVerdict {
     }
 }
 
+/// Scoped lookup key for cached tree-OID verification verdicts.
+///
+/// Keying by `(tree_oid, policy, runner_fingerprint)` ensures that a verdict
+/// recorded under a weaker policy or different CI runner configuration never
+/// satisfies a stricter verification request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedTreeKey {
+    pub tree_oid: String,
+    pub policy: String,
+    pub runner_fingerprint: String,
+}
+
+impl VerifiedTreeKey {
+    pub fn new(
+        tree_oid: impl Into<String>,
+        policy: impl Into<String>,
+        runner_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            tree_oid: tree_oid.into(),
+            policy: policy.into(),
+            runner_fingerprint: runner_fingerprint.into(),
+        }
+    }
+}
+
+/// Cached passing verification verdict for a [`VerifiedTreeKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedTreeRecord {
+    /// `true` when the full test suite passed (`FullSuitePassed`); `false` when
+    /// only narrowed affected tests passed (`NarrowedPassed`).
+    pub full_suite: bool,
+}
+
+/// Thread-safe handle to the scoped `(tree_oid, policy, runner_fingerprint)`
+/// verification cache shared across parallel scratch verifiers and speculative
+/// lookahead workers.
+#[derive(Debug, Default, Clone)]
+pub struct ScopedTreeVerificationCache {
+    inner: Arc<RwLock<HashMap<VerifiedTreeKey, VerifiedTreeRecord>>>,
+}
+
+impl ScopedTreeVerificationCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a passing tree verdict for `key`, rejecting invalid or
+    /// non-lowercase tree OIDs.
+    pub fn insert(
+        &self,
+        key: VerifiedTreeKey,
+        record: VerifiedTreeRecord,
+    ) -> Result<(), CommandError> {
+        if !is_full_lowercase_oid(&key.tree_oid) {
+            return Err(format!(
+                "Invalid tree OID for verification cache: {:?}",
+                key.tree_oid
+            )
+            .into());
+        }
+        let mut map = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(key)
+            .and_modify(|existing| {
+                // Never downgrade a FullSuitePassed record to NarrowedPassed.
+                existing.full_suite = existing.full_suite || record.full_suite;
+            })
+            .or_insert(record);
+        Ok(())
+    }
+
+    /// Looks up a cached passing verdict for `(tree_oid, policy, runner_fingerprint)`.
+    pub fn get(
+        &self,
+        tree_oid: &str,
+        policy: &str,
+        runner_fingerprint: &str,
+    ) -> Option<VerifiedTreeRecord> {
+        if !is_full_lowercase_oid(tree_oid) {
+            return None;
+        }
+        let key = VerifiedTreeKey {
+            tree_oid: tree_oid.to_string(),
+            policy: policy.to_string(),
+            runner_fingerprint: runner_fingerprint.to_string(),
+        };
+        let map = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).copied()
+    }
+
+    /// Returns `true` when `(tree_oid, policy, runner_fingerprint)` has a cached
+    /// passing verification verdict.
+    pub fn is_verified(&self, tree_oid: &str, policy: &str, runner_fingerprint: &str) -> bool {
+        self.get(tree_oid, policy, runner_fingerprint).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Reusable conflict resolution and tree-OID verification cache across tip moves.
 #[derive(Debug, Default, Clone)]
 pub struct ConflictVerdictCache {
     verdicts: HashMap<ConflictFileKey, FileResolutionVerdict>,
     current_keys: HashSet<ConflictFileKey>,
     verified_trees: HashSet<String>,
+    scoped_verified_trees: ScopedTreeVerificationCache,
 }
 
 impl ConflictVerdictCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns a cheaply clonable thread-safe handle to the scoped tree-OID
+    /// verification cache for concurrent scratch verifiers and speculative
+    /// lookahead workers.
+    pub fn scoped_tree_cache(&self) -> ScopedTreeVerificationCache {
+        self.scoped_verified_trees.clone()
     }
 
     /// Records a file verdict keyed by its [`ConflictFileKey`].
@@ -399,6 +521,34 @@ impl ConflictVerdictCache {
         }
         self.verified_trees.insert(tree_oid.to_string());
         Ok(())
+    }
+
+    /// Records a scoped passing verdict for `(tree_oid, policy, runner_fingerprint)`
+    /// and also marks `tree_oid` in the legacy verified tree set for `decide_land`.
+    pub fn mark_verified_tree_scoped(
+        &mut self,
+        tree_oid: &str,
+        policy: &str,
+        runner_fingerprint: &str,
+        full_suite: bool,
+    ) -> Result<(), CommandError> {
+        self.scoped_verified_trees.insert(
+            VerifiedTreeKey::new(tree_oid, policy, runner_fingerprint),
+            VerifiedTreeRecord { full_suite },
+        )?;
+        self.verified_trees.insert(tree_oid.to_string());
+        Ok(())
+    }
+
+    /// Looks up a scoped passing verdict for `(tree_oid, policy, runner_fingerprint)`.
+    pub fn get_verified_tree_scoped(
+        &self,
+        tree_oid: &str,
+        policy: &str,
+        runner_fingerprint: &str,
+    ) -> Option<VerifiedTreeRecord> {
+        self.scoped_verified_trees
+            .get(tree_oid, policy, runner_fingerprint)
     }
 
     pub fn is_tree_verified(&self, tree_oid: &str) -> bool {
@@ -3924,5 +4074,88 @@ mod tests {
             worktree_before,
             "quarantined materialization must not mutate working tree"
         );
+    }
+
+    #[test]
+    fn scoped_tree_verification_cache_scopes_by_key_and_is_thread_safe() {
+        let mut verdicts = ConflictVerdictCache::default();
+        let tree_a = "a".repeat(40);
+        let tree_b = "b".repeat(40);
+        let policy_narrow = "accept_narrowed";
+        let policy_full = "require_full_suite";
+        let fp_1 = "runner-fp-1";
+        let fp_2 = "runner-fp-2";
+
+        // Invalid OIDs are ignored fail-closed.
+        assert!(verdicts
+            .mark_verified_tree_scoped("not-an-oid", policy_narrow, fp_1, true)
+            .is_err());
+        assert!(verdicts
+            .get_verified_tree_scoped("not-an-oid", policy_narrow, fp_1)
+            .is_none());
+
+        // Scoped by (tree_oid, policy, runner_fingerprint).
+        verdicts
+            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, false)
+            .expect("valid tree OID must insert");
+        assert_eq!(
+            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
+            Some(VerifiedTreeRecord { full_suite: false })
+        );
+        assert!(verdicts
+            .get_verified_tree_scoped(&tree_a, policy_full, fp_1)
+            .is_none());
+        assert!(verdicts
+            .get_verified_tree_scoped(&tree_a, policy_narrow, fp_2)
+            .is_none());
+        assert!(verdicts
+            .get_verified_tree_scoped(&tree_b, policy_narrow, fp_1)
+            .is_none());
+
+        // Upgrading full_suite: false -> true succeeds, but true -> false never downgrades.
+        verdicts
+            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, true)
+            .expect("upgrade must succeed");
+        assert_eq!(
+            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
+            Some(VerifiedTreeRecord { full_suite: true })
+        );
+        verdicts
+            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, false)
+            .expect("non-downgrade insert must succeed");
+        assert_eq!(
+            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
+            Some(VerifiedTreeRecord { full_suite: true })
+        );
+
+        // Concurrent multi-thread reads/writes on shared ScopedTreeVerificationCache.
+        let shared = verdicts.scoped_tree_cache();
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let cache = shared.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..32 {
+                        let oid = format!("{tid:02x}{iter:02x}{}", "0".repeat(36));
+                        let key = VerifiedTreeKey::new(oid, policy_full, fp_1);
+                        cache
+                            .insert(
+                                key.clone(),
+                                VerifiedTreeRecord {
+                                    full_suite: iter % 2 == 0,
+                                },
+                            )
+                            .expect("valid OID must insert");
+                        let rec = cache
+                            .get(&key.tree_oid, &key.policy, &key.runner_fingerprint)
+                            .expect("inserted entry must be readable");
+                        assert_eq!(rec.full_suite, iter % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+        assert!(shared.len() >= 8 * 32 + 1);
     }
 }
