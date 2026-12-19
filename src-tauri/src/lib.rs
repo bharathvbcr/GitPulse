@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -433,6 +434,8 @@ pub fn run() {
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
             crate::ledger::set_app_handle(app.handle().clone());
+            // Long-lived GUI process: enable per-repo async WAL write batching.
+            crate::ledger::enable_write_batching();
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -1002,6 +1005,7 @@ pub fn run() {
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
+            cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
             cmd_bind_worktree_task,

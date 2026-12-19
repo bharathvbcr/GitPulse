@@ -1480,11 +1480,12 @@
     );
 
     // The action journal follows the durable ledger rather than accumulating
-    // in memory. Every guarded mutation announces its cursor; the store pages
-    // from where it left off, so a missed notification costs nothing.
+    // in memory. Every guarded mutation announces its cursor; active repos
+    // debounce into a combined sync while inactive repos are marked dirty and
+    // catch up lazily on tab focus.
     const ledgerListenReady = listen<LedgerAppended>("ledger-appended", (event) => {
       const path = event.payload?.repo_path;
-      if (path) void harnessStore.syncLedger(path);
+      if (path) harnessStore.onLedgerAppended(path);
     }).then(
       // `track` takes the unlisten, not the promise of one. Routing it through
       // the tracker is what makes a listener that resolves *after* teardown
