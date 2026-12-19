@@ -79,6 +79,8 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+pub mod portable_repo_id;
+pub mod workspace_pack;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]

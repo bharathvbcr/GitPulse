@@ -2226,10 +2226,12 @@ fn prepare(draft: &Draft) -> Result<Prepared, LedgerError> {
         }
         None => ids::ulid(ms),
     };
+    let stored_repo = crate::portable_repo_id::read_for_checkout(Path::new(&repo_path))
+        .unwrap_or_else(|| redact::text(&repo_path));
     Ok(Prepared {
         ulid,
         ts: ids::iso8601_utc(ms),
-        repo_path: redact::text(&repo_path),
+        repo_path: stored_repo,
         worktree_path: draft.worktree_path.as_deref().map(redact::text),
         actor_kind: actor_kind.as_str(),
         actor_id: draft.actor_id.as_deref().map(redact::text),
@@ -2423,6 +2425,96 @@ pub(crate) fn transcript_key(path: &Path) -> String {
     format!("{digest:016x}")
 }
 
+/// Portable worktree key derived from `(portable_repo_id, repo_relative_path)`.
+/// Falls back to [`transcript_key`] when the repository does not yet have a
+/// portable ID on disk.
+pub(crate) fn portable_worktree_key(repo_path: &Path, worktree_path: &Path) -> String {
+    if let (Some(repo_id), Some(rel)) = (
+        crate::portable_repo_id::read_for_checkout(repo_path),
+        crate::portable_repo_id::repo_relative_path(repo_path, worktree_path),
+    ) {
+        let digest = ids::fnv1a64(format!("{repo_id}:{rel}").as_bytes());
+        return format!("p:{digest:016x}");
+    }
+    transcript_key(worktree_path)
+}
+
+/// In-place dual-read migration of legacy host-path keys in `ledger.sqlite` to
+/// portable repository IDs and repo-relative worktree keys. Safe to call
+/// repeatedly (idempotent).
+pub(crate) fn migrate_portable_keys_in_conn(
+    conn: &Connection,
+    repo_path: &Path,
+    worktree_paths: &[&Path],
+) -> Result<(), LedgerError> {
+    let Some(repo_id) = crate::portable_repo_id::read_for_checkout(repo_path) else {
+        return Ok(());
+    };
+    let Some(repo_str) = repo_path.to_str() else {
+        return Ok(());
+    };
+    let canonical = canonical_repo(repo_str);
+    let redacted = redact::text(&canonical);
+    let failed = |e: rusqlite::Error| LedgerError::new("migrate_portable_failed", e.to_string());
+
+    if has_table(conn, "events")? {
+        conn.execute(
+            "UPDATE events SET repo_path = ?1 WHERE repo_path IN (?2, ?3)",
+            params![repo_id, canonical, redacted],
+        )
+        .map_err(failed)?;
+    }
+    if has_table(conn, "pulse_snapshots")? {
+        conn.execute(
+            "UPDATE OR IGNORE pulse_snapshots SET repo_path = ?1 WHERE repo_path IN (?2, ?3)",
+            params![repo_id, canonical, redacted],
+        )
+        .map_err(failed)?;
+        conn.execute(
+            "DELETE FROM pulse_snapshots WHERE repo_path IN (?1, ?2)
+             AND EXISTS (SELECT 1 FROM pulse_snapshots p2 WHERE p2.day = pulse_snapshots.day AND p2.repo_path = ?3)",
+            params![canonical, redacted, repo_id],
+        )
+        .map_err(failed)?;
+    }
+    for wt in worktree_paths {
+        let legacy_key = transcript_key(wt);
+        let portable_key = portable_worktree_key(repo_path, wt);
+        if legacy_key == portable_key {
+            continue;
+        }
+        for table in [
+            "transcript_cursors",
+            "reflog_watermarks",
+            "catch_up_state",
+            "transcript_baselines",
+        ] {
+            if !has_table(conn, table)? {
+                continue;
+            }
+            let update_sql =
+                format!("UPDATE OR IGNORE {table} SET worktree_key = ?1 WHERE worktree_key = ?2");
+            conn.execute(&update_sql, params![portable_key, legacy_key])
+                .map_err(failed)?;
+            let delete_sql = format!("DELETE FROM {table} WHERE worktree_key = ?1");
+            conn.execute(&delete_sql, params![legacy_key])
+                .map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Public helper to migrate a repository's ledger database in place to
+/// portable repository IDs and repo-relative worktree keys.
+pub fn migrate_ledger_to_portable(
+    repo_path: &str,
+    worktree_paths: &[&Path],
+) -> Result<(), LedgerError> {
+    with_conn(repo_path, |conn| {
+        migrate_portable_keys_in_conn(conn, Path::new(repo_path), worktree_paths)
+    })
+}
+
 #[cfg(test)]
 mod transcript_key_tests {
     use super::{ids, transcript_key};
@@ -2495,9 +2587,13 @@ pub(crate) fn transcript_progress_many(
     repo_path: &str,
     worktree_paths: &[&str],
 ) -> Result<Vec<TranscriptProgress>, LedgerError> {
-    let keys: Vec<String> = worktree_paths
+    let repo_root = Path::new(repo_path);
+    let key_pairs: Vec<(String, String)> = worktree_paths
         .iter()
-        .map(|path| transcript_key(Path::new(path)))
+        .map(|path| {
+            let wt = Path::new(path);
+            (portable_worktree_key(repo_root, wt), transcript_key(wt))
+        })
         .collect();
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("query_failed", e.to_string());
@@ -2510,14 +2606,21 @@ pub(crate) fn transcript_progress_many(
                  WHERE worktree_key = ?1",
             )
             .map_err(failed)?;
-        keys.iter()
-            .map(|worktree| {
-                let baseline = baseline_stmt
-                    .query_row(params![worktree], |row| row.get::<_, String>(0))
+        key_pairs
+            .iter()
+            .map(|(portable, legacy)| {
+                let mut baseline = baseline_stmt
+                    .query_row(params![portable], |row| row.get::<_, String>(0))
                     .optional()
                     .map_err(failed)?;
-                let rows = offsets_stmt
-                    .query_map(params![worktree], |row| {
+                if baseline.is_none() && legacy != portable {
+                    baseline = baseline_stmt
+                        .query_row(params![legacy], |row| row.get::<_, String>(0))
+                        .optional()
+                        .map_err(failed)?;
+                }
+                let mut rows = offsets_stmt
+                    .query_map(params![portable], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?,
@@ -2527,6 +2630,19 @@ pub(crate) fn transcript_progress_many(
                     .map_err(failed)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(failed)?;
+                if rows.is_empty() && legacy != portable {
+                    rows = offsets_stmt
+                        .query_map(params![legacy], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        })
+                        .map_err(failed)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(failed)?;
+                }
                 let mut offsets = HashMap::new();
                 let mut fingerprints = HashMap::new();
                 for (key, offset, fingerprint) in rows {
@@ -2553,7 +2669,7 @@ pub(crate) fn freeze_transcript_baseline(
     worktree_path: &str,
     since: &str,
 ) -> Result<String, LedgerError> {
-    let worktree = transcript_key(Path::new(worktree_path));
+    let worktree = portable_worktree_key(Path::new(repo_path), Path::new(worktree_path));
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("baseline_failed", e.to_string());
         conn.execute(
@@ -3070,11 +3186,15 @@ fn has_foreign_row(conn: &Connection, allowed: &[String]) -> Result<bool, Ledger
     .map_err(|e| LedgerError::new("query_failed", e.to_string()))
 }
 
-/// The two spellings a repository's rows are stored under (its canonical path,
-/// and that path as redacted), sorted and distinct.
+/// The spellings a repository's rows are stored under (its canonical path,
+/// that path as redacted, and its portable repository ID if present), sorted
+/// and distinct.
 fn home_spellings(repo_path: &str) -> Vec<String> {
     let canonical = canonical_repo(repo_path);
     let mut spellings = vec![redact::text(&canonical), canonical];
+    if let Some(portable_id) = crate::portable_repo_id::read_for_checkout(Path::new(repo_path)) {
+        spellings.push(portable_id);
+    }
     spellings.sort();
     spellings.dedup();
     spellings
@@ -3555,11 +3675,16 @@ fn read_events(
             .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
         let more = events.len() > limit as usize;
         events.truncate(limit as usize);
+        let portable_repo_id = crate::portable_repo_id::read_for_checkout(Path::new(repo_path));
         // The earlier locations of a repository that moved, read only when a
         // row names a path that is not the repository's own.
         let mut prior: Option<Vec<String>> = None;
         for event in &mut events {
-            if event.repo_path != canonical_repo_path && event.repo_path != stored_repo_path {
+            let matches_portable = portable_repo_id.as_deref() == Some(event.repo_path.as_str());
+            if !matches_portable
+                && event.repo_path != canonical_repo_path
+                && event.repo_path != stored_repo_path
+            {
                 if prior.is_none() {
                     prior = Some(anchor::aliases(conn, &home_spellings(repo_path))?);
                 }
@@ -5368,7 +5493,8 @@ pub struct PulseSnapshotEntry {
 }
 
 pub fn save_pulse_snapshot(repo_path: &str, input: &PulseSnapshotInput) -> Result<(), LedgerError> {
-    let repo_identity = redact::text(&canonical_repo(repo_path));
+    let repo_identity = crate::portable_repo_id::read_for_checkout(Path::new(repo_path))
+        .unwrap_or_else(|| redact::text(&canonical_repo(repo_path)));
     let day = redact::text(&input.day);
     let snapshot_json = redact::text(&input.snapshot_json);
     with_conn(repo_path, |conn| {
@@ -5404,22 +5530,24 @@ pub fn get_pulse_snapshots(
 ) -> Result<Vec<PulseSnapshotEntry>, LedgerError> {
     let lim = limit.unwrap_or(90).clamp(1, 365) as i64;
     let canonical_repo_path = canonical_repo(repo_path);
-    let repo_identity = redact::text(&canonical_repo_path);
+    let legacy_identity = redact::text(&canonical_repo_path);
+    let portable_identity = crate::portable_repo_id::read_for_checkout(Path::new(repo_path))
+        .unwrap_or_else(|| legacy_identity.clone());
     with_conn(repo_path, |conn| {
         let mut stmt = conn
             .prepare(
                 r#"
                 SELECT id, day, repo_path, total_commits, total_loc, bus_factor, coverage_pct, snapshot_json
                 FROM pulse_snapshots
-                WHERE repo_path = ?1
+                WHERE repo_path IN (?1, ?2)
                 ORDER BY day DESC
-                LIMIT ?2
+                LIMIT ?3
                 "#,
             )
             .map_err(|e| LedgerError::new("query_snapshots_failed", e.to_string()))?;
 
         let rows = stmt
-            .query_map(params![repo_identity, lim], |row| {
+            .query_map(params![portable_identity, legacy_identity, lim], |row| {
                 Ok(PulseSnapshotEntry {
                     id: row.get(0)?,
                     day: row.get(1)?,

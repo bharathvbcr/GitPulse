@@ -15,6 +15,7 @@ SUBCOMMANDS:\n\
     doctor [--fix] [--json]           Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
     open <path>                       Open a repository in the desktop app\n\
     worktree <args...>                Delegate to the waylode-worktree engine\n\
+    workspace <pack|unpack> [opts]    Pack or unpack a portable offline workspace archive\n\
 \n\
 COMPANION TOOLS:\n\
 The MCP and hook tools also exist as standalone binaries: `waylode-mcp` (tools,\n\
