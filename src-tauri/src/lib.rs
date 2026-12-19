@@ -1152,6 +1152,8 @@ pub fn run() {
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_promote,
+            engine::best_of_n::cmd_best_of_n_verify,
+            engine::best_of_n::cmd_best_of_n_compare,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,

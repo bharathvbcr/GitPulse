@@ -444,7 +444,7 @@ export const CONTRACTS = Object.freeze([
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },
-  { label: "best-of-n", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNRaceView"] },
+  { label: "best-of-n", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNRaceView", "ComparisonMatrix", "ComparisonRow"] },
   // The policy dry-run and scoped capability grants: a renamed `status` or
   // `expires_at` would read as no verdict or a grant that never ends.
   { label: "policy-dry-run", rustPath: rust("harness", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["PolicyDryRunResult"] },
