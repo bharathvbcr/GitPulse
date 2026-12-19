@@ -861,6 +861,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
+    restoreFileFromCommit: async (
+      commitId: string,
+      filePath: string,
+      parent: boolean = false,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "restore",
+        filePath,
+        (path) =>
+          invokeFn("cmd_restore_file_from_commit", {
+            repoPath: path,
+            commitId,
+            filePath,
+            parent,
+          }),
+        { target, ...WORKTREE_ONLY },
+      ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
     commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>

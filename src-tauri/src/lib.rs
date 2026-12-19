@@ -822,6 +822,7 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
             cmd_github_dependabot_alerts,

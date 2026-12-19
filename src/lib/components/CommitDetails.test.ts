@@ -199,3 +199,19 @@ describe("CommitDetails single current commit", () => {
     expect(block).toContain("$graphStore.selectedCommit?.id === currentCommitId");
   });
 });
+
+describe("CommitDetails file restore actions", () => {
+  it("exposes restore at commit and restore before commit actions on changed-file rows", () => {
+    expect(source).toContain("restoreFileFromCommitAction");
+    expect(source).toContain('data-testid="restore-file-at-commit"');
+    expect(source).toContain('title="Restore file at this commit"');
+    expect(source).toContain('aria-label="Restore {f.path} at this commit"');
+    expect(source).toContain("restoreFileFromCommitAction(currentCommitId, f.path, false)");
+    expect(source).toContain('data-testid="restore-file-before-commit"');
+    expect(source).toContain('title="Restore version before this commit"');
+    expect(source).toContain('aria-label="Restore {f.path} before this commit"');
+    expect(source).toContain("restoreFileFromCommitAction(currentCommitId, f.path, true)");
+    expect(source).toContain('f.status_code !== "D"');
+    expect(source).toContain("(details?.parent_ids?.length ?? 0) > 0");
+  });
+});
