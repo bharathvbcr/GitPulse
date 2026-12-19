@@ -261,15 +261,13 @@ pub(crate) fn repository_status(repo_path: &str) -> Result<super::LedgerStatus, 
     }
 }
 
-/// Combined status and newest events from one repository-family resolution.
-///
-/// Running `resolve_address` and `consolidate_worktree_ledgers` once halves the
-/// `git worktree list` processes per frontend ledger sync cycle while keeping
-/// the same degraded-status behavior if legacy consolidation fails.
+/// Combined status and event tail under one repository resolution and legacy
+/// consolidation pass, backing `cmd_ledger_sync`.
 pub(crate) fn repository_sync(
     repo_path: &str,
     cursor: i64,
     limit: u32,
+    newest: bool,
 ) -> Result<super::LedgerSync, LedgerError> {
     let family = resolve_address(repo_path, repo_path)?;
     match super::consolidate_worktree_ledgers(&family.address.anchor, &family.members) {
@@ -280,7 +278,11 @@ pub(crate) fn repository_sync(
                 super::history_only_binding_count(&family.address.anchor),
             );
             note_history_only_bindings(&mut status);
-            let events = super::tail_newest(&family.address.anchor, cursor, limit)?;
+            let events = if newest {
+                super::tail_newest(&family.address.anchor, cursor, limit)?
+            } else {
+                super::tail(&family.address.anchor, cursor, limit)?
+            };
             Ok(super::LedgerSync { status, events })
         }
         Err(error) => {

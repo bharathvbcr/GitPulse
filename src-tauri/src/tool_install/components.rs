@@ -46,6 +46,27 @@ use std::time::Duration;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CAP: usize = 64 * 1024;
 
+/// Canonical schema expectations pinned to `DevCouncil/protocols/schema-versions/v1.json`
+/// and vendored DevCouncil crates.
+const EXPECTED_DCSTORE_SCHEMA_VERSION: i64 = dc_store::SCHEMA_VERSION as i64;
+const EXPECTED_DCSTORE_WORKBENCH_SCHEMA: i64 = crate::workbench::WORKBENCH_SCHEMA;
+const EXPECTED_DCVERIFY_SCHEMA_VERSION: i64 = 2;
+const EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION: i64 = 1;
+const EXPECTED_DCGREP_SCHEMA_VERSION: i64 = 1;
+const EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION: i64 = 1;
+
+const REQUIRED_DCGREP_CAPABILITIES: &[&str] = &[
+    "fixed_strings",
+    "include_hidden",
+    "preserve_whitespace",
+    "include_oversized",
+    "include_symlinks",
+    "precompose_unicode",
+    "include_devcouncil",
+    "ignore_dot_ignore",
+    "include_git_tracked",
+];
+
 /// How much GitPulse depends on one component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,16 +140,28 @@ enum Probe {
     /// rejected `--version`), fall back to the given arguments.
     VersionWithFallback(&'static [&'static str]),
     /// Run the given arguments and require a JSON object on stdout. Used for
-    /// the components with no version flag; the arguments are chosen to be
-    /// read-only and to need no repository.
-    ///
-    /// No catalogue entry constructs this yet — `evaluate_json_response` and
-    /// the tests around it are reachable, but the library build alone sees the
-    /// variant as dead. `expect` rather than `allow` deliberately: the moment
-    /// a spec does construct it, the expectation goes unfulfilled and this
-    /// attribute asks to be deleted, instead of quietly outliving its reason.
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// read-only schema and capability handshakes that need no repository.
     JsonHandshake(&'static [&'static str]),
+}
+
+/// Schema and capability contract a companion binary must prove during probe.
+#[derive(Clone, Copy)]
+enum SchemaContract {
+    None,
+    DcStore {
+        schema_version: i64,
+        workbench_schema: i64,
+    },
+    DcVerify {
+        schema_version: i64,
+        evidence_schema_version: i64,
+    },
+    DcGrep {
+        schema_version: i64,
+    },
+    DevCouncil {
+        protocol_version: i64,
+    },
 }
 
 struct Spec<'a> {
@@ -145,9 +178,9 @@ struct Spec<'a> {
     /// it searches `PATH`. When it is set, that binary is the one the host
     /// runs, so it is the one probed.
     host_env: Option<&'static str>,
-    /// The workbench schema this component must report opening
-    /// (`workbench_schema` in its `--version` answer) to count as installed.
-    workbench_schema: Option<i64>,
+    /// The schema and capability contract this component must satisfy to count
+    /// as installed.
+    schema_contract: SchemaContract,
 }
 
 /// The catalogue. Kept beside the presets in `devcouncilInstall.ts`, which is
@@ -163,7 +196,7 @@ fn catalogue() -> Vec<Spec<'static>> {
             presets: &["devmap", "analysis", "all"],
             managed: Some(ExternalTool::Devmap),
             host_env: None,
-            workbench_schema: None,
+            schema_contract: SchemaContract::None,
         },
         Spec {
             id: "manvi",
@@ -174,7 +207,7 @@ fn catalogue() -> Vec<Spec<'static>> {
             presets: &["all"],
             managed: Some(ExternalTool::Manvi),
             host_env: None,
-            workbench_schema: None,
+            schema_contract: SchemaContract::None,
         },
         Spec {
             id: "dcstore",
@@ -185,40 +218,50 @@ fn catalogue() -> Vec<Spec<'static>> {
             presets: &["analysis", "all"],
             managed: None,
             host_env: Some("MANVI_STORE_BINARY"),
-            workbench_schema: Some(crate::workbench::WORKBENCH_SCHEMA),
+            schema_contract: SchemaContract::DcStore {
+                schema_version: EXPECTED_DCSTORE_SCHEMA_VERSION,
+                workbench_schema: EXPECTED_DCSTORE_WORKBENCH_SCHEMA,
+            },
         },
         Spec {
             id: "dcverify",
             label: "dcverify",
             need: ComponentNeed::HostResolved,
             purpose: "Manvi's verification gate. Waylode links the same library, so its own reads work without the binary.",
-            probe: Probe::VersionWithFallback(&[]),
+            probe: Probe::JsonHandshake(&["health"]),
             presets: &["analysis", "all"],
             managed: None,
             host_env: Some("MANVI_VERIFY_BINARY"),
-            workbench_schema: None,
+            schema_contract: SchemaContract::DcVerify {
+                schema_version: EXPECTED_DCVERIFY_SCHEMA_VERSION,
+                evidence_schema_version: EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION,
+            },
         },
         Spec {
             id: "dcgrep",
             label: "dcgrep",
             need: ComponentNeed::HostResolved,
             purpose: "Accelerates File Explorer search and file listing when installed (falling back to git), and powers Manvi's repository search.",
-            probe: Probe::VersionWithFallback(&["health"]),
+            probe: Probe::JsonHandshake(&["health"]),
             presets: &["analysis", "all"],
             managed: None,
             host_env: Some("MANVI_GREP_BINARY"),
-            workbench_schema: None,
+            schema_contract: SchemaContract::DcGrep {
+                schema_version: EXPECTED_DCGREP_SCHEMA_VERSION,
+            },
         },
         Spec {
             id: "devcouncil",
             label: "DevCouncil host",
             need: ComponentNeed::Optional,
             purpose: "The Go orchestrator. Waylode talks to Manvi instead and never starts this.",
-            probe: Probe::VersionFlag,
+            probe: Probe::JsonHandshake(&["--version", "--json"]),
             presets: &["all"],
             managed: None,
             host_env: None,
-            workbench_schema: None,
+            schema_contract: SchemaContract::DevCouncil {
+                protocol_version: EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION,
+            },
         },
     ]
 }
@@ -371,6 +414,62 @@ type ProbeAnswer = Result<(bool, String), String>;
 /// found", and a test asserting "not installed" would pass without ever
 /// running the binary it claims to reject.
 fn probe_located(spec: &Spec<'_>, located: Option<String>) -> ComponentStatus {
+    if super::compat::is_managed_by_compat(spec.id) && super::compat::is_available() {
+        let base = |installed: bool,
+                    path: Option<String>,
+                    version: VersionReading,
+                    reason: Option<String>| ComponentStatus {
+            id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            need: spec.need,
+            purpose: spec.purpose.to_string(),
+            installed,
+            path,
+            version,
+            reason,
+            presets: spec.presets.iter().map(|p| p.to_string()).collect(),
+        };
+        let Some(path) = located else {
+            return base(
+                false,
+                None,
+                VersionReading::Unavailable {
+                    detail: "not found".into(),
+                },
+                Some(format!("`{}` is not on PATH", spec.id)),
+            );
+        };
+        return match super::compat::verify_binary(spec.id, &path) {
+            Ok(res) => {
+                let version = match res.version.as_deref() {
+                    Some(v) if !v.trim().is_empty() => VersionReading::Reported {
+                        version: v.trim().to_string(),
+                    },
+                    _ => VersionReading::NotExposed {
+                        detail: "version not reported".into(),
+                    },
+                };
+                if res.ok {
+                    base(true, Some(path), version, None)
+                } else {
+                    base(
+                        false,
+                        Some(path),
+                        version,
+                        Some(super::compat::format_diagnostics(&res)),
+                    )
+                }
+            }
+            Err(err) => base(
+                false,
+                Some(path),
+                VersionReading::Unavailable {
+                    detail: err.clone(),
+                },
+                Some(err),
+            ),
+        };
+    }
     probe_located_with(spec, located, &mut |path, id, args| {
         run_probe(path, id, args)
     })
@@ -447,34 +546,13 @@ fn probe_located_with(
             )),
         )
     };
-    // The component answered as itself. One held to a workbench schema is
-    // installed only if it said it opens that schema; `answer` is `None`
-    // when it said nothing a schema could be read from.
+    // The component answered as itself. Enforce its full schema and capability
+    // contract; `answer` is `None` when it said nothing a schema could be read from.
     let accept = |version: VersionReading, answer: Option<&serde_json::Value>| {
-        let Some(required) = spec.workbench_schema else {
-            return base(true, Some(path.clone()), version, None);
-        };
-        let reported = answer
-            .and_then(|answer| answer.get("workbench_schema"))
-            .and_then(serde_json::Value::as_i64);
-        let reason = match reported {
-            Some(reported) if reported == required => {
-                return base(true, Some(path.clone()), version, None);
-            }
-            Some(reported) if reported < required => format!(
-                "`{path}` opens workbench schema {reported}, and Waylode's task board is schema {required}. Manvi runs this `{}` against the board and it refuses the profile: update it to one that opens schema {required}.",
-                spec.id
-            ),
-            Some(reported) => format!(
-                "`{path}` opens workbench schema {reported}, newer than Waylode's task board (schema {required}); Manvi running it would migrate the profile past what Waylode reads. Install a `{}` that opens schema {required}, or update Waylode.",
-                spec.id
-            ),
-            None => format!(
-                "`{path}` does not report the workbench schema it opens (`workbench_schema` in `{} --version`), so it predates the check for schema {required}, the one Waylode's task board needs. Manvi runs it against the board: update it.",
-                spec.id
-            ),
-        };
-        base(false, Some(path.clone()), version, Some(reason))
+        match validate_schema_contract(spec.id, &path, spec.schema_contract, answer) {
+            Ok(()) => base(true, Some(path.clone()), version, None),
+            Err(reason) => base(false, Some(path.clone()), version, Some(reason)),
+        }
     };
     let judge = |value: &serde_json::Value| match evaluate_json_response(value, spec.id) {
         JsonProbeOutcome::Reported { version } => {
@@ -570,6 +648,136 @@ fn probe_located_with(
                 Some(format!("could not run `{}`: {detail}", spec.id)),
             ),
         },
+    }
+}
+
+fn validate_schema_contract(
+    spec_id: &str,
+    path: &str,
+    contract: SchemaContract,
+    answer: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    match contract {
+        SchemaContract::None => Ok(()),
+        SchemaContract::DcStore {
+            schema_version: required_store,
+            workbench_schema: required_wb,
+        } => {
+            let reported_wb = answer
+                .and_then(|v| v.get("workbench_schema"))
+                .and_then(serde_json::Value::as_i64);
+            let reported_store = answer
+                .and_then(|v| v.get("schema_version"))
+                .and_then(serde_json::Value::as_i64);
+
+            match reported_wb {
+                Some(wb) if wb == required_wb => {}
+                Some(wb) if wb < required_wb => {
+                    return Err(format!(
+                        "`{path}` opens workbench schema {wb} (schema_version={reported_store:?}), and Waylode's task board requires workbench schema {required_wb} and schema_version {required_store}. Manvi runs this `{spec_id}` against the board and it refuses the profile: update it to one that opens schema {required_wb}."
+                    ));
+                }
+                Some(wb) => {
+                    return Err(format!(
+                        "`{path}` opens workbench schema {wb} (schema_version={reported_store:?}), newer than Waylode's task board (schema {required_wb}, schema_version {required_store}); Manvi running it would migrate the profile past what Waylode reads. Install a `{spec_id}` that opens schema {required_wb}, or update Waylode."
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "`{path}` does not report the workbench schema it opens (`workbench_schema` in `{spec_id} --version`), so it predates the check for schema {required_wb} (and schema_version {required_store}), which Waylode's task board needs. Manvi runs it against the board: update it."
+                    ));
+                }
+            }
+
+            match reported_store {
+                Some(sv) if sv == required_store => Ok(()),
+                Some(sv) => Err(format!(
+                    "`{path}` reports store schema_version {sv} (workbench_schema={required_wb}), expected schema_version {required_store} and workbench_schema {required_wb}: update `{spec_id}` to the matching version."
+                )),
+                None => Err(format!(
+                    "`{path}` does not report `schema_version` in `{spec_id} --version` (expected schema_version {required_store}, workbench_schema {required_wb}): update `{spec_id}`."
+                )),
+            }
+        }
+        SchemaContract::DcVerify {
+            schema_version: required_schema,
+            evidence_schema_version: required_evidence,
+        } => {
+            let Some(obj) = answer.and_then(serde_json::Value::as_object) else {
+                return Err(format!(
+                    "`{path}` did not return a JSON health payload (expected schema_version={required_schema}, evidence_schema_versions containing {required_evidence}): update `{spec_id}`."
+                ));
+            };
+            let ok = obj.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+            let reported_schema = obj
+                .get("schema_version")
+                .and_then(serde_json::Value::as_i64);
+            let reported_evidence: Vec<i64> = obj
+                .get("evidence_schema_versions")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| arr.iter().filter_map(serde_json::Value::as_i64).collect())
+                .unwrap_or_default();
+            let has_evidence = reported_evidence.contains(&required_evidence);
+            if ok && reported_schema == Some(required_schema) && has_evidence {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`{path}` failed verifier schema handshake (ok={ok}, schema_version={reported_schema:?}, evidence_schema_versions={reported_evidence:?}; expected ok=true, schema_version={required_schema}, evidence_schema_versions containing {required_evidence}): update `{spec_id}`."
+                ))
+            }
+        }
+        SchemaContract::DcGrep {
+            schema_version: required_schema,
+        } => {
+            let Some(obj) = answer.and_then(serde_json::Value::as_object) else {
+                return Err(format!(
+                    "`{path}` did not return a JSON health payload (expected schema_version={required_schema} and required capabilities): update `{spec_id}`."
+                ));
+            };
+            let ok = obj.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+            let reported_schema = obj
+                .get("schema_version")
+                .and_then(serde_json::Value::as_i64);
+            let caps = obj
+                .get("capabilities")
+                .and_then(serde_json::Value::as_object);
+            let missing_caps: Vec<&str> = REQUIRED_DCGREP_CAPABILITIES
+                .iter()
+                .copied()
+                .filter(|flag| {
+                    caps.and_then(|c| c.get(*flag))
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                })
+                .collect();
+            if ok && reported_schema == Some(required_schema) && missing_caps.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`{path}` failed searcher schema/capability handshake (ok={ok}, schema_version={reported_schema:?}, missing_capabilities={missing_caps:?}; expected ok=true, schema_version={required_schema} with all required capabilities): update `{spec_id}`."
+                ))
+            }
+        }
+        SchemaContract::DevCouncil {
+            protocol_version: required_protocol,
+        } => {
+            let Some(obj) = answer.and_then(serde_json::Value::as_object) else {
+                return Err(format!(
+                    "`{path}` did not return a JSON version payload (expected protocol_version={required_protocol}): update `{spec_id}`."
+                ));
+            };
+            let ok = obj.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+            let reported_protocol = obj
+                .get("protocol_version")
+                .and_then(serde_json::Value::as_i64);
+            if ok && reported_protocol == Some(required_protocol) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`{path}` failed host protocol handshake (ok={ok}, protocol_version={reported_protocol:?}; expected ok=true, protocol_version={required_protocol}): update `{spec_id}`."
+                ))
+            }
+        }
     }
 }
 
@@ -750,7 +958,7 @@ mod tests {
             presets: &["all"],
             managed: None,
             host_env: None,
-            workbench_schema: None,
+            schema_contract: SchemaContract::None,
         };
         let status = probe(&spec);
         assert!(!status.installed);
@@ -783,7 +991,7 @@ mod tests {
                 presets: &["analysis"],
                 managed: None,
                 host_env: None,
-                workbench_schema: None,
+                schema_contract: SchemaContract::None,
             },
             Some(format!("/nowhere/{id}")),
             run,
@@ -870,7 +1078,7 @@ mod tests {
                 presets: &["analysis"],
                 managed: None,
                 host_env: None,
-                workbench_schema: None,
+                schema_contract: SchemaContract::None,
             },
             Some(bin.to_string_lossy().into_owned()),
         );
@@ -1024,12 +1232,13 @@ mod tests {
         })
     }
 
-    /// A `dcstore` that opens the workbench schema GitPulse's vendored store
-    /// opens is installed, with its version.
+    /// A `dcstore` that opens both the vendored store schema (`schema_version`)
+    /// and workbench schema (`workbench_schema`) is installed, with its version.
     #[test]
     fn a_dcstore_reporting_the_vendored_workbench_schema_is_installed() {
         let status = dcstore_answering(&format!(
-            "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"workbench_schema\":{}}}\n",
+            "{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"schema_version\":{},\"workbench_schema\":{}}}\n",
+            EXPECTED_DCSTORE_SCHEMA_VERSION,
             crate::workbench::WORKBENCH_SCHEMA
         ));
         assert!(status.installed, "{status:?}");
@@ -1040,6 +1249,27 @@ mod tests {
             }
         );
         assert!(status.reason.is_none(), "{status:?}");
+    }
+
+    /// A `dcstore` presenting a mixed schema (matching `workbench_schema` but
+    /// stale or missing `schema_version`) must be refused.
+    #[test]
+    fn a_dcstore_with_stale_or_missing_store_schema_version_is_rejected() {
+        let wb = crate::workbench::WORKBENCH_SCHEMA;
+        let sv = EXPECTED_DCSTORE_SCHEMA_VERSION;
+        for payload in [
+            format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"workbench_schema\":{wb}}}\n"),
+            format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"schema_version\":{},\"workbench_schema\":{wb}}}\n", sv - 1),
+            format!("{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"schema_version\":{},\"workbench_schema\":{wb}}}\n", sv + 1),
+        ] {
+            let status = dcstore_answering(&payload);
+            assert!(!status.installed, "{payload}: {status:?}");
+            let reason = status.reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.contains("schema_version") && reason.contains("/stale/bin/dcstore"),
+                "reason must report binary path and schema_version mismatch: {reason}"
+            );
+        }
     }
 
     /// Manvi runs whichever `dcstore` it resolves against the profile. One
@@ -1112,19 +1342,175 @@ mod tests {
         assert!(!status.installed, "{status:?}");
     }
 
-    /// Only the store is held to a workbench schema: the verifier and the
-    /// searcher answering without one are as installed as before.
+    /// `dcverify`, `dcgrep`, and `devcouncil` all enforce their full schema,
+    /// capability, and protocol contracts — rejecting stale, partial, or
+    /// mixed-schema payloads.
     #[test]
-    fn only_dcstore_is_held_to_the_workbench_schema() {
-        for id in ["dcverify", "dcgrep"] {
-            let status = probed_as_catalogued(id, &mut |_, _, _| {
-                Ok((
-                    true,
-                    format!("{{\"ok\":true,\"id\":\"{id}\",\"version\":\"0.2.4\"}}\n"),
-                ))
-            });
-            assert!(status.installed, "{id}: {status:?}");
+    fn dcverify_dcgrep_and_devcouncil_enforce_full_schema_handshakes() {
+        // dcverify: valid health passes
+        let ok_verify = probed_as_catalogued("dcverify", &mut |_, _, args| {
+            assert_eq!(args, ["health"]);
+            Ok((
+                true,
+                format!(
+                    "{{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"verifier\":\"dc-verify\",\"version\":\"0.2.5\",\"schema_version\":{},\"evidence_schema_versions\":[{}]}}\n",
+                    EXPECTED_DCVERIFY_SCHEMA_VERSION,
+                    EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION
+                ),
+            ))
+        });
+        assert!(ok_verify.installed, "{ok_verify:?}");
+
+        // dcverify: stale schema_version or missing/mismatched evidence_schema_versions fails
+        for bad in [
+            "{\"ok\":true,\"id\":\"dcverify\",\"version\":\"0.2.4\"}\n".to_string(),
+            format!(
+                "{{\"ok\":true,\"id\":\"dcverify\",\"version\":\"0.2.4\",\"schema_version\":{},\"evidence_schema_versions\":[{}]}}\n",
+                EXPECTED_DCVERIFY_SCHEMA_VERSION - 1,
+                EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION
+            ),
+            format!(
+                "{{\"ok\":true,\"id\":\"dcverify\",\"version\":\"0.2.4\",\"schema_version\":{},\"evidence_schema_versions\":[99]}}\n",
+                EXPECTED_DCVERIFY_SCHEMA_VERSION
+            ),
+            format!(
+                "{{\"ok\":true,\"id\":\"dcverify\",\"version\":\"0.2.4\",\"schema_version\":{}}}\n",
+                EXPECTED_DCVERIFY_SCHEMA_VERSION
+            ),
+        ] {
+            let status = probed_as_catalogued("dcverify", &mut |_, _, _| Ok((true, bad.clone())));
+            assert!(!status.installed, "dcverify must reject {bad}: {status:?}");
+            assert!(
+                status
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("/stale/bin/dcverify"),
+                "{status:?}"
+            );
         }
+
+        // dcgrep: valid health with all capabilities passes
+        let full_caps: serde_json::Map<String, serde_json::Value> = REQUIRED_DCGREP_CAPABILITIES
+            .iter()
+            .map(|k| ((*k).to_string(), serde_json::Value::Bool(true)))
+            .collect();
+        let ok_grep_payload = serde_json::json!({
+            "ok": true,
+            "id": "dcgrep",
+            "component": "dc-grep",
+            "searcher": "dc-grep",
+            "version": "0.2.5",
+            "schema_version": EXPECTED_DCGREP_SCHEMA_VERSION,
+            "capabilities": full_caps,
+        })
+        .to_string();
+        let ok_grep = probed_as_catalogued("dcgrep", &mut |_, _, args| {
+            assert_eq!(args, ["health"]);
+            Ok((true, ok_grep_payload.clone()))
+        });
+        assert!(ok_grep.installed, "{ok_grep:?}");
+
+        // dcgrep: missing capabilities or stale schema_version fails
+        let mut missing_one_cap = serde_json::Map::new();
+        for (idx, k) in REQUIRED_DCGREP_CAPABILITIES.iter().enumerate() {
+            missing_one_cap.insert((*k).to_string(), serde_json::Value::Bool(idx != 0));
+        }
+        for bad in [
+            "{\"ok\":true,\"id\":\"dcgrep\",\"version\":\"0.2.4\"}\n".to_string(),
+            serde_json::json!({
+                "ok": true,
+                "id": "dcgrep",
+                "version": "0.2.5",
+                "schema_version": EXPECTED_DCGREP_SCHEMA_VERSION + 1,
+                "capabilities": REQUIRED_DCGREP_CAPABILITIES.iter().map(|k| ((*k).to_string(), serde_json::Value::Bool(true))).collect::<serde_json::Map<_, _>>(),
+            })
+            .to_string(),
+            serde_json::json!({
+                "ok": true,
+                "id": "dcgrep",
+                "version": "0.2.5",
+                "schema_version": EXPECTED_DCGREP_SCHEMA_VERSION,
+                "capabilities": missing_one_cap,
+            })
+            .to_string(),
+        ] {
+            let status = probed_as_catalogued("dcgrep", &mut |_, _, _| Ok((true, bad.clone())));
+            assert!(!status.installed, "dcgrep must reject {bad}: {status:?}");
+            assert!(
+                status
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("/stale/bin/dcgrep"),
+                "{status:?}"
+            );
+        }
+
+        // devcouncil: valid protocol_version passes, missing/wrong fails
+        let ok_host = probed_as_catalogued("devcouncil", &mut |_, _, args| {
+            assert_eq!(args, ["--version", "--json"]);
+            Ok((
+                true,
+                format!(
+                    "{{\"ok\":true,\"id\":\"host\",\"component\":\"devcouncil\",\"version\":\"0.2.5\",\"protocol_version\":{}}}\n",
+                    EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION
+                ),
+            ))
+        });
+        assert!(ok_host.installed, "{ok_host:?}");
+
+        for bad in [
+            "{\"ok\":true,\"id\":\"host\",\"component\":\"devcouncil\",\"version\":\"0.2.5\"}\n"
+                .to_string(),
+            format!(
+                "{{\"ok\":true,\"id\":\"host\",\"component\":\"devcouncil\",\"version\":\"0.2.5\",\"protocol_version\":{}}}\n",
+                EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION + 1
+            ),
+        ] {
+            let status = probed_as_catalogued("devcouncil", &mut |_, _, _| Ok((true, bad.clone())));
+            assert!(!status.installed, "devcouncil must reject {bad}: {status:?}");
+            assert!(
+                status
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("/stale/bin/devcouncil"),
+                "{status:?}"
+            );
+        }
+    }
+
+    /// When a sibling DevCouncil checkout is present, verify component schema
+    /// constants match `DevCouncil/protocols/schema-versions/v1.json`.
+    #[test]
+    fn component_schema_constants_match_canonical_manifest_when_present() {
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../DevCouncil/protocols/schema-versions/v1.json");
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            return;
+        };
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parse DevCouncil v1.json");
+        assert_eq!(
+            doc["dc_store"]["schema_version"].as_i64(),
+            Some(EXPECTED_DCSTORE_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            doc["dc_store"]["workbench_schema"].as_i64(),
+            Some(EXPECTED_DCSTORE_WORKBENCH_SCHEMA)
+        );
+        assert_eq!(
+            doc["dc_verify"]["schema_version"].as_i64(),
+            Some(EXPECTED_DCVERIFY_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            doc["dc_verify"]["evidence_schema_version"].as_i64(),
+            Some(EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            doc["dc_grep"]["schema_version"].as_i64(),
+            Some(EXPECTED_DCGREP_SCHEMA_VERSION)
+        );
     }
 
     /// A probe that did not run must never look like a probe that found

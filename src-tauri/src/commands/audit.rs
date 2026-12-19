@@ -142,23 +142,25 @@ pub async fn cmd_ledger_status(repo_path: String) -> Result<crate::ledger::Ledge
     .await
 }
 
-/// Validates the repository once and returns both [`crate::ledger::LedgerStatus`]
-/// and the newest `limit` events after `cursor` in a single IPC round-trip.
-///
-/// Pairing status and tail avoids running `validate_repo` and `git worktree list`
-/// twice on every journal sync cycle while keeping `cmd_ledger_status` and
-/// `cmd_ledger_tail` intact for callers that need only one of them.
+/// Reads both ledger status and the newest event tail after `cursor` under one
+/// repository validation and worktree-family lookup.
 #[tauri::command(async)]
 pub async fn cmd_ledger_sync(
     repo_path: String,
     cursor: i64,
     limit: u32,
+    newest: Option<bool>,
 ) -> Result<crate::ledger::LedgerSync, IpcError> {
     off_thread(move || {
         let repo = validate_repo(&repo_path)?;
-        crate::ledger::bindings::repository_sync(&repo.to_string_lossy(), cursor, limit)
-            .map_err(|e| e.to_string())
-            .map_err(CommandError::from)
+        crate::ledger::bindings::repository_sync(
+            &repo.to_string_lossy(),
+            cursor,
+            limit,
+            newest.unwrap_or(true),
+        )
+        .map_err(|e| e.to_string())
+        .map_err(CommandError::from)
     })
     .await
 }

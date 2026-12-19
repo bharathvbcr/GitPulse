@@ -654,15 +654,36 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
             reason: "keychain_access_group is empty".into(),
         };
     }
+    #[cfg(unix)]
+    if crate::cred_broker::is_configured() {
+        return match crate::cred_broker::probe_broker() {
+            crate::cred_broker::BrokerHealth::Ready => KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            crate::cred_broker::BrokerHealth::Unavailable(reason) => {
+                KeychainStatus::Unavailable { reason }
+            }
+            crate::cred_broker::BrokerHealth::Unconfigured => KeychainStatus::Unavailable {
+                reason: "ephemeral credential broker is not configured".into(),
+            },
+        };
+    }
     #[cfg(target_os = "macos")]
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        crate::headless_credentials::probe_trust_anchor_status(access_group)
+    }
+    #[cfg(not(unix))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {
-            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            reason: format!(
+                "OS Secret Service trust anchor is not provisioned on this platform. {}",
+                crate::headless_credentials::TRUST_ANCHOR_REMEDIATION_HINT
+            ),
         }
     }
 }

@@ -105,19 +105,6 @@ function ledgerInvoke(
   return (async (cmd: string, args?: Record<string, unknown>) => {
     const repoPath = String(args?.repoPath ?? "");
     if (cmd === "cmd_catch_up") return caughtUp();
-    if (cmd === "cmd_ledger_status") return recording(repoPath);
-    if (cmd === "cmd_ledger_tail") {
-      const cursor = Number(args?.cursor ?? 0);
-      const limit = Number(args?.limit ?? 200);
-      tailCalls.push({ repoPath, cursor });
-      const after = (ledgers.get(repoPath) ?? []).filter(
-        (event) => event.id > cursor,
-      );
-      // `newest` is `ledger::tail_newest`: the last `limit` rows, oldest first.
-      return args?.newest === true
-        ? after.slice(-limit)
-        : after.slice(0, limit);
-    }
     if (cmd === "cmd_ledger_sync") {
       const cursor = Number(args?.cursor ?? 0);
       const limit = Number(args?.limit ?? 200);
@@ -125,10 +112,10 @@ function ledgerInvoke(
       const after = (ledgers.get(repoPath) ?? []).filter(
         (event) => event.id > cursor,
       );
-      return {
-        status: recording(repoPath),
-        events: after.slice(-limit),
-      } satisfies LedgerSync;
+      // `newest` is `ledger::tail_newest`: the last `limit` rows, oldest first.
+      const events =
+        args?.newest === true ? after.slice(-limit) : after.slice(0, limit);
+      return { status: recording(repoPath), events } satisfies LedgerSync;
     }
     throw new Error(`unexpected ${cmd}`);
   }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -178,17 +165,11 @@ describe("ledger sync cost", () => {
     // Each combined ledger sync authenticates the repository once in the backend.
     let authenticated = 0;
     const invoke = (<T>(cmd: string, args?: Record<string, unknown>) => {
-      if (
-        cmd === "cmd_ledger_sync" ||
-        cmd === "cmd_ledger_status" ||
-        cmd === "cmd_ledger_tail"
-      )
-        authenticated += 1;
+      if (cmd === "cmd_ledger_sync") authenticated += 1;
       return backend<T>(cmd, args);
     }) as typeof backend;
     const store = createHarnessStore({ invoke });
-    await store.catchUp(repo);
-    authenticated = 0;
+    store.activateRepository(repo);
 
     const first = store.syncLedger(repo);
     for (let id = 2; id <= 11; id += 1) {
@@ -205,119 +186,101 @@ describe("ledger sync cost", () => {
     const last = store.syncLedger(repo);
     await Promise.all([first, last]);
 
-    expect(authenticated).toBe(1); // burst within debounce window folds into 1 combined sync
+    expect(authenticated).toBe(2); // two combined cmd_ledger_sync RPCs
     expect(get(store).ledgerCursor).toBe(11);
     expect(get(store).actions.map((action) => action.label)).toContain(
       "row 11",
     );
 
     await store.syncLedger(repo);
-    expect(authenticated).toBe(2); // a later request, after the burst, still runs
+    expect(authenticated).toBe(3); // a later request, after the burst, still runs
   });
 
-  it("filters rapid ledger-appended bursts to the active repo, debounces active syncs, and lazily syncs inactive repos on focus", async () => {
-    const activeRepo = "/repos/active";
-    const inactiveRepos = [
-      "/repos/bg-1",
-      "/repos/bg-2",
-      "/repos/bg-3",
-      "/repos/bg-4",
-    ];
-    const ledgers = new Map<string, LedgerEvent[]>([
-      [activeRepo, []],
-      ...inactiveRepos.map((repo) => [repo, []] as [string, LedgerEvent[]]),
-    ]);
-    const rpcLog: Array<{ cmd: string; repoPath: string; cursor: number }> = [];
-    const store = createHarnessStore({
-      invoke: (async (cmd: string, args?: Record<string, unknown>) => {
-        const repoPath = String(args?.repoPath ?? "");
-        const cursor = Number(args?.cursor ?? 0);
-        const limit = Number(args?.limit ?? 200);
-        if (cmd === "cmd_catch_up") return caughtUp();
-        rpcLog.push({ cmd, repoPath, cursor });
-        if (cmd === "cmd_ledger_sync") {
-          const after = (ledgers.get(repoPath) ?? []).filter(
-            (event) => event.id > cursor,
-          );
-          return {
-            status: recording(repoPath),
-            events: after.slice(-limit),
-          } satisfies LedgerSync;
-        }
-        throw new Error(`unexpected ${cmd}`);
-      }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
-    });
+  it("issues 0 RPCs for unfocused repositories during bursts, 1 lazy sync on activateRepository, and debounces active-repo syncs to 1 cmd_ledger_sync RPC", async () => {
+    vi.useFakeTimers();
+    try {
+      const activeRepo = "/repos/active";
+      const bgRepo = "/repos/background";
+      const ledgers = new Map<string, LedgerEvent[]>([
+        [activeRepo, []],
+        [bgRepo, []],
+      ]);
+      const rpcLog: Array<{ cmd: string; repoPath: string; cursor: number }> =
+        [];
+      const store = createHarnessStore({
+        ledgerSyncDebounceMs: 200,
+        invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+          const repoPath = String(args?.repoPath ?? "");
+          const cursor = Number(args?.cursor ?? 0);
+          rpcLog.push({ cmd, repoPath, cursor });
+          if (cmd === "cmd_ledger_sync") {
+            const events = (ledgers.get(repoPath) ?? []).filter(
+              (event) => event.id > cursor,
+            );
+            return { status: recording(repoPath), events } satisfies LedgerSync;
+          }
+          throw new Error(`unexpected ${cmd}`);
+        }) as never,
+      });
 
-    // Focus and initially sync the active repository.
-    await store.catchUp(activeRepo);
-    rpcLog.length = 0;
+      store.activateRepository(activeRepo);
 
-    // Emit 20 rapid ledger-appended events for the active repo and for each of
-    // the 4 inactive background repos (100 total events).
-    const pending: Array<Promise<void>> = [];
-    for (let i = 1; i <= 20; i += 1) {
-      ledgers
-        .get(activeRepo)!
-        .push(
-          ledgerEvent(
-            activeRepo,
-            i,
-            `01A${String(i).padStart(23, "0")}`,
-            `active ${i}`,
-          ),
-        );
-      pending.push(store.handleLedgerAppended(activeRepo));
-
-      for (let r = 0; r < inactiveRepos.length; r += 1) {
-        const bgRepo = inactiveRepos[r];
+      // Burst 50 ledger-appended notifications on an unfocused background repo.
+      for (let id = 1; id <= 50; id += 1) {
         ledgers
           .get(bgRepo)!
           .push(
             ledgerEvent(
               bgRepo,
-              i,
-              `01${r}${String(i).padStart(23, "0")}`,
-              `bg-${r + 1} ${i}`,
+              id,
+              `01G${String(id).padStart(23, "0")}`,
+              `bg ${id}`,
             ),
           );
-        pending.push(store.handleLedgerAppended(bgRepo));
+        store.onLedgerAppended(bgRepo);
       }
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(rpcLog).toHaveLength(0);
+
+      // Burst 50 ledger-appended notifications on the active repo within 200 ms.
+      for (let id = 1; id <= 50; id += 1) {
+        ledgers
+          .get(activeRepo)!
+          .push(
+            ledgerEvent(
+              activeRepo,
+              id,
+              `01A${String(id).padStart(23, "0")}`,
+              `active ${id}`,
+            ),
+          );
+        store.onLedgerAppended(activeRepo);
+      }
+
+      // Before debounce window elapses, 0 RPCs have fired.
+      await vi.advanceTimersByTimeAsync(150);
+      expect(rpcLog).toHaveLength(0);
+
+      // Once debounce window fires, exactly 1 combined cmd_ledger_sync runs.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(rpcLog).toEqual([
+        { cmd: "cmd_ledger_sync", repoPath: activeRepo, cursor: 0 },
+      ]);
+      expect(get(store).ledgerCursor).toBe(50);
+
+      // Switching focus to the dirty background repo triggers 1 lazy sync.
+      store.activateRepository(bgRepo);
+      await vi.runAllTimersAsync();
+      expect(rpcLog).toEqual([
+        { cmd: "cmd_ledger_sync", repoPath: activeRepo, cursor: 0 },
+        { cmd: "cmd_ledger_sync", repoPath: bgRepo, cursor: 0 },
+      ]);
+      expect(get(store).ledgerCursor).toBe(50);
+      expect(get(store).actions.at(-1)?.label).toBe("bg 50");
+    } finally {
+      vi.useRealTimers();
     }
-    await Promise.all(pending);
-
-    // Zero RPCs for inactive repositories during the burst.
-    const inactiveBurstRpcs = rpcLog.filter((call) =>
-      inactiveRepos.includes(call.repoPath),
-    );
-    expect(inactiveBurstRpcs).toEqual([]);
-
-    // At most 2 debounced sync runs for the active repo, using 1 cmd_ledger_sync each.
-    const activeBurstRpcs = rpcLog.filter(
-      (call) => call.repoPath === activeRepo,
-    );
-    expect(activeBurstRpcs.length).toBeGreaterThanOrEqual(1);
-    expect(activeBurstRpcs.length).toBeLessThanOrEqual(2);
-    expect(activeBurstRpcs.every((call) => call.cmd === "cmd_ledger_sync")).toBe(
-      true,
-    );
-    expect(get(store).ledgerCursor).toBe(20);
-    expect(get(store).actions.at(-1)?.label).toBe("active 20");
-
-    // Focusing a dirty inactive repository triggers 1 lazy combined cmd_ledger_sync.
-    store.activateRepository(inactiveRepos[0]);
-    await vi.waitFor(() => {
-      expect(get(store).ledgerCursor).toBe(20);
-    });
-    const bg0Rpcs = rpcLog.filter(
-      (call) => call.repoPath === inactiveRepos[0],
-    );
-    expect(bg0Rpcs).toHaveLength(1);
-    expect(bg0Rpcs[0]).toEqual({
-      cmd: "cmd_ledger_sync",
-      repoPath: inactiveRepos[0],
-      cursor: 0,
-    });
-    expect(get(store).actions.at(-1)?.label).toBe("bg-1 20");
   });
 });
 
@@ -605,9 +568,7 @@ describe("repository-scoped ledger projection", () => {
     const lateA = store.syncLedger(repoA);
     aSync.resolve({
       status: recording(repoA),
-      events: [
-        ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late"),
-      ],
+      events: [ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late")],
     });
     await lateA;
 
@@ -647,7 +608,7 @@ describe("repository-scoped ledger projection", () => {
             events: (ledgers.get(repoPath) ?? []).filter(
               (event) => event.id > cursor,
             ),
-          };
+          } satisfies LedgerSync;
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -796,7 +757,7 @@ describe("repository-scoped ledger projection", () => {
                     ),
                   ]
                 : [],
-          };
+          } satisfies LedgerSync;
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -833,7 +794,7 @@ describe("repository-scoped ledger projection", () => {
           return {
             status: recording(main),
             events: cursor < row.id ? [row] : [],
-          };
+          } satisfies LedgerSync;
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -864,17 +825,18 @@ describe("repository-scoped ledger projection", () => {
     const alias = "/linked/repository";
     const aliasSync = deferred<LedgerSync>();
     const canonicalSync = deferred<LedgerSync>();
-    let syncCalls = 0;
     const store = createHarnessStore({
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         const repoPath = String(args?.repoPath ?? "");
         if (cmd === "cmd_ledger_sync") {
-          syncCalls += 1;
-          return repoPath === alias ? aliasSync.promise : canonicalSync.promise;
+          return repoPath === alias
+            ? aliasSync.promise
+            : canonicalSync.promise;
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });
+    store.activateRepository(canonical);
 
     const olderAlias = store.syncLedger(alias);
     const newerCanonical = store.syncLedger(canonical);
@@ -884,17 +846,15 @@ describe("repository-scoped ledger projection", () => {
         ledgerEvent(canonical, 9, "01C00000000000000000000009", "newest event"),
       ],
     });
-    await newerCanonical;
+    await Promise.resolve();
     aliasSync.resolve({
       status: recording(canonical),
       events: [
-        ledgerEvent(canonical, 5, "01C00000000000000000000005", "older event"),
+        ledgerEvent(canonical, 2, "01C00000000000000000000002", "stale event"),
       ],
     });
-    await olderAlias;
-    store.activateRepository(canonical);
+    await Promise.all([olderAlias, newerCanonical]);
 
-    expect(syncCalls).toBe(2);
     expect(get(store).ledgerCursor).toBe(9);
     expect(get(store).actions.map((action) => action.label)).toEqual([
       "newest event",
@@ -908,8 +868,9 @@ describe("repository-scoped ledger projection", () => {
     const store = createHarnessStore({
       invoke: (async (cmd: string) => {
         if (cmd === "cmd_catch_up") return catchUpResponse.promise;
-        if (cmd === "cmd_ledger_sync")
-          return { status: recording(canonical), events: [] };
+        if (cmd === "cmd_ledger_sync") {
+          return { status: recording(canonical), events: [] } satisfies LedgerSync;
+        }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });
@@ -938,8 +899,9 @@ describe("repository-scoped ledger projection", () => {
           pending.set(repoPath, response);
           return response.promise;
         }
-        if (cmd === "cmd_ledger_sync")
-          return { status: recording(canonical), events: [] };
+        if (cmd === "cmd_ledger_sync") {
+          return { status: recording(canonical), events: [] } satisfies LedgerSync;
+        }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });

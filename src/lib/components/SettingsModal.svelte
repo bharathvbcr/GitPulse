@@ -132,6 +132,7 @@
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
+  import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
   import HostLoadInputSetting from "./HostLoadInputSetting.svelte";
@@ -1917,6 +1918,11 @@
                     >
                       Refresh
                     </button>
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                  <div data-setting="lappi" hidden={!shown("lappi")}>
+                    <LappiSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>

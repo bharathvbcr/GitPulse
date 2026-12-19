@@ -92,7 +92,7 @@ describe("release.yml", () => {
     expect(job(release, "release")).toContain("uses: ./.github/workflows/build-installers.yml");
     expect(job(release, "release")).toContain("commit: ${{ needs.preflight.outputs.commit }}");
     const publish = job(release, "publish");
-    expect(publish).toContain("needs: [preflight, tests, prepare, release, sign]");
+    expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli]");
     expect(publish).toContain("name: release-signatures");
     expect(publish).toContain("expectedUploadNames");
     expect(publish).not.toContain("bun install");
@@ -137,11 +137,16 @@ describe("channel-manifests.yml", () => {
     expect(nightly).not.toContain("update-channels-manifests");
   });
 
-  it("skips only a release event for a tag that is not a v* or labs-* release, and holds no signing key", () => {
-    expect(manifests).toContain("github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') || startsWith(github.event.release.tag_name, 'labs-')");
+  it("skips only a release event for a tag that is not a v* release, and holds no signing key", () => {
+    expect(manifests).toContain("github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')");
     expect(manifests).not.toContain("TAURI_SIGNING");
     expect(manifests).toContain("node scripts/publish-channel-manifests.mjs");
     expect(job(manifests, "publish")).toContain("contents: write");
+  });
+
+  it("supports stable, labs, beta, and nightly channels and labs-* release tags", () => {
+    expect(manifests).toMatch(/stable,\s*labs,\s*beta/);
+    expect(manifests).toContain("startsWith(github.event.release.tag_name, 'labs-')");
   });
 });
 
