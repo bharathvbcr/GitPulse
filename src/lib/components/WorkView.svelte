@@ -115,6 +115,8 @@
   let navigationError = $state<string | null>(null);
   let refreshEpoch = 0;
   let disposed = false;
+  const statusViewState = repoStore.repoStatusViewState;
+  const isLoadingStore = repoStore.isLoading;
 
   /**
    * Tone per policy status. Spelled out rather than derived from the name so
@@ -707,8 +709,23 @@
         {/if}
 
         <span class="ml-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 text-meta font-mono">
-          {#if $repoStore.error || $repoStore.isLoading}
-            <span>Status {$repoStore.error ? "unavailable" : "loading"}</span>
+          {#if $statusViewState === "error"}
+            <span class="inline-flex items-center gap-1.5 text-danger" role="status" data-testid="work-status-error">
+              <AlertTriangle size={11} class="shrink-0" aria-hidden="true" />
+              <span>Status unavailable</span>
+              <button
+                type="button"
+                class="gp-btn font-sans"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Try again
+              </button>
+            </span>
+          {:else if $statusViewState === "loading"}
+            <span class="text-textMuted" role="status" data-testid="work-status-loading">Status loading</span>
           {:else}
           {#if here.conflicted > 0}
             <button
@@ -726,7 +743,22 @@
           {#if here.unstaged > 0}
             <button type="button" class="text-warn hover:underline" onclick={() => void repoStore.previewUncommitted(undefined, false)} title="Preview unstaged files and modifications">{here.unstaged} unstaged</button>
           {/if}
-          {#if here.staged + here.unstaged + here.conflicted === 0}
+          {#if $statusViewState === "stale"}
+            <span class="inline-flex items-center gap-1.5 text-warn" role="status" data-testid="work-status-stale">
+              <AlertTriangle size={11} class="shrink-0" aria-hidden="true" />
+              <span>Status stale</span>
+              <button
+                type="button"
+                class="gp-btn font-sans"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Refresh
+              </button>
+            </span>
+          {:else if here.staged + here.unstaged + here.conflicted === 0}
             <span class="text-textMuted">working tree clean</span>
           {/if}
           {/if}

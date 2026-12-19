@@ -1,10 +1,69 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import type { RepoState } from "../stores/repoStore";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
+
+const mockRepo = vi.hoisted(() => ({
+  currentPath: null as string | null,
+  currentBranch: null as string | null,
+  isLoading: false,
+  error: null as string | null,
+  hasHydrated: false,
+  statusUnavailableSince: null as number | null,
+  statuses: [] as RepoState["statuses"],
+}));
+
+vi.mock("../stores/repoStore", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../stores/repoStore")>();
+  const fieldStore = <T,>(read: () => T) => ({
+    subscribe: (run: (value: T) => void) => {
+      run(read());
+      return () => {};
+    },
+  });
+  const merge = (value: RepoState): RepoState => ({
+    ...value,
+    currentPath: mockRepo.currentPath,
+    currentBranch: mockRepo.currentBranch,
+    isLoading: mockRepo.isLoading,
+    error: mockRepo.error,
+    hasHydrated: mockRepo.hasHydrated,
+    statusUnavailableSince: mockRepo.statusUnavailableSince,
+    statuses: mockRepo.statuses,
+  });
+  const viewState = () => real.deriveRepoStatusViewState(merge({} as RepoState));
+  return {
+    ...real,
+    currentRepoPath: fieldStore(() => mockRepo.currentPath),
+    repoStatusViewState: fieldStore(viewState),
+    repoStore: {
+      ...real.repoStore,
+      currentPath: fieldStore(() => mockRepo.currentPath),
+      isLoading: fieldStore(() => mockRepo.isLoading),
+      statusUnavailableSince: fieldStore(() => mockRepo.statusUnavailableSince),
+      statuses: fieldStore(() => mockRepo.statuses),
+      repoStatusViewState: fieldStore(viewState),
+      subscribe: (run: (value: RepoState) => void) =>
+        real.repoStore.subscribe((value) => run(merge(value))),
+    },
+  };
+});
+
+afterEach(() => {
+  Object.assign(mockRepo, {
+    currentPath: null,
+    currentBranch: null,
+    isLoading: false,
+    error: null,
+    hasHydrated: false,
+    statusUnavailableSince: null,
+    statuses: [],
+  });
+});
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
@@ -468,5 +527,60 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+  });
+});
+
+describe("Sidebar repoStatusViewState guards", () => {
+  it("never renders clean or empty copy while loading", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/loading",
+      currentBranch: "main",
+      isLoading: true,
+      hasHydrated: false,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("Loading status…");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
+  it("renders error notices with a refresh action instead of clean copy on read failure", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/error",
+      currentBranch: "main",
+      error: "git status failed",
+      hasHydrated: false,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("Status unavailable");
+    expect(body).toContain("Try again");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+    expect(source).toContain("onclick={() => void repoStore.refresh()}");
+  });
+
+  it("renders stale warnings with a refresh action instead of clean copy when status polls stall", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/stale",
+      currentBranch: "main",
+      hasHydrated: true,
+      statusUnavailableSince: 1_700_000_000_000,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("Status stale");
+    expect(body).toContain("Refresh");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
+  it("renders normal clean copy when hydrated, healthy, and empty", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/clean",
+      currentBranch: "main",
+      hasHydrated: true,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("No staged changes");
+    expect(body).toContain("Working tree clean");
   });
 });

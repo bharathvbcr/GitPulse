@@ -1,14 +1,74 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { dropElements, stripMarkupComments, stripMarkupTags } from "../dom/markupText";
 import { functionBody } from "../stores/sourceScan";
 import { render } from "svelte/server";
+import type { RepoState } from "../stores/repoStore";
 import { folderToggleAction } from "../branches/flattenRows";
 import { groupBranches } from "../branches/groupBranches";
 import type { BranchInfo, BranchSection } from "../branches/types";
 import BranchList from "./BranchList.svelte";
+
+const mockRepo = vi.hoisted(() => ({
+  currentPath: null as string | null,
+  isLoading: false,
+  error: null as string | null,
+  hasHydrated: false,
+  statusUnavailableSince: null as number | null,
+  statuses: [] as RepoState["statuses"],
+  branches: [] as BranchInfo[],
+}));
+
+vi.mock("../stores/repoStore", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../stores/repoStore")>();
+  const fieldStore = <T,>(read: () => T) => ({
+    subscribe: (run: (value: T) => void) => {
+      run(read());
+      return () => {};
+    },
+  });
+  const merge = (value: RepoState): RepoState => ({
+    ...value,
+    currentPath: mockRepo.currentPath,
+    isLoading: mockRepo.isLoading,
+    error: mockRepo.error,
+    hasHydrated: mockRepo.hasHydrated,
+    statusUnavailableSince: mockRepo.statusUnavailableSince,
+    statuses: mockRepo.statuses,
+    branches: mockRepo.branches,
+  });
+  const viewState = () => real.deriveRepoStatusViewState(merge({} as RepoState));
+  return {
+    ...real,
+    currentRepoPath: fieldStore(() => mockRepo.currentPath),
+    repoStatusViewState: fieldStore(viewState),
+    repoStore: {
+      ...real.repoStore,
+      currentPath: fieldStore(() => mockRepo.currentPath),
+      isLoading: fieldStore(() => mockRepo.isLoading),
+      statusUnavailableSince: fieldStore(() => mockRepo.statusUnavailableSince),
+      statuses: fieldStore(() => mockRepo.statuses),
+      branches: fieldStore(() => mockRepo.branches),
+      repoStatusViewState: fieldStore(viewState),
+      subscribe: (run: (value: RepoState) => void) =>
+        real.repoStore.subscribe((value) => run(merge(value))),
+    },
+  };
+});
+
+afterEach(() => {
+  Object.assign(mockRepo, {
+    currentPath: null,
+    isLoading: false,
+    error: null,
+    hasHydrated: false,
+    statusUnavailableSince: null,
+    statuses: [],
+    branches: [],
+  });
+});
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
@@ -703,5 +763,53 @@ describe("BranchList keyboard reveal", () => {
     expect(body).toContain("containerEl.scrollTop");
     expect(body).toContain("containerEl.clientHeight");
     expect(body).not.toContain("viewportHeight");
+  });
+});
+
+describe("BranchList repoStatusViewState empty-state guards", () => {
+  it("renders a loading EmptyState instead of No branches found while loading", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/loading",
+      isLoading: true,
+      hasHydrated: false,
+    });
+    const { body } = render(BranchList);
+    expect(body).toContain("Loading branches…");
+    expect(body).not.toContain("No branches found");
+  });
+
+  it("renders an error EmptyState with a refresh action instead of No branches found on read failure", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/error",
+      error: "git branch failed",
+      hasHydrated: false,
+    });
+    const { body } = render(BranchList);
+    expect(body).toContain("Branches unavailable");
+    expect(body).toContain("git branch failed");
+    expect(body).toContain("Try again");
+    expect(body).not.toContain("No branches found");
+    expect(source).toContain("onClick: () => void repoStore.refresh()");
+  });
+
+  it("renders a stale EmptyState with a refresh action when status polls stall", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/stale",
+      hasHydrated: true,
+      statusUnavailableSince: 1_700_000_000_000,
+    });
+    const { body } = render(BranchList);
+    expect(body).toContain("Status stale");
+    expect(body).toContain("Refresh");
+    expect(body).not.toContain("No branches found");
+  });
+
+  it("renders No branches found when hydrated, healthy, and empty", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/clean",
+      hasHydrated: true,
+    });
+    const { body } = render(BranchList);
+    expect(body).toContain("No branches found");
   });
 });
