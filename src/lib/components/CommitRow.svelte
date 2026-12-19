@@ -88,7 +88,6 @@
   let isCopied = $state(false);
   let isMenuOpen = $state(false);
   let menuAnchor = $state<{ x: number; y: number }>({ x: 0, y: 0 });
-  let menuEl = $state<HTMLDivElement | undefined>();
 
   /**
    * Placement and dismissal, from the shared popover owner.
@@ -100,13 +99,12 @@
    * the menu. The estimate is the size the menu used to be *assumed* to have;
    * the owner now measures the real one and re-clamps, so a menu whose items
    * make it taller than 280px can no longer paint off the bottom edge.
-   *
-   * Escape stays with `handleMenuKeydown`, which the menu element owns.
    */
   const dismissal = $derived({
     anchor: { kind: "point" as const, x: menuAnchor.x, y: menuAnchor.y },
     estimate: { width: 200, height: 280 },
-    dismiss: { pointer: "click" as const, escape: "none" as const },
+    dismiss: { pointer: "click" as const, escape: "capture" as const },
+    menuKeyboard: true,
     onDismiss: closeMenu,
   });
 
@@ -188,13 +186,6 @@
     }
   }
 
-  function handleMenuKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeMenu();
-    }
-  }
-
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
@@ -220,14 +211,6 @@
     if (!(el instanceof HTMLElement)) return;
     onFocusRow?.(el, isKeyboardFocus(el));
   }
-
-  $effect(() => {
-    if (!isMenuOpen) return;
-    const focusTimer = setTimeout(() => {
-      menuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-    }, 0);
-    return () => clearTimeout(focusTimer);
-  });
 
   let conventional = $derived(getConventionalType(row.summary || ""));
 
@@ -429,15 +412,14 @@
 <!-- Context Menu -->
 {#if isMenuOpen}
   <div
-    bind:this={menuEl}
     use:portal={"body"}
     use:popover={dismissal} out:popoverExit
     class="fixed min-w-48 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
     style="z-index: {LAYERS.MENU};"
     role="menu"
+    aria-label="Commit actions"
     aria-orientation="vertical"
     tabindex="-1"
-    onkeydown={handleMenuKeydown}
   >
     <button
       role="menuitem"

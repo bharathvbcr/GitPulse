@@ -824,6 +824,7 @@
       scroll: true,
       resize: true,
     },
+    menuKeyboard: true,
     onDismiss: (reason: DismissReason) => closeCreateMenu({ restoreFocus: reason === "escape" }),
   });
 
@@ -1560,6 +1561,7 @@
     class="fixed min-w-44 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
     style="z-index: {LAYERS.MENU};"
     role="menu"
+    aria-label="Branch actions"
     aria-orientation="vertical"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}

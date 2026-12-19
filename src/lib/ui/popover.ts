@@ -27,10 +27,12 @@
  * * **Focus restoration.** Which element regains focus — and whether any
  *   does — belongs to the surface. `restoreFocusTo` is offered for the
  *   deferred spelling most sites want; nothing forces it.
- * * **Keyboard ownership.** A menu with roving focus (arrows, Home/End,
- *   type-ahead) already owns its keydown handler, and Escape is one branch of
- *   it. Those sites pass `escape: "none"` rather than have two owners fight
- *   over one key.
+ * * **Keyboard ownership.** Menus with custom keyboard behaviour (type-ahead,
+ *   Tab-out focus handoff, or multi-column roving focus) keep their own
+ *   `onkeydown` handler and pass `escape: "none"`. Standard vertical
+ *   `role="menu"` popovers opt into `menuKeyboard` so `use:popover` owns
+ *   initial focus, `ArrowDown` / `ArrowUp` / `Home` / `End` roving focus
+ *   across enabled items, and `Escape` dismissal with focus restoration.
  */
 
 import type { TransitionConfig } from "svelte/transition";
@@ -125,6 +127,26 @@ export interface PopoverDismissOptions {
   escape?: "capture" | "bubble" | "none";
 }
 
+export interface PopoverMenuKeyboardOptions {
+  /**
+   * Move initial focus into the menu on open (first enabled item, or the menu
+   * container as fallback when all items are disabled). Defaults to `true`.
+   */
+  focusOnOpen?: boolean;
+  /**
+   * Opener element (or getter returning it) to restore focus to via
+   * `restoreFocusTo` when `Escape` dismisses the menu. Optional: call sites
+   * that already restore focus in `onDismiss` can omit this.
+   */
+  restoreFocusTo?: HTMLElement | null | (() => HTMLElement | null | undefined);
+  /**
+   * Optional callback invoked on `Escape` after `onDismiss("escape")` — for
+   * surfaces whose focus target is not a plain DOM element (e.g. an xterm
+   * instance).
+   */
+  onEscape?: () => void;
+}
+
 export interface PopoverOptions {
   /**
    * Where to put the panel. Omitted, the action positions nothing and does
@@ -142,6 +164,15 @@ export interface PopoverOptions {
   /** Keep-out margin from every viewport edge. */
   inset?: number;
   dismiss?: PopoverDismissOptions;
+  /**
+   * Opt-in WAI-ARIA menu keyboard mode for `role="menu"` popovers. When
+   * enabled, the popover owns `ArrowDown`, `ArrowUp`, `Home`, `End`, and
+   * `Escape` navigation across live enabled `menuitem` and `menuitemradio`
+   * descendants, skips interactive form controls (`SELECT`, `INPUT`,
+   * `TEXTAREA`, content-editable), moves initial focus on open, and restores
+   * focus on `Escape`.
+   */
+  menuKeyboard?: boolean | PopoverMenuKeyboardOptions;
   onDismiss?: (reason: DismissReason) => void;
   /**
    * Re-measure and re-place when this value changes. Position already
@@ -150,6 +181,22 @@ export interface PopoverOptions {
    * conditional items changed under a background refresh.
    */
   revision?: unknown;
+}
+
+const MENU_ITEM_SELECTOR =
+  '[role="menuitem"]:not(:disabled):not([aria-disabled="true"]), [role="menuitemradio"]:not(:disabled):not([aria-disabled="true"])';
+
+/**
+ * Interactive form controls own their own arrow / Home / End keys (for example,
+ * a native `<select>` embedded inside a menu). Duck-typed so it runs in plain
+ * Node unit tests without a browser DOM.
+ */
+function isInteractiveFormControl(target: unknown): boolean {
+  if (!isNodeLike(target)) return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable === true) return true;
+  const tag = el.tagName?.toUpperCase();
+  return tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA";
 }
 
 type ListenerKind = "pointer" | "contextmenu" | "scroll" | "resize" | "escape";
@@ -198,9 +245,48 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   }
 
   let config = options;
+  let destroyed = false;
+  let focusTimer: number | null = null;
+  let didFocusInitial = false;
   const active = new Map<ListenerKind, () => void>();
 
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
+
+  const menuKeyboardOptions = (): PopoverMenuKeyboardOptions | null => {
+    if (!config.menuKeyboard) return null;
+    return config.menuKeyboard === true ? {} : config.menuKeyboard;
+  };
+
+  /**
+   * Query live enabled menu items on demand rather than caching on mount so
+   * items added, removed, or toggled disabled by a background refresh stay
+   * accurate.
+   */
+  const enabledMenuItems = (): HTMLElement[] => {
+    if (typeof node.querySelectorAll !== "function") return [];
+    return Array.from(node.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTOR));
+  };
+
+  const scheduleInitialFocus = () => {
+    const mk = menuKeyboardOptions();
+    if (!mk || mk.focusOnOpen === false || didFocusInitial) return;
+    didFocusInitial = true;
+    focusTimer = window.setTimeout(() => {
+      focusTimer = null;
+      if (destroyed) return;
+      const items = enabledMenuItems();
+      if (items.length > 0) {
+        items[0].focus();
+        return;
+      }
+      if (typeof node.focus === "function") {
+        if (typeof node.hasAttribute === "function" && !node.hasAttribute("tabindex")) {
+          node.tabIndex = -1;
+        }
+        node.focus();
+      }
+    }, 0);
+  };
 
   /**
    * A text field inside the panel has focus. Scroll and resize are passive:
@@ -253,11 +339,67 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     fire("resize");
   };
 
+  const keyPhase = (): "capture" | "bubble" | "none" => {
+    const configured = config.dismiss?.escape;
+    if (configured && configured !== "none") return configured;
+    return config.menuKeyboard ? "capture" : "none";
+  };
+
   const onKey = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
+    const mk = menuKeyboardOptions();
+    const capture = keyPhase() === "capture";
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (capture) event.stopPropagation();
+      fire("escape");
+      if (mk) {
+        if (mk.restoreFocusTo !== undefined) {
+          const opener =
+            typeof mk.restoreFocusTo === "function" ? mk.restoreFocusTo() : mk.restoreFocusTo;
+          restoreFocusTo(opener);
+        }
+        mk.onEscape?.();
+      }
+      return;
+    }
+
+    if (!mk) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    if (isInteractiveFormControl(event.target)) return;
+
+    const items = enabledMenuItems();
+    if (items.length === 0) return;
+
+    const activeEl = typeof document === "undefined" ? null : (document.activeElement as unknown);
+    const currentIndex = items.findIndex(
+      (item) =>
+        item === activeEl ||
+        (isNodeLike(activeEl) && typeof item.contains === "function" && item.contains(activeEl)),
+    );
+
+    let nextIndex: number;
+    if (event.key === "ArrowDown") {
+      nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+    } else if (event.key === "ArrowUp") {
+      nextIndex = currentIndex < 0 ? items.length - 1 : (currentIndex - 1 + items.length) % items.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else {
+      nextIndex = items.length - 1;
+    }
+
     event.preventDefault();
-    if (config.dismiss?.escape === "capture") event.stopPropagation();
-    fire("escape");
+    if (capture) event.stopPropagation();
+    items[nextIndex]?.focus();
   };
 
   const place = () => {
@@ -312,7 +454,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   const wanted = (): Partial<Record<ListenerKind, Registration>> => {
     const dismiss = config.dismiss ?? {};
     const pointer = dismiss.pointer ?? "pointerdown";
-    const escape = dismiss.escape ?? "none";
+    const escape = keyPhase();
     const registrations: Partial<Record<ListenerKind, Registration>> = {};
     if (pointer !== "none") {
       registrations.pointer = [pointer, onPointer, pointer === "pointerdown"];
@@ -356,6 +498,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   syncListeners();
   place();
+  scheduleInitialFocus();
 
   // Svelte 5 calls action `update()` before inner conditional blocks settle layout,
   // and live-updating popovers can also change box size between ticks. Observe
@@ -390,8 +533,14 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       syncListeners();
       place();
       schedulePlace();
+      scheduleInitialFocus();
     },
     destroy() {
+      destroyed = true;
+      if (focusTimer !== null) {
+        if (typeof window.clearTimeout === "function") window.clearTimeout(focusTimer);
+        focusTimer = null;
+      }
       if (rafId && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
