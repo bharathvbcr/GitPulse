@@ -414,7 +414,7 @@
         </button>
       </header>
 
-      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textSecondary">
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
         <label class="inline-flex items-center gap-1.5">
           Pull by
           <select class="gp-select" data-size="sm" bind:value={pullStrategy} disabled={busy !== null}>
@@ -786,11 +786,11 @@
       </header>
 
       <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
-        <label class="block text-meta text-textSecondary">
+        <label class="block text-meta text-textMuted">
           Stash message
           <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
         </label>
-        <div class="flex flex-wrap gap-3 text-meta text-textSecondary">
+        <div class="flex flex-wrap gap-3 text-meta text-textMuted">
           <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />
           <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null} onchange={(next) => (keepIndex = next)} />
           <Checkbox label="Only selected files" checked={stashSelectedOnly} disabled={busy !== null || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />
