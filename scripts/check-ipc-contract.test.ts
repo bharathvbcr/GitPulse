@@ -418,10 +418,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // and cmd_lappi_settings_save (replaced by crates/waylode-gpui-views).
     // 473 with DiffViewer Git LFS commands: cmd_lfs_read_object_preview and cmd_lfs_pull.
     // 474 with single-file historical restore: cmd_restore_file_from_commit.
-    // 475 with ledger WAL sync: cmd_ledger_sync.
-    // 477 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
+    // 481 on main;
+    // 483 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(477);
+    expect(found.size).toBe(483);
+    expect(found.has("cmd_lappi_settings")).toBe(true);
+    expect(found.has("cmd_lappi_settings_save")).toBe(true);
+    expect(found.has("cmd_lappi_pr_triage")).toBe(true);
+    expect(found.has("cmd_boot_snapshot")).toBe(true);
     expect(found.has("cmd_lfs_read_object_preview")).toBe(true);
     expect(found.has("cmd_lfs_pull")).toBe(true);
     expect(found.has("cmd_restore_file_from_commit")).toBe(true);

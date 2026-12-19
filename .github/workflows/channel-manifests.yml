@@ -29,7 +29,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: 'Published release tag (v* or nightly-YYYYMMDD)'
+        description: 'Published release tag (v*, labs-*, or nightly-YYYYMMDD)'
         required: true
         type: string
       version:

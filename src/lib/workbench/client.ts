@@ -115,6 +115,8 @@ export interface RunPreparation {
   worktree?: boolean;
   /** This launch's model fields, each overriding the saved default's; the result is recorded on the attempt. */
   model_choice?: LaunchModelChoice;
+  /** Explicitly overrides the 3-layer preflight conflict gate after the person reviewed the conflicts. */
+  override_conflicts?: boolean;
 }
 /** What a write sends: everything but the store's own stamps. */
 export type TaskDraft = Omit<Task, keyof RecordVersion | "completed_at" | "parent_item_id" | "children">;
