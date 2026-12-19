@@ -838,16 +838,23 @@ impl GitReader {
         // Cheap listing only: refnames and tips, no history walks here.
         // Refnames and object ids cannot contain NULs, so %00 fields stay
         // aligned where \x01 could be split by hostile ref-adjacent content.
-        let stdout = ref_cache::git_text(
+        let stdout = if let Some(text) = crate::engine::gix_pool::for_each_ref_name_oid(
             &repo,
-            BRANCH_NAMESPACES,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
-        )?;
+            &["refs/heads/", "refs/remotes/"],
+        )? {
+            text
+        } else {
+            ref_cache::git_text(
+                &repo,
+                BRANCH_NAMESPACES,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)",
+                    "refs/heads/",
+                    "refs/remotes/",
+                ],
+            )?
+        };
 
         let mut local_names: Vec<String> = Vec::new();
         let mut targets: Vec<BranchStatTarget> = Vec::new();
@@ -939,7 +946,12 @@ impl GitReader {
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         Ok(process::with_spawn_source("git_reader.head_id", || {
-            ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
+            ref_cache::head_with(&repo, &["rev-parse", "HEAD"], || {
+                if let Some(oid) = crate::engine::gix_pool::head_oid(&repo)? {
+                    return Ok(oid);
+                }
+                git_cli::git_text_shared(&repo, &["rev-parse", "HEAD"])
+            })
         })?
         .trim()
         .to_string())
@@ -3435,7 +3447,7 @@ pub(crate) fn head_is_unborn(repo: &Path, error: &str) -> bool {
 /// has never had a commit. A present ref is not absent, so a damaged one is
 /// never reported as unborn. A probe that cannot answer is not "absent".
 fn head_ref_is_absent(repo: &Path) -> bool {
-    let Ok(target) = git_text(repo, &["symbolic-ref", "-q", "HEAD"]) else {
+    let Ok(Some(target)) = symbolic_ref_target(repo, "HEAD") else {
         return false;
     };
     let Ok(located) = git_text(repo, &["rev-parse", "--git-path", target.trim()]) else {
@@ -3925,14 +3937,22 @@ fn default_remote_from(
     }
     let names: Vec<String> = if configured.is_empty() || has_legacy_remotes(repo) {
         // `git remote` also lists `.git/remotes` and `.git/branches` entries,
-        // which no config key names; only it can count those.
-        match git_text(repo, &["remote"]) {
-            Ok(remotes) => remotes
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
+        // which no config key names; `gix_pool::remote_names` falls back to
+        // `git_cli` whenever legacy remote directories are non-empty.
+        match crate::engine::gix_pool::remote_names(repo) {
+            Ok(Some(remotes)) => remotes,
+            Ok(None) => match git_text(repo, &["remote"]) {
+                Ok(remotes) => remotes
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Err(error) => {
+                    unread.get_or_insert(error);
+                    Vec::new()
+                }
+            },
             Err(error) => {
                 unread.get_or_insert(error);
                 Vec::new()
@@ -4019,6 +4039,11 @@ fn config_snapshot_with(
     repo: &Path,
     reads: Reads,
 ) -> Result<HashMap<String, String>, CommandError> {
+    if reads == Reads::Cached {
+        if let Some(map) = crate::engine::gix_pool::config_snapshot(repo)? {
+            return Ok(map);
+        }
+    }
     let args = ["config", "--list", "-z"];
     let text = match reads {
         Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
@@ -4578,6 +4603,33 @@ fn compute_default_base_with(repo: &Path, reads: Reads) -> DefaultBase {
     compute_default_base_from(repo, reads, config_snapshot_with(repo, reads))
 }
 
+#[cfg(test)]
+fn default_base_compute_table() -> &'static std::sync::Mutex<HashMap<PathBuf, usize>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn record_default_base_computation(repo: &Path) {
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut table = default_base_compute_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *table.entry(key).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn default_base_computations(repo: &Path) -> usize {
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    default_base_compute_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// [`compute_default_base_with`] over a config the caller already read. A
 /// refused read arrives as its `Err`, so it still sets `incomplete`.
 fn compute_default_base_from(
@@ -4604,6 +4656,10 @@ fn compute_default_base_from(
         } else {
             unread
         };
+    #[cfg(test)]
+    if incomplete.is_none() {
+        record_default_base_computation(repo);
+    }
     DefaultBase {
         remote,
         remote_head,
@@ -4664,6 +4720,9 @@ pub(crate) fn symbolic_ref_target(
     repo: &Path,
     refname: &str,
 ) -> Result<Option<String>, CommandError> {
+    if let Some(target) = crate::engine::gix_pool::symbolic_ref_target(repo, refname)? {
+        return Ok(target);
+    }
     let run = git_cli::git_captured(repo, &["symbolic-ref", "--quiet", refname])?;
     match run.status_code {
         0 => {
@@ -4708,6 +4767,11 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
+    if let Some(target) = crate::engine::gix_pool::symbolic_ref_target(repo, "HEAD")? {
+        return target
+            .map(|target| branch_of_head_target(&target))
+            .transpose();
+    }
     match ref_cache::git_text(repo, &[], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
@@ -4795,6 +4859,20 @@ pub(crate) fn list_against(
     retry: bool,
 ) -> Result<AheadBehindListing, CommandError> {
     let fields = query.fields.split("%00").count();
+    if query.command == ["for-each-ref"] {
+        if let Some(text) = crate::engine::gix_pool::for_each_ref_formatted(
+            repo,
+            query.fields,
+            query.patterns,
+            base_oid,
+        )? {
+            return Ok(AheadBehindListing {
+                text,
+                fields,
+                measured: base_oid.is_some(),
+            });
+        }
+    }
     let run = |format: &str, cached: bool| {
         let format_arg = format!("--format={format}");
         let mut args: Vec<&str> = query.command.to_vec();
@@ -4925,12 +5003,24 @@ pub(crate) fn resolve_default_base_on(
         return None;
     }
 
-    let mut arg_store = Vec::with_capacity(2 + ordered.len());
-    arg_store.push("for-each-ref".to_string());
-    arg_store.push("--format=%(refname)%00%(objectname)".to_string());
-    arg_store.extend(ordered.iter().map(|(_, refname)| refname.clone()));
-    let args: Vec<&str> = arg_store.iter().map(String::as_str).collect();
-    let stdout = git_text(repo, &args).ok()?;
+    let candidate_refs: Vec<&str> = ordered
+        .iter()
+        .map(|(_, refname)| refname.as_str())
+        .collect();
+    let stdout = if let Some(text) =
+        crate::engine::gix_pool::for_each_ref_name_oid(repo, &candidate_refs)
+            .ok()
+            .flatten()
+    {
+        text
+    } else {
+        let mut arg_store = Vec::with_capacity(2 + ordered.len());
+        arg_store.push("for-each-ref".to_string());
+        arg_store.push("--format=%(refname)%00%(objectname)".to_string());
+        arg_store.extend(ordered.iter().map(|(_, refname)| refname.clone()));
+        let args: Vec<&str> = arg_store.iter().map(String::as_str).collect();
+        git_text(repo, &args).ok()?
+    };
 
     let mut found: HashMap<String, String> = HashMap::new();
     for line in stdout.lines() {
@@ -5224,11 +5314,18 @@ fn compute_branch_churn(
     let churn = DiffChurn::parse_shortstat(&shortstat);
     let (ahead, behind) = match counts {
         Some(known) => known,
-        None => {
-            let walked = git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
-            let (behind, ahead) = git_cli::parse_left_right_count(&walked);
-            (ahead, behind)
-        }
+        None => match crate::engine::gix_pool::ahead_behind_revs(repo, branch, base)
+            .ok()
+            .flatten()
+        {
+            Some(pair) => pair,
+            None => {
+                let walked =
+                    git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
+                let (behind, ahead) = git_cli::parse_left_right_count(&walked);
+                (ahead, behind)
+            }
+        },
     };
     Some(Churn {
         additions: churn.additions,
@@ -6990,7 +7087,10 @@ enum NumstatReach {
 /// Child CPU is lower at every count up to 500 (about -47% at 1, -41% at 100,
 /// -24% at 500), so the cap is set by wall time. Unmeasured: path depth and
 /// length (the byte bound below caps total argument size regardless).
-const MAX_NUMSTAT_PATHSPECS: usize = 100;
+/// Lowered from 100 to 50 after `repo_read` (`numstat_paired`) measured a
+/// +40 ms regression at 100 dirty files and +46 ms at 200 dirty files on a
+/// 50k-file repository, while keeping the negative delta at 1–50 dirty files.
+const MAX_NUMSTAT_PATHSPECS: usize = 50;
 const MAX_NUMSTAT_PATHSPEC_BYTES: usize = 16 * 1024;
 
 /// The literal pathspecs for the paths of `rows` (both sides of a rename or
@@ -9686,12 +9786,6 @@ mod tests {
         assert_eq!(resolve_default_remote(empty.path()), "origin");
     }
 
-    /// The one process every default-base computation starts and no cache can
-    /// answer: the primary remote's HEAD symref. The config reads before it go
-    /// through the ref cache, so counting them would count cache misses, not
-    /// computations.
-    const DEFAULT_BASE_MARKER: &str = "refs/remotes/origin/HEAD";
-
     /// One `hydrate` asks `list_branches`, `list_tags` and `branch_stats` in
     /// parallel, and each resolved the default base itself: five git processes
     /// apiece, measured at ~3x per refresh. Unchanged repository state must be
@@ -9709,12 +9803,7 @@ mod tests {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
         let path = repo.to_string_lossy().into_owned();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations(&repo);
         let before = lookups();
         GitReader::list_branches(&path).expect("branches");
         GitReader::list_tags(&path).expect("tags");
@@ -9971,12 +10060,7 @@ mod tests {
             let _ = settle(&clock);
             // The one child every computation starts whichever remote it
             // settles on (the HEAD symref's name follows the remote).
-            let marker = |repo: &Path| {
-                crate::engine::process::spawn_log::spawns_in(repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
-                    .count()
-            };
+            let marker = |repo: &Path| default_base_computations(repo);
             let recomputes = |after: &dyn Fn()| {
                 let before = marker(&repo);
                 after();
@@ -10056,12 +10140,7 @@ mod tests {
     fn a_refused_default_base_is_not_memoized_body() {
         let dir = init_repo_with_remotes(&["origin"], "main");
         let repo = dir.path().canonicalize().unwrap();
-        let lookups = || {
-            crate::engine::process::spawn_log::spawns_in(&repo)
-                .iter()
-                .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                .count()
-        };
+        let lookups = || default_base_computations(&repo);
         let refused = crate::engine::process::with_forced_spawn_failure(|| default_base(&repo));
         assert_eq!(
             refused.base, None,
@@ -10131,12 +10210,7 @@ mod tests {
         let repo = dir.path().canonicalize().unwrap();
         let lookups = {
             let repo = repo.clone();
-            move || {
-                crate::engine::process::spawn_log::spawns_in(&repo)
-                    .iter()
-                    .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-                    .count()
-            }
+            move || default_base_computations(&repo)
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let leader = {
@@ -10304,10 +10378,7 @@ mod tests {
         for caller in callers {
             caller.join().unwrap();
         }
-        let lookups = crate::engine::process::spawn_log::spawns_in(&repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count();
+        let lookups = default_base_computations(&repo);
         assert_eq!(lookups, 1);
     }
 
@@ -10704,16 +10775,20 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             GitReader::list_branches(path).unwrap();
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 3);
-            assert_eq!(listings() - before, 2, "the narrow tip query is its own");
+            assert_eq!(
+                listings() - before,
+                0,
+                "in-process for-each-ref spawns no git child"
+            );
             tip_counts_against(&root, &oids["main"]).unwrap();
-            assert_eq!(listings() - before, 2, "a repeat is the kept answer");
+            assert_eq!(listings() - before, 0, "repeat remains in-process");
 
             git_in(dir.path(), &["branch", "fresh", &oids["feature"]]);
             git_in(dir.path(), &["branch", "newer", &oids["seed"]]);
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 4, "the seed tip is new to the listing");
             assert_eq!(counts[&oids["seed"]], (0, 1));
-            assert_eq!(listings() - before, 3, "the new refs were a miss");
+            assert_eq!(listings() - before, 0, "new refs are seen in-process");
         });
     }
 
@@ -15656,6 +15731,9 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 .map(|specs| specs.len())
         };
         let short = |count: usize| rows((0..count).map(|n| format!("f{n:04}")).collect());
+        assert_eq!(MAX_NUMSTAT_PATHSPECS, 50);
+        assert_eq!(limited(&short(50)), Some(50));
+        assert_eq!(limited(&short(51)), None);
         assert_eq!(
             limited(&short(MAX_NUMSTAT_PATHSPECS)),
             Some(MAX_NUMSTAT_PATHSPECS)
@@ -16483,8 +16561,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         assert_eq!(resolve_default_remote(&repo), "upstream");
         assert_eq!(
             config_reads() - before,
-            1,
-            "one config listing, no `git remote`"
+            0,
+            "in-process config snapshot, no `git config` or `git remote`"
         );
 
         git_in(&repo, &["config", "branch.Feature.remote", "fork.example"]);
@@ -17650,10 +17728,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     // ---- CARD 20 adversarial review ------------------------------------
 
     fn adv_lookups(repo: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(repo)
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count()
+        default_base_computations(repo)
     }
 
     /// Attack 1: `include.path` is not stamped. The doc says the 60 s TTL

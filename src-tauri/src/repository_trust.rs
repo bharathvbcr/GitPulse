@@ -2549,6 +2549,12 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)
     })?;
+    crate::engine::gix_pool::evict_repository(&repo);
+    crate::engine::worktree::diff_stamp_evict_repository(&repo);
+    if let Some(common) = repository.as_deref() {
+        crate::engine::gix_pool::evict_repository(common);
+        crate::engine::worktree::diff_stamp_evict_repository(common);
+    }
     log::info!(
         target: "trust",
         "repository trust revoked (now always asks): repository={}",
