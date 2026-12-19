@@ -1209,7 +1209,7 @@ fn dispatch_term_call(
     #[cfg(target_os = "macos")]
     {
         static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = waylode_lib::tool_config::default_config_dir()
+        let profile = waylode_lib::path_layout::runtime_dir()
             .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
         let owner = waylode_lib::desktop::instance::reach_owner(
             &profile,

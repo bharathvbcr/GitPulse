@@ -13,7 +13,7 @@
    * `loadFileHistory`, which keeps a failed or unsupported read distinct from
    * a file with no commits, and says when the list is only the newest N.
    */
-  import { History } from "@lucide/svelte";
+  import { History, RotateCcw } from "@lucide/svelte";
   import { tick, untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { portal } from "../../dom/portal";
@@ -23,6 +23,7 @@
   import { loadFileHistory, type FileHistory } from "../../files/fileHistory";
   import { formatAge } from "../../storage/format";
   import { repoStore } from "../../stores/repoStore";
+  import { restoreFileFromCommitAction } from "../../branches/commitActions";
 
   let {
     repoPath,
@@ -109,6 +110,11 @@
     void repoStore.selectCommitFileDiff(commitId, path);
   }
 
+  function restoreAt(commitId: string) {
+    close(false);
+    void restoreFileFromCommitAction(commitId, path, false);
+  }
+
   function handleListKeydown(event: KeyboardEvent) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const items = [...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? [])];
@@ -165,20 +171,33 @@
         <p class="note" role="status">No commits have changed this file yet.</p>
       {:else}
         {#each history.commits as c (c.id)}
-          <button
-            type="button"
-            class="change"
-            data-file-history-commit={c.id}
-            onclick={() => openChange(c.id)}
-            title="Show {c.id.slice(0, 7)}'s change to {name} on the Diff page"
-          >
-            <span class="meta">
-              <span class="font-mono text-accent font-semibold">{c.id.slice(0, 7)}</span>
-              <span class="font-mono text-textMuted">{formatAge(c.date, now)}</span>
-            </span>
-            <span class="subject">{c.message || "(no message)"}</span>
-            <span class="author">{c.author}</span>
-          </button>
+          <div class="change-row group/row flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              class="change flex-1 min-w-0"
+              data-file-history-commit={c.id}
+              onclick={() => openChange(c.id)}
+              title="Show {c.id.slice(0, 7)}'s change to {name} on the Diff page"
+            >
+              <span class="meta">
+                <span class="font-mono text-accent font-semibold">{c.id.slice(0, 7)}</span>
+                <span class="font-mono text-textMuted">{formatAge(c.date, now)}</span>
+              </span>
+              <span class="subject">{c.message || "(no message)"}</span>
+              <span class="author">{c.author}</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn px-1.5! py-1! shrink-0 text-micro text-textMuted hover:text-textPrimary opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100 focus-visible:opacity-100 transition-opacity"
+              data-size="sm"
+              data-file-history-restore={c.id}
+              aria-label="Restore {name} at {c.id.slice(0, 7)}"
+              title="Restore file at this commit"
+              onclick={() => restoreAt(c.id)}
+            >
+              <RotateCcw size={11} />
+            </button>
+          </div>
         {/each}
         {#if history.hasMore}
           <p class="note pt-1">The {history.commits.length} most recent changes. Older ones are in History.</p>

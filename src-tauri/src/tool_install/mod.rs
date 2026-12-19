@@ -34,10 +34,10 @@ pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
 /// last, while a SHA names one tree. Bump them together with the version
 /// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
-pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
+pub const PUBLIC_DEVMAP_REV: &str = "8fe1482867b1d21a8c911b3fbf402341aed3ff57";
+pub const MANVI_GO_REV: &str = "985821dae1fbfe75ca1542a56c2ca023bbd42028";
 pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@985821dae1fbfe75ca1542a56c2ca023bbd42028";
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
