@@ -15,13 +15,18 @@
 //! delivered to every live subscriber.
 
 use super::debouncer::{degrade_paths_non_recursive, is_inotify_watch_limit_error, Forwarder};
+use super::filter::EventFilter;
 use crate::supervisor::lock_or_recover;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Default coalescing window for rapid shared-ref bursts (`packed-refs`,
+/// `refs/heads/*`, `refs/remotes/*`) routed into multiplexed worktree filters.
+pub(crate) const DEFAULT_REF_COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
 /// Which refs inside `<common_dir>` a subscribed worktree cares about.
 ///
@@ -51,6 +56,27 @@ impl RefInterest {
         }
         self.tracked_branch.as_deref() == Some(branch_ref)
             || self.base_ref.as_deref() == Some(branch_ref)
+    }
+
+    /// Whether a remote-tracking ref (e.g. `"refs/remotes/origin/main"`)
+    /// corresponds to this subscriber's tracked branch, base ref, or repo-wide
+    /// scope.
+    pub(crate) fn matches_remote_ref(&self, remote_ref: &str) -> bool {
+        if self.repo_wide {
+            return true;
+        }
+        let Some(rest) = remote_ref.strip_prefix("refs/remotes/") else {
+            return true;
+        };
+        let Some((_remote, branch)) = rest.split_once('/') else {
+            return true;
+        };
+        if branch.is_empty() || branch == "HEAD" {
+            return true;
+        }
+        let as_local = format!("refs/heads/{branch}");
+        self.tracked_branch.as_deref() == Some(as_local.as_str())
+            || self.base_ref.as_deref() == Some(as_local.as_str())
     }
 
     /// Reads initial interest for `git_dir` / `common_dir` from disk without
@@ -190,10 +216,123 @@ pub(crate) fn classify_common_dir_event(
     }
 }
 
+/// Extracts `"refs/remotes/<remote>/<branch>"` from `path` if it lies beneath
+/// `<common_dir>/refs/remotes/`, is not `HEAD`, and is not a `.lock` transient.
+/// Zero-I/O.
+pub(crate) fn extract_remote_branch_ref(
+    path: &Path,
+    common_dir: &Path,
+    common_canonical: Option<&Path>,
+) -> Option<String> {
+    let relative = path
+        .strip_prefix(common_dir)
+        .ok()
+        .or_else(|| common_canonical.and_then(|canon| path.strip_prefix(canon).ok()))?;
+    let mut parts: Vec<&str> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(os) => parts.push(os.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.len() < 4 || parts[0] != "refs" || parts[1] != "remotes" {
+        return None;
+    }
+    let last = *parts.last()?;
+    if last.is_empty() || last == "HEAD" || last.ends_with(".lock") {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Detailed classification for multiplexed `<common_dir>` routing, separating
+/// remote-tracking refs from fail-open shared files (`packed-refs`, `config`,
+/// `reftable/`, tags).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CommonDirRefKind {
+    LooseBranches(Vec<String>),
+    RemoteRefs(Vec<String>),
+    SharedOrFailOpen,
+}
+
+pub(crate) fn classify_common_dir_ref_event(
+    event: &Event,
+    common_dir: &Path,
+    common_canonical: Option<&Path>,
+) -> CommonDirRefKind {
+    if event.need_rescan() || event.paths.is_empty() {
+        return CommonDirRefKind::SharedOrFailOpen;
+    }
+    if let CommonDirEventKind::LooseBranches(branches) =
+        classify_common_dir_event(event, common_dir, common_canonical)
+    {
+        return CommonDirRefKind::LooseBranches(branches);
+    }
+    let mut remotes = Vec::with_capacity(event.paths.len());
+    for path in &event.paths {
+        if let Some(remote_ref) = extract_remote_branch_ref(path, common_dir, common_canonical) {
+            if !remotes.contains(&remote_ref) {
+                remotes.push(remote_ref);
+            }
+        } else {
+            return CommonDirRefKind::SharedOrFailOpen;
+        }
+    }
+    if remotes.is_empty() {
+        CommonDirRefKind::SharedOrFailOpen
+    } else {
+        CommonDirRefKind::RemoteRefs(remotes)
+    }
+}
+
+/// Coalesces rapid bursts of identical shared-ref events (`refs/heads/*`,
+/// `packed-refs`, `refs/remotes/*`) within a bounded window so multiplexed
+/// worktree subscribers wake once per burst instead of once per raw write.
+///
+/// The first event for a key always passes immediately so `PollSkip` epochs
+/// advance without delay; only duplicate bursts inside `window` are suppressed.
+pub(crate) struct RefEventCoalescer {
+    window: Duration,
+    last_seen: Mutex<HashMap<String, Instant>>,
+}
+
+impl RefEventCoalescer {
+    pub(crate) fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn should_deliver(&self, key: &str, now: Instant) -> bool {
+        if self.window.is_zero() {
+            return true;
+        }
+        let mut guard = lock_or_recover(&self.last_seen);
+        if let Some(prev) = guard.get(key) {
+            if now.saturating_duration_since(*prev) < self.window {
+                return false;
+            }
+        }
+        // Cap map size to prevent unbounded growth from transient branch names.
+        if guard.len() >= 256 && !guard.contains_key(key) {
+            let window = self.window;
+            guard.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+        }
+        guard.insert(key.to_string(), now);
+        true
+    }
+}
+
 /// Delivery sink for a [`HubEntry`] subscriber. Production uses
-/// `Weak<Forwarder>`; unit tests can inject a lightweight closure sink.
+/// `Weak<Forwarder>` or `Weak<EventFilter>` (for multiplexed scan watches);
+/// unit tests can inject a lightweight closure sink.
 enum SubscriberSink {
     Forwarder(Weak<Forwarder>),
+    Filter {
+        filter: Weak<EventFilter>,
+        coalescer: Arc<RefEventCoalescer>,
+    },
     #[cfg(test)]
     Callback(Weak<dyn Fn(Result<Event, notify::Error>) + Send + Sync>),
 }
@@ -202,16 +341,35 @@ impl SubscriberSink {
     fn is_alive(&self) -> bool {
         match self {
             Self::Forwarder(w) => w.strong_count() > 0,
+            Self::Filter { filter, .. } => filter.strong_count() > 0,
             #[cfg(test)]
             Self::Callback(w) => w.strong_count() > 0,
         }
     }
 
-    fn deliver(&self, res: Result<Event, notify::Error>) -> bool {
+    fn is_multiplex_filter(&self) -> bool {
+        matches!(self, Self::Filter { .. })
+    }
+
+    fn deliver(&self, res: Result<Event, notify::Error>, coalesce_key: Option<&str>) -> bool {
         match self {
             Self::Forwarder(w) => {
                 if let Some(forwarder) = w.upgrade() {
                     forwarder.deliver(res);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Filter { filter, coalescer } => {
+                if let Some(filter) = filter.upgrade() {
+                    let allow = match coalesce_key {
+                        Some(key) => coalescer.should_deliver(key, Instant::now()),
+                        None => true,
+                    };
+                    if allow {
+                        let _ = filter.admit(&res);
+                    }
                     true
                 } else {
                     false
@@ -320,10 +478,32 @@ impl HubEntry {
     /// Routes one native event from `<common_dir>` to matching live subscribers.
     pub(crate) fn handle_event(&self, res: Result<Event, notify::Error>) {
         let classification = match &res {
-            Ok(event) => {
-                classify_common_dir_event(event, &self.common_dir, self.common_canonical.as_deref())
-            }
-            Err(_) => CommonDirEventKind::SharedOrFailOpen,
+            Ok(event) => classify_common_dir_ref_event(
+                event,
+                &self.common_dir,
+                self.common_canonical.as_deref(),
+            ),
+            Err(_) => CommonDirRefKind::SharedOrFailOpen,
+        };
+
+        // Compute a coalescing key for multiplexed filter subscribers. Errors,
+        // `need_rescan()`, and pathless events never coalesce (fail-open).
+        let coalesce_key: Option<String> = match &res {
+            Ok(event) if !event.need_rescan() && !event.paths.is_empty() => match &classification {
+                CommonDirRefKind::LooseBranches(branches) => {
+                    Some(format!("b:{}", branches.join(",")))
+                }
+                CommonDirRefKind::RemoteRefs(remotes) => Some(format!("r:{}", remotes.join(","))),
+                CommonDirRefKind::SharedOrFailOpen => {
+                    let is_packed_refs = event.paths.iter().all(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "packed-refs")
+                    });
+                    is_packed_refs.then(|| "shared:packed-refs".to_string())
+                }
+            },
+            _ => None,
         };
 
         // Snapshot matching live subscribers while holding the subscribers lock
@@ -333,14 +513,27 @@ impl HubEntry {
             subs.retain(|sub| sub.sink.is_alive());
             subs.iter()
                 .filter(|sub| match &classification {
-                    CommonDirEventKind::SharedOrFailOpen => true,
-                    CommonDirEventKind::LooseBranches(branches) => {
+                    CommonDirRefKind::SharedOrFailOpen => true,
+                    CommonDirRefKind::LooseBranches(branches) => {
                         let interest = sub.interest.read().unwrap_or_else(PoisonError::into_inner);
                         branches.iter().any(|b| interest.matches_branch(b))
+                    }
+                    CommonDirRefKind::RemoteRefs(remotes) => {
+                        // Multiplexed filter subscribers filter remote refs by RefInterest;
+                        // legacy Forwarder/Callback subscribers keep fail-open delivery.
+                        if !sub.sink.is_multiplex_filter() {
+                            return true;
+                        }
+                        let interest = sub.interest.read().unwrap_or_else(PoisonError::into_inner);
+                        remotes.iter().any(|r| interest.matches_remote_ref(r))
                     }
                 })
                 .map(|sub| match &sub.sink {
                     SubscriberSink::Forwarder(w) => SubscriberSink::Forwarder(w.clone()),
+                    SubscriberSink::Filter { filter, coalescer } => SubscriberSink::Filter {
+                        filter: filter.clone(),
+                        coalescer: Arc::clone(coalescer),
+                    },
                     #[cfg(test)]
                     SubscriberSink::Callback(w) => SubscriberSink::Callback(w.clone()),
                 })
@@ -352,7 +545,7 @@ impl HubEntry {
                 Ok(event) => Ok(event.clone()),
                 Err(err) => Err(notify::Error::generic(&err.to_string())),
             };
-            let _ = sink.deliver(cloned);
+            let _ = sink.deliver(cloned, coalesce_key.as_deref());
         }
     }
 
@@ -408,6 +601,58 @@ impl CommonDirHub {
         forwarder: &Arc<Forwarder>,
         interest: Arc<RwLock<RefInterest>>,
     ) -> Result<CommonDirSubscription, String> {
+        self.subscribe_sink(
+            common_dir,
+            SubscriberSink::Forwarder(Arc::downgrade(forwarder)),
+            interest,
+            true,
+        )
+    }
+
+    /// Subscribes a multiplexed worktree's [`EventFilter`] to `<common_dir>`,
+    /// filtering loose and remote branch writes by `interest` and coalescing
+    /// rapid ref bursts before advancing the worktree's `PollSkip` epoch.
+    pub(crate) fn subscribe_filter(
+        self: &Arc<Self>,
+        common_dir: &Path,
+        filter: &Arc<EventFilter>,
+        interest: Arc<RwLock<RefInterest>>,
+        coalesce_window: Duration,
+        start_native: bool,
+    ) -> Result<CommonDirSubscription, String> {
+        self.subscribe_sink(
+            common_dir,
+            SubscriberSink::Filter {
+                filter: Arc::downgrade(filter),
+                coalescer: Arc::new(RefEventCoalescer::new(coalesce_window)),
+            },
+            interest,
+            start_native,
+        )
+    }
+
+    /// Dispatches a synthetic event to the entry for `common_dir` (if any).
+    /// Used by unit tests to verify `CommonDirHub` routing and coalescing
+    /// without relying on OS event timing.
+    #[cfg(test)]
+    pub(crate) fn dispatch_event(&self, common_dir: &Path, res: Result<Event, notify::Error>) {
+        let key = Self::canonical_key(common_dir);
+        let entry = {
+            let map = lock_or_recover(&self.entries);
+            map.get(&key).cloned()
+        };
+        if let Some(entry) = entry {
+            entry.handle_event(res);
+        }
+    }
+
+    fn subscribe_sink(
+        self: &Arc<Self>,
+        common_dir: &Path,
+        sink: SubscriberSink,
+        interest: Arc<RwLock<RefInterest>>,
+        start_native: bool,
+    ) -> Result<CommonDirSubscription, String> {
         let key = Self::canonical_key(common_dir);
         let entry = {
             let mut map = lock_or_recover(&self.entries);
@@ -417,20 +662,18 @@ impl CommonDirHub {
             )
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        entry.add_subscriber(
-            id,
-            SubscriberSink::Forwarder(Arc::downgrade(forwarder)),
-            interest,
-        );
-        if let Err(err) = entry.start_watcher() {
-            let empty = entry.remove_subscriber(id);
-            if empty {
-                let mut map = lock_or_recover(&self.entries);
-                if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
-                    map.remove(&key);
+        entry.add_subscriber(id, sink, interest);
+        if start_native {
+            if let Err(err) = entry.start_watcher() {
+                let empty = entry.remove_subscriber(id);
+                if empty {
+                    let mut map = lock_or_recover(&self.entries);
+                    if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                        map.remove(&key);
+                    }
                 }
+                return Err(err);
             }
-            return Err(err);
         }
         Ok(CommonDirSubscription {
             hub: Arc::clone(self),
