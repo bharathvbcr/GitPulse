@@ -4,10 +4,41 @@ mod app_commands;
 
 fn main() {
     emit_engine_label();
+    emit_contract_metadata();
     emit_build_id();
     embed_test_manifest();
     compile_apple_intelligence();
     build_tauri();
+}
+
+/// Embeds the pinned `@bharathvbcr/shared-contracts` version and canonical
+/// SHA-256 manifest digest at compile time so `verify_devmap` and
+/// `verify_manvi` can validate binary compatibility offline at startup.
+fn emit_contract_metadata() {
+    let manifest_path = "../packages/shared-contracts/manifest.json";
+    println!("cargo:rerun-if-changed={manifest_path}");
+    let raw = std::fs::read_to_string(manifest_path).unwrap_or_else(|error| {
+        panic!("cannot read shared contracts manifest at {manifest_path}: {error}")
+    });
+    let extract = |key: &str| -> Option<String> {
+        let needle = format!("\"{key}\"");
+        let (_, after_key) = raw.split_once(&needle)?;
+        let (_, after_colon) = after_key.split_once(':')?;
+        let rest = after_colon.trim_start().strip_prefix('"')?;
+        let (value, _) = rest.split_once('"')?;
+        (!value.trim().is_empty()).then(|| value.to_string())
+    };
+    let version = extract("version").unwrap_or_else(|| {
+        panic!("shared contracts manifest {manifest_path} missing non-empty \"version\"")
+    });
+    let digest = extract("digest").unwrap_or_else(|| {
+        panic!("shared contracts manifest {manifest_path} missing non-empty \"digest\"")
+    });
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("shared contracts manifest {manifest_path} has invalid sha256 digest {digest:?}");
+    }
+    println!("cargo:rustc-env=WAYLODE_CONTRACT_PACKAGE_VERSION={version}");
+    println!("cargo:rustc-env=WAYLODE_CONTRACT_MANIFEST_DIGEST={digest}");
 }
 
 /// Names the build for crash reports: `WAYLODE_BUILD_ID` is the short commit,

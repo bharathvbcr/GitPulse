@@ -60,6 +60,7 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { DEFAULT_TIMEOUT_MS, SERVER_BIN, probeServer, resolveOnPath } from "./check-mcp-install.mjs";
 import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
+import { readDevmapTools, readSchemaVersions, verifyManifest } from "../packages/shared-contracts/index.mjs";
 
 const LEGACY_SERVER_BIN = "gitpulse-mcp";
 const DEFAULT_LEGACY_APP = "/Applications/GitPulse.app";
@@ -488,8 +489,96 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
   }
 }
 
-/** The contract Manvi owns and GitPulse copies, relative to either checkout. */
+/** The contract Manvi owns, relative to Manvi's checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
+/** The pinned shared-contracts copy of Manvi's serve contract inside Waylode. */
+export const SHARED_CONTRACTS_SERVE_SCHEMA = path.join("packages", "shared-contracts", "serve.ops.schema.json");
+const SHARED_CONTRACTS_DIR = path.join(REPO_ROOT, "packages", "shared-contracts");
+
+/**
+ * Verifies the vendored `@bharathvbcr/shared-contracts` package manifest and file digests.
+ * @param {string} [pkgDir]
+ * @returns {Row}
+ */
+export function sharedContractsManifestRow(pkgDir = SHARED_CONTRACTS_DIR) {
+  const reader = "Waylode @bharathvbcr/shared-contracts manifest";
+  if (!existsSync(path.join(pkgDir, "manifest.json"))) {
+    return { reader, verdict: "unverifiable", detail: `missing ${path.join(pkgDir, "manifest.json")}` };
+  }
+  const result = verifyManifest(pkgDir);
+  if (!result.ok) {
+    return { reader, verdict: "stale", detail: result.errors.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `v${result.version} (${result.digest.slice(0, 12)})` };
+}
+
+/**
+ * Reads Waylode's pinned `packages/shared-contracts/schema-versions/v1.json`.
+ * @param {string} [pkgDir]
+ * @returns {Reading}
+ */
+export function sharedContractsSchemasReading(pkgDir = SHARED_CONTRACTS_DIR) {
+  const reader = "Waylode @bharathvbcr/shared-contracts schema-versions/v1.json";
+  const file = path.join(pkgDir, "schema-versions", "v1.json");
+  if (!existsSync(file)) return { reader, keys: ALL_KEYS, error: `${file} is missing` };
+  /** @type {any} */
+  let doc;
+  try {
+    doc = readSchemaVersions(pkgDir);
+  } catch (err) {
+    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  /** @type {Schemas} */
+  const schemas = {};
+  const toInt = (/** @type {unknown} */ v) => {
+    if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) return v;
+    if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
+    return undefined;
+  };
+  const store = toInt(doc?.devmap_store?.current_schema_version);
+  const dcStore = toInt(doc?.dc_store?.schema_version);
+  const workbench = toInt(doc?.dc_store?.workbench_schema);
+  const extract = toInt(doc?.devmap_formats?.extraction_schema_version);
+  const lease = toInt(doc?.devmap_formats?.stack_lease_format);
+  if (store !== undefined) schemas.store = store;
+  if (dcStore !== undefined) schemas.dcStore = dcStore;
+  if (workbench !== undefined) schemas.workbench = workbench;
+  if (extract !== undefined) schemas.extract = extract;
+  if (lease !== undefined) schemas.lease = lease;
+  return { reader, keys: ALL_KEYS, schemas };
+}
+
+/**
+ * Compares Waylode's `TOOL_NAMES` against the pinned `packages/shared-contracts/devmap-tools.json`.
+ * @param {string} [pkgDir]
+ * @returns {Row}
+ */
+export function sharedContractsToolsRow(pkgDir = SHARED_CONTRACTS_DIR) {
+  const reader = "Waylode devmap tools (vs @bharathvbcr/shared-contracts devmap-tools.json)";
+  /** @type {string[] | null} */
+  let ours = null;
+  try {
+    ours = gitpulseToolNames(readFileSync(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE), "utf8"));
+  } catch {
+    // handled below
+  }
+  if (ours === null) return { reader, verdict: "unverifiable", detail: `no tool list in ${GITPULSE_TOOLS_FILE}` };
+  try {
+    const doc = readDevmapTools(pkgDir);
+    const upstream = Array.isArray(doc?.upstream_tools) ? doc.upstream_tools : null;
+    if (!upstream || upstream.length === 0) {
+      return { reader, verdict: "unverifiable", detail: "devmap-tools.json has no upstream_tools" };
+    }
+    const published = new Set(upstream);
+    const missing = ours.filter((name) => !published.has(name));
+    if (missing.length > 0) {
+      return { reader, verdict: "stale", detail: `${missing.join(", ")} not in shared-contracts devmap-tools.json` };
+    }
+    return { reader, verdict: "match", detail: `${ours.length} of ${upstream.length} upstream tools` };
+  } catch (err) {
+    return { reader, verdict: "unverifiable", detail: `devmap-tools.json unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
 
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
@@ -683,6 +772,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
     readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
   }
   readings.push(protocolManifestReading(devcouncil));
+  readings.push(sharedContractsSchemasReading());
   readings.push(devmapReading());
   readings.push(dcstoreReading());
   const waylodeOnPath = resolveOnPath(SERVER_BIN);
@@ -730,7 +820,9 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
   const rows = readings.map((reading) => judge(owner, reading));
-  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(sharedContractsManifestRow());
+  rows.push(sharedContractsToolsRow());
+  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SHARED_CONTRACTS_SERVE_SCHEMA), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

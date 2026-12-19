@@ -85,6 +85,14 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Pinned `@bharathvbcr/shared-contracts` version reported by `manvi serve` `hello`.
+    /// `None` means a legacy Manvi build that predates contract bundle handshakes.
+    #[serde(default)]
+    pub contract_package_version: Option<String>,
+    /// Canonical SHA-256 digest of the shared contracts manifest reported by `manvi serve` `hello`.
+    /// `None` means a legacy Manvi build that predates contract bundle handshakes.
+    #[serde(default)]
+    pub contract_manifest_digest: Option<String>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
