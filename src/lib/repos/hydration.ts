@@ -55,7 +55,7 @@ export interface MetadataFacetPayload {
   fetchedAt: number | null;
 }
 
-export type HydrationFacet = "status" | "branches" | "metadata" | "all";
+export type HydrationFacet = "status" | "branches" | "metadata" | "boot" | "all";
 
 export function facetForChange(change?: RepoChange | null): HydrationFacet {
   if (!change || !change.kinds || change.kinds.length === 0) return "all";
@@ -577,14 +577,18 @@ export function createHydrationController(deps: HydrationDeps) {
     const run = (snapshotRuns.get(id) ?? 0) + 1;
     snapshotRuns.set(id, run);
     const pollsAtStart = statusPollApplied.get(id) ?? 0;
-    if (familyUnknown.has(id) && (facet === "all" || facet === "branches")) {
+    if (familyUnknown.has(id) && (facet === "all" || facet === "boot" || facet === "branches")) {
       await learnFamily(id, path, generation);
       if (snapshotRuns.get(id) !== run) return;
     }
     const previousStatus =
-      facet === "status" || facet === "all" ? statusControllers.get(id) : undefined;
+      facet === "status" || facet === "boot" || facet === "all"
+        ? statusControllers.get(id)
+        : undefined;
     const statusController =
-      facet === "status" || facet === "all" ? new AbortController() : undefined;
+      facet === "status" || facet === "boot" || facet === "all"
+        ? new AbortController()
+        : undefined;
     if (statusController) {
       statusControllers.set(id, statusController);
     }
@@ -612,6 +616,15 @@ export function createHydrationController(deps: HydrationDeps) {
         const metaData = await loadMetadataFacet(path);
         if (snapshotRuns.get(id) !== run) return;
         patch = metaData;
+      } else if (facet === "boot") {
+        const pendingStatus = loadFileStatusFacet(path, statusController?.signal);
+        previousStatus?.abort();
+        const [fileStatus, branchGraph] = await Promise.all([
+          pendingStatus,
+          loadBranchGraphFacet(path),
+        ]);
+        if (snapshotRuns.get(id) !== run) return;
+        patch = { ...fileStatus, ...branchGraph };
       } else {
         const pendingSnapshot = loadSnapshot(path, statusController?.signal);
         previousStatus?.abort();
@@ -638,7 +651,7 @@ export function createHydrationController(deps: HydrationDeps) {
         trustRequired: false,
         missing: false,
         hasHydrated: true,
-        ...(facet === "status" || facet === "all"
+        ...(facet === "status" || facet === "boot" || facet === "all"
           ? { statusPollFailures: 0, statusUnavailableSince: null }
           : {}),
       });

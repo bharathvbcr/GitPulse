@@ -1167,6 +1167,19 @@ tool_args! {
             1,
             128,
         ),
+        claimed_files: Option<Vec<String>> = Spec::bytes_array(
+            "Optional pre-edit file paths this spawned session intends to touch (checked by preflight gate)",
+            64,
+            512,
+        ),
+        claimed_symbols: Option<Vec<String>> = Spec::bytes_array(
+            "Optional symbols this spawned session intends to touch (checked by preflight gate)",
+            64,
+            256,
+        ),
+        force: Option<bool> = Spec::flag(
+            "Override the 3-layer preflight conflict gate when true (default false refuses on conflict)",
+        ),
     }
 }
 
@@ -1595,6 +1608,9 @@ tool_args! {
         ),
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
+        ),
+        force: Option<bool> = Spec::flag(
+            "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
         ),
     }
 }
@@ -2277,6 +2293,61 @@ tool_args! {
         },
         remove_worktrees: Option<bool> = Spec::flag(
             "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        ),
+    }
+}
+
+tool_args! {
+    struct ExternalConflictPairArg {
+        target_a: String = Spec::bytes(
+            "First conflicting target (branch, commit, or worktree path)",
+            1,
+            4096,
+        ),
+        target_b: String = Spec::bytes(
+            "Second conflicting target (branch, commit, or worktree path)",
+            1,
+            4096,
+        ),
+        source: Option<String> = Spec::bytes(
+            "Optional conflict source label (default 'git_merge_tree')",
+            1,
+            128,
+        ),
+        paths: Option<Vec<String>> = Spec::bytes_array(
+            "Optional conflicting repo-relative file paths",
+            128,
+            512,
+        ),
+    }
+}
+
+tool_args! {
+    struct MergeQueuePlanArgs {
+        repo_path: String = repo_spec(),
+        target_branch: Option<String> = Spec::bytes(
+            "Target base branch or ref to plan against (defaults to repository default base branch)",
+            1,
+            256,
+        ),
+        targets: Vec<String> = Spec::StrArray {
+            desc: "Candidate targets (branches, commits, or worktree paths) to order and partition into conflict-free batches (1 to 32 targets)",
+            min_items: 1,
+            max_items: 32,
+            item_min: 1,
+            item_max: 4096,
+            unit: validate::Unit::Bytes,
+        },
+        external_conflicts: Option<Vec<ExternalConflictPairArg>> = Spec::ObjArray {
+            desc: "Optional external conflict pairs (e.g. from git merge-tree) to incorporate into the conflict matrix",
+            min_items: 0,
+            max_items: 128,
+            item: ExternalConflictPairArg::object_schema,
+        },
+        budget_ms: Option<u64> = Spec::int(
+            "Wall-clock planning budget in milliseconds (default 2000, max 15000)",
+            1,
+            devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS,
         ),
     }
 }
@@ -3826,12 +3897,13 @@ fn build_tools() -> Vec<Value> {
                     "ledger_row_id": { "type": ["string", "null"] },
                     "provider_session_id": { "type": ["string", "null"] },
                     "load_warning": { "type": ["string", "null"] },
-                    "shared_cwd_warning": { "type": ["string", "null"] }
+                    "shared_cwd_warning": { "type": ["string", "null"] },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "preflight": { "type": "object" }
                 },
-                "required": [
-                    "ok", "repo_path", "child_session_id", "launcher",
-                    "cwd", "split", "baseline_seq", "gate_checked", "gate_notice"
-                ]
+                "required": ["ok"]
             }),
             false,
         )),
@@ -4211,6 +4283,11 @@ fn build_tools() -> Vec<Value> {
                     },
                     "warning": { "type": "string" },
                     "warnings": { "type": "array", "items": { "type": "string" } },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "preflight": { "type": "object" },
+                    "worktree_created": { "type": "boolean" },
                     "claim": {
                         "type": "object",
                         "properties": {
@@ -4268,8 +4345,7 @@ fn build_tools() -> Vec<Value> {
                     }
                 },
                 "required": [
-                    "ok", "task_id", "task_updated", "provider", "to_agent",
-                    "branch", "worktree_path", "run_id", "thread_key", "claim", "claim_conflicts", "message"
+                    "ok", "task_id", "task_updated", "to_agent", "branch"
                 ]
             }),
             false,
@@ -4967,8 +5043,8 @@ fn build_tools() -> Vec<Value> {
         )),
         destructive_tool(
             "waylode_worktree_merge_batch",
-            "FIFO batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+            "DevMap-planned batched ODB merge landing across parallel worktree lanes",
+            "Coalesce and land 1..=32 parallel worktree branches into target_branch through the ODB batched land_queue using DevMap topological merge-queue planning with fail-closed FIFO fallback (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
             WorktreeMergeBatchArgs::properties(),
             &WorktreeMergeBatchArgs::required(),
             json!({
@@ -4980,6 +5056,8 @@ fn build_tools() -> Vec<Value> {
                     "after_oid": { "type": ["string", "null"] },
                     "landed_count": { "type": "integer", "minimum": 0 },
                     "failed_count": { "type": "integer", "minimum": 0 },
+                    "plan_applied": { "type": "boolean" },
+                    "plan_degraded_reason": { "type": ["string", "null"] },
                     "outcomes": {
                         "type": "array",
                         "items": {
@@ -4995,7 +5073,9 @@ fn build_tools() -> Vec<Value> {
                                 "branch_deleted": { "type": "boolean" },
                                 "backup_ref": { "type": ["string", "null"] },
                                 "conflict_paths": { "type": "array", "items": { "type": "string" } },
-                                "error": { "type": ["string", "null"] }
+                                "error": { "type": ["string", "null"] },
+                                "plan_batch_index": { "type": ["integer", "null"], "minimum": 0 },
+                                "plan_degraded_reason": { "type": ["string", "null"] }
                             },
                             "required": [
                                 "branch", "status", "already_landed",
@@ -5007,6 +5087,38 @@ fn build_tools() -> Vec<Value> {
                 "required": [
                     "ok", "target_branch", "before_oid", "after_oid",
                     "landed_count", "failed_count", "outcomes"
+                ]
+            }),
+        ),
+        tool(
+            "waylode_merge_queue_plan",
+            "Read-only N-by-N DevMap merge-queue planner for parallel branches or worktrees",
+            "Plan an N-by-N merge queue across 1..=32 local targets (branches, commits, or worktree paths) using local Git objects and the local DevMap CSR store: enforces hard callee-before-caller topological order, ranks independent targets by risk and conflict degree, partitions into conflict-free compatible_batches, and degrades fail-closed when the CSR store is unavailable or stale (read-only)",
+            MergeQueuePlanArgs::properties(),
+            &MergeQueuePlanArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["clean", "conflicts", "degraded"] },
+                    "verified": { "type": "boolean" },
+                    "csr_graph_available": { "type": "boolean" },
+                    "csr_generation": { "type": ["integer", "null"] },
+                    "base_head_sha": { "type": ["string", "null"] },
+                    "degraded_reason": { "type": ["string", "null"] },
+                    "diagnostic_note": { "type": ["string", "null"] },
+                    "has_conflicts": { "type": ["boolean", "null"] },
+                    "targets_requested": { "type": "integer", "minimum": 0 },
+                    "targets_analyzed": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "targets": { "type": "array" },
+                    "recommended_order": { "type": "array", "items": { "type": "string" } },
+                    "conflict_matrix": { "type": "array" },
+                    "compatible_batches": { "type": "array" }
+                },
+                "required": [
+                    "status", "verified", "csr_graph_available", "targets_requested",
+                    "targets_analyzed", "targets", "recommended_order",
+                    "conflict_matrix", "compatible_batches"
                 ]
             }),
         ),
@@ -5472,7 +5584,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (95 canonical tools by default: 82 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (96 canonical tools by default: 83 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6852,6 +6964,32 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            if !a.force.unwrap_or(false) {
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: repo_path.clone(),
+                    checkout_path: a.cwd.clone().or_else(|| Some(repo_path.clone())),
+                    target_branch: a.worktree_branch.clone(),
+                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
+                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: caller_session_id.clone(),
+                    exclude_run_id: None,
+                    isolate_worktree: a.isolate_worktree.unwrap_or(false)
+                        || a.worktree_branch.is_some(),
+                };
+                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
+                    .map_err(CommandError::into_message)?;
+                if verdict.blocked {
+                    return Ok(json!({
+                        "ok": false,
+                        "refused": true,
+                        "code": "preflight_conflict",
+                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "repo_path": repo_path,
+                        "preflight": verdict,
+                    }));
+                }
+            }
             let has_agent = a.model.is_some()
                 || a.mode.is_some()
                 || a.settings.is_some()
@@ -7270,6 +7408,38 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 handoff_id: &slug,
             })?;
 
+            // Run the unified 3-layer preflight conflict gate BEFORE creating any
+            // worktree, updating task state to `in_progress`, or registering lane claims.
+            if !a.force.unwrap_or(false) {
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: a.repo_path.clone(),
+                    checkout_path: Some(a.repo_path.clone()),
+                    target_branch: Some(branch.clone()),
+                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
+                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    exclude_agent_id: Some(a.to_agent.clone()),
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: a.isolate_worktree.unwrap_or(true),
+                };
+                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
+                    .map_err(CommandError::into_message)?;
+                if verdict.blocked {
+                    return Ok(json!({
+                        "ok": false,
+                        "refused": true,
+                        "code": "preflight_conflict",
+                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "task_id": a.task_id,
+                        "to_agent": a.to_agent,
+                        "branch": branch,
+                        "worktree_created": false,
+                        "task_updated": false,
+                        "preflight": verdict,
+                    }));
+                }
+            }
+
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
             // do not collide in the main checkout.
@@ -7526,6 +7696,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_host_load" => handle_host_load(parse(name, arguments)?),
         "waylode_session_teardown" => handle_session_teardown(parse(name, arguments)?),
         "waylode_worktree_merge_batch" => handle_worktree_merge_batch(parse(name, arguments)?),
+        "waylode_merge_queue_plan" => handle_merge_queue_plan(parse(name, arguments)?),
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
@@ -8381,6 +8552,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
                 "error": format!("Invalid branch name {:?}", lane.branch),
+                "plan_batch_index": Value::Null,
+                "plan_degraded_reason": Value::Null,
             }));
             continue;
         }
@@ -8397,6 +8570,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                 "backup_ref": Value::Null,
                 "conflict_paths": [],
                 "error": format!("Cannot merge branch {branch:?} into itself"),
+                "plan_batch_index": Value::Null,
+                "plan_degraded_reason": Value::Null,
             }));
             continue;
         }
@@ -8419,6 +8594,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     "backup_ref": Value::Null,
                     "conflict_paths": [],
                     "error": format!("Branch {branch:?} could not be resolved: {}", err.message()),
+                    "plan_batch_index": Value::Null,
+                    "plan_degraded_reason": Value::Null,
                 }));
                 continue;
             }
@@ -8446,6 +8623,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         &expected[..expected.len().min(12)],
                         &resolved_oid[..resolved_oid.len().min(12)]
                     ),
+                    "plan_batch_index": Value::Null,
+                    "plan_degraded_reason": Value::Null,
                 }));
                 continue;
             }
@@ -8464,13 +8643,22 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         requests.push(req);
     }
 
+    let mut plan_applied = false;
+    let mut plan_degraded_reason: Option<String> = None;
+
     if !requests.is_empty() {
         let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
+        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
+            if plan_meta.plan_applied {
+                plan_applied = true;
+            }
+            if plan_degraded_reason.is_none() {
+                plan_degraded_reason = plan_meta.degraded_reason.clone();
+            }
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
-            outcomes[idx] = Some(match res {
+            let mut entry = match res {
                 Ok(landed) if landed.reverted_by.is_some() => json!({
                     "branch": branch,
                     "status": "reverted_previously",
@@ -8655,7 +8843,15 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "error": err.to_string(),
                     })
                 }
-            });
+            };
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("plan_batch_index".to_string(), json!(plan_meta.batch_index));
+                obj.insert(
+                    "plan_degraded_reason".to_string(),
+                    json!(plan_meta.degraded_reason),
+                );
+            }
+            outcomes[idx] = Some(entry);
         }
     }
 
@@ -8678,8 +8874,103 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         "after_oid": after_oid,
         "landed_count": landed_count,
         "failed_count": failed_count,
+        "plan_applied": plan_applied,
+        "plan_degraded_reason": plan_degraded_reason,
         "outcomes": final_outcomes,
     }))
+}
+
+fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let base_ref = match a
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            crate::engine::git_writer::validate_ref_name(name)
+                .map_err(CommandError::into_message)?;
+            Some(name.to_string())
+        }
+        None => crate::engine::git_reader::compute_default_base(&repo)
+            .checked()
+            .ok()
+            .and_then(|d| d.base.map(|(n, _)| n)),
+    };
+
+    let base_head_sha = base_ref
+        .as_deref()
+        .and_then(|b| {
+            crate::engine::git_cli::git_text(
+                &repo,
+                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
+            )
+            .ok()
+        })
+        .or_else(|| {
+            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        let report = devmap_query::MergeQueuePlanReport::degraded(
+            &a.targets,
+            base_head_sha,
+            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
+        );
+        return serde_json::to_value(report).map_err(|e| e.to_string());
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            let report = devmap_query::MergeQueuePlanReport::degraded(
+                &a.targets,
+                base_head_sha,
+                format!("DevMap store unavailable: {err}"),
+            );
+            return serde_json::to_value(report).map_err(|e| e.to_string());
+        }
+    };
+
+    let external_conflicts = a
+        .external_conflicts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pair| devmap_query::ExternalConflictPair {
+            target_a: pair.target_a,
+            target_b: pair.target_b,
+            source: pair
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("git_merge_tree")
+                .to_string(),
+            paths: pair.paths.unwrap_or_default(),
+        })
+        .collect();
+
+    let options = devmap_query::MergeQueuePlanOptions {
+        base_ref,
+        budget_ms: a.budget_ms.unwrap_or(2_000),
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    let report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
+        Ok(report) => report,
+        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+            &a.targets,
+            base_head_sha,
+            format!("merge-queue planning failed: {err}"),
+        ),
+    };
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
@@ -16145,6 +16436,7 @@ mod tests {
             ("waylode_host_load", HostLoadArgs),
             ("waylode_session_teardown", SessionTeardownArgs),
             ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+            ("waylode_merge_queue_plan", MergeQueuePlanArgs),
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
@@ -16308,6 +16600,7 @@ mod tests {
                 ("waylode_host_load", HostLoadArgs),
                 ("waylode_session_teardown", SessionTeardownArgs),
                 ("waylode_worktree_merge_batch", WorktreeMergeBatchArgs),
+                ("waylode_merge_queue_plan", MergeQueuePlanArgs),
                 ("waylode_land_proposals", LandProposalsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
@@ -18899,6 +19192,91 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+
+        // Register an active lane claiming src/main.rs.
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "agent-other",
+            "feat/other",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. waylode_kickoff_agent refuses before creating any worktree when force is false.
+        let kickoff_refused = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker",
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("kickoff preflight refusal returns structured JSON");
+        assert_eq!(kickoff_refused["ok"], false, "{kickoff_refused}");
+        assert_eq!(kickoff_refused["refused"], true, "{kickoff_refused}");
+        assert_eq!(
+            kickoff_refused["code"], "preflight_conflict",
+            "{kickoff_refused}"
+        );
+        assert_eq!(
+            kickoff_refused["preflight"]["blocked"], true,
+            "{kickoff_refused}"
+        );
+        assert!(
+            !repo.path().join(".git").join("worktrees").exists(),
+            "kickoff refusal must not create a worktree"
+        );
+
+        // 2. waylode_terminal_spawn refuses before orchestrate dispatch when force is false.
+        let spawn_refused = handle_tool_call(
+            "waylode_terminal_spawn",
+            &json!({
+                "repo_path": repo_path,
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("terminal_spawn preflight refusal returns structured JSON");
+        assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
+        assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
+        assert_eq!(
+            spawn_refused["code"], "preflight_conflict",
+            "{spawn_refused}"
+        );
+        assert_eq!(
+            spawn_refused["preflight"]["blocked"], true,
+            "{spawn_refused}"
+        );
+
+        // 3. waylode_kickoff_agent with force: true bypasses preflight and creates the worktree.
+        let kickoff_forced = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker",
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+                "force": true,
+            }),
+        )
+        .expect("kickoff with force=true proceeds");
+        assert!(
+            kickoff_forced.get("refused").is_none(),
+            "forced kickoff must not be refused: {kickoff_forced}"
+        );
     }
 }
 

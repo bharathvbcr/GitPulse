@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 177 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 183 contracts over
+ * 488 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -183,6 +183,7 @@ export const CONTRACTS = Object.freeze([
   { label: "branches", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["BranchInfo", "TagInfo", "TagList"] },
   { label: "commits", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitDetails", "CommitFileChange"] },
   { label: "graph", rustPath: rust("commands", "commit_graph.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
+  { label: "graph-slice", rustPath: rust("graph", "session_cache.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CrossingEdge", "CommitGraphSlice"] },
   { label: "refs", rustPath: rust("graph", "refs.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["RefDecoration"] },
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
   { label: "status", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["FileStatus", "BranchStatsReport", "DiffPayload"] },
@@ -291,6 +292,24 @@ export const CONTRACTS = Object.freeze([
   // here would replay every waiting agent as asking nothing.
   { label: "session-attention-standing", rustPath: rust("alerts", "mod.rs"), tsPath: ts("terminal", "sessionActivity.ts"), structs: ["StandingAttention"] },
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
+  { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
+  { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
+  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  {
+    label: "lappi-pr-triage",
+    rustPath: rust("lappi", "pr_triage.rs"),
+    tsPath: ts("stores", "lappiStore.ts"),
+    structs: [
+      "PrTriageDiffFile",
+      "PrTriageDiffScope",
+      "PrTriageCollisionItem",
+      "PrTriageCollisionSummary",
+      "PrTriageImpactItem",
+      "PrTriageImpactSummary",
+      "PrTriageAdvisor",
+      "PrTriageReport",
+    ],
+  },
   // Host load (`sysload`). Health reads these to say how much memory agents
   // use and whether the sampler is alive; a renamed field would read as
   // undefined, and an undefined footprint or tick count renders as nothing at
@@ -381,6 +400,7 @@ export const CONTRACTS = Object.freeze([
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
+  { label: "launch-preflight", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("insights", "preflightTypes.ts"), structs: ["RadarScanError", "PreflightClaimHit", "PreflightDirtyHit", "PreflightSemanticHit", "PreflightOdbHit", "PreflightBranchDivergence", "LaunchPreflightVerdict"] },
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
   { label: "agent-peer-listing", rustPath: rust("mcp", "a2a.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["HiddenPeerCounts"] },
   { label: "agent-inbox-decompose", rustPath: rust("workbench.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxDecomposeSubtask", "InboxDecomposeReceipt"] },
@@ -437,6 +457,23 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  // Coalesced static boot snapshot (`cmd_boot_snapshot`).
+  {
+    label: "boot-snapshot",
+    rustPath: rust("commands", "boot.rs"),
+    tsPath: ts("boot", "bootSnapshot.ts"),
+    structs: [
+      "BootWindowStateSnapshot",
+      "BootUserConfigSnapshot",
+      "BootSafeModeSection",
+      "BootPendingOpenSection",
+      "BootToolConfigSection",
+      "BootFeaturesSection",
+      "BootWindowStateSection",
+      "BootUserConfigSection",
+      "BootSnapshot",
+    ],
+  },
 ]);
 
 /**

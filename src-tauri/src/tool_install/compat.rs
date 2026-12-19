@@ -102,6 +102,11 @@ pub(crate) fn is_managed_by_compat(id: &str) -> bool {
     )
 }
 
+/// Returns whether a `dc-compat` verifier binary is configured or present on PATH.
+pub(crate) fn is_available() -> bool {
+    resolve_compat_binary().is_ok()
+}
+
 fn resolve_compat_binary() -> Result<String, String> {
     if let Ok(override_path) = std::env::var(ENV_COMPAT_BINARY) {
         let trimmed = override_path.trim();
