@@ -31,6 +31,10 @@ gui = [
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PATCH_FUSION=1` at runtime.
 research-patch-fusion = []
+# Study 008 opt-in research prototype for deterministic stuck-agent & scope-drift watchdog.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1` at runtime.
+research-drift-watchdog = []
 
 [lib]
 name = "waylode_lib"
@@ -365,9 +369,22 @@ name = "waylode-patch-fusion"
 path = "examples/waylode-patch-fusion.rs"
 required-features = ["research-patch-fusion"]
 
+[[example]]
+name = "waylode-drift-watchdog"
+path = "examples/waylode-drift-watchdog.rs"
+required-features = ["research-drift-watchdog"]
+
 [[test]]
 name = "research_patch_fusion"
 required-features = ["research-patch-fusion"]
+
+[[test]]
+name = "research_drift_watchdog"
+required-features = ["research-drift-watchdog"]
+
+[[test]]
+name = "unix_agent_deliver"
+required-features = ["gui"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

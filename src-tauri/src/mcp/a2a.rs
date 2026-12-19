@@ -6,8 +6,8 @@
 //! across worktrees via:
 //! - `<git-common-dir>/gitpulse/lanes/{peers.json, messages.json}` (under `.bus.lock`),
 //! - `<config>/agent-mailbox/<provider_session_uuid>/` (under `0600` `flock`),
-//! - `desktop::instance::Request::AgentDeliver` (`#[cfg(target_os = "macos")]` when
-//!   a live GitPulse GUI owner is running).
+//! - `desktop::instance::Request::AgentDeliver` (`#[cfg(unix)]` when
+//!   a live GitPulse GUI owner is running; falls back to mailbox on non-Unix).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
@@ -44,8 +44,8 @@ pub const MAX_WAIT_CALLS: usize = 8;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-// Only the macOS branch of `reach_desktop_agent_deliver` mints a request id.
-#[cfg(target_os = "macos")]
+// Only the Unix branch of `reach_desktop_agent_deliver` mints a request id.
+#[cfg(unix)]
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
@@ -367,7 +367,7 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn next_rpc_id(prefix: &str) -> String {
     let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = SystemTime::now()
@@ -387,7 +387,7 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let profile = crate::browser::profile_dir()?;
         let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
@@ -404,7 +404,7 @@ pub(crate) fn reach_desktop_agent_deliver(
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
         let _ = (
             repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
