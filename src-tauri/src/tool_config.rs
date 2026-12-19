@@ -1074,6 +1074,11 @@ where
 /// How many live agent sessions the launch gate tolerates (stored at the top
 /// level as `host_load_sessions`, only where it differs from the default). A
 /// session count is a load signal of its own, read from the process scan.
+///
+/// Security / stability note: the default `refuse_at` of 128 unblocks 50- and
+/// 100-branch agent fleets out of the box, which increases OOM risk on 8 GiB to
+/// 16 GiB laptops when memory pressure sensors lag or are disabled. Operators on
+/// constrained hosts should lower `host_load_sessions` in `tools.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLoadSessions {
     /// A launch is admitted with a warning from this many live sessions.
@@ -1088,9 +1093,9 @@ pub struct HostLoadSessions {
 impl Default for HostLoadSessions {
     fn default() -> Self {
         Self {
-            warn_at: 36,
-            refuse_at: 48,
-            elevated_refuse_above: 24,
+            warn_at: 96,
+            refuse_at: 128,
+            elevated_refuse_above: 48,
         }
     }
 }
@@ -1133,6 +1138,197 @@ where
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
     Ok(HostLoadSessions::from_stored(raw))
+}
+
+/// Minimum allowed value for any configurable fleet limit.
+pub const FLEET_LIMIT_MIN: usize = 1;
+/// Upper bound for worktree, lane, and concurrency fleet limits.
+pub const FLEET_WORKTREE_CAP_MAX: usize = 512;
+/// Upper bound for pairwise ODB merge-tree fleet limits.
+pub const FLEET_PAIR_CAP_MAX: usize = 4096;
+
+/// Configurable static ceilings for multi-branch fleet scanning, lane
+/// registration, campaign concurrency, and pairwise ODB merge checks (stored
+/// at the top level as `fleet_limits`, only where fields differ from default).
+///
+/// Values are parsed leniently and clamped to safe bounds so hand-edited
+/// `tools.json` files can tune caps for smaller laptops or larger workstations
+/// without recompiling or disabling bounded execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetLimits {
+    /// Maximum active lanes registered in `agent_bus` (`claims.json`).
+    pub max_active_lanes: usize,
+    /// Maximum concurrent nodes allowed in a Campaign DAG.
+    pub max_campaign_concurrency: usize,
+    /// Maximum sibling worktrees porcelain-scanned for collision detection.
+    pub max_collision_scans: usize,
+    /// Maximum worktrees included in an insights snapshot.
+    pub max_snapshot_worktrees: usize,
+    /// Maximum worktrees considered by committed merge-conflict scans.
+    pub max_merge_worktrees: usize,
+    /// Maximum worktrees dirty-scanned during worktree listing.
+    pub max_dirty_scans: usize,
+    /// Maximum pairwise ODB merge-tree checks run by `waylode_worktree_radar`.
+    pub max_odb_radar_pairs: usize,
+    /// Maximum pairwise ODB merge-tree checks run by `waylode_merge_conflicts`.
+    pub max_merge_pairs: usize,
+}
+
+impl Default for FleetLimits {
+    fn default() -> Self {
+        Self {
+            max_active_lanes: crate::engine::agent_bus::MAX_ACTIVE_LANES,
+            max_campaign_concurrency: crate::campaigns::dag::MAX_CAMPAIGN_CONCURRENCY,
+            max_collision_scans: crate::insights::MAX_COLLISION_SCANS,
+            max_snapshot_worktrees: crate::insights::MAX_SNAPSHOT_WORKTREES,
+            max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
+            max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
+            max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
+            max_merge_pairs: crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+        }
+    }
+}
+
+impl FleetLimits {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the stored object leniently: missing or non-integer fields keep
+    /// their defaults, and integer values outside `[FLEET_LIMIT_MIN, max]` are
+    /// clamped to safe bounds with a warning.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut limits = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(target: "tool_config", "ignoring a fleet_limits that is not an object");
+            }
+            return limits;
+        };
+        let read_bounded = |name: &str, max: usize, into: &mut usize| match object.get(name) {
+            None => {}
+            Some(value) => match value.as_u64() {
+                Some(v) => {
+                    let clamped = usize::try_from(v)
+                        .unwrap_or(max)
+                        .clamp(FLEET_LIMIT_MIN, max);
+                    if u64::try_from(clamped).ok() != Some(v) {
+                        log::warn!(
+                            target: "tool_config",
+                            "clamping fleet_limits.{name} from {v} to {clamped} (bounds {FLEET_LIMIT_MIN}..={max})"
+                        );
+                    }
+                    *into = clamped;
+                }
+                None => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable fleet_limits.{name}, keeping its default"
+                ),
+            },
+        };
+        read_bounded(
+            "max_active_lanes",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_active_lanes,
+        );
+        read_bounded(
+            "max_campaign_concurrency",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_campaign_concurrency,
+        );
+        read_bounded(
+            "max_collision_scans",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_collision_scans,
+        );
+        read_bounded(
+            "max_snapshot_worktrees",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_snapshot_worktrees,
+        );
+        read_bounded(
+            "max_merge_worktrees",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_merge_worktrees,
+        );
+        read_bounded(
+            "max_dirty_scans",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_dirty_scans,
+        );
+        read_bounded(
+            "max_odb_radar_pairs",
+            FLEET_PAIR_CAP_MAX,
+            &mut limits.max_odb_radar_pairs,
+        );
+        read_bounded(
+            "max_merge_pairs",
+            FLEET_PAIR_CAP_MAX,
+            &mut limits.max_merge_pairs,
+        );
+        limits
+    }
+
+    /// Serializes only fields that differ from their default.
+    pub fn to_stored(&self) -> serde_json::Value {
+        let default = Self::default();
+        let mut object = serde_json::Map::new();
+        if self.max_active_lanes != default.max_active_lanes {
+            object.insert("max_active_lanes".into(), self.max_active_lanes.into());
+        }
+        if self.max_campaign_concurrency != default.max_campaign_concurrency {
+            object.insert(
+                "max_campaign_concurrency".into(),
+                self.max_campaign_concurrency.into(),
+            );
+        }
+        if self.max_collision_scans != default.max_collision_scans {
+            object.insert(
+                "max_collision_scans".into(),
+                self.max_collision_scans.into(),
+            );
+        }
+        if self.max_snapshot_worktrees != default.max_snapshot_worktrees {
+            object.insert(
+                "max_snapshot_worktrees".into(),
+                self.max_snapshot_worktrees.into(),
+            );
+        }
+        if self.max_merge_worktrees != default.max_merge_worktrees {
+            object.insert(
+                "max_merge_worktrees".into(),
+                self.max_merge_worktrees.into(),
+            );
+        }
+        if self.max_dirty_scans != default.max_dirty_scans {
+            object.insert("max_dirty_scans".into(), self.max_dirty_scans.into());
+        }
+        if self.max_odb_radar_pairs != default.max_odb_radar_pairs {
+            object.insert(
+                "max_odb_radar_pairs".into(),
+                self.max_odb_radar_pairs.into(),
+            );
+        }
+        if self.max_merge_pairs != default.max_merge_pairs {
+            object.insert("max_merge_pairs".into(), self.max_merge_pairs.into());
+        }
+        serde_json::Value::Object(object)
+    }
+}
+
+fn lenient_fleet_limits<'de, D>(deserializer: D) -> Result<FleetLimits, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(FleetLimits::from_stored(raw))
+}
+
+fn write_fleet_limits<S>(limits: &FleetLimits, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    limits.to_stored().serialize(serializer)
 }
 
 /// How an idle session is recognised and what is done about it. Stored as its
@@ -2143,6 +2339,14 @@ pub struct ToolConfig {
         skip_serializing_if = "HostLoadSessions::is_default"
     )]
     pub host_load_sessions: HostLoadSessions,
+    /// Configurable static ceilings for multi-branch fleet scans, lanes, and ODB pair budgets.
+    #[serde(
+        default,
+        deserialize_with = "lenient_fleet_limits",
+        serialize_with = "write_fleet_limits",
+        skip_serializing_if = "FleetLimits::is_default"
+    )]
+    pub fleet_limits: FleetLimits,
     /// What the pressure-relief supervisor does (`off`, `advise`, `act`). A
     /// sibling key of the host-load block, not a field in it: that block is
     /// mirrored field for field by the frontend.
@@ -2305,6 +2509,7 @@ impl Default for ToolConfig {
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
             host_load_sessions: HostLoadSessions::default(),
+            fleet_limits: FleetLimits::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             manvi_steward: ManviStewardSettings::default(),
@@ -4251,10 +4456,17 @@ pub fn host_load_idle() -> HostLoadIdle {
 }
 
 /// The launch gate's session thresholds, or the defaults. An unreadable file is
-/// the defaults: the gate refuses only at 48 sessions, and a broken config
-/// must not be what quietly turns it off.
+/// the defaults: the gate refuses at 128 sessions (48 under elevated memory
+/// pressure), and a broken config must not be what quietly turns it off.
 pub fn host_load_sessions() -> HostLoadSessions {
     load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
+}
+
+/// The static fleet caps for lanes, scans, campaign concurrency, and pairwise
+/// ODB merge checks, or their defaults (128). An unreadable file falls back to
+/// the defaults so a broken config never removes bounded execution.
+pub fn fleet_limits() -> FleetLimits {
+    load().map(|cfg| cfg.fleet_limits).unwrap_or_default()
 }
 
 /// What the pressure-relief supervisor does, or the default (act).
@@ -8120,6 +8332,73 @@ mod model_setting_tests {
         assert_eq!(
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
+        );
+    }
+
+    #[test]
+    fn host_load_sessions_defaults_admit_100_branch_fleets() {
+        let caps = HostLoadSessions::default();
+        assert_eq!(
+            (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+            (96, 128, 48)
+        );
+    }
+
+    #[test]
+    fn fleet_limits_defaults_overrides_and_clamping() {
+        let defaults = FleetLimits::default();
+        assert_eq!(defaults.max_active_lanes, 128);
+        assert_eq!(defaults.max_campaign_concurrency, 128);
+        assert_eq!(defaults.max_collision_scans, 128);
+        assert_eq!(defaults.max_snapshot_worktrees, 128);
+        assert_eq!(defaults.max_merge_worktrees, 128);
+        assert_eq!(defaults.max_dirty_scans, 128);
+        assert_eq!(defaults.max_odb_radar_pairs, 128);
+        assert_eq!(defaults.max_merge_pairs, 128);
+        assert!(defaults.is_default());
+        assert_eq!(defaults.to_stored(), serde_json::json!({}));
+
+        // Valid overrides, clamping out-of-range integers, and ignoring bad types.
+        let parsed = FleetLimits::from_stored(serde_json::json!({
+            "max_active_lanes": 64,
+            "max_campaign_concurrency": 0,
+            "max_collision_scans": 9999,
+            "max_snapshot_worktrees": "not-a-number",
+            "max_merge_worktrees": 200,
+            "max_dirty_scans": -5,
+            "max_odb_radar_pairs": 256,
+            "max_merge_pairs": 100000
+        }));
+        assert_eq!(parsed.max_active_lanes, 64);
+        assert_eq!(parsed.max_campaign_concurrency, FLEET_LIMIT_MIN);
+        assert_eq!(parsed.max_collision_scans, FLEET_WORKTREE_CAP_MAX);
+        assert_eq!(parsed.max_snapshot_worktrees, 128);
+        assert_eq!(parsed.max_merge_worktrees, 200);
+        assert_eq!(parsed.max_dirty_scans, 128);
+        assert_eq!(parsed.max_odb_radar_pairs, 256);
+        assert_eq!(parsed.max_merge_pairs, FLEET_PAIR_CAP_MAX);
+
+        // Non-object falls back to defaults.
+        assert_eq!(
+            FleetLimits::from_stored(serde_json::json!("bad")),
+            FleetLimits::default()
+        );
+
+        // Round-trip through ToolConfig JSON only writes overridden fields.
+        let cfg = parse_config(
+            r#"{"version": 1, "fleet_limits": {"max_active_lanes": 96, "max_merge_pairs": 512}}"#,
+        )
+        .expect("parse_config");
+        assert_eq!(cfg.fleet_limits.max_active_lanes, 96);
+        assert_eq!(cfg.fleet_limits.max_merge_pairs, 512);
+        assert_eq!(cfg.fleet_limits.max_dirty_scans, 128);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized.get("fleet_limits"),
+            Some(&serde_json::json!({
+                "max_active_lanes": 96,
+                "max_merge_pairs": 512
+            }))
         );
     }
 }
