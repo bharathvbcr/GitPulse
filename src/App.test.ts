@@ -616,3 +616,10 @@ describe("coalesced boot snapshot and deferred startup wiring", () => {
   });
 });
 
+describe("agent settings deep-links", () => {
+  it("routes ProductTour onAgentSettings directly to agents / mcp-plugin", () => {
+    expect(source).toContain('onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}');
+    expect(source).toContain("async function openSettingsSection(section: SettingsSectionId, setting?: string)");
+    expect(source).toContain("requestedSetting: requestedSettingsSetting");
+  });
+});

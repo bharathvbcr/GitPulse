@@ -58,7 +58,7 @@ use super::sensor::{Reading, Why};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A median at or above this many milliseconds is slow start-up. The median of
@@ -119,6 +119,15 @@ pub struct Window {
 }
 
 impl Window {
+    /// Clears stored outcomes and the slow latch when the probe parks or
+    /// resumes after being parked, so aged-out samples cannot trigger
+    /// [`STALE_AFTER`] (`Why::Failed`) before [`MIN_SAMPLES`] fresh probes
+    /// complete.
+    pub fn reset(&mut self) {
+        self.outcomes.clear();
+        self.slow = false;
+    }
+
     /// Records one probe that finished at `at`.
     pub fn push(&mut self, at: Instant, outcome: Outcome) {
         let sample = match outcome {
@@ -206,24 +215,58 @@ pub(super) fn probe_once(
         .push(now(), outcome);
 }
 
-/// The running probe: its window, and the thread that feeds it.
+/// Shared park/resume and shutdown signal for [`ExecProbe`].
+#[derive(Default)]
+struct Gate {
+    escalated: AtomicBool,
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl Gate {
+    fn notify(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cvar.notify_all();
+    }
+}
+
+/// The running probe: its window, its escalation gate, and the thread that
+/// feeds it. Starts parked (`0` spawns) until escalated.
 pub struct ExecProbe {
     window: Arc<Mutex<Window>>,
-    stop: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ExecProbe {
-    /// A handle that reads the window without owning the thread.
+    /// A handle that reads the window without owning the thread. Returns
+    /// `Reading::Unavailable(Why::NotYet)` while parked so downstream
+    /// thresholds never treat a parked probe as `Why::Failed`.
     pub fn reader(&self) -> impl Fn() -> Reading<ExecLatency> + Send + 'static {
         let window = self.window.clone();
-        move || reading_of(&window)
+        let gate = self.gate.clone();
+        move || {
+            if !gate.escalated.load(Ordering::Acquire) {
+                return Reading::Unavailable(Why::NotYet);
+            }
+            reading_of(&window)
+        }
+    }
+
+    /// A handle that parks (`false`) or wakes (`true`) the probe thread on
+    /// load-spike escalation without owning the thread.
+    pub fn escalator(&self) -> impl Fn(bool) + Send + 'static {
+        let window = self.window.clone();
+        let gate = self.gate.clone();
+        move |escalated| set_escalated_inner(&window, &gate, escalated)
     }
 
     /// Stops the thread and waits for it. A probe in flight finishes first,
     /// bounded by [`DEADLINE`].
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.gate.stop.store(true, Ordering::Release);
+        self.gate.notify();
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -231,10 +274,24 @@ impl ExecProbe {
     }
 }
 
+fn set_escalated_inner(window: &Mutex<Window>, gate: &Gate, escalated: bool) {
+    let prev = gate.escalated.swap(escalated, Ordering::AcqRel);
+    if prev != escalated {
+        // Reset stale outcomes on both park and resume so a long parked gap
+        // never trips `STALE_AFTER` (`Why::Failed`) before `MIN_SAMPLES` fresh
+        // probes complete.
+        window
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
+        gate.notify();
+    }
+}
+
 fn reading_of(window: &Mutex<Window>) -> Reading<ExecLatency> {
     window
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .reading(Instant::now())
 }
 
@@ -252,38 +309,73 @@ fn probe_program() -> Option<std::path::PathBuf> {
 }
 
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
+/// platform has no program to start. The thread stays parked with zero child
+/// spawns until [`ExecProbe::escalator`] signals load escalation.
 pub fn start() -> Option<ExecProbe> {
     let program = probe_program()?;
+    start_with(CADENCE, move || {
+        use crate::engine::process::ExecProbeRun;
+        match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+            ExecProbeRun::Ran(took) => Outcome::Sample(took),
+            ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+            ExecProbeRun::Failed => Outcome::Failed,
+        }
+    })
+}
+
+pub(super) fn start_with(
+    cadence: Duration,
+    mut run_probe: impl FnMut() -> Outcome + Send + 'static,
+) -> Option<ExecProbe> {
     let window = Arc::new(Mutex::new(Window::default()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (body_window, body_stop) = (window.clone(), stop.clone());
+    let gate = Arc::new(Gate::default());
+    let (body_window, body_gate) = (window.clone(), gate.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
-        while !body_stop.load(Ordering::Acquire) {
-            let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
-                use crate::engine::process::ExecProbeRun;
-                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
-                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
-                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
-                    ExecProbeRun::Failed => Outcome::Failed,
+        loop {
+            {
+                let mut guard = body_gate
+                    .lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while !body_gate.stop.load(Ordering::Acquire)
+                    && !body_gate.escalated.load(Ordering::Acquire)
+                {
+                    guard = body_gate
+                        .cvar
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
-            while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
+            }
+            if body_gate.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let began = Instant::now();
+            probe_once(&body_window, &Instant::now, &mut run_probe);
+            // Wait for the next cadence slot, waking early on stop or
+            // de-escalation.
+            let mut guard = body_gate
+                .lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while !body_gate.stop.load(Ordering::Acquire)
+                && body_gate.escalated.load(Ordering::Acquire)
+            {
+                let left = cadence.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
-                std::thread::park_timeout(left);
+                let (next_guard, _) = body_gate
+                    .cvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
             }
         }
     })
     .ok()?;
     Some(ExecProbe {
         window,
-        stop,
+        gate,
         thread: Some(thread),
     })
 }

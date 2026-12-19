@@ -131,7 +131,7 @@
   </div>
   {#if error}<p role="alert" class="gp-notice" data-tone="danger">{error}</p>{/if}
   {#if refreshError}<p role="alert" class="gp-notice" data-tone="danger">{refreshError}</p>{/if}
-  {#if notice}<p role="status" class="text-textSecondary">{notice}</p>{/if}
+  {#if notice}<p role="status" class="text-textMuted">{notice}</p>{/if}
   {#if draft && cleaner}
     {#if cleaner.background_error}<p role="alert" class="gp-notice" data-tone="warn">Couldn't set up background runs, so the schedule is off. {cleaner.background_error}</p>{/if}
     <fieldset disabled={busy} class="space-y-4 border-0 p-0 m-0 min-w-0">

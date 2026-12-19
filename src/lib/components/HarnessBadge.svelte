@@ -8,7 +8,7 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount } from "svelte";
   import { whenMainReady } from "../boot/bootReady";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { portal } from "../dom/portal";
@@ -44,7 +44,6 @@
 
   const instanceId = $props.id();
   let chipEl = $state<HTMLButtonElement | null>(null);
-  let menuEl = $state<HTMLElement | null>(null);
 
   onMount(() => {
     // One probe at startup, deferred until `cmd_main_ready` has settled so the
@@ -112,11 +111,9 @@
             : `Manvi uses cloud: ${cloudChoice.model}. Checking its credential…`,
   );
 
-  /** Focus moves into the menu on open so the keyboard lands on the model list. */
   function toggleMenu() {
     open = !open;
     if (open && onCloud) void loadCloudCredential();
-    if (open) void tick().then(() => menuEl?.querySelector<HTMLElement>("select")?.focus());
   }
 
   /**
@@ -137,6 +134,7 @@
       escape: "capture" as const,
       resize: true,
     },
+    menuKeyboard: true,
     onDismiss: (reason: string) => {
       open = false;
       if (reason === "escape") restoreFocusTo(chipEl);
@@ -348,7 +346,6 @@
 
   {#if open}
     <div
-      bind:this={menuEl}
       use:portal={"body"}
       use:popover={menuPopover} out:popoverExit
       data-manvi-menu
@@ -356,6 +353,7 @@
       style="z-index: {LAYERS.MENU}"
       role="menu"
       aria-label="Manvi and local model"
+      tabindex="-1"
     >
       <div role="none" class="flex flex-col gap-1.5 p-1.5">
         {#if cloudChoice}

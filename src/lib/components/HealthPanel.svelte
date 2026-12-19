@@ -1663,7 +1663,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
+                <div class="whitespace-pre-wrap leading-relaxed text-textMuted">{plan.text}</div>
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">

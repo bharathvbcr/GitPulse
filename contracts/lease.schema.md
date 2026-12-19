@@ -196,9 +196,11 @@ Migrations are owned by `dc-store`. New columns land in `schema.rs` first.
 
 ## Workbench profile schema 12: refinement proposals
 
+<!-- BEGIN GENERATED: lease-workbench-schema -->
 The workbench profile database (`work_meta.version`, distinct from the
-repository lease store above; currently at `WORKBENCH_SCHEMA = 17` in
-`rust/dc-store/src/workbench/mod.rs`) reached schema 12 with refinement proposals.
+repository lease store above; currently at `WORKBENCH_SCHEMA = 19` in
+`rust/dc-store/src/workbench/mod.rs`, `dc-store` schema `11`, `MIN_READER_SCHEMA_VERSION = 30`, host contract `3`) reached schema 12 with refinement proposals.
+<!-- END GENERATED: lease-workbench-schema -->
 It changes no table. It changes what a host must understand, so it is a hard
 fence: a build that knows only schema 11 compares the stored version with `!=`
 and refuses a 12 profile with `schema_unsupported`. Upgrade every host that

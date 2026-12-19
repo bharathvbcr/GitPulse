@@ -39,23 +39,15 @@
     onClose: () => void;
   } = $props();
 
-  let menuEl = $state<HTMLDivElement | undefined>();
-
   const hasAuthor = $derived(row.authorName.trim().length > 0);
 
   const dismissal = $derived({
     anchor: { kind: "point" as const, x: anchor.x, y: anchor.y },
     estimate: { width: 220, height: 280 },
-    dismiss: { pointer: "click" as const, escape: "none" as const },
+    dismiss: { pointer: "click" as const, escape: "capture" as const },
+    menuKeyboard: true,
     onDismiss: onClose,
   });
-
-  function handleMenuKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }
 
   async function handleCopySha() {
     const id = row.id;
@@ -118,28 +110,19 @@
       filterStore.setSearch(`author:${author}`);
     }
   }
-
-  $effect(() => {
-    if (!open) return;
-    const focusTimer = setTimeout(() => {
-      menuEl?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
-    }, 0);
-    return () => clearTimeout(focusTimer);
-  });
 </script>
 
 {#if open}
   <div
-    bind:this={menuEl}
     use:portal={"body"}
     use:popover={dismissal}
     out:popoverExit
     class="fixed min-w-48 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
     style="z-index: {LAYERS.MENU};"
     role="menu"
+    aria-label="Commit actions"
     aria-orientation="vertical"
     tabindex="-1"
-    onkeydown={handleMenuKeydown}
   >
     <button
       type="button"
