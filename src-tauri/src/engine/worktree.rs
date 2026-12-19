@@ -649,7 +649,7 @@ pub(crate) fn head_branch_from_metadata(checkout: &Path) -> Option<String> {
 /// How many worktrees get a dirty-file scan when listing. Worktrees number in
 /// the several dozens under heavy multi-agent use; this cap matches the
 /// snapshot/collision scan ceilings while keeping pathological repos bounded.
-const MAX_DIRTY_SCANS: usize = 64;
+const MAX_DIRTY_SCANS: usize = 128;
 
 /// Worktrees one listing scans at a time. A full scan is one to three git
 /// children (status; a diff when status found changes; a `rev-list` when the
@@ -11110,6 +11110,12 @@ some-future-field whatever
             last.scan_note.as_deref(),
             Some(format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit").as_str())
         );
+    }
+
+    #[test]
+    fn dirty_scan_cap_covers_100_worktrees_without_silent_drops() {
+        assert_eq!(MAX_DIRTY_SCANS, 128);
+        assert!(MAX_DIRTY_SCANS >= 100);
     }
 
     /// The scans run in the class the listing was asked for. Under rayon they

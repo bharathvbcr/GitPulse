@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 /// How many worktrees collision detection will porcelain-scan. Aligned with
 /// [`MAX_SNAPSHOT_WORKTREES`] and `worktree::MAX_DIRTY_SCANS` so multi-agent
 /// repos with several dozen worktrees scan completely without partial tails.
-pub(crate) const MAX_COLLISION_SCANS: usize = 64;
+pub(crate) const MAX_COLLISION_SCANS: usize = 128;
 /// How many overlapping-file rows the payload keeps.
 pub(crate) const MAX_COLLISION_ITEMS: usize = 256;
 /// The per-worktree path cap must not be the thing that starves the
@@ -68,7 +68,7 @@ const _: () = assert!(worktree::MAX_CHANGED_PATHS >= MAX_COLLISION_ITEMS);
 /// How many changed files `active_changes` ships.
 const MAX_ACTIVE_FILES: usize = 200;
 /// How many worktree summaries the snapshot lists.
-const MAX_SNAPSHOT_WORKTREES: usize = 64;
+const MAX_SNAPSHOT_WORKTREES: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorktreeSummary {
@@ -6937,6 +6937,14 @@ mod tests {
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");
         assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
+    }
+
+    #[test]
+    fn snapshot_and_collision_caps_cover_100_worktrees_without_truncation() {
+        assert_eq!(MAX_COLLISION_SCANS, 128);
+        assert_eq!(MAX_SNAPSHOT_WORKTREES, 128);
+        assert!(MAX_COLLISION_SCANS >= 100);
+        assert!(MAX_SNAPSHOT_WORKTREES >= 100);
     }
 }
 
