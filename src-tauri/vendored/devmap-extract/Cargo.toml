@@ -162,3 +162,8 @@ required-features = ["parse"]
 # `required-features` skips these when `parse` is off rather than failing the
 # build. Nothing changes with default features on, where `parse` is enabled.
 
+# Not `[lints] workspace = true`: it calls tree-sitter grammars and platform file/process APIs through FFI, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"

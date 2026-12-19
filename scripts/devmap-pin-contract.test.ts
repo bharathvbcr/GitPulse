@@ -75,13 +75,46 @@ export function coverageOrderProblems(coverage: string): string[] {
   return [];
 }
 
+/**
+ * Both ci.yml and release.yml must check out DevCouncil at DEVMAP_REV and run
+ * check-schema-parity.mjs so binary format drift (DC_GRAPH_VERSION,
+ * RESOLUTION_REUSE_EPOCH, etc.) fails CI and releases even when
+ * CURRENT_SCHEMA_VERSION does not change.
+ */
+export function schemaParityGateProblems(workflow: string, label: string): string[] {
+  const problems: string[] = [];
+  const runsParity =
+    /bun run check:schema-parity\b/.test(workflow) ||
+    /node scripts\/check-schema-parity\.mjs\b/.test(workflow);
+  if (!runsParity) {
+    problems.push(`${label} never runs check-schema-parity.mjs`);
+  }
+  const checksOutDevCouncilAtPin =
+    /github\.com\/bharathvbcr\/DevCouncil(?:\.git)?/.test(workflow) &&
+    /git -C [^\n]*checkout [^\n]*"\$DEVMAP_REV"/.test(workflow);
+  if (!checksOutDevCouncilAtPin) {
+    problems.push(`${label} does not check out DevCouncil at DEVMAP_REV for the parity gate`);
+  }
+  const passesRoot = /(?:WAYLODE|GITPULSE)_DEVCOUNCIL_ROOT=/.test(workflow);
+  if (!passesRoot) {
+    problems.push(`${label} does not pass WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT to check-schema-parity`);
+  }
+  return problems;
+}
+
 describe("devmap pin contract", () => {
   const ci = read(".github/workflows/ci.yml");
   // The coverage workflow runs the same lib suite, so it installs the same CLI.
   const coverage = read(".github/workflows/coverage.yml");
+  const release = read(".github/workflows/release.yml");
 
   it("pins devmap to one full commit, installs it from that pin, and checks it against the vendored schema", () => {
     expect(devmapPinProblems(ci)).toEqual([]);
+  });
+
+  it("gates both ci.yml and release.yml on check-schema-parity.mjs against DevCouncil at DEVMAP_REV", () => {
+    expect(schemaParityGateProblems(ci, "ci.yml")).toEqual([]);
+    expect(schemaParityGateProblems(release, "release.yml")).toEqual([]);
   });
 
   it("holds the coverage workflow to the same rules and the same pin as ci.yml", () => {
@@ -171,6 +204,18 @@ describe("devmap pin contract", () => {
       has(broken(/(\n {6}- name: Cache devmap\n)/, "\n      - name: Early\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/devmap\n          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}\n$1"), "before check:vendor-schema has passed");
       // Another build's save does not stand in for devmap's.
       has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n      - name: Keep another build\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/other\n          key: other-1\n\n"), "never saves its devmap build");
+    });
+
+    it("ci.yml or release.yml omitting the schema parity gate step", () => {
+      for (const [label, wf] of [["ci.yml", ci], ["release.yml", release]] as const) {
+        const withoutParity = wf.replace(/bun run check:schema-parity/g, "bun run check:vendor-edits");
+        expect(withoutParity, `${label} had no check:schema-parity call`).not.toBe(wf);
+        has(schemaParityGateProblems(withoutParity, label), "never runs check-schema-parity.mjs");
+
+        const withoutPinCheckout = wf.replace(/git -C [^\n]*checkout [^\n]*"\$DEVMAP_REV"/g, "true");
+        expect(withoutPinCheckout, `${label} had no DevCouncil DEVMAP_REV checkout`).not.toBe(wf);
+        has(schemaParityGateProblems(withoutPinCheckout, label), "does not check out DevCouncil at DEVMAP_REV");
+      }
     });
   });
 });

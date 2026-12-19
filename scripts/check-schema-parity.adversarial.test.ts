@@ -14,7 +14,7 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 /** The DevCouncil checkout the parity script itself would read. */
 const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
+const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2, csrGraph: 2, reuseEpoch: 33 };
 
 describe("rustConstant, extraction constant lookalikes", () => {
   it("reads CRLF files, &'static str and a leading-zero string", () => {

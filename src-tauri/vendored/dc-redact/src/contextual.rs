@@ -158,8 +158,11 @@ fn redact_contextual_pass(value: Cow<'_, str>) -> Cow<'_, str> {
 fn already_redacted_value(raw: &str) -> bool {
     let unquoted = raw
         .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| raw.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .map(|v| v.strip_suffix('"').unwrap_or(v))
+        .or_else(|| {
+            raw.strip_prefix('\'')
+                .map(|v| v.strip_suffix('\'').unwrap_or(v))
+        })
         .unwrap_or(raw);
     unquoted == "<redacted>"
         || unquoted.starts_with("<redacted>\\n")
@@ -171,6 +174,8 @@ fn quote_wrapped_redacted(raw: &str) -> &'static str {
     match (raw.as_bytes().first(), raw.as_bytes().last()) {
         (Some(b'"'), Some(b'"')) if raw.len() >= 2 => "\"<redacted>\"",
         (Some(b'\''), Some(b'\'')) if raw.len() >= 2 => "'<redacted>'",
+        (Some(b'"'), _) => "\"<redacted>",
+        (Some(b'\''), _) => "'<redacted>",
         _ => "<redacted>",
     }
 }
@@ -352,6 +357,24 @@ fn quoted_same_line_end(text: &str, at: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Finds the end of a quoted string `"..."` or `'...'` on the same line, or the
+/// end of the line (`\r`, `\n`, or EOF) when the opening quote is unclosed and
+/// non-empty content follows it.
+fn quoted_or_unclosed_same_line_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let quote = *bytes.get(at)?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    if let Some(q_end) = quoted_same_line_end(text, at) {
+        return Some(q_end);
+    }
+    let line_end = text[at + 1..]
+        .find(['\r', '\n'])
+        .map_or(text.len(), |n| at + 1 + n);
+    (line_end > at + 1).then_some(line_end)
 }
 
 /// Finds an unescaped closing `"` on the same line (allowing `\.` escapes),
@@ -540,8 +563,9 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
             continue;
         };
 
-        // Form 1: quoted value `"..."` or `'...'` immediately after `[:=]\s*`.
-        if let Some(q_end) = quoted_same_line_end(text, val_start) {
+        // Form 1: quoted value `"..."` or `'...'` immediately after `[:=]\s*`
+        // (including truncated/unclosed quoted values through end of line).
+        if let Some(q_end) = quoted_or_unclosed_same_line_end(text, val_start) {
             let raw = &text[val_start..q_end];
             if !already_redacted_value(raw) {
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -650,8 +674,9 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
             continue;
         };
 
-        // Form 1: quoted value `"..."` or `'...'`.
-        if let Some(q_end) = quoted_same_line_end(text, val_start) {
+        // Form 1: quoted value `"..."` or `'...'` (including truncated/unclosed
+        // quoted values through end of line).
+        if let Some(q_end) = quoted_or_unclosed_same_line_end(text, val_start) {
             let raw = &text[val_start..q_end];
             if !already_redacted_value(raw) {
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -936,8 +961,8 @@ fn redact_named_assignments(value: Cow<'_, str>) -> Cow<'_, str> {
             continue;
         }
 
-        // Form C: quoted value `"..."` / `'...'` or bare token `[^\s,;&\\"'\]]+`.
-        if let Some(q_end) = quoted_same_line_end(text, val_start) {
+        // Form C: quoted value `"..."` / `'...'` (closed or unclosed to EOL) or bare token `[^\s,;&\\"'\]]+`.
+        if let Some(q_end) = quoted_or_unclosed_same_line_end(text, val_start) {
             let raw = &text[val_start..q_end];
             if !already_redacted_value(raw) {
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));

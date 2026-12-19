@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: a123c9ee5ba14111d550e0a40b4abc94f93d3621
+  DEVMAP_REV: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -113,6 +113,21 @@ jobs:
       - name: Vendored Crates Unedited
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: bun run check:vendor-edits
+
+      # Compare all vendored format constants (including CSR graph version and
+      # resolution reuse epoch) and DevMap tool names against DevCouncil at
+      # DEVMAP_REV so binary format drift fails CI even when CURRENT_SCHEMA_VERSION
+      # stays unchanged.
+      - name: DevCouncil Schema & Format Parity Gate
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/devcouncil-src/DevCouncil"
+          rm -rf "$src"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/DevCouncil.git "$src"
+          git -C "$src" checkout --quiet "$DEVMAP_REV"
+          WAYLODE_DEVCOUNCIL_ROOT="$src" bun run check:schema-parity
 
       # No --tag on a CI build: with the flag absent the gate still requires
       # all five version manifests to agree and simply skips the tag
