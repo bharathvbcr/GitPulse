@@ -2673,13 +2673,23 @@ fn batch_head_divergence(
             .map(|b| format!("refs/heads/{b}"))
             .collect()
     };
-    let mut args: Vec<&str> = Vec::with_capacity(2 + patterns.len());
-    args.push("for-each-ref");
-    args.push(&format_arg);
-    for pat in &patterns {
-        args.push(pat.as_str());
-    }
-    let stdout = git_text_with_timeout(repo, &args, timeout)?;
+    let pattern_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    let stdout = if let Some(text) = crate::engine::gix_pool::for_each_ref_formatted(
+        repo,
+        "%(objectname)",
+        &pattern_refs,
+        Some(base_oid),
+    )? {
+        text
+    } else {
+        let mut args: Vec<&str> = Vec::with_capacity(2 + patterns.len());
+        args.push("for-each-ref");
+        args.push(&format_arg);
+        for pat in &patterns {
+            args.push(pat.as_str());
+        }
+        git_text_with_timeout(repo, &args, timeout)?
+    };
     let mut out = HashMap::new();
     for line in stdout.lines() {
         let Some((oid, counts)) = line.split_once('\0') else {
@@ -3394,7 +3404,41 @@ impl ScanPass {
 ///   a file system without a change time, any platform that is not unix.
 /// - An entry lives [`DIFF_STAMP_TTL`] whatever the stamp says, which bounds
 ///   the inputs no stamp sees (files a config `include`s). Only measured
-///   successes are kept, and at most [`MAX_DIFF_STAMPS`] at once.
+///   successes are kept, dynamically scaled between [`diff_stamp::MIN_DIFF_STAMPS`]
+///   and [`diff_stamp::MAX_DIFF_STAMPS_CEILING`] based on active watched worktrees.
+pub(crate) fn diff_stamp_evict_repository(path: &Path) -> usize {
+    diff_stamp::evict_repository(path)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn diff_stamp_evict_all() -> usize {
+    diff_stamp::evict_all()
+}
+
+pub(crate) fn diff_stamp_trim_idle() -> usize {
+    diff_stamp::trim_idle()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_stats() -> diff_stamp::DiffStampStats {
+    diff_stamp::stats()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_contains(path: &Path) -> bool {
+    diff_stamp::contains(path)
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_through_for_test(
+    dir: &Path,
+    status: &Arc<str>,
+    measure: impl FnOnce() -> Option<WorktreeDiffStat>,
+) -> Option<WorktreeDiffStat> {
+    let pass = ScanPass::now();
+    diff_stamp::through(dir, status, &pass, measure)
+}
+
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
     #[cfg(unix)]
@@ -3406,9 +3450,26 @@ mod diff_stamp {
     use std::time::{Duration, Instant};
 
     pub(super) const DIFF_STAMP_TTL: Duration = Duration::from_secs(60);
-    pub(super) const MAX_DIFF_STAMPS: usize = 64;
+    pub(super) const MIN_DIFF_STAMPS: usize = 128;
+    pub(super) const MAX_DIFF_STAMPS_CEILING: usize = 512;
     #[cfg(unix)]
     const MAX_STAMPED_PATHS: usize = 1024;
+
+    pub(super) fn effective_cap() -> usize {
+        crate::engine::gix_pool::active_worktrees()
+            .saturating_mul(2)
+            .clamp(MIN_DIFF_STAMPS, MAX_DIFF_STAMPS_CEILING)
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct DiffStampStats {
+        pub hits: u64,
+        pub misses: u64,
+        pub evictions: u64,
+        pub len: usize,
+        pub capacity: usize,
+    }
 
     // Built only by the unix `capture`; elsewhere `capture` yields `None`.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -3425,15 +3486,38 @@ mod diff_stamp {
         stamp: DiffStamp,
         stat: WorktreeDiffStat,
         stored: Instant,
+        common_dir: Option<PathBuf>,
+        last_used_seq: u64,
     }
 
-    fn table() -> &'static Mutex<HashMap<PathBuf, Kept>> {
-        static TABLE: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    #[derive(Default)]
+    struct TableState {
+        entries: HashMap<PathBuf, Kept>,
+        seq: u64,
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+    }
+
+    fn table() -> &'static Mutex<TableState> {
+        static TABLE: OnceLock<Mutex<TableState>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(TableState::default()))
     }
 
     fn key(dir: &Path) -> PathBuf {
         dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats() -> DiffStampStats {
+        let state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        DiffStampStats {
+            hits: state.hits,
+            misses: state.misses,
+            evictions: state.evictions,
+            len: state.entries.len(),
+            capacity: effective_cap(),
+        }
     }
 
     /// The measurement for `dir`, from memory when the stamp proves it, else
@@ -3450,36 +3534,54 @@ mod diff_stamp {
             return measure();
         };
         {
-            let table = table().lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(kept) = table.get(&key) {
+            let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+            state.seq = state.seq.wrapping_add(1);
+            let seq = state.seq;
+            if let Some(kept) = state.entries.get_mut(&key) {
                 let young = pass
                     .mono_now()
                     .checked_duration_since(kept.stored)
                     .is_some_and(|age| age < DIFF_STAMP_TTL);
                 if young && kept.stamp == before {
-                    return Some(kept.stat.clone());
+                    kept.last_used_seq = seq;
+                    let stat = kept.stat.clone();
+                    state.hits = state.hits.saturating_add(1);
+                    return Some(stat);
                 }
             }
         }
         let measured = measure();
         match &measured {
             Some(stat) if DiffStamp::capture(dir, status, pass).as_ref() == Some(&before) => {
-                let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
-                if table.len() >= MAX_DIFF_STAMPS && !table.contains_key(&key) {
-                    let oldest = table
+                let common_dir = crate::repository_trust::git_directories(&key)
+                    .ok()
+                    .map(|(_, common)| common.canonicalize().unwrap_or(common));
+                let cap = effective_cap();
+                let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+                state.misses = state.misses.saturating_add(1);
+                while state.entries.len() >= cap && !state.entries.contains_key(&key) {
+                    let oldest = state
+                        .entries
                         .iter()
-                        .min_by_key(|(_, kept)| kept.stored)
+                        .min_by_key(|(_, kept)| (kept.last_used_seq, kept.stored))
                         .map(|(key, _)| key.clone());
                     if let Some(oldest) = oldest {
-                        table.remove(&oldest);
+                        state.entries.remove(&oldest);
+                        state.evictions = state.evictions.saturating_add(1);
+                    } else {
+                        break;
                     }
                 }
-                table.insert(
+                state.seq = state.seq.wrapping_add(1);
+                let seq = state.seq;
+                state.entries.insert(
                     key,
                     Kept {
                         stamp: before,
                         stat: stat.clone(),
                         stored: pass.mono_now(),
+                        common_dir,
+                        last_used_seq: seq,
                     },
                 );
             }
@@ -3492,7 +3594,53 @@ mod diff_stamp {
         table()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .remove(key);
+    }
+
+    pub(super) fn evict_repository(path: &Path) -> usize {
+        let target = key(path);
+        let common_target = crate::repository_trust::git_directories(&target)
+            .ok()
+            .map(|(_, common)| common.canonicalize().unwrap_or(common));
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        let before = state.entries.len();
+        state.entries.retain(|entry_key, kept| {
+            if entry_key == &target || kept.common_dir.as_deref() == Some(target.as_path()) {
+                return false;
+            }
+            if let Some(common) = &common_target {
+                if kept.common_dir.as_deref() == Some(common.as_path()) {
+                    return false;
+                }
+            }
+            true
+        });
+        before.saturating_sub(state.entries.len())
+    }
+
+    pub(super) fn evict_all() -> usize {
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = state.entries.len();
+        if evicted > 0 {
+            state.entries.clear();
+            state.entries.shrink_to_fit();
+        }
+        evicted
+    }
+
+    pub(super) fn trim_idle() -> usize {
+        evict_all()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(path: &Path) -> bool {
+        let target = key(path);
+        table()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .contains_key(&target)
     }
 
     impl DiffStamp {
@@ -6590,6 +6738,9 @@ fn recheck_after_verify(
 /// Whether `ancestor` is contained in `descendant` (`merge-base --is-ancestor`).
 /// Exit 0 and 1 are the answer. Any other exit is a failed read.
 fn commit_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, CommandError> {
+    if let Some(result) = crate::engine::gix_pool::is_ancestor(repo, ancestor, descendant)? {
+        return Ok(result);
+    }
     let run = crate::engine::git_cli::git_captured(
         repo,
         &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -13767,6 +13918,7 @@ some-future-field whatever
     fn a_full_listing_looks_up_main_once_whatever_the_worktree_count() {
         let (main, _parent, linked) = repo_with_worktrees(5);
         let root = plain(main.path());
+        let before_lookups = crate::engine::git_reader::default_base_computations(&root);
         let listed = list_worktrees(root.to_str().unwrap()).expect("list");
         assert_eq!(listed.len(), 6);
         let mut cwds = linked.clone();
@@ -13777,11 +13929,17 @@ some-future-field whatever
             0,
             "per-worktree divergence walks"
         );
-        // The one lookup is the default base's: the remote HEAD symref is
-        // what every computation of it starts with (git_reader's marker).
-        assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
+        // The one lookup is the default base's, and its remote HEAD symref
+        // stays in-process via gix_pool.
+        assert_eq!(
+            crate::engine::git_reader::default_base_computations(&root) - before_lookups,
+            1,
             "expected exactly one default-base lookup"
+        );
+        assert_eq!(
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD"),
+            0,
+            "symbolic-ref stays in-process"
         );
         // And what it measures is what git measures.
         for info in &listed[1..] {
@@ -17465,13 +17623,20 @@ some-future-field whatever
                 .filter(|argv| argv.iter().any(|a| a == needle))
                 .count()
         };
+        let lookups = || crate::engine::git_reader::default_base_computations(&root);
+        let before = lookups();
         crate::engine::ref_cache::eager(|| {
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");
             assert_eq!(cold.len(), 51);
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "cold lookups");
+            assert_eq!(lookups() - before, 1, "cold lookups");
+            assert_eq!(
+                count("refs/remotes/origin/HEAD"),
+                0,
+                "symbolic-ref stays in-process"
+            );
             let spawned = crate::engine::process::spawn_log::spawns_in(&root).len();
             let _ = list_worktrees(root.to_str().unwrap()).expect("list");
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "warm lookups");
+            assert_eq!(lookups() - before, 1, "warm lookups");
             let again = crate::engine::process::spawn_log::spawns_in(&root).len();
             eprintln!("root spawns cold={spawned} warm-extra={}", again - spawned);
         });
