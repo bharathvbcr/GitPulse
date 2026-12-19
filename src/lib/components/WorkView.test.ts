@@ -14,6 +14,9 @@ const mockRepo = vi.hoisted(() => ({
   isBare: false,
   probeFailed: false,
   conflicted: false,
+  error: null as string | null,
+  isLoading: false,
+  statusUnavailableSince: null as number | null,
 }));
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
@@ -42,6 +45,9 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
             ...value,
             currentPath: mockRepo.currentPath,
             isBare: mockRepo.isBare,
+            error: mockRepo.error,
+            isLoading: mockRepo.isLoading,
+            statusUnavailableSince: mockRepo.statusUnavailableSince,
             statuses: statuses(),
             conflictedCount: mockRepo.conflicted ? 1 : 0,
             operation: {
@@ -55,7 +61,15 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { currentPath: null, isBare: false, probeFailed: false, conflicted: false });
+  Object.assign(mockRepo, {
+    currentPath: null,
+    isBare: false,
+    probeFailed: false,
+    conflicted: false,
+    error: null,
+    isLoading: false,
+    statusUnavailableSince: null,
+  });
 });
 
 const source = readFileSync(
@@ -443,5 +457,63 @@ describe("WorkView's lazily loaded disclosures", () => {
     expect(source).toContain("onclick={() => activityAttempt++}>Try again</button>");
     expect(source).toContain("{#key cleanupAttempt}");
     expect(source).toContain("{#key activityAttempt}");
+  });
+});
+
+describe("WorkView status guards", () => {
+  it("renders 'working tree clean' when healthy and empty", () => {
+    mockRepo.currentPath = "/repo";
+    const { body } = render(WorkView);
+    expect(body).toContain("working tree clean");
+    expect(body).not.toContain('data-testid="work-status-error"');
+    expect(body).not.toContain('data-testid="work-status-loading"');
+    expect(body).not.toContain('data-testid="work-status-stale"');
+  });
+
+  it("renders loading notice instead of 'working tree clean' while loading", () => {
+    mockRepo.currentPath = "/repo";
+    mockRepo.isLoading = true;
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-loading"');
+    expect(body).toContain("Status loading…");
+    expect(body).not.toContain("working tree clean");
+  });
+
+  it("renders error notice with Retry instead of 'working tree clean' on read failure", () => {
+    mockRepo.currentPath = "/repo";
+    mockRepo.error = "git status failed";
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-error"');
+    expect(body).toContain("Status unavailable");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("working tree clean");
+  });
+
+  it("renders stale notice with Retry instead of 'working tree clean' when statusUnavailableSince is set", () => {
+    mockRepo.currentPath = "/repo";
+    mockRepo.statusUnavailableSince = Date.UTC(2026, 9, 31, 12, 0, 0);
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-stale"');
+    expect(body).toContain("Status unavailable — may be out of date");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("working tree clean");
+  });
+
+  it("enforces error > isLoading > statusUnavailableSince precedence and wires Retry to repoStore.refresh", () => {
+    mockRepo.currentPath = "/repo";
+    mockRepo.error = "boom";
+    mockRepo.isLoading = true;
+    mockRepo.statusUnavailableSince = 12345;
+    const errBody = render(WorkView).body;
+    expect(errBody).toContain('data-testid="work-status-error"');
+    expect(errBody).not.toContain('data-testid="work-status-loading"');
+    expect(errBody).not.toContain('data-testid="work-status-stale"');
+
+    mockRepo.error = null;
+    const loadBody = render(WorkView).body;
+    expect(loadBody).toContain('data-testid="work-status-loading"');
+    expect(loadBody).not.toContain('data-testid="work-status-stale"');
+
+    expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(2);
   });
 });

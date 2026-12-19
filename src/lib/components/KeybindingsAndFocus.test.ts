@@ -77,4 +77,53 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
     expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
   });
+
+  it("hides empty scope tabs in KeybindingsSettings on Default preset and shows Git Keyboard preset", () => {
+    keymapStore.resetToDefaults();
+    const { body } = render(KeybindingsSettings, {
+      props: { mode: "all" },
+    });
+    expect(body).toContain("Git Keyboard");
+    // Default preset has bindings in global, diff, and leader — not empty terminal/tasks
+    expect(body).toContain('data-testid="keybindings-scope-global"');
+    expect(body).toContain('data-testid="keybindings-scope-diff"');
+    expect(body).toContain('data-testid="keybindings-scope-leader"');
+    expect(body).not.toContain('data-testid="keybindings-scope-terminal"');
+    expect(body).not.toContain('data-testid="keybindings-scope-tasks"');
+
+    // Adding a terminal-scoped binding makes the Terminal tab appear dynamically
+    keymapStore.rebindAction("terminal", "terminal.dock", "Ctrl+Shift+`");
+    const { body: withTerminal } = render(KeybindingsSettings, {
+      props: { mode: "all" },
+    });
+    expect(withTerminal).toContain('data-testid="keybindings-scope-terminal"');
+    keymapStore.resetToDefaults();
+  });
+
+  it("removes APP_KEYMAP_ACTIONS skip list from App.svelte and wires Git workflow actions safely", () => {
+    expect(appSource).not.toContain("APP_KEYMAP_ACTIONS");
+    expect(appSource).toContain('case "git.quick_commit":');
+    expect(appSource).toContain('case "git.discard_changes":');
+    expect(appSource).toContain('case "git.fetch":');
+    expect(appSource).toContain('case "git.pull":');
+    expect(appSource).toContain('case "git.push":');
+    expect(appSource).toContain('case "git.stash_save":');
+    expect(appSource).toContain('case "git.stash_pop":');
+    expect(appSource).toContain('case "git.create_branch":');
+    expect(appSource).toContain('case "git.checkout_branch":');
+    expect(appSource).toContain('case "git.graph_next":');
+    expect(appSource).toContain('case "git.graph_prev":');
+
+    const diffSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
+    expect(diffSource).toContain('case "git.stage_file":');
+    expect(diffSource).toContain('case "git.unstage_file":');
+    expect(diffSource).toContain('case "git.stage_hunk":');
+    expect(diffSource).toContain('case "git.unstage_hunk":');
+    expect(diffSource).toContain('case "git.discard_changes":');
+    expect(diffSource).toContain("askConfirm(");
+
+    const shortcutsSource = readFileSync(join(here, "ShortcutsModal.svelte"), "utf8");
+    expect(shortcutsSource).toContain("UNIFIED_ACTION_CATALOG");
+    expect(shortcutsSource).toContain("keymapStore.resolveGlobal");
+  });
 });

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "tool": "manvi",
+  "version": "v0.1.0",
+  "devmap_store_schema": 45,
+  "dc_store_schema": 11,
+  "workbench_schema": 19,
+  "signature": "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
+  "assets": [
+    {
+      "target": "aarch64-apple-darwin",
+      "asset_name": "manvi-v0.1.0-darwin-arm64",
+      "asset_url": "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-darwin-arm64",
+      "sha256": "02e574ced48a73870e5f83f0928152b263ed3fb13f14a6b9b23c9e6652b26b30",
+      "format": "raw"
+    },
+    {
+      "target": "x86_64-apple-darwin",
+      "asset_name": "manvi-v0.1.0-darwin-amd64",
+      "asset_url": "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-darwin-amd64",
+      "sha256": "ec525e5856177afdd6e6842abae7eeb2cde4a1d041a5c6ce56d2ee6c7f6363b6",
+      "format": "raw"
+    },
+    {
+      "target": "x86_64-unknown-linux-musl",
+      "asset_name": "manvi-v0.1.0-linux-amd64",
+      "asset_url": "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-linux-amd64",
+      "sha256": "26c6fa4f85ed7797cfa181b4f556c005e81c24ea69d6f4eb2d46b367272c3c42",
+      "format": "raw"
+    },
+    {
+      "target": "aarch64-unknown-linux-musl",
+      "asset_name": "manvi-v0.1.0-linux-arm64",
+      "asset_url": "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-linux-arm64",
+      "sha256": "1b2c34e7be14e1260549803fa1dc9711c52c1bedabd9dfc4113a48aad7cd3282",
+      "format": "raw"
+    }
+  ]
+}

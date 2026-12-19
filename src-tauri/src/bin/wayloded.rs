@@ -493,7 +493,7 @@ fn main() {
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
                 .config_dir
-                .or_else(waylode_lib::tool_config::default_config_dir)
+                .or_else(waylode_lib::path_layout::state_dir)
             {
                 Some(dir) => dir,
                 None => {
@@ -537,6 +537,7 @@ fn main() {
                     }
                 }
             };
+            waylode_lib::ledger::enable_write_batching();
             let mut cycle = 0u64;
             loop {
                 cycle += 1;
@@ -555,8 +556,10 @@ fn main() {
                 if config.once {
                     break;
                 }
+                waylode_lib::ledger::flush_all();
                 std::thread::sleep(config.interval);
             }
+            waylode_lib::ledger::flush_all();
         }
     }
     // Not a bare `return`: a cycle that finished while a caught signal was

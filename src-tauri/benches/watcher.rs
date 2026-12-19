@@ -25,10 +25,12 @@ use common::{interleave, Case, Report, Sample};
 use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventKind};
 use std::path::{Path, PathBuf};
-use waylode_lib::watcher::bench_seam::StormClassifier;
+use waylode_lib::watcher::bench_seam::{CommonDirFanoutBench, StormClassifier};
 
 const EVENTS: usize = 10_000;
 const IGNORED_PREFIXES: usize = 600;
+const FANOUT_WORKTREES: usize = 50;
+const FANOUT_ACTIVE_TABS: usize = 24;
 
 fn modify(path: PathBuf) -> Event {
     Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(path)
@@ -58,27 +60,57 @@ fn burst(worktree: &Path) -> Vec<Event> {
         .collect()
 }
 
+/// Deterministic 110-event ref burst across 50 subscribed worktrees:
+/// - 50 loose branch commits (wt-01..wt-49 + wt-01)
+/// - 20 rapid `packed-refs` writes
+/// - 20 rapid `refs/remotes/origin/wt-01` writes
+/// - 20 rapid `refs/tags/v1.0.*` writes
+fn ref_fanout_burst(common_dir: &Path) -> Vec<Event> {
+    let mut events = Vec::with_capacity(110);
+    for i in 1..FANOUT_WORKTREES {
+        events.push(modify(common_dir.join(format!("refs/heads/wt-{i:02}"))));
+    }
+    events.push(modify(common_dir.join("refs/heads/wt-01")));
+    for _ in 0..20 {
+        events.push(modify(common_dir.join("packed-refs")));
+    }
+    for _ in 0..20 {
+        events.push(modify(common_dir.join("refs/remotes/origin/wt-01")));
+    }
+    for i in 0..20 {
+        events.push(modify(common_dir.join(format!("refs/tags/v1.0.{i}"))));
+    }
+    events
+}
+
 fn main() {
     let mut report = Report::new("watcher");
     let worktree = tempfile::tempdir().expect("temp dir");
     let root = worktree.path();
-    std::fs::create_dir_all(root.join(".git")).expect("git dir");
+    let git_dir = root.join(".git");
+    std::fs::create_dir_all(git_dir.join("refs/heads")).expect("git dir");
 
     // `git ls-files -o -i --directory -z` output: NUL-separated, trailing '/'.
     let ignored: String = (0..IGNORED_PREFIXES)
         .map(|n| format!("scratch{n:03}/\0"))
         .collect();
-    let (classifier, kept) = StormClassifier::new(root, &root.join(".git"), &ignored);
+    let (classifier, kept) = StormClassifier::new(root, &git_dir, &ignored);
     assert_eq!(
         kept, IGNORED_PREFIXES,
         "the fixture's ignore list was not fully parsed"
     );
     let events = burst(root);
+
+    let fanout = CommonDirFanoutBench::new(&git_dir, FANOUT_WORKTREES, FANOUT_ACTIVE_TABS);
+    let ref_events = ref_fanout_burst(&git_dir);
+
     report.note(format!(
-        "{EVENTS} generated events against {kept} ignored-directory prefixes (IgnoreRules populated)"
+        "{EVENTS} generated events against {kept} ignored-directory prefixes (IgnoreRules populated); \
+         CommonDirHub fan-out over {FANOUT_WORKTREES} worktrees ({FANOUT_ACTIVE_TABS} active tabs) and {} ref events",
+        ref_events.len()
     ));
 
-    let case = Case::new(format!("record_event_signal {EVENTS}-event burst"), || {
+    let classifier_case = Case::new(format!("record_event_signal {EVENTS}-event burst"), || {
         let started = std::time::Instant::now();
         let outcome = classifier.classify(&events);
         let elapsed = started.elapsed();
@@ -93,7 +125,33 @@ fn main() {
             .metric("events_per_s", EVENTS as f64 / elapsed.as_secs_f64())
             .elapsed(elapsed)
     });
-    let rows = interleave(vec![case], report.opts.samples(60), report.opts.warmup(5));
+
+    let fanout_case = Case::new(
+        format!("common_dir_hub {FANOUT_WORKTREES}-worktree ref fan-out burst"),
+        || {
+            let started = std::time::Instant::now();
+            let outcome = fanout.run_burst(&ref_events, started, 1);
+            let elapsed = started.elapsed();
+            std::hint::black_box(&outcome);
+            Sample::default()
+                .counter("worktrees", FANOUT_WORKTREES as u64)
+                .counter("events", ref_events.len() as u64)
+                .counter("wakeups", outcome.wakeups)
+                .counter("coalesced_drops", outcome.coalesced_drops)
+                .counter("filtered_drops", outcome.filtered_drops)
+                .metric(
+                    "events_per_s",
+                    ref_events.len() as f64 / elapsed.as_secs_f64(),
+                )
+                .elapsed(elapsed)
+        },
+    );
+
+    let rows = interleave(
+        vec![classifier_case, fanout_case],
+        report.opts.samples(60),
+        report.opts.warmup(5),
+    );
     report.extend(rows);
     report.finish();
 }

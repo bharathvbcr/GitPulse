@@ -288,9 +288,9 @@ pub fn status_in(dir: &Path, app_version: &'static str) -> DaemonStatus {
     }
 }
 
-/// Where the daemon's lock lives: its own directory in the app's config dir.
+/// Where the daemon's lock lives: its own directory in the app's runtime dir.
 pub fn default_dir() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir().map(|dir| dir.join("wayloded"))
+    crate::path_layout::runtime_dir().map(|dir| dir.join("wayloded"))
 }
 
 /// Where a pre-rename `gitpulsed` daemon kept its lock.
