@@ -396,6 +396,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "WatchdogSeverity",
     "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
   ],
+  [
+    "PackEntryKind",
+    "manifest entry kind inside the offline `waylode workspace pack` / `unpack` archive format (workspace_pack.rs); both writer and reader are Rust CLI code, and no Tauri IPC command or event carries it to the frontend",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

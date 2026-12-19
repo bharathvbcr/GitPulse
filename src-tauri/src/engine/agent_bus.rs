@@ -19,7 +19,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly, map_candidate_scope_to_csr_nodes,
+    open_worktree_or_anchor_csr, DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
@@ -829,6 +830,103 @@ pub struct ParallelAgentRadarReport {
     /// Why each unscanned worktree (or skipped layer) produced no answer. A
     /// worktree whose directory is missing is unscanned without an entry here.
     #[serde(default)]
+    pub scan_errors: Vec<RadarScanError>,
+}
+
+/// Input parameters for [`evaluate_launch_preflight`], shared across desktop handoff,
+/// Wave Launch, and MCP launch surfaces.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaunchPreflightRequest {
+    pub repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub candidate_files: Vec<String>,
+    #[serde(default)]
+    pub candidate_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_run_id: Option<String>,
+    #[serde(default)]
+    pub isolate_worktree: bool,
+}
+
+/// Layer 1 claim collision found during pre-execution preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreflightClaimHit {
+    pub holder: String,
+    pub branch: String,
+    pub overlapping_files: Vec<String>,
+    pub overlapping_symbols: Vec<String>,
+}
+
+/// Uncommitted dirty worktree paths that collide with a planned launch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreflightDirtyHit {
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub paths: Vec<String>,
+}
+
+/// Layer 2 DevMap CSR semantic collision (direct node overlap or 1-hop caller/callee).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreflightSemanticHit {
+    pub worktree_a: String,
+    pub branch_a: Option<String>,
+    pub worktree_b: String,
+    pub branch_b: Option<String>,
+    pub relation: String,
+    pub direct_dirty_node_overlap: usize,
+    pub caller_callee_linked_nodes: usize,
+}
+
+/// Layer 3 quarantined ODB 3-way merge conflict found during preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreflightOdbHit {
+    pub worktree_a: String,
+    pub branch_a: Option<String>,
+    pub worktree_b: String,
+    pub branch_b: Option<String>,
+    pub state: String,
+    pub paths: Vec<String>,
+    pub paths_total: usize,
+    pub reason: Option<String>,
+}
+
+/// Divergence and quarantined merge-tree status for a requested target branch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreflightBranchDivergence {
+    pub branch: String,
+    pub base_branch: String,
+    pub ahead: usize,
+    pub behind: usize,
+    pub merge_conflicts: Vec<String>,
+}
+
+/// Deterministic 3-layer pre-execution conflict verdict returned to desktop UI,
+/// workbench preparation, Wave Launch, and MCP launch tools.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaunchPreflightVerdict {
+    pub ok: bool,
+    pub blocked: bool,
+    pub degraded: bool,
+    pub summary: String,
+    pub offending_paths: Vec<String>,
+    pub holding_lanes: Vec<String>,
+    pub claim_hits: Vec<PreflightClaimHit>,
+    pub dirty_hits: Vec<PreflightDirtyHit>,
+    pub semantic_hits: Vec<PreflightSemanticHit>,
+    pub odb_hits: Vec<PreflightOdbHit>,
+    pub branch_divergence: Option<PreflightBranchDivergence>,
+    pub csr_graph_available: bool,
+    pub worktrees_scanned: usize,
+    pub worktrees_unscanned: usize,
+    pub truncated: bool,
     pub scan_errors: Vec<RadarScanError>,
 }
 
@@ -7190,14 +7288,17 @@ fn radar_odb_conflicts(
     (conflicts, mc.truncated, errors)
 }
 
-/// Runs the 3-layer parallel agent collision radar across all worktrees and registered
-/// lanes of `repo_path`:
-/// 1. Pre-edit file & symbol claim overlaps (`claims.json` + `file-claims.jsonl`)
-/// 2. Zero-copy `WorktreeOverlay` `RoaringBitmap` + 1-hop `CsrGraphReader` caller/callee collisions
-/// 3. Quarantined ODB 3-way `git merge-tree` committed conflict checks
-pub fn scan_parallel_agent_radar(
-    repo_path: &str,
-) -> Result<ParallelAgentRadarReport, CommandError> {
+struct RadarScanInternal {
+    report: ParallelAgentRadarReport,
+    anchor_path: PathBuf,
+    worktrees: Vec<WorktreeInfo>,
+    layer1_holders: Vec<AgentLaneClaim>,
+    overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    csr_opt: Option<(devmap_store::CsrGraphReader, u64)>,
+    deadline: Instant,
+}
+
+fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
@@ -7270,7 +7371,7 @@ pub fn scan_parallel_agent_radar(
     truncated |= odb_truncated;
     scan_errors.extend(odb_errors);
 
-    Ok(ParallelAgentRadarReport {
+    let report = ParallelAgentRadarReport {
         worktrees_scanned,
         worktrees_unscanned,
         lanes_registered: lanes.len(),
@@ -7281,6 +7382,16 @@ pub fn scan_parallel_agent_radar(
         odb_merge_conflicts,
         truncated,
         scan_errors,
+    };
+
+    Ok(RadarScanInternal {
+        report,
+        anchor_path,
+        worktrees,
+        layer1_holders,
+        overlays,
+        csr_opt,
+        deadline: radar_deadline,
     })
 }
 
@@ -7529,6 +7640,655 @@ pub mod watchdog {
 
         evaluate_lanes_sweep(&inputs, now_ms, config)
     }
+}
+
+/// Runs the 3-layer parallel agent collision radar across all worktrees and registered
+/// lanes of `repo_path`:
+/// 1. Pre-edit file & symbol claim overlaps (`claims.json` + `file-claims.jsonl`)
+/// 2. Zero-copy `WorktreeOverlay` `RoaringBitmap` + 1-hop `CsrGraphReader` caller/callee collisions
+/// 3. Quarantined ODB 3-way `git merge-tree` committed conflict checks
+pub fn scan_parallel_agent_radar(
+    repo_path: &str,
+) -> Result<ParallelAgentRadarReport, CommandError> {
+    Ok(scan_parallel_agent_radar_internal(repo_path)?.report)
+}
+
+fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches("./").trim_end_matches('/');
+    if stripped.is_empty() || stripped == ".." || stripped.starts_with("../") {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+fn canonical_path_key(path: &str) -> String {
+    fs::canonicalize(path)
+        .ok()
+        .map(|p| crate::engine::process::plain_path_text(&p.to_string_lossy()))
+        .unwrap_or_else(|| crate::engine::process::plain_path_text(path))
+}
+
+fn same_worktree_path(a: &str, b: &str) -> bool {
+    a == b || canonical_path_key(a) == canonical_path_key(b)
+}
+
+/// Reads uncommitted paths from `wt_path` using `git status --porcelain=v1 -z`.
+/// Returns `(tracked_dirty, untracked)` relative paths, bounded to 256 entries.
+fn read_worktree_dirty_paths(wt_path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let out = crate::engine::git_cli::git_captured(
+        wt_path,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+    )
+    .and_then(|r| r.require_complete("preflight dirty status"))
+    .map_err(|e| e.into_message())?;
+    if out.status_code != 0 {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let mut tracked = BTreeSet::new();
+    let mut untracked = BTreeSet::new();
+    let mut iter = out.stdout.split(|&b| b == 0).peekable();
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path_bytes = &entry[3..];
+        let is_rename = x == b'R' || x == b'C' || y == b'R' || y == b'C';
+        let path_str = String::from_utf8_lossy(path_bytes);
+        if let Some(norm) = normalize_preflight_rel_path(&path_str) {
+            if x == b'?' && y == b'?' {
+                untracked.insert(norm);
+            } else {
+                tracked.insert(norm);
+            }
+        }
+        if is_rename {
+            if let Some(orig) = iter.next() {
+                let orig_str = String::from_utf8_lossy(orig);
+                if let Some(norm) = normalize_preflight_rel_path(&orig_str) {
+                    tracked.insert(norm);
+                }
+            }
+        }
+        if tracked.len() + untracked.len() >= 256 {
+            break;
+        }
+    }
+    Ok((
+        tracked.into_iter().collect(),
+        untracked.into_iter().collect(),
+    ))
+}
+
+fn holder_matches_exclusion(holder: &AgentLaneClaim, req: &LaunchPreflightRequest) -> bool {
+    if let Some(ref agent) = req.exclude_agent_id {
+        if !agent.is_empty()
+            && (holder.agent_id == *agent || holder.agent_id == format!("run:lane:{agent}"))
+        {
+            return true;
+        }
+    }
+    if let Some(ref sid) = req.exclude_session_id {
+        if !sid.is_empty()
+            && (holder.session_id.as_deref() == Some(sid.as_str())
+                || holder.agent_id == format!("session:{sid}"))
+        {
+            return true;
+        }
+    }
+    if let Some(ref rid) = req.exclude_run_id {
+        if !rid.is_empty() && holder.agent_id == format!("run:{rid}") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates all 3 radar layers plus worktree dirtiness and target branch divergence
+/// for a candidate launch before any worktree, branch, or task state is mutated.
+///
+/// Strictly local: uses only local Git state, local claim files, and local DevMap CSR
+/// indexes, bounded by [`RADAR_TOTAL_BUDGET`]. When no `.devmap` graph exists, Layer 1
+/// claim checks and Layer 3 ODB merge checks still run and enforce conflicts gracefully.
+pub fn evaluate_launch_preflight(
+    req: &LaunchPreflightRequest,
+) -> Result<LaunchPreflightVerdict, CommandError> {
+    let RadarScanInternal {
+        mut report,
+        anchor_path,
+        worktrees,
+        layer1_holders,
+        overlays,
+        csr_opt,
+        deadline,
+    } = scan_parallel_agent_radar_internal(&req.repo_path)?;
+
+    let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
+    let candidate_files: Vec<String> = {
+        let mut set = BTreeSet::new();
+        for f in &req.candidate_files {
+            if let Some(norm) = normalize_preflight_rel_path(f) {
+                set.insert(norm);
+            }
+        }
+        set.into_iter().collect()
+    };
+    let candidate_symbols: Vec<String> = {
+        let mut set = BTreeSet::new();
+        for s in &req.candidate_symbols {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+        set.into_iter().collect()
+    };
+    let checkout_ref = req
+        .checkout_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&req.repo_path);
+    let target_checkout_branch: Option<String> = non_bare
+        .iter()
+        .find(|w| same_worktree_path(&w.path, checkout_ref))
+        .and_then(|w| w.branch.clone());
+
+    let mut claim_hits: Vec<PreflightClaimHit> = Vec::new();
+    let mut dirty_hits: Vec<PreflightDirtyHit> = Vec::new();
+    let mut semantic_hits: Vec<PreflightSemanticHit> = Vec::new();
+    let mut odb_hits: Vec<PreflightOdbHit> = Vec::new();
+    let mut branch_divergence: Option<PreflightBranchDivergence> = None;
+
+    // Layer 1: Candidate files/symbols against active claims (lanes + file-claims.jsonl).
+    if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
+        for holder in &layer1_holders {
+            if holder_matches_exclusion(holder, req) {
+                continue;
+            }
+            let mut file_hits = BTreeSet::new();
+            for cf in &candidate_files {
+                for hf in &holder.claimed_files {
+                    if let Some(hnorm) = normalize_preflight_rel_path(hf) {
+                        if paths_overlap(cf, &hnorm) {
+                            let narrower = if cf.len() >= hnorm.len() {
+                                cf.clone()
+                            } else {
+                                hnorm
+                            };
+                            file_hits.insert(narrower);
+                        }
+                    }
+                }
+            }
+            let sym_set: BTreeSet<&str> =
+                holder.claimed_symbols.iter().map(String::as_str).collect();
+            let sym_hits: Vec<String> = candidate_symbols
+                .iter()
+                .filter(|s| sym_set.contains(s.as_str()))
+                .cloned()
+                .collect();
+            if !file_hits.is_empty() || !sym_hits.is_empty() {
+                claim_hits.push(PreflightClaimHit {
+                    holder: holder.agent_id.clone(),
+                    branch: holder.branch.clone(),
+                    overlapping_files: file_hits.into_iter().collect(),
+                    overlapping_symbols: sym_hits,
+                });
+            }
+        }
+    } else if !req.isolate_worktree {
+        // Launching in-place with no explicit file scope: check if another holder actively
+        // claims files in this exact checkout or branch.
+        for holder in &layer1_holders {
+            if holder_matches_exclusion(holder, req) {
+                continue;
+            }
+            let same_wt = holder
+                .worktree_path
+                .as_deref()
+                .is_some_and(|wt| same_worktree_path(wt, checkout_ref));
+            let same_branch = req
+                .target_branch
+                .as_deref()
+                .or(target_checkout_branch.as_deref())
+                .is_some_and(|b| !b.is_empty() && holder.branch == b);
+            if (same_wt || same_branch)
+                && (!holder.claimed_files.is_empty() || !holder.claimed_symbols.is_empty())
+            {
+                claim_hits.push(PreflightClaimHit {
+                    holder: holder.agent_id.clone(),
+                    branch: holder.branch.clone(),
+                    overlapping_files: holder.claimed_files.clone(),
+                    overlapping_symbols: holder.claimed_symbols.clone(),
+                });
+            }
+        }
+    }
+
+    // Dirty worktree check (within remaining radar budget).
+    for wt in &non_bare {
+        if Instant::now() >= deadline {
+            report.truncated = true;
+            report.scan_errors.push(RadarScanError {
+                worktree: wt.path.clone(),
+                error: "preflight dirty-path scan skipped: radar budget exhausted".to_string(),
+            });
+            break;
+        }
+        let is_target_wt = same_worktree_path(&wt.path, checkout_ref);
+        if !is_target_wt && candidate_files.is_empty() {
+            continue;
+        }
+        if is_target_wt && req.isolate_worktree && candidate_files.is_empty() {
+            continue;
+        }
+        match read_worktree_dirty_paths(Path::new(&wt.path)) {
+            Ok((tracked, untracked)) => {
+                let colliding: Vec<String> = if !candidate_files.is_empty() {
+                    tracked
+                        .iter()
+                        .chain(untracked.iter())
+                        .filter(|p| candidate_files.iter().any(|cf| paths_overlap(cf, p)))
+                        .cloned()
+                        .collect()
+                } else if is_target_wt && !req.isolate_worktree {
+                    tracked
+                } else {
+                    Vec::new()
+                };
+                if !colliding.is_empty() {
+                    dirty_hits.push(PreflightDirtyHit {
+                        worktree: wt.path.clone(),
+                        branch: wt.branch.clone(),
+                        paths: colliding,
+                    });
+                }
+            }
+            Err(err) => {
+                report.scan_errors.push(RadarScanError {
+                    worktree: wt.path.clone(),
+                    error: format!("dirty status check failed: {err}"),
+                });
+            }
+        }
+    }
+
+    // Layer 2: 1-hop DevMap CSR semantic collisions (gracefully skipped if no `.devmap`).
+    if let Some((ref csr, _)) = csr_opt {
+        if (!candidate_files.is_empty() || !candidate_symbols.is_empty())
+            && Instant::now() < deadline
+        {
+            if let Some(cand_bits) =
+                map_candidate_scope_to_csr_nodes(&anchor_path, &candidate_files, &candidate_symbols)
+            {
+                if !cand_bits.is_empty() {
+                    let cand_vec = cand_bits.to_vec();
+                    let cand_label = req
+                        .target_branch
+                        .clone()
+                        .unwrap_or_else(|| "(candidate)".to_string());
+                    for (wt, br, bits) in &overlays {
+                        if bits.is_empty() {
+                            continue;
+                        }
+                        let mut direct_overlap = 0usize;
+                        let mut linked_1hop = 0usize;
+                        for &u in &cand_vec {
+                            if bits.contains(u) {
+                                direct_overlap += 1;
+                            }
+                            for &target in csr.outgoing_edges(u) {
+                                if target != u && bits.contains(target) {
+                                    linked_1hop += 1;
+                                }
+                            }
+                        }
+                        for &v in &bits.to_vec() {
+                            for &target in csr.outgoing_edges(v) {
+                                if target != v && cand_bits.contains(target) {
+                                    linked_1hop += 1;
+                                }
+                            }
+                        }
+                        if direct_overlap > 0 || linked_1hop > 0 {
+                            let relation = if direct_overlap > 0 {
+                                "same_csr_node"
+                            } else {
+                                "caller_callee_1hop"
+                            };
+                            semantic_hits.push(PreflightSemanticHit {
+                                worktree_a: checkout_ref.to_string(),
+                                branch_a: Some(cand_label.clone()),
+                                worktree_b: wt.clone(),
+                                branch_b: br.clone(),
+                                relation: relation.to_string(),
+                                direct_dirty_node_overlap: direct_overlap,
+                                caller_callee_linked_nodes: linked_1hop,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Also surface existing cross-worktree semantic conflicts involving the target checkout or branch.
+        for sc in &report.semantic_conflicts {
+            let touches_target = same_worktree_path(&sc.worktree_a, checkout_ref)
+                || same_worktree_path(&sc.worktree_b, checkout_ref)
+                || req.target_branch.as_deref().is_some_and(|tb| {
+                    sc.branch_a.as_deref() == Some(tb) || sc.branch_b.as_deref() == Some(tb)
+                });
+            if touches_target {
+                let already = semantic_hits.iter().any(|h| {
+                    (same_worktree_path(&h.worktree_a, &sc.worktree_a)
+                        && same_worktree_path(&h.worktree_b, &sc.worktree_b))
+                        || (same_worktree_path(&h.worktree_a, &sc.worktree_b)
+                            && same_worktree_path(&h.worktree_b, &sc.worktree_a))
+                });
+                if !already {
+                    semantic_hits.push(PreflightSemanticHit {
+                        worktree_a: sc.worktree_a.clone(),
+                        branch_a: sc.branch_a.clone(),
+                        worktree_b: sc.worktree_b.clone(),
+                        branch_b: sc.branch_b.clone(),
+                        relation: sc.relation.clone(),
+                        direct_dirty_node_overlap: sc.direct_dirty_node_overlap,
+                        caller_callee_linked_nodes: sc.caller_callee_linked_nodes,
+                    });
+                }
+            }
+        }
+    }
+
+    // Layer 3: Quarantined ODB 3-way merge conflicts & target branch divergence.
+    for odb in &report.odb_merge_conflicts {
+        if odb.state != "conflict" {
+            continue;
+        }
+        let touches_target = same_worktree_path(&odb.worktree_a, checkout_ref)
+            || same_worktree_path(&odb.worktree_b, checkout_ref)
+            || req.target_branch.as_deref().is_some_and(|tb| {
+                odb.branch_a.as_deref() == Some(tb) || odb.branch_b.as_deref() == Some(tb)
+            })
+            || (!candidate_files.is_empty()
+                && odb
+                    .paths
+                    .iter()
+                    .any(|p| candidate_files.iter().any(|cf| paths_overlap(cf, p))));
+        if touches_target {
+            odb_hits.push(PreflightOdbHit {
+                worktree_a: odb.worktree_a.clone(),
+                branch_a: odb.branch_a.clone(),
+                worktree_b: odb.worktree_b.clone(),
+                branch_b: odb.branch_b.clone(),
+                state: odb.state.clone(),
+                paths: odb.paths.clone(),
+                paths_total: odb.paths_total,
+                reason: odb.reason.clone(),
+            });
+        }
+    }
+
+    if let Some(ref tb) = req.target_branch {
+        let tb = tb.trim();
+        if !tb.is_empty() && Instant::now() < deadline {
+            let target_ref = format!("refs/heads/{tb}");
+            let target_exists = crate::engine::git_cli::git_text(
+                &anchor_path,
+                &["show-ref", "--verify", "--quiet", &target_ref],
+            )
+            .is_ok();
+            let anchor_branch = non_bare
+                .iter()
+                .find(|w| same_worktree_path(&w.path, &anchor_path.to_string_lossy()))
+                .and_then(|w| w.branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            if target_exists && anchor_branch != tb {
+                let base_ref = if anchor_branch == "HEAD" {
+                    "HEAD".to_string()
+                } else {
+                    format!("refs/heads/{anchor_branch}")
+                };
+                let (behind, ahead) = crate::engine::git_cli::git_text(
+                    &anchor_path,
+                    &[
+                        "rev-list",
+                        "--left-right",
+                        "--count",
+                        &format!("{base_ref}...{target_ref}"),
+                    ],
+                )
+                .ok()
+                .and_then(|text| {
+                    let mut parts = text.split_whitespace();
+                    let l = parts.next()?.parse::<usize>().ok()?;
+                    let r = parts.next()?.parse::<usize>().ok()?;
+                    Some((l, r))
+                })
+                .unwrap_or((0, 0));
+
+                let mut merge_conflicts = Vec::new();
+                if ahead > 0 && behind > 0 && Instant::now() < deadline {
+                    match crate::engine::object_quarantine::merge_tree_candidate(
+                        &anchor_path,
+                        &base_ref,
+                        &target_ref,
+                        deadline,
+                    ) {
+                        MergeCandidate::Clean { .. } => {}
+                        MergeCandidate::Conflict { paths, paths_total } => {
+                            merge_conflicts = paths.clone();
+                            let already = odb_hits.iter().any(|h| {
+                                (h.branch_a.as_deref() == Some(anchor_branch.as_str())
+                                    && h.branch_b.as_deref() == Some(tb))
+                                    || (h.branch_b.as_deref() == Some(anchor_branch.as_str())
+                                        && h.branch_a.as_deref() == Some(tb))
+                            });
+                            if !already {
+                                odb_hits.push(PreflightOdbHit {
+                                    worktree_a: anchor_path.to_string_lossy().into_owned(),
+                                    branch_a: Some(anchor_branch.clone()),
+                                    worktree_b: tb.to_string(),
+                                    branch_b: Some(tb.to_string()),
+                                    state: "conflict".to_string(),
+                                    paths,
+                                    paths_total,
+                                    reason: None,
+                                });
+                            }
+                        }
+                        MergeCandidate::Unknown { reason } => {
+                            report.scan_errors.push(RadarScanError {
+                                worktree: anchor_path.to_string_lossy().into_owned(),
+                                error: format!(
+                                    "branch merge-tree check ({anchor_branch} vs {tb}) skipped: {reason}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                if ahead > 0 || behind > 0 || !merge_conflicts.is_empty() {
+                    branch_divergence = Some(PreflightBranchDivergence {
+                        branch: tb.to_string(),
+                        base_branch: anchor_branch,
+                        ahead,
+                        behind,
+                        merge_conflicts,
+                    });
+                }
+            }
+        }
+    }
+
+    // Deterministic offending paths and holding lanes aggregation.
+    let mut offending_set = BTreeSet::new();
+    let mut holding_set = BTreeSet::new();
+    for hit in &claim_hits {
+        holding_set.insert(hit.holder.clone());
+        for f in &hit.overlapping_files {
+            offending_set.insert(f.clone());
+        }
+    }
+    for hit in &dirty_hits {
+        if let Some(ref b) = hit.branch {
+            holding_set.insert(format!("branch:{b}"));
+        } else {
+            holding_set.insert(hit.worktree.clone());
+        }
+        for p in &hit.paths {
+            offending_set.insert(p.clone());
+        }
+    }
+    for hit in &semantic_hits {
+        if let Some(ref b) = hit.branch_b {
+            holding_set.insert(format!("branch:{b}"));
+        } else {
+            holding_set.insert(hit.worktree_b.clone());
+        }
+    }
+    for hit in &odb_hits {
+        if hit.state == "conflict" {
+            if let Some(ref b) = hit.branch_b {
+                holding_set.insert(format!("branch:{b}"));
+            }
+            for p in &hit.paths {
+                offending_set.insert(p.clone());
+            }
+        }
+    }
+    if let Some(ref div) = branch_divergence {
+        for p in &div.merge_conflicts {
+            offending_set.insert(p.clone());
+        }
+    }
+
+    let offending_paths: Vec<String> = offending_set.into_iter().collect();
+    let holding_lanes: Vec<String> = holding_set.into_iter().collect();
+    let blocked = !claim_hits.is_empty()
+        || !dirty_hits.is_empty()
+        || !semantic_hits.is_empty()
+        || odb_hits.iter().any(|h| h.state == "conflict")
+        || branch_divergence
+            .as_ref()
+            .is_some_and(|d| !d.merge_conflicts.is_empty());
+    let degraded =
+        report.truncated || report.worktrees_unscanned > 0 || !report.scan_errors.is_empty();
+
+    let summary = build_preflight_summary(
+        blocked,
+        degraded,
+        &claim_hits,
+        &dirty_hits,
+        &semantic_hits,
+        &odb_hits,
+        branch_divergence.as_ref(),
+        &offending_paths,
+        &holding_lanes,
+    );
+
+    Ok(LaunchPreflightVerdict {
+        ok: !blocked,
+        blocked,
+        degraded,
+        summary,
+        offending_paths,
+        holding_lanes,
+        claim_hits,
+        dirty_hits,
+        semantic_hits,
+        odb_hits,
+        branch_divergence,
+        csr_graph_available: report.csr_graph_available,
+        worktrees_scanned: report.worktrees_scanned,
+        worktrees_unscanned: report.worktrees_unscanned,
+        truncated: report.truncated,
+        scan_errors: report.scan_errors,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_preflight_summary(
+    blocked: bool,
+    degraded: bool,
+    claim_hits: &[PreflightClaimHit],
+    dirty_hits: &[PreflightDirtyHit],
+    semantic_hits: &[PreflightSemanticHit],
+    odb_hits: &[PreflightOdbHit],
+    branch_divergence: Option<&PreflightBranchDivergence>,
+    offending_paths: &[String],
+    holding_lanes: &[String],
+) -> String {
+    if !blocked {
+        if degraded {
+            return "No blocking conflicts found, but preflight coverage was partial.".to_string();
+        }
+        return "Preflight passed with no detected conflicts.".to_string();
+    }
+    let mut parts = Vec::new();
+    if !claim_hits.is_empty() {
+        parts.push(format!(
+            "{} active claim overlap{}",
+            claim_hits.len(),
+            if claim_hits.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !dirty_hits.is_empty() {
+        parts.push(format!(
+            "{} dirty worktree collision{}",
+            dirty_hits.len(),
+            if dirty_hits.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !semantic_hits.is_empty() {
+        parts.push(format!(
+            "{} 1-hop semantic dependency collision{}",
+            semantic_hits.len(),
+            if semantic_hits.len() == 1 { "" } else { "s" }
+        ));
+    }
+    let odb_count = odb_hits.iter().filter(|h| h.state == "conflict").count();
+    if odb_count > 0 {
+        parts.push(format!(
+            "{} ODB merge conflict{}",
+            odb_count,
+            if odb_count == 1 { "" } else { "s" }
+        ));
+    } else if let Some(div) = branch_divergence {
+        if !div.merge_conflicts.is_empty() {
+            parts.push(format!(
+                "branch {} conflicts with {}",
+                div.branch, div.base_branch
+            ));
+        }
+    }
+    let mut summary = format!("Preflight blocked launch: {}.", parts.join(", "));
+    if !offending_paths.is_empty() {
+        let preview: Vec<&str> = offending_paths.iter().take(3).map(String::as_str).collect();
+        let extra = offending_paths.len().saturating_sub(preview.len());
+        summary.push_str(&format!(
+            " Paths: {}{}.",
+            preview.join(", "),
+            if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if !holding_lanes.is_empty() {
+        let preview: Vec<&str> = holding_lanes.iter().take(3).map(String::as_str).collect();
+        summary.push_str(&format!(" Held by: {}.", preview.join(", ")));
+    }
+    summary
+}
+
+/// Formats a concise refusal message for workbench and MCP launch gates.
+pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
+    format!(
+        "{} Resolve the conflict or explicitly override preflight to proceed.",
+        verdict.summary
+    )
 }
 
 #[cfg(feature = "research-push-watchdog")]
@@ -13029,6 +13789,85 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn preflight_blocks_active_claim_and_dirty_worktree_and_handles_missing_devmap() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+
+        // Register an active lane claiming src/lib.rs.
+        register_or_update_lane(
+            repo,
+            "agent-a",
+            "feat/a",
+            None,
+            &[],
+            &["src/lib.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. Overlapping candidate file is blocked by Layer 1 claim even without .devmap.
+        let blocked = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/b".to_string()),
+            candidate_files: vec!["src/lib.rs".to_string()],
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(blocked.blocked, "expected claim conflict: {blocked:?}");
+        assert!(!blocked.ok);
+        assert!(!blocked.csr_graph_available);
+        assert!(blocked.offending_paths.iter().any(|p| p == "src/lib.rs"));
+        assert!(blocked.holding_lanes.iter().any(|h| h == "agent-a"));
+        assert!(!blocked.claim_hits.is_empty());
+        assert!(format_preflight_refusal(&blocked).contains("src/lib.rs"));
+
+        // 2. Non-overlapping candidate file on a clean repo passes.
+        let clear = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/b".to_string()),
+            candidate_files: vec!["other.rs".to_string()],
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(!clear.blocked, "expected clear verdict: {clear:?}");
+        assert!(clear.ok);
+
+        // 3. Uncommitted dirty file in the target checkout blocks non-isolated launch.
+        std::fs::write(repo_dir.path().join("other.rs"), "pub fn dirty() {}\n").unwrap();
+        let dirty_verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: None,
+            candidate_files: vec!["other.rs".to_string()],
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: false,
+        })
+        .unwrap();
+        assert!(
+            dirty_verdict.blocked,
+            "expected dirty checkout conflict: {dirty_verdict:?}"
+        );
+        assert!(!dirty_verdict.dirty_hits.is_empty());
+        assert!(dirty_verdict
+            .offending_paths
+            .iter()
+            .any(|p| p == "other.rs"));
     }
 
     #[test]

@@ -5,7 +5,6 @@ use crate::mods::watcher::EVENT_MODS_CHANGED;
 use crate::mods::{set_safe_mode, ModsState};
 use crate::tool_config::{self, ToolConfig};
 use serde_json::{json, Value};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command(async)]
@@ -13,10 +12,12 @@ pub async fn cmd_mods_list(
     state: State<'_, ModsState>,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     off_thread(move || {
-        let reg = registry
+        loader.ensure_loaded();
+        let reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(reg.snapshot(&disabled))
@@ -31,17 +32,20 @@ pub async fn cmd_mods_install(
     source: String,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     let snap = off_thread(move || {
+        loader.ensure_loaded();
         let root = {
-            let reg = registry
+            let reg = loader
+                .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.root_dir.clone()
         };
         install_mod_from_source(&source, &root).map_err(CommandError::from)?;
-        let reg = registry
+        let reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(reg.snapshot(&disabled))
@@ -60,10 +64,12 @@ pub async fn cmd_mods_set_enabled(
     expected_sha256: Option<String>,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     let snap = off_thread(move || {
-        let mut reg = registry
+        loader.ensure_loaded();
+        let mut reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.set_enabled(&mod_id, enabled, expected_sha256.as_deref())
@@ -82,10 +88,12 @@ pub async fn cmd_mods_uninstall(
     mod_id: String,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     let snap = off_thread(move || {
-        let mut reg = registry
+        loader.ensure_loaded();
+        let mut reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.remove_mod(&mod_id).map_err(CommandError::from)?;
@@ -104,10 +112,12 @@ pub async fn cmd_mods_approve_consent(
     sha256: String,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     let snap = off_thread(move || {
-        let mut reg = registry
+        loader.ensure_loaded();
+        let mut reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.approve_consent(&mod_id, &sha256)
@@ -133,10 +143,12 @@ pub async fn cmd_mods_safe_mode(
     } else {
         false
     };
-    let registry = Arc::clone(&state.registry);
+    let loader = state.loader();
     let disabled = disabled_features.unwrap_or_default();
     let snap = off_thread(move || {
-        let reg = registry
+        loader.ensure_loaded();
+        let reg = loader
+            .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(reg.snapshot(&disabled))
