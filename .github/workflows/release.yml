@@ -955,12 +955,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
+      # By tag, then compared with the commit preflight identified: see the
+      # tests job for why the commit output is not checked out directly.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.preflight.outputs.commit }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-tags: true
           persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        shell: bash
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
 
       - name: Checkout DevCouncil Sidecar Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1047,9 +1063,13 @@ jobs:
           TARGET: ${{ matrix.target }}
           GOOS: ${{ matrix.goos }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
-          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "$RELEASE_TAG" ]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' does not start with 'v'."
+            exit 1
+          fi
           EXT=""
           if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
           STAGE_DIR="${RUNNER_TEMP}/suite-stage"
