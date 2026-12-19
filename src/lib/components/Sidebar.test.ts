@@ -1,10 +1,40 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import type { RepoState } from "../stores/repoStore";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
+
+const mockRepo = vi.hoisted(() => ({
+  error: null as string | null,
+  isLoading: false,
+  statusUnavailableSince: null as number | null,
+}));
+
+vi.mock("../stores/repoStore", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../stores/repoStore")>();
+  return {
+    ...real,
+    repoStore: {
+      ...real.repoStore,
+      subscribe: (run: (value: RepoState) => void) =>
+        real.repoStore.subscribe((value) =>
+          run({
+            ...value,
+            error: mockRepo.error,
+            isLoading: mockRepo.isLoading,
+            statusUnavailableSince: mockRepo.statusUnavailableSince,
+          }),
+        ),
+    },
+  };
+});
+
+afterEach(() => {
+  Object.assign(mockRepo, { error: null, isLoading: false, statusUnavailableSince: null });
+});
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
@@ -468,5 +498,72 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+  });
+});
+
+describe("Sidebar status guards", () => {
+  it("renders empty-state copy when repository status is healthy and empty", () => {
+    const { body } = render(Sidebar);
+    expect(body).toContain("No staged changes");
+    expect(body).toContain("Working tree clean");
+    expect(body).not.toContain('data-testid="sidebar-staged-error"');
+    expect(body).not.toContain('data-testid="sidebar-staged-loading"');
+    expect(body).not.toContain('data-testid="sidebar-staged-stale"');
+    expect(body).not.toContain('data-testid="sidebar-changes-error"');
+    expect(body).not.toContain('data-testid="sidebar-changes-loading"');
+    expect(body).not.toContain('data-testid="sidebar-changes-stale"');
+  });
+
+  it("renders loading notices instead of clean/empty copy while loading", () => {
+    mockRepo.isLoading = true;
+    const { body } = render(Sidebar);
+    expect(body).toContain('data-testid="sidebar-staged-loading"');
+    expect(body).toContain("Loading staged changes…");
+    expect(body).toContain('data-testid="sidebar-changes-loading"');
+    expect(body).toContain("Loading changes…");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
+  it("renders error notices with Retry instead of clean/empty copy on read failure", () => {
+    mockRepo.error = "git status failed";
+    const { body } = render(Sidebar);
+    expect(body).toContain('data-testid="sidebar-staged-error"');
+    expect(body).toContain("Couldn't load staged changes: git status failed");
+    expect(body).toContain('data-testid="sidebar-changes-error"');
+    expect(body).toContain("Couldn't load changes: git status failed");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
+  it("renders stale notices with Retry instead of clean/empty copy when statusUnavailableSince is set", () => {
+    mockRepo.statusUnavailableSince = Date.UTC(2026, 9, 31, 12, 0, 0);
+    const { body } = render(Sidebar);
+    expect(body).toContain('data-testid="sidebar-staged-stale"');
+    expect(body).toContain('data-testid="sidebar-changes-stale"');
+    expect(body).toContain("Status unavailable — may be out of date");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+  });
+
+  it("enforces error > isLoading > statusUnavailableSince precedence and wires Retry to repoStore.refresh", () => {
+    mockRepo.error = "boom";
+    mockRepo.isLoading = true;
+    mockRepo.statusUnavailableSince = 12345;
+    const errBody = render(Sidebar).body;
+    expect(errBody).toContain('data-testid="sidebar-staged-error"');
+    expect(errBody).toContain('data-testid="sidebar-changes-error"');
+    expect(errBody).not.toContain('data-testid="sidebar-staged-loading"');
+    expect(errBody).not.toContain('data-testid="sidebar-staged-stale"');
+
+    mockRepo.error = null;
+    const loadBody = render(Sidebar).body;
+    expect(loadBody).toContain('data-testid="sidebar-staged-loading"');
+    expect(loadBody).toContain('data-testid="sidebar-changes-loading"');
+    expect(loadBody).not.toContain('data-testid="sidebar-staged-stale"');
+
+    expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(4);
   });
 });

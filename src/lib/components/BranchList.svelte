@@ -77,9 +77,11 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    Loader2,
     MoreHorizontal,
     Pencil,
     Plus,
+    RefreshCw,
     Search,
     Sparkles,
     Star,
@@ -1473,7 +1475,31 @@
     class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
   >
     {#if allRows.length === 0}
-      <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      <!-- Keep precedence identical across repository views (error, isLoading,
+           statusUnavailableSince !== null, then empty list). Any new repository
+           view must replicate these three guards because no single canonical
+           store selector enforces them. -->
+      {#if $repoStore.error}
+        <EmptyState
+          compact
+          icon={AlertTriangle}
+          title="Couldn't load branches"
+          hint={$repoStore.error}
+          action={{ label: "Retry", icon: RefreshCw, onClick: () => void repoStore.refresh() }}
+        />
+      {:else if $repoStore.isLoading}
+        <EmptyState compact icon={Loader2} title="Loading branches…" />
+      {:else if $repoStore.statusUnavailableSince !== null}
+        <EmptyState
+          compact
+          icon={AlertTriangle}
+          title="Branch status unavailable"
+          hint="Repository status stopped updating and may be out of date."
+          action={{ label: "Retry", icon: RefreshCw, onClick: () => void repoStore.refresh() }}
+        />
+      {:else}
+        <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      {/if}
     {:else}
       <!-- Total Virtual Spacer -->
       <div style="height: {totalHeight}px; position: relative; width: 100%;">
