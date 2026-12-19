@@ -55,6 +55,7 @@ pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
 pub mod isolation;
+pub mod keybindings;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
@@ -347,6 +348,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(keybindings::KeybindingsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -582,6 +584,13 @@ pub fn run() {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *guard = Some(w);
                     }
+                }
+            }
+            {
+                use tauri::Manager as _;
+                let kb_state = app.state::<keybindings::KeybindingsState>();
+                if let Err(error) = kb_state.start_watcher(app.handle().clone()) {
+                    log::warn!(target: "keybindings", "keybindings watcher not started: {error}");
                 }
             }
             crate::tool_install::set_app_handle(app.handle().clone());
@@ -1081,6 +1090,9 @@ pub fn run() {
             cmd_mods_safe_mode,
             cmd_config_export,
             cmd_config_import,
+            cmd_keybindings_read,
+            cmd_keybindings_write,
+            cmd_keybindings_validate,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)

@@ -1,0 +1,85 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { get } from "svelte/store";
+import { render } from "svelte/server";
+import KeybindingsSettings from "./KeybindingsSettings.svelte";
+import ShortcutsModal from "./ShortcutsModal.svelte";
+import { DEFAULT_KEYS, keymapStore } from "../stores/keymapStore";
+import { buildCommands } from "../palette/catalog";
+import { buildMenuState } from "../desktop/menuState";
+import { interfaceStore } from "../stores/interfaceStore";
+import { repoStore } from "../stores/repoStore";
+
+afterEach(() => {
+  keymapStore.resetToDefaults({ force: true });
+  interfaceStore.reset();
+});
+
+describe("KeybindingsSettings & unified shortcut sync", () => {
+  it("hides empty scope tabs and surfaces ConfigFileError diagnostics with explicit reset", () => {
+    // Baseline: only populated scopes appear as tabs (Global, Diff, Leader; Tasks and Terminal have 0 catalog entries)
+    const clean = render(KeybindingsSettings, { props: { mode: "editor" } });
+    expect(clean.body).toContain(">Global<");
+    expect(clean.body).toContain(">Diff<");
+    expect(clean.body).toContain(">Leader<");
+    expect(clean.body).not.toContain(">Tasks<");
+    expect(clean.body).not.toContain(">Terminal<");
+    expect(clean.body).not.toContain('data-testid="keybindings-file-errors"');
+
+    // Simulate malformed keybindings.json snapshot
+    keymapStore.applySnapshot({
+      config_dir: "~/.config/waylode",
+      file_exists: true,
+      ui: {},
+      keys: DEFAULT_KEYS,
+      errors: [
+        {
+          file: "~/.config/waylode/keybindings.json",
+          message: "expected `,` or `}` at line 4",
+          sidecar_path: "",
+        },
+      ],
+      migrated: false,
+      revision: 2,
+    });
+    const errored = render(KeybindingsSettings, { props: { mode: "editor" } });
+    expect(errored.body).toContain('data-testid="keybindings-file-errors"');
+    expect(errored.body).toContain("expected `,` or `}` at line 4");
+    expect(errored.body).toContain('data-testid="keybindings-reset-file"');
+  });
+
+  it("syncs ShortcutsModal, command palette catalog, and native menu accelerators from keymapStore", () => {
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+Shift+J");
+    keymapStore.rebindAction("global", "git.fetch", "Alt+Shift+F");
+    keymapStore.rebindAction("global", "view.code", "Ctrl+Shift+8");
+
+    // ShortcutsModal reflects custom rebind
+    const modal = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(modal.body).toContain("Open Command Palette");
+    expect(modal.body).toContain(">J<");
+    expect(modal.body).toContain("Stage all changes");
+    expect(modal.body).toContain("Create new branch");
+
+    // Command palette catalog reflects custom rebind
+    const commands = buildCommands(get(repoStore), () => {});
+    const fetchCmd = commands.find((c) => c.id === "fetch");
+    expect(fetchCmd?.shortcut).toBeDefined();
+    expect(fetchCmd?.shortcut).toContain("F");
+
+    // Native menu state reflects custom rebind for view.code (nativeMenuId: "tab-code")
+    const menu = buildMenuState(
+      get(repoStore),
+      get(interfaceStore),
+      "system",
+      {},
+      false,
+      undefined,
+      undefined,
+      0,
+      0,
+      undefined,
+      [],
+      "windows",
+    );
+    expect(menu.accelerators?.["tab-code"]).toBe("Ctrl+Shift+8");
+  });
+});

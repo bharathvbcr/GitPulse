@@ -43,6 +43,7 @@
   import { nextLoadLimit } from "../stores/graphLimits";
   import { resolveCurrentCommitId, scrollTopForNewFilter } from "../graph/currentCommit";
   import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
+  import { KEYMAP_ACTION_EVENT } from "../stores/keymapStore";
   import {
     clampGraphScrollLeft,
     graphContentBoxStyle,
@@ -920,7 +921,30 @@
     canvas?.addEventListener("contextlost", onContextLost);
     canvas?.addEventListener("contextrestored", onContextRestored);
 
+    const onKeymapAction = (event: Event) => {
+      const action = (event as CustomEvent<{ action?: string }>).detail?.action;
+      if (action !== "git.graph_next" && action !== "git.graph_prev") return;
+      const commits = get(graphStore).commits;
+      if (commits.length === 0) return;
+      const currentId = get(graphStore).selectedCommit?.id ?? get(repoStore).selectedCommitId;
+      const idx = currentId ? commits.findIndex((c) => c.id === currentId) : -1;
+      const delta = action === "git.graph_next" ? 1 : -1;
+      const nextIdx =
+        idx === -1
+          ? delta === 1
+            ? 0
+            : commits.length - 1
+          : Math.max(0, Math.min(commits.length - 1, idx + delta));
+      const target = commits[nextIdx];
+      if (target) {
+        graphStore.selectCommit(target);
+        event.preventDefault();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+
     return () => {
+      window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
       detachDpr();
       canvas?.removeEventListener("contextlost", onContextLost);
       canvas?.removeEventListener("contextrestored", onContextRestored);

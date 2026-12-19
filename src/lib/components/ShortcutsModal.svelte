@@ -3,13 +3,24 @@
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
   import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
-  import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
+  import { KEYBINDING_SPECS, resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
   import {
     findKeybindingConflicts,
     formatKeyboardEventAsChord,
     validateKeybinding,
   } from "../keyboard/keymapEditing";
   import { interfaceStore } from "../stores/interfaceStore";
+  import {
+    canonicalAction,
+    chordForAction,
+    chordToKeyTokens,
+    DEFAULT_KEYS,
+    effectiveScopeMap,
+    eventToConfigChord,
+    keymapStore,
+    normalizeChord,
+    type KeymapState,
+  } from "../stores/keymapStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -37,17 +48,51 @@
   let recordingAction = $state<KeybindingActionId | null>(null);
   let recordError = $state<string | null>(null);
 
+  const effectiveOverrides = $derived.by(() => {
+    const os = $hostPlatform.os;
+    const defaultGlobal = effectiveScopeMap(DEFAULT_KEYS, "global", os);
+    const currentGlobal = effectiveScopeMap($keymapStore.keys, "global", os);
+    const overrides: Record<string, string> = { ...$interfaceStore.keymapOverrides };
+    for (const spec of KEYBINDING_SPECS) {
+      const canonical = canonicalAction(spec.id);
+      const currentChord = Object.entries(currentGlobal).find(([, act]) => canonicalAction(act) === canonical)?.[0];
+      const defaultChord = Object.entries(defaultGlobal).find(([, act]) => canonicalAction(act) === canonical)?.[0];
+      if (currentChord && currentChord !== defaultChord) {
+        const tokens = chordToKeyTokens(currentChord, os);
+        if (tokens.length > 0) {
+          overrides[spec.id] = os === "macos" ? tokens.join("") : tokens.join("+");
+        }
+      }
+    }
+    return overrides;
+  });
+
   const customizableBindings = $derived(
-    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
+    resolveKeymap(effectiveOverrides, $hostPlatform.os).filter(
       (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
     ),
   );
   const keyConflicts = $derived(
-    findKeybindingConflicts($interfaceStore.keymapOverrides, $hostPlatform.os),
+    findKeybindingConflicts(effectiveOverrides, $hostPlatform.os),
   );
   const conflictedActions = $derived(
     new Set(keyConflicts.flatMap((c) => c.actionIds)),
   );
+
+  function resetSingleBinding(actionId: KeybindingActionId) {
+    const canonical = canonicalAction(actionId);
+    const defaultGlobal = effectiveScopeMap(DEFAULT_KEYS, "global", $hostPlatform.os);
+    const defaultChord = Object.entries(defaultGlobal).find(([, act]) => canonicalAction(act) === canonical)?.[0];
+    if (defaultChord) {
+      keymapStore.rebindAction("global", canonical, defaultChord);
+    }
+    interfaceStore.setKeymapOverride(actionId, null);
+  }
+
+  function resetAllBindings() {
+    keymapStore.resetToDefaults();
+    interfaceStore.resetKeymapOverrides();
+  }
 
   function captureChord(event: KeyboardEvent, actionId: KeybindingActionId) {
     event.preventDefault();
@@ -58,14 +103,17 @@
     }
     const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
     if (!chord) return;
-    const verdict = validateKeybinding(actionId, chord, $interfaceStore.keymapOverrides, $hostPlatform.os);
+    const verdict = validateKeybinding(actionId, chord, effectiveOverrides, $hostPlatform.os);
     if (!verdict.ok) {
       // Refused, not stored: the row stays in recording so another chord can be tried.
       recordError = `${chord} was not applied: ${verdict.reason}.`;
       return;
     }
     recordError = null;
-    interfaceStore.setKeymapOverride(actionId, chord);
+    const isMac = $hostPlatform.os === "macos";
+    const configChord = eventToConfigChord(event, isMac) ?? normalizeChord(chord, isMac) ?? chord;
+    keymapStore.rebindAction("global", canonicalAction(actionId), configChord);
+    interfaceStore.setKeymapOverride(actionId, null);
     recordingAction = null;
   }
 
@@ -80,10 +128,17 @@
     shortcuts: ShortcutItem[];
   }
 
+  function actionKeys(actionId: string, os: HostOS, state: KeymapState): string[] {
+    const chord = chordForAction(state, "global", actionId, os);
+    if (!chord) return ["Unbound"];
+    const tokens = chordToKeyTokens(chord, os);
+    return tokens.length > 0 ? tokens : [chord];
+  }
+
   // A function of the host because the view chord is not the same words on
   // every host (see viewShortcuts.ts); everything else is authored in macOS
   // notation and mapped below.
-  function shortcutCategories(os: HostOS): ShortcutCategory[] {
+  function shortcutCategories(os: HostOS, kbState: KeymapState): ShortcutCategory[] {
     return [
     {
       title: "Workspace & Tabs",
@@ -94,7 +149,7 @@
         { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
         { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
         { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
-        { keys: ["⌘", ","], description: "Open Settings" },
+        { keys: actionKeys("settings.open", os, kbState), description: "Open Settings" },
         { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
         { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
         { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
@@ -105,7 +160,7 @@
       title: "Navigation & Command Palette",
       icon: Search,
       shortcuts: [
-        { keys: ["⌘", "K"], description: "Open Command Palette" },
+        { keys: actionKeys("palette.open", os, kbState), description: "Open Command Palette" },
         // Derived, never restated. The hand-written line here promised nine
         // views ("Files, Graph, Diff, Resolve, Blame, Stack, GitHub, Coverage,
         // Health") for months after the app consolidated to four — from the
@@ -114,31 +169,41 @@
         ...sectionShortcutRows($featureStore.disabled),
         ...(surfaceDisabled("fleet", $featureStore.disabled)
           ? []
-          : [{ keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" }]),
+          : [{ keys: actionKeys("view.fleet", os, kbState), description: "Open the Fleet dashboard" }]),
         ...(surfaceDisabled("agents", $featureStore.disabled)
           ? []
-          : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
+          : [{ keys: actionKeys("view.agents", os, kbState), description: "Open the Agents plane" }]),
         ...(elementHidden("terminal", $featureStore.disabled)
           ? []
-          : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
-        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
-        { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
+          : [{ keys: actionKeys("terminal.toggle", os, kbState), description: "Toggle the dock" }]),
+        { keys: actionKeys("interface.zen", os, kbState), description: "Toggle Zen mode" },
+        { keys: actionKeys("search.global", os, kbState), description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
-        { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },
-        { keys: ["⌘", "+"], description: "Zoom in — scales the whole interface" },
-        { keys: ["⌘", "-"], description: "Zoom out — scales the whole interface" },
-        { keys: ["⌘", "0"], description: "Reset the interface scale to 100%" },
+        { keys: actionKeys("interface.theme", os, kbState), description: "Toggle dark / light appearance" },
+        { keys: actionKeys("interface.zoom_in", os, kbState), description: "Zoom in — scales the whole interface" },
+        { keys: actionKeys("interface.zoom_out", os, kbState), description: "Zoom out — scales the whole interface" },
+        { keys: actionKeys("interface.zoom_reset", os, kbState), description: "Reset the interface scale to 100%" },
       ],
     },
     {
       title: "Git Operations & Views",
       icon: GitBranch,
       shortcuts: [
-        { keys: ["⌘", "R"], description: "Refresh repository status" },
-        { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
-        { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },
-        { keys: ["⌘", "⇧", "U"], description: "Push to remote" },
-        { keys: ["⌘", "Enter"], description: "Quick commit in composer" },
+        { keys: actionKeys("git.refresh", os, kbState), description: "Refresh repository status" },
+        { keys: actionKeys("git.fetch", os, kbState), description: "Fetch remotes" },
+        { keys: actionKeys("git.pull", os, kbState), description: "Pull from remote" },
+        { keys: actionKeys("git.push", os, kbState), description: "Push to remote" },
+        { keys: actionKeys("git.commit", os, kbState), description: "Quick commit in composer" },
+        { keys: actionKeys("git.stage_all", os, kbState), description: "Stage all changes" },
+        { keys: actionKeys("git.unstage_all", os, kbState), description: "Unstage all staged changes" },
+        { keys: actionKeys("git.amend", os, kbState), description: "Amend previous commit" },
+        { keys: actionKeys("git.discard", os, kbState), description: "Discard working tree changes" },
+        { keys: actionKeys("git.stash_save", os, kbState), description: "Stash working tree changes" },
+        { keys: actionKeys("git.stash_pop", os, kbState), description: "Pop latest stash" },
+        { keys: actionKeys("git.branch_create", os, kbState), description: "Create new branch" },
+        { keys: actionKeys("git.branch_checkout", os, kbState), description: "Switch / checkout branch" },
+        { keys: actionKeys("git.graph_next", os, kbState), description: "Select next commit in graph" },
+        { keys: actionKeys("git.graph_prev", os, kbState), description: "Select previous commit in graph" },
         { keys: ["Esc"], description: "Close modal / dismiss overlay" },
         { keys: ["↑", "↓"], description: "Navigate commits or branches in list" },
         { keys: ["Enter"], description: "Select highlighted item or run action" },
@@ -207,7 +272,7 @@
   // before filtering so that searching "ctrl" on Windows finds the rows whose
   // keys are authored as macOS glyphs.
   let platformCategories = $derived([
-    ...shortcutCategories($hostPlatform.os).map((cat) => ({
+    ...shortcutCategories($hostPlatform.os, $keymapStore).map((cat) => ({
       ...cat,
       shortcuts: cat.shortcuts.map((item) => ({
         ...item,
@@ -364,11 +429,11 @@
               <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
               <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
             </div>
-            {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
+            {#if Object.keys(effectiveOverrides).length > 0}
               <button
                 type="button"
                 class="gp-btn text-micro px-2 py-0.5"
-                onclick={() => interfaceStore.resetKeymapOverrides()}
+                onclick={resetAllBindings}
               >
                 Reset all
               </button>
@@ -415,7 +480,7 @@
                       type="button"
                       class="text-micro text-textMuted hover:text-textPrimary px-1"
                       title="Reset to default"
-                      onclick={() => interfaceStore.setKeymapOverride(binding.id, null)}
+                      onclick={() => resetSingleBinding(binding.id)}
                     >
                       ↺
                     </button>

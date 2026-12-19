@@ -222,10 +222,14 @@
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
   import type { WorktreeInfo } from "./lib/branches/types";
   import {
+    KEY_ACTION_BY_ID,
+    canonicalAction,
     dispatchKeymapSurfaceAction,
     keymapStore,
+    normalizeChord,
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
+  import { initKeybindingsBridge } from "./lib/keyboard/keybindingsBridge";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
@@ -809,6 +813,8 @@
     );
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
+    // File-backed keybindings (~/.config/waylode/keybindings.json) with live reload & localStorage fallback.
+    track(initKeybindingsBridge());
 
     const openShortcuts = () => {
       isShortcutsOpen = true;
@@ -967,7 +973,11 @@
           runGatedAction("surface.fleet");
           return true;
         case "palette.open":
-          openCommandPalette();
+          if (!paletteMounted) {
+            openCommandPalette();
+            return true;
+          }
+          window.dispatchEvent(new CustomEvent("gitpulse:palette"));
           return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
@@ -976,8 +986,130 @@
           isSettingsModalOpen = true;
           return true;
         case "terminal.dock":
-          if ($repoStore.currentPath) runGatedAction("dock.toggle");
+          if ($repoStore.currentPath) {
+            repoStore.toggleTerminal();
+            return true;
+          }
+          return false;
+        case "zen.toggle":
+          interfaceStore.toggleZenMode();
           return true;
+        case "search.find":
+          if (
+            fieldOwnsFindChord({
+              hasRepository: Boolean($repoStore.currentPath),
+              defaultPrevented: false,
+            })
+          ) {
+            focusPageSearch();
+            return true;
+          }
+          return false;
+        case "view.work":
+        case "view.code":
+        case "view.history":
+        case "view.insights":
+        case "view.mavi": {
+          const tab = action.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          if ($repoStore.currentPath && !viewDisabled(tab, get(featureStore).disabled)) {
+            interfaceStore.setGlobalSurface("repository");
+            repoStore.setActiveTab(tab);
+            return true;
+          }
+          return false;
+        }
+        case "git.refresh":
+          if ($repoStore.currentPath) {
+            void repoStore.refresh();
+            return true;
+          }
+          return false;
+        case "git.stage_all":
+          if ($repoStore.currentPath) {
+            void repoStore.stageAll();
+            return true;
+          }
+          return false;
+        case "git.unstage_all":
+          if ($repoStore.currentPath) {
+            void repoStore.unstageAll();
+            return true;
+          }
+          return false;
+        case "git.commit":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            void import("./lib/commit/quickCommit").then(({ promptQuickCommit }) => promptQuickCommit());
+            return true;
+          }
+          return false;
+        case "git.amend":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            interfaceStore.setGlobalSurface("repository");
+            repoStore.setActiveTab("work");
+            return true;
+          }
+          return false;
+        case "git.discard":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          return fromLeader;
+        case "git.fetch":
+          if ($repoStore.currentPath) {
+            void repoStore.fetch();
+            return true;
+          }
+          return false;
+        case "git.pull":
+          if ($repoStore.currentPath && $repoStore.currentBranch) {
+            void repoStore.pull();
+            return true;
+          }
+          return false;
+        case "git.push":
+          if ($repoStore.currentPath && $repoStore.currentBranch) {
+            void repoStore.push();
+            return true;
+          }
+          return false;
+        case "git.stash_save":
+          if ($repoStore.currentPath) {
+            void repoStore.stashSave();
+            return true;
+          }
+          return false;
+        case "git.stash_pop":
+          if ($repoStore.currentPath) {
+            void repoStore.stashPop();
+            return true;
+          }
+          return false;
+        case "git.branch_create":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            void import("./lib/stores/modalStore").then(async ({ askText }) => {
+              const name = await askText({
+                title: "Create branch",
+                message: "New branch name",
+                placeholder: "feat/name",
+                confirmLabel: "Create",
+              });
+              if (name?.trim()) await repoStore.createBranch(name.trim());
+            });
+            return true;
+          }
+          return false;
+        case "git.branch_checkout":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            openCommandPalette();
+            return true;
+          }
+          return false;
+        case "git.graph_next":
+        case "git.graph_prev":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          return fromLeader;
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -992,24 +1124,6 @@
       }
     };
 
-    /**
-     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
-     * gates) answers. `keymapStore` also binds chords for them by default; the
-     * global handler leaves those to the app keymap so there is one owner per
-     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
-     */
-    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
-      "palette.open",
-      "shortcuts.open",
-      "settings.open",
-      "terminal.dock",
-      "agents.open",
-      "fleet.open",
-      "zoom.in",
-      "zoom.out",
-      "zoom.reset",
-    ]);
-
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
@@ -1018,17 +1132,12 @@
         (e.target as HTMLElement | null)?.isContentEditable;
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
-        if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
-        return eventMatchesBinding(e, b, os);
-      });
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        const leaderAction = keymapStore.resolveLeaderStroke(e);
+        const leaderAction = keymapStore.resolveLeaderStroke(e, os);
         if (leaderAction) dispatchKeyAction(leaderAction, true);
         return;
       }
@@ -1043,7 +1152,7 @@
 
       if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (appBracketPrefix) {
-          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global");
+          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global", os);
           if (seqHit?.kind === "unbound") {
             appBracketPrefix = null;
             e.preventDefault();
@@ -1070,93 +1179,54 @@
         appBracketPrefix = null;
       }
 
-      // A chord the reader unbound in the Keybindings editor stays unbound
-      // even where the app keymap below has a default for it.
-      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      // Unified keymap resolution: honors file-backed keybindings.json, Settings
+      // rebinds, platform overrides, and explicit unbinds for every action.
+      const activeScope =
+        !isInput && $repoStore.currentPath && $repoStore.activeTab === "history"
+          ? ("view:history" as const)
+          : ("global" as const);
+      const keymapHit = keymapStore.resolve(e, activeScope, macos, os);
       if (keymapHit?.kind === "unbound") {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-
-      if (matched) {
-        switch (matched.id) {
-          case "zoom.in":
-          case "zoom.out":
-          case "zoom.reset":
+        if (!isInput) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      } else if (keymapHit?.kind === "action") {
+        const desc = KEY_ACTION_BY_ID.get(keymapHit.action);
+        const inputAllowed = !isInput || Boolean(desc?.allowInInput);
+        const featureAllowed =
+          !desc?.feature || featureReason(desc.feature, disabledFeatures) === undefined;
+        if (inputAllowed && featureAllowed && !isImeComposition(e)) {
+          if (keymapHit.action === "palette.open" && paletteMounted) {
+            // Let the mounted palette handle its own toggle shortcut.
+          } else if (dispatchKeyAction(keymapHit.action)) {
             e.preventDefault();
-            if (matched.id === "zoom.in") interfaceStore.zoomIn();
-            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
-            else interfaceStore.resetZoom();
             return;
-          case "palette.open":
-            if (!paletteMounted) {
-              e.preventDefault();
-              openCommandPalette();
-              return;
-            }
-            break;
-          case "shortcuts.open":
-          case "settings.open":
-            e.preventDefault();
-            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
-            else isSettingsModalOpen = true;
-            return;
-          case "dock.toggle":
-            if ($repoStore.currentPath) {
-              e.preventDefault();
-              repoStore.toggleTerminal();
-              return;
-            }
-            break;
-          case "zen.toggle":
-            e.preventDefault();
-            interfaceStore.toggleZenMode();
-            return;
-          case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
-          case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
-          case "view.work":
-          case "view.code":
-          case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
-            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
-              e.preventDefault();
-              interfaceStore.setGlobalSurface("repository");
-              repoStore.setActiveTab(tab);
-              return;
-            }
-            break;
           }
-          case "search.find":
-            if (
-              !isImeComposition(e) &&
-              fieldOwnsFindChord({
-                hasRepository: Boolean($repoStore.currentPath),
-                defaultPrevented: e.defaultPrevented,
-              })
-            ) {
-              e.preventDefault();
-              focusPageSearch();
-              return;
-            }
-            break;
         }
       }
 
-      if (keymapHit?.kind === "action") {
-        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
-          // `resolveKeymap` above owns these chords (Settings overrides and
-          // feature gates, palette toggle included); answering them here too
-          // would bypass a hidden feature or a rebinding.
-        } else if (dispatchKeyAction(keymapHit.action)) {
+      // Preserve lenient built-in defaults (e.g. Ctrl+= on macOS for zoom) only
+      // when that action still uses its default chord in keymapStore.
+      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
+        if (!b.allowInInput && isInput) return false;
+        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
+        const canonical = canonicalAction(b.id);
+        const boundChord = keymapStore.chordForAction(canonical, os);
+        if (!boundChord) return false;
+        const defaultChord = os === "macos" ? b.defaultMac : b.defaultOther;
+        if (normalizeChord(boundChord, macos) !== normalizeChord(defaultChord, macos)) {
+          return false;
+        }
+        return eventMatchesBinding(e, b, os);
+      });
+
+      if (matched) {
+        const canonical = canonicalAction(matched.id);
+        if (canonical === "palette.open" && paletteMounted) {
+          // Mounted palette owns its toggle shortcut.
+        } else if (dispatchKeyAction(canonical)) {
           e.preventDefault();
           return;
         }
