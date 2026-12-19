@@ -74,6 +74,8 @@ export const SCHEMAS = Object.freeze({
   workbench: { label: "workbench", constant: "WORKBENCH_SCHEMA", file: "dc-store/src/workbench/mod.rs" },
   extract: { label: "devmap-extract", constant: "EXTRACTION_SCHEMA_VERSION", file: "devmap-extract/src/cache.rs" },
   lease: { label: "stack lease", constant: "STACK_FORMAT_VERSION", file: "devmap-query/src/stacked.rs" },
+  csrGraph: { label: "CSR graph", constant: "DC_GRAPH_VERSION", file: "devmap-store/src/csr/graph.rs" },
+  reuseEpoch: { label: "resolution reuse epoch", constant: "RESOLUTION_REUSE_EPOCH", file: "devmap-resolve/src/resolver/resolve_all.rs" },
 });
 
 /** @typedef {keyof typeof SCHEMAS} SchemaKey */
@@ -87,6 +89,7 @@ export const SCHEMAS = Object.freeze({
 const OWNER_PREFIX = "rust";
 const VENDORED_PREFIX = path.join("src-tauri", "vendored");
 const ALL_KEYS = /** @type {SchemaKey[]} */ (Object.keys(SCHEMAS));
+const SERVER_KEYS = /** @type {SchemaKey[]} */ (["store", "dcStore", "workbench", "extract", "lease"]);
 
 /**
  * Rust source with its comments blanked: line comments (including doc
@@ -542,11 +545,15 @@ export function protocolManifestReading(devcouncil) {
   const workbench = toInt(doc?.dc_store?.workbench_schema);
   const extract = toInt(doc?.devmap_formats?.extraction_schema_version);
   const lease = toInt(doc?.devmap_formats?.stack_lease_format);
+  const csrGraph = toInt(doc?.devmap_formats?.csr_graph_version);
+  const reuseEpoch = toInt(doc?.devmap_formats?.resolution_reuse_epoch);
   if (store !== undefined) schemas.store = store;
   if (dcStore !== undefined) schemas.dcStore = dcStore;
   if (workbench !== undefined) schemas.workbench = workbench;
   if (extract !== undefined) schemas.extract = extract;
   if (lease !== undefined) schemas.lease = lease;
+  if (csrGraph !== undefined) schemas.csrGraph = csrGraph;
+  if (reuseEpoch !== undefined) schemas.reuseEpoch = reuseEpoch;
   return { reader, keys: ALL_KEYS, schemas };
 }
 
@@ -564,9 +571,9 @@ export function protocolManifestReading(devcouncil) {
  * @returns {Promise<Reading>}
  */
 export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
-  if (bin === null || !existsSync(bin)) return { reader, keys: ALL_KEYS, absent };
+  if (bin === null || !existsSync(bin)) return { reader, keys: SERVER_KEYS, absent };
   const probe = await probeServer(bin, timeoutMs, opts);
-  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
+  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: SERVER_KEYS, error: `${bin}: ${probe.error}` };
   /** @type {Schemas} */
   const schemas = {};
   if (probe.storeSchema !== null) schemas.store = probe.storeSchema;
@@ -577,8 +584,8 @@ export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
   // A binary built before the manifest named `stackLeaseFormatVersion` is
   // unverifiable for the lease format, never assumed to match.
   return schemas.lease === undefined
-    ? { reader, keys: ALL_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
-    : { reader, keys: ALL_KEYS, schemas };
+    ? { reader, keys: SERVER_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
+    : { reader, keys: SERVER_KEYS, schemas };
 }
 
 /** @param {string | null} a @param {string | null} b */

@@ -28,8 +28,8 @@ import {
   upstreamToolNames,
 } from "./check-schema-parity.mjs";
 
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
-const ALL = ["store", "dcStore", "workbench", "extract", "lease"] as const;
+const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2, csrGraph: 2, reuseEpoch: 33 };
+const ALL = ["store", "dcStore", "workbench", "extract", "lease", "csrGraph", "reuseEpoch"] as const;
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -81,14 +81,27 @@ function fakeDevmap(versionLine: string): string {
   return bin;
 }
 
-/** Writes DevCouncil's three schema files at these numbers under `rust/`. */
-function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number }) {
+/** Writes DevCouncil's schema files at these numbers under `rust/`. */
+function writeOwner(
+  root: string,
+  schemas: {
+    store: number;
+    dcStore: number;
+    workbench: number;
+    extract: number;
+    lease?: number;
+    csrGraph?: number;
+    reuseEpoch?: number;
+  },
+) {
   const files: Record<string, string> = {
     [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
     [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcStore};\n`,
     [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas.workbench};\n`,
     [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas.extract}";\n`,
     [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
+    [SCHEMAS.csrGraph.file]: `pub const DC_GRAPH_VERSION: u32 = ${schemas.csrGraph ?? owner.csrGraph};\n`,
+    [SCHEMAS.reuseEpoch.file]: `pub const RESOLUTION_REUSE_EPOCH: &str = "${schemas.reuseEpoch ?? owner.reuseEpoch}";\n`,
   };
   for (const [file, text] of Object.entries(files)) {
     const full = path.join(root, "rust", file);
@@ -352,7 +365,7 @@ describe("pins", () => {
     git(root, "add", "-A");
     git(root, "commit", "-q", "-m", "early");
     const early = git(root, "rev-parse", "HEAD");
-    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
+    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2, csrGraph: 2, reuseEpoch: 33 });
     const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early) });
     expect(row.verdict).toBe("stale");
   }, PIN_TEST_TIMEOUT_MS);
@@ -537,6 +550,8 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
         devmap_formats: {
           extraction_schema_version: String(owner.extract),
           stack_lease_format: owner.lease,
+          csr_graph_version: owner.csrGraph,
+          resolution_reuse_epoch: String(owner.reuseEpoch),
         },
       }),
     );
@@ -551,6 +566,8 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
         devmap_formats: {
           extraction_schema_version: "91",
           stack_lease_format: owner.lease,
+          csr_graph_version: owner.csrGraph,
+          resolution_reuse_epoch: String(owner.reuseEpoch),
         },
       }),
     );
@@ -615,4 +632,103 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("CSR graph version and resolution reuse epoch format parity", () => {
+  it("tracks all seven format keys including csrGraph (DC_GRAPH_VERSION) and reuseEpoch (RESOLUTION_REUSE_EPOCH)", () => {
+    expect(Object.keys(SCHEMAS)).toEqual(["store", "dcStore", "workbench", "extract", "lease", "csrGraph", "reuseEpoch"]);
+    expect(SCHEMAS.csrGraph).toMatchObject({
+      constant: "DC_GRAPH_VERSION",
+      file: "devmap-store/src/csr/graph.rs",
+    });
+    expect(SCHEMAS.reuseEpoch).toMatchObject({
+      constant: "RESOLUTION_REUSE_EPOCH",
+      file: "devmap-resolve/src/resolver/resolve_all.rs",
+    });
+    expect(rustConstant("pub const DC_GRAPH_VERSION: u32 = 2;", "DC_GRAPH_VERSION")).toBe(2);
+    expect(rustConstant('pub const RESOLUTION_REUSE_EPOCH: &str = "33";', "RESOLUTION_REUSE_EPOCH")).toBe(33);
+  });
+
+  it("flags drift on DC_GRAPH_VERSION or RESOLUTION_REUSE_EPOCH even when CURRENT_SCHEMA_VERSION matches", () => {
+    const staleCsr = judge(owner, {
+      reader: "Waylode vendored crates",
+      keys: [...ALL],
+      schemas: { ...owner, csrGraph: 1 },
+    });
+    expect(staleCsr.verdict).toBe("stale");
+    expect(staleCsr.detail).toContain("1, DevCouncil writes 2");
+    expect(summarize([staleCsr]).ok).toBe(false);
+
+    const staleEpoch = judge(owner, {
+      reader: "Waylode vendored crates",
+      keys: [...ALL],
+      schemas: { ...owner, reuseEpoch: 32 },
+    });
+    expect(staleEpoch.verdict).toBe("stale");
+    expect(staleEpoch.detail).toContain("32, DevCouncil writes 33");
+    expect(summarize([staleEpoch]).ok).toBe(false);
+  });
+
+  it("flags stale or missing csr_graph_version and resolution_reuse_epoch in protocols/schema-versions/v1.json", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-proto-formats-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+
+    const writeV1 = (devmapFormats: Record<string, unknown>) =>
+      writeFileSync(
+        v1,
+        JSON.stringify({
+          devmap_store: { current_schema_version: owner.store },
+          dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
+          devmap_formats: devmapFormats,
+        }),
+      );
+
+    writeV1({
+      extraction_schema_version: String(owner.extract),
+      stack_lease_format: owner.lease,
+      csr_graph_version: 1,
+      resolution_reuse_epoch: String(owner.reuseEpoch),
+    });
+    expect(judge(owner, protocolManifestReading(root)).verdict).toBe("stale");
+
+    writeV1({
+      extraction_schema_version: String(owner.extract),
+      stack_lease_format: owner.lease,
+      csr_graph_version: owner.csrGraph,
+      resolution_reuse_epoch: "32",
+    });
+    expect(judge(owner, protocolManifestReading(root)).verdict).toBe("stale");
+
+    writeV1({
+      extraction_schema_version: String(owner.extract),
+      stack_lease_format: owner.lease,
+    });
+    expect(judge(owner, protocolManifestReading(root)).verdict).toBe("unverifiable");
+  });
+
+  it("flags consumer pins (Manvi / Jarvis) that lag on DC_GRAPH_VERSION or RESOLUTION_REUSE_EPOCH", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-pin-formats-"));
+    tempDirs.push(root);
+    git(root, "init", "-q");
+    writeOwner(root, { ...owner, csrGraph: 1, reuseEpoch: 32 });
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "-m", "v1 csr and epoch 32");
+    const staleRev = git(root, "rev-parse", "HEAD");
+
+    writeOwner(root, owner);
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "-m", "v2 csr and epoch 33");
+    const head = git(root, "rev-parse", "HEAD");
+
+    const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-consumer-formats-"));
+    tempDirs.push(consumer);
+    writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: staleRev } }));
+
+    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("1, DevCouncil writes 2");
+    expect(row.detail).toContain("32, DevCouncil writes 33");
+  }, PIN_TEST_TIMEOUT_MS);
 });

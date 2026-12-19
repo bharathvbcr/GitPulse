@@ -7,7 +7,7 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 const C = "STACK_FORMAT_VERSION";
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
+const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2, csrGraph: 2, reuseEpoch: 33 };
 
 describe("lease rustConstant shapes", () => {
   it("reads u8/u32 pub const, refuses pub(crate), underscores, hex, expressions, missing", () => {
