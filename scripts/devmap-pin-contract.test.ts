@@ -75,10 +75,39 @@ export function coverageOrderProblems(coverage: string): string[] {
   return [];
 }
 
+/** The workflow must check out DevCouncil at DEVMAP_REV and run check:schema-parity. */
+export function schemaParityGateProblems(workflow: string): string[] {
+  const problems: string[] = [];
+  if (!workflow.includes("bun run check:schema-parity")) {
+    problems.push("workflow never runs bun run check:schema-parity");
+  }
+  if (!/git\s+-C\s+"\$src"\s+checkout\s+--quiet\s+"\$DEVMAP_REV"/.test(workflow)) {
+    problems.push("workflow does not check out DevCouncil at DEVMAP_REV before running check:schema-parity");
+  }
+  if (!/WAYLODE_DEVCOUNCIL_ROOT="\$src"\s+bun run check:schema-parity/.test(workflow)) {
+    problems.push("workflow does not pass WAYLODE_DEVCOUNCIL_ROOT to bun run check:schema-parity");
+  }
+  return problems;
+}
+
 describe("devmap pin contract", () => {
   const ci = read(".github/workflows/ci.yml");
+  const release = read(".github/workflows/release.yml");
   // The coverage workflow runs the same lib suite, so it installs the same CLI.
   const coverage = read(".github/workflows/coverage.yml");
+
+  it("runs manifest-driven check:schema-parity against DevCouncil at DEVMAP_REV in ci.yml and release.yml", () => {
+    expect(schemaParityGateProblems(ci)).toEqual([]);
+    expect(schemaParityGateProblems(release)).toEqual([]);
+
+    const missingFromCi = ci.replace("WAYLODE_DEVCOUNCIL_ROOT=\"$src\" bun run check:schema-parity", "true");
+    expect(missingFromCi).not.toBe(ci);
+    expect(schemaParityGateProblems(missingFromCi).length).toBeGreaterThan(0);
+
+    const missingFromRelease = release.replace("WAYLODE_DEVCOUNCIL_ROOT=\"$src\" bun run check:schema-parity", "true");
+    expect(missingFromRelease).not.toBe(release);
+    expect(schemaParityGateProblems(missingFromRelease).length).toBeGreaterThan(0);
+  });
 
   it("pins devmap to one full commit, installs it from that pin, and checks it against the vendored schema", () => {
     expect(devmapPinProblems(ci)).toEqual([]);

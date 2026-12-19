@@ -1584,3 +1584,58 @@ fn secret_path_file_contributes_no_ask_body_fts_rows_across_write_backfill_and_s
     drop(migrated);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A connection that is setting itself up on one store holds the process-wide
+/// setup only for that store: an open of an unrelated store does not wait for
+/// it. A writer open of a store another connection holds exclusively waits out
+/// `BUSY_TIMEOUT` inside its setup; a hook-budgeted read of another lane used
+/// to wait behind it for the same five seconds.
+#[test]
+fn an_open_stalled_on_one_store_does_not_hold_up_opens_of_another() {
+    let dir = scratch("setup-scope");
+    let locked_path = dir.join("locked.sqlite");
+    let free_path = dir.join("free.sqlite");
+    drop(Store::open(&locked_path).unwrap());
+    drop(Store::open(&free_path).unwrap());
+
+    let holder = rusqlite::Connection::open(&locked_path).unwrap();
+    let _: String = holder
+        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |r| r.get(0))
+        .unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    std::thread::scope(|scope| {
+        let stalled = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let outcome = Store::open(&locked_path).map(|_| ());
+            (outcome, started.elapsed())
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !connection_setup_is_held_for(&locked_path) {
+            assert!(
+                !stalled.is_finished(),
+                "the open of the locked store finished without waiting in its setup"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the open of the locked store never reached its setup"
+            );
+            std::thread::yield_now();
+        }
+        let started = std::time::Instant::now();
+        let free = Store::open_read_only(&free_path);
+        let took = started.elapsed();
+        // Still inside its setup, waiting on the holder: the unrelated open
+        // did not wait for it.
+        let still_stalled = connection_setup_is_held_for(&locked_path);
+        holder.execute_batch("ROLLBACK;").unwrap();
+        let (_, stalled_for) = stalled.join().unwrap();
+        assert!(free.is_ok(), "{:?}", free.err());
+        assert!(
+            still_stalled,
+            "the unrelated open returned only after the stalled one finished \
+             (unrelated open {took:?}, stalled open {stalled_for:?})"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

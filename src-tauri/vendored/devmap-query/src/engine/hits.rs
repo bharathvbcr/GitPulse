@@ -1,6 +1,6 @@
 use super::{BYTES_PER_TOKEN, SEARCH_HIT_OVERHEAD_TOKENS};
 use crate::model::{LiteralSite, SkeletonSymbol, SymbolHit};
-use devmap_extract::model::Span;
+use devmap_extract::model::{ExtractedSymbol, LineIndex, Span};
 
 /// Token cost of one search hit: its source span plus a fixed per-row overhead.
 ///
@@ -21,9 +21,55 @@ pub(crate) fn search_hit_tokens(hit: &SymbolHit) -> u32 {
         .saturating_add(SEARCH_HIT_OVERHEAD_TOKENS)
 }
 
+/// One indexed definition as a skeleton row: signature and span, never the body.
+///
+/// The single owner of how a symbol becomes a [`SkeletonSymbol`], shared by
+/// `devmap skeleton` and `devmap repo-map` so the two cannot disagree about a
+/// withheld secret path, a missing signature, or where the lines come from.
+/// `line_index` is the on-disk file's table; `None` (file unreadable) falls
+/// back to a lower bound derived from the bytes and sets `lines_from_bytes`.
+pub(crate) fn skeleton_symbol(
+    path: &str,
+    sym: &ExtractedSymbol,
+    withheld: Option<&str>,
+    line_index: Option<&LineIndex>,
+) -> SkeletonSymbol {
+    let (start_line, end_line) = match line_index {
+        Some(index) => super::byte_span_to_line_range_in(index, &sym.span),
+        None => (
+            (sym.span.start_byte as u32).saturating_add(1),
+            (sym.span.end_byte as u32).saturating_add(1).max(1),
+        ),
+    };
+    let (signature, signature_note) = match &sym.signature {
+        _ if withheld.is_some() => (
+            None,
+            Some(format!(
+                "withheld: {}",
+                devmap_extract::secret::WITHHELD_SECRET_PATH
+            )),
+        ),
+        Some(text) if !text.is_empty() => (Some(text.clone()), None),
+        _ => (None, Some("not extracted".to_string())),
+    };
+    SkeletonSymbol {
+        file_path: path.to_string(),
+        qualified_name: sym.qualified_name.clone(),
+        kind: sym.kind.as_str().to_string(),
+        start_line,
+        end_line,
+        start_byte: sym.span.start_byte,
+        end_byte: sym.span.end_byte,
+        lines_from_bytes: line_index.is_none(),
+        signature,
+        signature_note,
+        withheld: withheld.map(str::to_string),
+    }
+}
+
 /// Token cost of one skeleton row: the signature text (or the "not extracted"
 /// note) plus a fixed overhead for the name and span fields.
-pub(super) fn skeleton_symbol_tokens(item: &SkeletonSymbol) -> u32 {
+pub(crate) fn skeleton_symbol_tokens(item: &SkeletonSymbol) -> u32 {
     let body = item
         .signature
         .as_deref()

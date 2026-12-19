@@ -285,6 +285,12 @@ fn extraction_schema_version() -> Option<u64> {
         .ok()
 }
 
+fn resolution_reuse_epoch() -> Option<u64> {
+    devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+        .parse()
+        .ok()
+}
+
 fn server_document(name: &str) -> Result<Value, ReadError> {
     match name {
         "manifest" => Ok(json!({
@@ -300,6 +306,8 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
             // The stack-lease format this build reads and writes, so the parity
             // check can ask the installed binary (devmap prints it in --version).
             "stackLeaseFormatVersion": devmap_query::STACK_FORMAT_VERSION,
+            "csrGraphVersion": devmap_store::csr::DC_GRAPH_VERSION,
+            "resolutionReuseEpoch": resolution_reuse_epoch(),
             "protocolVersion": super::PROTOCOL_VERSION,
             "legacyVersions": super::LEGACY_VERSIONS,
             // Derived from the tool annotations, so it cannot claim "read-only"
@@ -1091,6 +1099,14 @@ mod tests {
             parsed["stackLeaseFormatVersion"],
             json!(devmap_query::STACK_FORMAT_VERSION)
         );
+        assert_eq!(
+            parsed["csrGraphVersion"],
+            json!(devmap_store::csr::DC_GRAPH_VERSION)
+        );
+        let reuse_epoch: u64 = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+            .parse()
+            .expect("the resolution reuse epoch is a whole number");
+        assert_eq!(parsed["resolutionReuseEpoch"], json!(reuse_epoch));
     }
 
     #[test]

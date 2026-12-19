@@ -7,13 +7,13 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
-  SCHEMAS,
   SERVE_CONTRACT,
   contractRow,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
   judge,
+  loadManifestSchemas,
   manviPin,
   parseArgs,
   pinReading,
@@ -28,8 +28,76 @@ import {
   upstreamToolNames,
 } from "./check-schema-parity.mjs";
 
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
-const ALL = ["store", "dcStore", "workbench", "extract", "lease"] as const;
+const K_STORE = "devmap_store.current_schema_version";
+const K_DC_STORE = "dc_store.schema_version";
+const K_WORKBENCH = "dc_store.workbench_schema";
+const K_EXTRACT = "devmap_formats.extraction_schema_version";
+const K_LEASE = "devmap_formats.stack_lease_format";
+const K_CSR = "devmap_formats.csr_graph_version";
+const K_EPOCH = "devmap_formats.resolution_reuse_epoch";
+
+const TEST_REGISTRY = {
+  [K_STORE]: {
+    group: "devmap_store",
+    key: "current_schema_version",
+    label: "devmap store",
+    constant: "CURRENT_SCHEMA_VERSION",
+    file: "devmap-store/src/schema.rs",
+  },
+  [K_DC_STORE]: {
+    group: "dc_store",
+    key: "schema_version",
+    label: "dc-store",
+    constant: "SCHEMA_VERSION",
+    file: "dc-store/src/schema.rs",
+  },
+  [K_WORKBENCH]: {
+    group: "dc_store",
+    key: "workbench_schema",
+    label: "workbench",
+    constant: "WORKBENCH_SCHEMA",
+    file: "dc-store/src/workbench/schema.rs",
+  },
+  [K_EXTRACT]: {
+    group: "devmap_formats",
+    key: "extraction_schema_version",
+    label: "devmap-extract",
+    constant: "EXTRACTION_SCHEMA_VERSION",
+    file: "devmap-extract/src/lib.rs",
+  },
+  [K_LEASE]: {
+    group: "devmap_formats",
+    key: "stack_lease_format",
+    label: "stack lease",
+    constant: "STACK_FORMAT_VERSION",
+    file: "devmap-query/src/stack_lease.rs",
+  },
+  [K_CSR]: {
+    group: "devmap_formats",
+    key: "csr_graph_version",
+    label: "csr graph",
+    constant: "DC_GRAPH_VERSION",
+    file: "devmap-store/src/csr/graph.rs",
+  },
+  [K_EPOCH]: {
+    group: "devmap_formats",
+    key: "resolution_reuse_epoch",
+    label: "resolution reuse epoch",
+    constant: "RESOLUTION_REUSE_EPOCH",
+    file: "devmap-resolve/src/resolver/resolve_all.rs",
+  },
+};
+
+const owner: Record<string, number> = {
+  [K_STORE]: 27,
+  [K_DC_STORE]: 9,
+  [K_WORKBENCH]: 13,
+  [K_EXTRACT]: 94,
+  [K_LEASE]: 2,
+  [K_CSR]: 2,
+  [K_EPOCH]: 33,
+};
+const ALL = Object.keys(TEST_REGISTRY);
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -81,20 +149,48 @@ function fakeDevmap(versionLine: string): string {
   return bin;
 }
 
-/** Writes DevCouncil's three schema files at these numbers under `rust/`. */
-function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number }) {
+/** Build a `protocols/schema-versions/v1.json` document from `schemas` + `TEST_REGISTRY`. */
+function manifestDoc(schemas: Record<string, number>) {
+  const sources: Record<string, { file: string; constant: string; label: string }> = {};
+  for (const [fullKey, spec] of Object.entries(TEST_REGISTRY)) {
+    sources[fullKey] = { file: spec.file, constant: spec.constant, label: spec.label };
+  }
+  return {
+    schema_version: 1,
+    devmap_store: { current_schema_version: schemas[K_STORE] ?? owner[K_STORE] },
+    dc_store: {
+      schema_version: schemas[K_DC_STORE] ?? owner[K_DC_STORE],
+      workbench_schema: schemas[K_WORKBENCH] ?? owner[K_WORKBENCH],
+    },
+    devmap_formats: {
+      extraction_schema_version: String(schemas[K_EXTRACT] ?? owner[K_EXTRACT]),
+      stack_lease_format: schemas[K_LEASE] ?? owner[K_LEASE],
+      csr_graph_version: schemas[K_CSR] ?? owner[K_CSR],
+      resolution_reuse_epoch: String(schemas[K_EPOCH] ?? owner[K_EPOCH]),
+    },
+    sources,
+  };
+}
+
+/** Writes DevCouncil's schema files under `rust/` and `protocols/schema-versions/v1.json`. */
+function writeOwner(root: string, schemas: Record<string, number>) {
   const files: Record<string, string> = {
-    [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
-    [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcStore};\n`,
-    [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas.workbench};\n`,
-    [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas.extract}";\n`,
-    [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
+    [TEST_REGISTRY[K_STORE].file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas[K_STORE] ?? owner[K_STORE]};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
+    [TEST_REGISTRY[K_DC_STORE].file]: `pub const SCHEMA_VERSION: u32 = ${schemas[K_DC_STORE] ?? owner[K_DC_STORE]};\n`,
+    [TEST_REGISTRY[K_WORKBENCH].file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas[K_WORKBENCH] ?? owner[K_WORKBENCH]};\n`,
+    [TEST_REGISTRY[K_EXTRACT].file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas[K_EXTRACT] ?? owner[K_EXTRACT]}";\n`,
+    [TEST_REGISTRY[K_LEASE].file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas[K_LEASE] ?? owner[K_LEASE]};\n`,
+    [TEST_REGISTRY[K_CSR].file]: `pub const DC_GRAPH_VERSION: u32 = ${schemas[K_CSR] ?? owner[K_CSR]};\n`,
+    [TEST_REGISTRY[K_EPOCH].file]: `pub const RESOLUTION_REUSE_EPOCH: &str = "${schemas[K_EPOCH] ?? owner[K_EPOCH]}";\n`,
   };
   for (const [file, text] of Object.entries(files)) {
     const full = path.join(root, "rust", file);
     mkdirSync(path.dirname(full), { recursive: true });
     writeFileSync(full, text);
   }
+  const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+  mkdirSync(path.dirname(v1), { recursive: true });
+  writeFileSync(v1, JSON.stringify(manifestDoc(schemas), null, 2));
 }
 
 /** A DevCouncil-shaped repository with three commits; returns their shas. */
@@ -102,7 +198,7 @@ function devcouncilFixture() {
   const root = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-parity-"));
   tempDirs.push(root);
   git(root, "init", "-q");
-  writeOwner(root, { ...owner, store: 26 });
+  writeOwner(root, { ...owner, [K_STORE]: 26 });
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "store 26");
   const old = git(root, "rev-parse", "HEAD");
@@ -117,11 +213,60 @@ function devcouncilFixture() {
   return { root, old, bump, head };
 }
 
+describe("loadManifestSchemas", () => {
+  it("dynamically loads every format key including csr_graph_version, resolution_reuse_epoch, and newly added keys", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-manifest-dynamic-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+    const doc = manifestDoc(owner);
+    (doc.devmap_formats as Record<string, unknown>).synthetic_binary_version = 7;
+    doc.sources["devmap_formats.synthetic_binary_version"] = {
+      file: "devmap-store/src/synthetic.rs",
+      constant: "SYNTHETIC_BINARY_VERSION",
+      label: "synthetic binary",
+    };
+    writeFileSync(v1, JSON.stringify(doc, null, 2));
+
+    const registry = loadManifestSchemas(root);
+    expect(registry[K_CSR]).toMatchObject({
+      constant: "DC_GRAPH_VERSION",
+      file: "devmap-store/src/csr/graph.rs",
+      manifestValue: 2,
+    });
+    expect(registry[K_EPOCH]).toMatchObject({
+      constant: "RESOLUTION_REUSE_EPOCH",
+      file: "devmap-resolve/src/resolver/resolve_all.rs",
+      manifestValue: 33,
+    });
+    // Zero hardcoded format keys: a synthetic key in v1.json is discovered automatically.
+    expect(registry["devmap_formats.synthetic_binary_version"]).toMatchObject({
+      constant: "SYNTHETIC_BINARY_VERSION",
+      file: "devmap-store/src/synthetic.rs",
+      label: "synthetic binary",
+      manifestValue: 7,
+    });
+  });
+
+  it("fails closed when sources metadata is missing for any manifest key", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-manifest-missing-src-"));
+    tempDirs.push(root);
+    const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(v1), { recursive: true });
+    const doc = manifestDoc(owner);
+    delete doc.sources[K_CSR];
+    writeFileSync(v1, JSON.stringify(doc, null, 2));
+
+    expect(() => loadManifestSchemas(root)).toThrow(/sources is missing metadata for "devmap_formats\.csr_graph_version"/);
+  });
+});
+
 describe("rustConstant", () => {
   it("reads the integer constant whatever its integer type", () => {
     expect(rustConstant("pub const CURRENT_SCHEMA_VERSION: i32 = 27;", "CURRENT_SCHEMA_VERSION")).toBe(27);
     expect(rustConstant("pub const SCHEMA_VERSION: u32 = 9;", "SCHEMA_VERSION")).toBe(9);
     expect(rustConstant("pub const WORKBENCH_SCHEMA: i64 = 13;", "WORKBENCH_SCHEMA")).toBe(13);
+    expect(rustConstant("pub const DC_GRAPH_VERSION: u32 = 2;", "DC_GRAPH_VERSION")).toBe(2);
   });
 
   it("does not read one constant as another whose name it ends with", () => {
@@ -129,9 +274,10 @@ describe("rustConstant", () => {
     expect(rustConstant("pub const DC_SCHEMA_VERSION: u32 = 4;", "SCHEMA_VERSION")).toBeNull();
   });
 
-  it("reads devmap-extract's string constant as the number it names", () => {
+  it("reads devmap-extract's and devmap-resolve's string constants as the number they name", () => {
     expect(rustConstant('pub const EXTRACTION_SCHEMA_VERSION: &str = "94";', "EXTRACTION_SCHEMA_VERSION")).toBe(94);
     expect(rustConstant("pub const EXTRACTION_SCHEMA_VERSION: &'static str = \"7\" ;", "EXTRACTION_SCHEMA_VERSION")).toBe(7);
+    expect(rustConstant('pub const RESOLUTION_REUSE_EPOCH: &str = "33";', "RESOLUTION_REUSE_EPOCH")).toBe(33);
   });
 
   it("does not find a string constant that is not a whole number", () => {
@@ -151,105 +297,156 @@ describe("rustConstant", () => {
 
   it("refuses an owner whose extract constant is not a number rather than leaving it undefined", () => {
     const read = (file: string) =>
-      file === SCHEMAS.extract.file
+      file === TEST_REGISTRY[K_EXTRACT].file
         ? 'pub const EXTRACTION_SCHEMA_VERSION: &str = "94a";'
-        : "pub const CURRENT_SCHEMA_VERSION: i32 = 1;\npub const SCHEMA_VERSION: u32 = 1;\npub const WORKBENCH_SCHEMA: i64 = 1;";
-    expect(() => readSchemas(read)).toThrow(/EXTRACTION_SCHEMA_VERSION not found/);
+        : [
+            "pub const CURRENT_SCHEMA_VERSION: i32 = 1;",
+            "pub const SCHEMA_VERSION: u32 = 1;",
+            "pub const WORKBENCH_SCHEMA: i64 = 1;",
+            "pub const STACK_FORMAT_VERSION: u32 = 1;",
+            "pub const DC_GRAPH_VERSION: u32 = 2;",
+            'pub const RESOLUTION_REUSE_EPOCH: &str = "33";',
+          ].join("\n");
+    expect(() => readSchemas(read, TEST_REGISTRY)).toThrow(/EXTRACTION_SCHEMA_VERSION not found/);
   });
 
   it("refuses an owner file without the constant rather than leaving it undefined", () => {
-    expect(() => readSchemas(() => "// nothing here")).toThrow(/CURRENT_SCHEMA_VERSION not found/);
+    expect(() => readSchemas(() => "// nothing here", TEST_REGISTRY)).toThrow(/CURRENT_SCHEMA_VERSION not found/);
   });
 });
 
 describe("judge", () => {
   it("matches a reader that reports what the owner writes", () => {
-    expect(judge(owner, { reader: "r", keys: [...ALL], schemas: { ...owner } }).verdict).toBe("match");
+    expect(judge(owner, { reader: "r", keys: [...ALL], schemas: { ...owner } }, TEST_REGISTRY).verdict).toBe("match");
   });
 
   it("calls a reader one schema behind stale and names both numbers", () => {
-    const row = judge(owner, { reader: "waylode-mcp", keys: [...ALL], schemas: { ...owner, store: 26 } });
+    const row = judge(owner, { reader: "waylode-mcp", keys: [...ALL], schemas: { ...owner, [K_STORE]: 26 } }, TEST_REGISTRY);
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("devmap store 26, DevCouncil writes 27");
   });
 
+  it("calls a reader stale when csr_graph_version or resolution_reuse_epoch drifts", () => {
+    const staleCsr = judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner, [K_CSR]: 1 } }, TEST_REGISTRY);
+    expect(staleCsr.verdict).toBe("stale");
+    expect(staleCsr.detail).toContain("csr graph 1, DevCouncil writes 2");
+
+    const staleEpoch = judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner, [K_EPOCH]: 32 } }, TEST_REGISTRY);
+    expect(staleEpoch.verdict).toBe("stale");
+    expect(staleEpoch.detail).toContain("resolution reuse epoch 32, DevCouncil writes 33");
+  });
+
   it("calls a reader ahead of the owner stale too: it is not reading what is written", () => {
-    expect(judge(owner, { reader: "r", keys: ["workbench"], schemas: { workbench: 14 } }).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: [K_WORKBENCH], schemas: { [K_WORKBENCH]: 14 } }, TEST_REGISTRY).verdict).toBe("stale");
   });
 
   it("never reads a schema the reader did not report as a match", () => {
-    const row = judge(owner, { reader: "old waylode-mcp", keys: [...ALL], schemas: { store: 27 } });
+    const row = judge(owner, { reader: "old waylode-mcp", keys: [...ALL], schemas: { [K_STORE]: 27 } }, TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("dc-store, workbench, devmap-extract");
   });
 
   it("calls a reader stale when one schema is behind even if another went unreported", () => {
-    const row = judge(owner, { reader: "old pin", keys: [...ALL], schemas: { store: 23, dcStore: 9 } });
+    const row = judge(owner, { reader: "old pin", keys: [...ALL], schemas: { [K_STORE]: 23, [K_DC_STORE]: 9 } }, TEST_REGISTRY);
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("devmap store 23, DevCouncil writes 27");
     expect(row.detail).toContain("does not report workbench");
   });
 
   it("calls a vendored extractor at 87 stale against DevCouncil's 94, and a match at 94", () => {
-    const stale = judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner, extract: 87 } });
+    const stale = judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner, [K_EXTRACT]: 87 } }, TEST_REGISTRY);
     expect(stale.verdict).toBe("stale");
     expect(stale.detail).toContain("devmap-extract 87, DevCouncil writes 94");
-    expect(judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner } }).verdict).toBe("match");
+    expect(judge(owner, { reader: "Waylode vendored crates", keys: [...ALL], schemas: { ...owner } }, TEST_REGISTRY).verdict).toBe("match");
   });
 
   it("calls a consumer that cannot report its extract version unverifiable, and the summary fails", () => {
-    const { extract: _omitted, ...withoutExtract } = owner;
-    const row = judge(owner, { reader: "old waylode-mcp", keys: [...ALL], schemas: withoutExtract });
+    const withoutExtract = { ...owner };
+    delete withoutExtract[K_EXTRACT];
+    const row = judge(owner, { reader: "old waylode-mcp", keys: [...ALL], schemas: withoutExtract }, TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("does not report devmap-extract");
-    expect(summarize([judge(owner, { reader: "ok", keys: [...ALL], schemas: { ...owner } }), row]).ok).toBe(false);
+    expect(summarize([judge(owner, { reader: "ok", keys: [...ALL], schemas: { ...owner } }, TEST_REGISTRY), row]).ok).toBe(false);
   });
 
   it("keeps a probe that failed apart from one that is not installed", () => {
-    expect(judge(owner, { reader: "r", keys: [...ALL], error: "no handshake" }).verdict).toBe("unverifiable");
-    expect(judge(owner, { reader: "r", keys: [...ALL], absent: "not on PATH" }).verdict).toBe("absent");
+    expect(judge(owner, { reader: "r", keys: [...ALL], error: "no handshake" }, TEST_REGISTRY).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: [...ALL], absent: "not on PATH" }, TEST_REGISTRY).verdict).toBe("absent");
   });
 
   it("compares only the keys a reader is asked for", () => {
-    expect(judge(owner, { reader: "dcstore", keys: ["workbench"], schemas: { workbench: 13 } }).verdict).toBe("match");
+    expect(judge(owner, { reader: "dcstore", keys: [K_WORKBENCH], schemas: { [K_WORKBENCH]: 13 } }, TEST_REGISTRY).verdict).toBe("match");
   });
 });
 
 describe("devmapReading", () => {
-  const cli = (extract: number | null, lease: number | null = owner.lease) => ({ available: true as const, expected: 27, versionLine: "devmap 0.2.4", source: "version", extract, lease });
+  const cli = (
+    extract: number | null,
+    lease: number | null = owner[K_LEASE],
+    csrGraph: number | null = owner[K_CSR],
+    resolutionReuseEpoch: number | null = owner[K_EPOCH],
+  ) => ({
+    available: true as const,
+    expected: 27,
+    versionLine: "devmap 0.2.4",
+    source: "version",
+    extract,
+    lease,
+    codeGraph: null,
+    hostContract: null,
+    csrGraph,
+    resolutionReuseEpoch,
+  });
 
   it("is unverifiable for extract while devmap --version does not print it, and says what to change", () => {
-    const row = judge(owner, devmapReading(cli(null)));
+    const row = judge(owner, devmapReading(cli(null), TEST_REGISTRY), TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("does not report devmap-extract");
     expect(row.detail).toContain("DevCouncil must add it");
   });
 
-  it("matches once devmap prints the extraction schema, and is stale when it is behind", () => {
-    expect(judge(owner, devmapReading(cli(94))).verdict).toBe("match");
-    expect(judge(owner, devmapReading(cli(93))).verdict).toBe("stale");
+  it("matches once devmap prints all formats, and is stale when extract, csr_graph_version, or resolution_reuse_epoch is behind", () => {
+    expect(judge(owner, devmapReading(cli(94), TEST_REGISTRY), TEST_REGISTRY).verdict).toBe("match");
+    expect(judge(owner, devmapReading(cli(93), TEST_REGISTRY), TEST_REGISTRY).verdict).toBe("stale");
+    const staleCsr = judge(owner, devmapReading(cli(94, 2, 1, 33), TEST_REGISTRY), TEST_REGISTRY);
+    expect(staleCsr.verdict).toBe("stale");
+    expect(staleCsr.detail).toContain("csr graph 1, DevCouncil writes 2");
+    const staleEpoch = judge(owner, devmapReading(cli(94, 2, 2, 32), TEST_REGISTRY), TEST_REGISTRY);
+    expect(staleEpoch.verdict).toBe("stale");
+    expect(staleEpoch.detail).toContain("resolution reuse epoch 32, DevCouncil writes 33");
   });
 });
 
 describe("stack-lease format", () => {
-  const cli = (lease: number | null) => ({ available: true as const, expected: 27, versionLine: "devmap 0.2.5", source: "version", extract: 94, lease });
+  const cli = (lease: number | null) => ({
+    available: true as const,
+    expected: 27,
+    versionLine: "devmap 0.2.5",
+    source: "version",
+    extract: 94,
+    lease,
+    codeGraph: null,
+    hostContract: null,
+    csrGraph: owner[K_CSR],
+    resolutionReuseEpoch: owner[K_EPOCH],
+  });
 
   it("reads the vendored writer's STACK_FORMAT_VERSION from source", () => {
     expect(rustConstant("pub const STACK_FORMAT_VERSION: u32 = 2;", "STACK_FORMAT_VERSION")).toBe(2);
   });
 
   it("calls a devmap that reads only lease format 1 stale against a writer of format 2", () => {
-    const row = judge(owner, devmapReading(cli(1)));
+    const row = judge(owner, devmapReading(cli(1), TEST_REGISTRY), TEST_REGISTRY);
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("stack lease 1, DevCouncil writes 2");
   });
 
   it("matches a devmap that reads format 2", () => {
-    expect(judge(owner, devmapReading(cli(2))).verdict).toBe("match");
+    expect(judge(owner, devmapReading(cli(2), TEST_REGISTRY), TEST_REGISTRY).verdict).toBe("match");
   });
 
   it("is unverifiable, not skipped, for a devmap that cannot report its lease format, and says what to print", () => {
-    const row = judge(owner, devmapReading(cli(null)));
+    const row = judge(owner, devmapReading(cli(null), TEST_REGISTRY), TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("does not report stack lease");
     expect(row.detail).toContain("stack lease format N");
@@ -298,7 +495,7 @@ describe("pins", () => {
 
   it("reads the constants at the pinned commit, not at HEAD", () => {
     const { root, old, bump } = devcouncilFixture();
-    expect(schemasAt(root, old)).toEqual({ ...owner, store: 26 });
+    expect(schemasAt(root, old)).toEqual({ ...owner, [K_STORE]: 26 });
     expect(schemasAt(root, bump)).toEqual(owner);
   }, PIN_TEST_TIMEOUT_MS);
 
@@ -307,7 +504,7 @@ describe("pins", () => {
     const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
     tempDirs.push(consumer);
     writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: old } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
+    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin), TEST_REGISTRY);
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("devmap store 26, DevCouncil writes 27");
   }, PIN_TEST_TIMEOUT_MS);
@@ -317,7 +514,7 @@ describe("pins", () => {
     const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
     tempDirs.push(consumer);
     writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: bump } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
+    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin), TEST_REGISTRY);
     expect(row.verdict).toBe("match");
     expect(row.detail).toContain(`pins ${bump.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`);
   }, PIN_TEST_TIMEOUT_MS);
@@ -327,38 +524,40 @@ describe("pins", () => {
     const consumer = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-consumer-"));
     tempDirs.push(consumer);
     writeFileSync(path.join(consumer, "upstream.lock.json"), JSON.stringify({ devcouncil: { revision: "c".repeat(40) } }));
-    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin));
+    const row = judge(owner, pinReading("Jarvis pin", root, head, consumer, "upstream.lock.json", jarvisPin), TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toMatch(/fetch it/);
   }, PIN_TEST_TIMEOUT_MS);
 
   it("reads a pin from before the extract constant existed as unverifiable for it, not a crash", () => {
     const { root, old } = devcouncilFixture();
-    writeFileSync(path.join(root, "rust", SCHEMAS.extract.file), "// no constant yet\n");
+    writeFileSync(path.join(root, "rust", TEST_REGISTRY[K_EXTRACT].file), "// no constant yet\n");
     git(root, "add", "-A");
     git(root, "commit", "-q", "-m", "drop extract");
-    const row = judge(owner, { reader: "Manvi pin", keys: [...ALL], schemas: schemasAt(root, git(root, "rev-parse", "HEAD")) });
+    const row = judge(owner, { reader: "Manvi pin", keys: [...ALL], schemas: schemasAt(root, git(root, "rev-parse", "HEAD")) }, TEST_REGISTRY);
     expect(row.verdict).toBe("unverifiable");
-    expect(schemasAt(root, old)).toHaveProperty("extract", 94);
+    expect(schemasAt(root, old)).toHaveProperty(K_EXTRACT, 94);
   }, PIN_TEST_TIMEOUT_MS);
 
   it("reads a pin from before a schema was versioned as stale on what it did declare", () => {
     const root = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-early-"));
     tempDirs.push(root);
     git(root, "init", "-q");
-    writeOwner(root, { store: 23, dcStore: 9, workbench: 0, extract: 94 });
+    writeOwner(root, { ...owner, [K_STORE]: 23, [K_WORKBENCH]: 0 });
     // Before the workbench schema existed: no constant in its file.
-    writeFileSync(path.join(root, "rust", SCHEMAS.workbench.file), "const SCHEMA: &str = \"\";\n");
+    writeFileSync(path.join(root, "rust", TEST_REGISTRY[K_WORKBENCH].file), "const SCHEMA: &str = \"\";\n");
     git(root, "add", "-A");
     git(root, "commit", "-q", "-m", "early");
     const early = git(root, "rev-parse", "HEAD");
-    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
-    const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early) });
+    const expectedEarly = { ...owner, [K_STORE]: 23 };
+    delete expectedEarly[K_WORKBENCH];
+    expect(schemasAt(root, early, undefined, TEST_REGISTRY)).toEqual(expectedEarly);
+    const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early, undefined, TEST_REGISTRY) }, TEST_REGISTRY);
     expect(row.verdict).toBe("stale");
   }, PIN_TEST_TIMEOUT_MS);
 
   it("reports a consumer that is not checked out here as absent", () => {
-    const row = judge(owner, pinReading("Jarvis pin", "/nowhere", "", null, "upstream.lock.json", jarvisPin));
+    const row = judge(owner, pinReading("Jarvis pin", "/nowhere", "", null, "upstream.lock.json", jarvisPin), TEST_REGISTRY);
     expect(row.verdict).toBe("absent");
   });
 });
@@ -524,43 +723,30 @@ pub const TOOL_NAMES: &[&str] = &[];`;
 });
 
 describe("protocolManifestReading and legacy server mismatch detection", () => {
-  it("checks DevCouncil protocols/schema-versions/v1.json including EXTRACTION_SCHEMA_VERSION", () => {
+  it("checks DevCouncil protocols/schema-versions/v1.json including EXTRACTION_SCHEMA_VERSION, csr_graph_version, and resolution_reuse_epoch", () => {
     const root = mkdtempSync(path.join(tmpdir(), "waylode-proto-v1-"));
     tempDirs.push(root);
     const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
     mkdirSync(path.dirname(v1), { recursive: true });
-    writeFileSync(
-      v1,
-      JSON.stringify({
-        devmap_store: { current_schema_version: owner.store },
-        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
-        devmap_formats: {
-          extraction_schema_version: String(owner.extract),
-          stack_lease_format: owner.lease,
-        },
-      }),
-    );
-    expect(judge(owner, protocolManifestReading(root)).verdict).toBe("match");
+    writeFileSync(v1, JSON.stringify(manifestDoc(owner)));
+    expect(judge(owner, protocolManifestReading(root, TEST_REGISTRY), TEST_REGISTRY).verdict).toBe("match");
 
-    // Stale EXTRACTION_SCHEMA_VERSION (e.g. 99 vs 102) fails closed as stale.
-    writeFileSync(
-      v1,
-      JSON.stringify({
-        devmap_store: { current_schema_version: owner.store },
-        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
-        devmap_formats: {
-          extraction_schema_version: "91",
-          stack_lease_format: owner.lease,
-        },
-      }),
-    );
-    const stale = judge(owner, protocolManifestReading(root));
+    // Stale EXTRACTION_SCHEMA_VERSION (e.g. 91 vs 94) fails closed as stale.
+    writeFileSync(v1, JSON.stringify(manifestDoc({ ...owner, [K_EXTRACT]: 91 })));
+    const stale = judge(owner, protocolManifestReading(root, TEST_REGISTRY), TEST_REGISTRY);
     expect(stale.verdict).toBe("stale");
     expect(stale.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+
+    // Stale csr_graph_version or resolution_reuse_epoch fails closed as stale.
+    writeFileSync(v1, JSON.stringify(manifestDoc({ ...owner, [K_CSR]: 1, [K_EPOCH]: 32 })));
+    const staleFormats = judge(owner, protocolManifestReading(root, TEST_REGISTRY), TEST_REGISTRY);
+    expect(staleFormats.verdict).toBe("stale");
+    expect(staleFormats.detail).toContain("csr graph 1, DevCouncil writes 2");
+    expect(staleFormats.detail).toContain("resolution reuse epoch 32, DevCouncil writes 33");
   });
 
   it.skipIf(process.platform === "win32")(
-    "probes a legacy gitpulse-mcp serving gitpulse://server/manifest and flags extraction mismatch",
+    "probes a legacy gitpulse-mcp serving gitpulse://server/manifest and flags extraction, csr_graph_version, and resolution_reuse_epoch mismatches",
     async () => {
       const dir = mkdtempSync(path.join(tmpdir(), "waylode-legacy-mcp-"));
       tempDirs.push(dir);
@@ -588,11 +774,13 @@ process.stdin.on("data", (c) => {
             uri: "gitpulse://server/manifest",
             mimeType: "application/json",
             text: JSON.stringify({
-              storeSchemaVersion: ${owner.store},
-              dcStoreSchemaVersion: ${owner.dcStore},
-              workbenchSchemaVersion: ${owner.workbench},
+              storeSchemaVersion: ${owner[K_STORE]},
+              dcStoreSchemaVersion: ${owner[K_DC_STORE]},
+              workbenchSchemaVersion: ${owner[K_WORKBENCH]},
               extractionSchemaVersion: 91,
-              stackLeaseFormatVersion: ${owner.lease},
+              stackLeaseFormatVersion: ${owner[K_LEASE]},
+              csrGraphVersion: 1,
+              resolutionReuseEpoch: 32,
             }),
           }],
         },
@@ -608,11 +796,13 @@ process.stdin.on("data", (c) => {
         bin,
         "absent",
         5000,
-        { allowLegacyManifestUri: true },
+        { allowLegacyManifestUri: true, registry: TEST_REGISTRY },
       );
-      const row = judge(owner, reading);
+      const row = judge(owner, reading, TEST_REGISTRY);
       expect(row.verdict).toBe("stale");
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+      expect(row.detail).toContain("csr graph 1, DevCouncil writes 2");
+      expect(row.detail).toContain("resolution reuse epoch 32, DevCouncil writes 33");
     },
   );
 });

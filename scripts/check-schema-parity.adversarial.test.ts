@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SCHEMAS, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
+import { loadManifestSchemas, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { findSibling } from "./vendor-crates.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
@@ -14,7 +14,17 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 /** The DevCouncil checkout the parity script itself would read. */
 const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
+const owner = {
+  "devmap_store.current_schema_version": 27,
+  "dc_store.schema_version": 9,
+  "dc_store.workbench_schema": 13,
+  "devmap_formats.extraction_schema_version": 94,
+  "devmap_formats.stack_lease_format": 2,
+  "devmap_formats.code_graph_schema_version": 2,
+  "devmap_formats.host_contract_version": 3,
+  "devmap_formats.csr_graph_version": 2,
+  "devmap_formats.resolution_reuse_epoch": 33,
+};
 
 describe("rustConstant, extraction constant lookalikes", () => {
   it("reads CRLF files, &'static str and a leading-zero string", () => {
@@ -68,8 +78,9 @@ describe("rustConstant against the real trees", () => {
     { name: "vendored", root: path.join(import.meta.dirname, "..", "src-tauri", "vendored") },
   ];
   for (const { name, root } of roots) {
-    it.skipIf(!existsSync(root))(`${name}: all four constants are whole numbers`, () => {
-      for (const { constant, file } of Object.values(SCHEMAS) as { constant: string; file: string }[]) {
+    it.skipIf(!existsSync(root) || !existsSync(path.join(DEVCOUNCIL, "protocols", "schema-versions", "v1.json")))(`${name}: all manifest constants are whole numbers`, () => {
+      const registry = loadManifestSchemas(DEVCOUNCIL);
+      for (const { constant, file } of Object.values(registry)) {
         const value = rustConstant(readFileSync(path.join(root, file), "utf8"), constant);
         expect(value, `${constant} in ${file}`).toBeGreaterThan(0);
       }
@@ -78,15 +89,18 @@ describe("rustConstant against the real trees", () => {
 });
 
 describe("judge and summarize", () => {
+  const STORE = "devmap_store.current_schema_version";
+  const EXTRACT = "devmap_formats.extraction_schema_version";
+
   it("a reader that lists extract but reports none is never a match", () => {
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27 } }).verdict).toBe("unverifiable");
-    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: {} }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: [STORE, EXTRACT], schemas: { [STORE]: 27 } }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: [EXTRACT], schemas: {} }).verdict).toBe("unverifiable");
   });
 
   it("absent still wins, and a known mismatch outranks an unreported key", () => {
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], absent: "not on PATH" }).verdict).toBe("absent");
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27, extract: 87 } }).verdict).toBe("stale");
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 26 } }).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: [STORE, EXTRACT], absent: "not on PATH" }).verdict).toBe("absent");
+    expect(judge(owner, { reader: "r", keys: [STORE, EXTRACT], schemas: { [STORE]: 27, [EXTRACT]: 87 } }).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: [STORE, EXTRACT], schemas: { [STORE]: 26 } }).verdict).toBe("stale");
   });
 
   it("5 match + 3 unverifiable is FAIL", () => {
@@ -98,7 +112,7 @@ describe("judge and summarize", () => {
   // ("NaN, DevCouncil writes 94") instead of unverifiable. Every shipped
   // reader validates upstream, so this is unreachable today.
   it("a NaN reading is unverifiable, not stale", () => {
-    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: { extract: Number.NaN } }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: [EXTRACT], schemas: { [EXTRACT]: Number.NaN } }).verdict).toBe("unverifiable");
   });
 });
 
@@ -117,12 +131,12 @@ describe("schemasAt on a commit that predates the constant", () => {
 
 describe("devmap (PATH) extract reading", () => {
   it("a devmap whose --version omits extract is unverifiable, never a match", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: null, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: null, lease: null, codeGraph: 2, hostContract: 3, csrGraph: 2, resolutionReuseEpoch: 33, versionLine: "x", source: "doctor" }));
     expect(row.verdict).toBe("unverifiable");
   });
 
   it("a devmap that prints extract 87 is stale", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: 87, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: 87, lease: null, codeGraph: 2, hostContract: 3, csrGraph: 2, resolutionReuseEpoch: 33, versionLine: "x", source: "doctor" }));
     expect(row.verdict).toBe("stale");
   });
 });
