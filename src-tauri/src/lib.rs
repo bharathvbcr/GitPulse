@@ -13,7 +13,7 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
@@ -81,6 +81,8 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+pub mod portable_repo_id;
+pub mod workspace_pack;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
@@ -663,6 +665,20 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if let Some(dir) = path_layout::runtime_dir() {
+                    if let desktop::instance::Claim::Primary(primary) =
+                        desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
+                    {
+                        let deliver_app = app.handle().clone();
+                        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+                            desktop::serve_agent_deliver(&deliver_app, request)
+                        }));
+                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                    }
+                }
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -713,6 +729,7 @@ pub fn run() {
             cmd_branch_stats,
             cmd_get_status,
             cmd_get_commit_graph,
+            cmd_get_commit_graph_slice,
             cmd_cancel_read,
             cmd_get_file_diff,
             cmd_get_commit_diff,
@@ -946,6 +963,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_boot_snapshot,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
@@ -1024,6 +1042,7 @@ pub fn run() {
             cmd_workspace_link_candidates,
             cmd_insights_snapshot,
             cmd_collision_risk,
+            cmd_launch_preflight,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
@@ -1054,6 +1073,9 @@ pub fn run() {
             cmd_session_alerts_visible,
             cmd_session_attention_standing,
             cmd_session_attention_answered,
+            cmd_lappi_settings,
+            cmd_lappi_settings_save,
+            cmd_lappi_pr_triage,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
@@ -1161,6 +1183,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                    primary.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
@@ -1168,3 +1194,7 @@ pub fn run() {
             desktop::handle_run_event(app, &event);
         });
 }
+
+#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
+static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+    std::sync::OnceLock::new();

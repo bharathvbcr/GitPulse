@@ -137,6 +137,7 @@ fn call(
         known,
         None,
         None,
+        None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let body = tauri::ipc::IpcResponse::body(response)
