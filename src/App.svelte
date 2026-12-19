@@ -109,6 +109,7 @@
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
+  import ExtensionSlot from "./lib/components/ExtensionSlot.svelte";
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
@@ -1755,6 +1756,7 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      <ExtensionSlot slot="app:titlebar-right" props={{ repoPath: $currentRepoPath }} />
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2091,6 +2093,7 @@
     {/if}
     <LeaderHud />
     <Tooltip />
+    <ExtensionSlot slot="app:global-overlays" props={{ repoPath: $currentRepoPath }} />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>

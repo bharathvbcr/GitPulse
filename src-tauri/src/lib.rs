@@ -25,6 +25,8 @@ pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod core_extension;
+pub use waylode_core_lib;
 pub(crate) mod coverage_toolchain;
 pub mod cred_broker;
 pub mod daemon;
@@ -254,6 +256,11 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_extension(&core_extension::PrimaryEditionExtension);
+}
+
+#[cfg(feature = "gui")]
+pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E) {
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
     let pool_notes = [pools::install_async_runtime(), pools::install_rayon_pool()];
@@ -328,6 +335,7 @@ pub fn run() {
     // puts in the log whether that can work here.
     procguard::containment().log_setup();
     let builder = tauri::Builder::default();
+    let builder = extension.configure_builder(builder);
     // Registered before every other plugin, as this one requires: it decides
     // whether this process is the app or a message to the app, and nothing
     // should have started initialising by the time it answers that. macOS
