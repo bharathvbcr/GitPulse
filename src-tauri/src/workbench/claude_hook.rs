@@ -436,6 +436,341 @@ pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
     Value::Object(merged)
 }
 
+/// Resolves the Claude Code `settings.json` path for a user profile.
+/// Uses `config_dir` if provided, else `CLAUDE_CONFIG_DIR` if set and non-empty,
+/// else `~/.claude`.
+pub fn claude_settings_path(config_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = config_dir {
+        return Ok(dir.join("settings.json"));
+    }
+    active_claude_config_dir()
+        .map(|dir| dir.join("settings.json"))
+        .ok_or_else(|| "could not determine Claude config directory (HOME is unset)".to_owned())
+}
+
+/// Resolves the project-scoped Claude Code settings path (`<project>/.claude/settings.json`).
+pub fn project_claude_settings_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".claude").join("settings.json")
+}
+
+/// Builds the full standalone Claude Code `hooks` object from the shipped
+/// plugin manifest (`plugins/waylode/hooks/hooks.json`).
+///
+/// - In [`crate::agent_connect::CommandMode::Portable`], emits bare
+///   `waylode-hook <subcommand>` commands (with zero host-specific prefixes,
+///   matching `plugins/waylode/hooks/hooks.json` and safe for committed
+///   project-scoped `.claude/settings.json`).
+/// - In [`crate::agent_connect::CommandMode::Absolute`], embeds the absolute
+///   path to `binary` (POSIX single-quoted on Unix; exec form on Windows).
+pub fn radar_settings_hooks_for(
+    binary: &Path,
+    windows: bool,
+    mode: crate::agent_connect::CommandMode,
+) -> Result<Value, String> {
+    let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
+        .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
+    let events = manifest
+        .get("hooks")
+        .and_then(Value::as_object)
+        .ok_or("the plugin hook manifest has no hooks object")?;
+    let binary_str = binary.to_string_lossy();
+    let quoted = shell_quote(&binary_str);
+    let prefix = format!("{HOOK_NAME} ");
+    let mut out = Map::new();
+    for (event, raw_groups) in events {
+        if windows && PLUGIN_LESS_WORKTREE_EVENTS.contains(&event.as_str()) {
+            continue;
+        }
+        let mut groups = raw_groups.clone();
+        let mut rewritten = 0usize;
+        for group in groups.as_array_mut().into_iter().flatten() {
+            for hook in group
+                .get_mut("hooks")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let command = hook
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (bare, _) = crate::hooks::worktree::strip_launcher(&command);
+                if let Some(rest) = bare.strip_prefix(&prefix) {
+                    match mode {
+                        crate::agent_connect::CommandMode::Portable => {
+                            if windows {
+                                crate::insights::windows_hook_handler(hook, HOOK_NAME, rest)?;
+                            } else {
+                                hook["command"] = json!(format!("{HOOK_NAME} {rest}"));
+                            }
+                        }
+                        crate::agent_connect::CommandMode::Absolute => {
+                            if windows {
+                                crate::insights::windows_hook_handler(hook, &binary_str, rest)?;
+                            } else {
+                                hook["command"] = json!(format!("{quoted} {rest}"));
+                            }
+                        }
+                    }
+                    if event == "SessionEnd" {
+                        hook["timeout"] = json!(SESSION_END_TIMEOUT_SECS);
+                    }
+                    rewritten += 1;
+                }
+            }
+        }
+        if rewritten == 0 {
+            return Err(format!(
+                "no {event} hook in the plugin manifest runs {HOOK_NAME}"
+            ));
+        }
+        out.insert(event.clone(), groups);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Extracts the leading executable token from a hook `command` string,
+/// unquoting a leading POSIX single-quoted or double-quoted path.
+fn leading_command_token(command: &str) -> &str {
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return &rest[..end];
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+    }
+    // Windows exec form stores the raw path verbatim in `command` (possibly with
+    // spaces, no args in `command`). Check whether the whole trimmed string ends
+    // in a known binary name before splitting on whitespace.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("waylode-hook.exe")
+        || lower.ends_with("gitpulse-hook.exe")
+        || lower.ends_with("/waylode-hook")
+        || lower.ends_with("/gitpulse-hook")
+    {
+        return trimmed;
+    }
+    trimmed.split_whitespace().next().unwrap_or("")
+}
+
+/// Returns `true` if `command` invokes `waylode-hook` or legacy `gitpulse-hook`
+/// (bare, absolute path, POSIX-quoted, Windows `.exe`, or wrapped by the
+/// worktree launcher). Foreign hooks always return `false`.
+pub fn is_waylode_hook_command(command: &str) -> bool {
+    let (bare, _) = crate::hooks::worktree::strip_launcher(command);
+    let token = leading_command_token(bare);
+    let file_name = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "waylode-hook" | "waylode-hook.exe" | "gitpulse-hook" | "gitpulse-hook.exe"
+    )
+}
+
+fn is_waylode_hook_entry(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_waylode_hook_command)
+}
+
+/// Summary of a `settings.json` hook install/upgrade or uninstall operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsHookChange {
+    pub path: PathBuf,
+    pub changed: bool,
+    pub migrated_legacy: usize,
+    pub removed: usize,
+    pub events_written: usize,
+}
+
+fn read_settings_object_checked(path: &Path) -> Result<Map<String, Value>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to edit symlinked settings file {}",
+            path.display()
+        )),
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "refusing to edit non-file settings path {}",
+            path.display()
+        )),
+        Ok(_) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            if raw.trim().is_empty() {
+                return Ok(Map::new());
+            }
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+            val.as_object()
+                .cloned()
+                .ok_or_else(|| format!("{} must contain a top-level JSON object", path.display()))
+        }
+        Err(e) => Err(format!("could not inspect {}: {e}", path.display())),
+    }
+}
+
+fn write_settings_object_atomic(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let serialized = serde_json::to_string_pretty(&Value::Object(root.clone()))
+        .map_err(|e| format!("could not serialize settings JSON: {e}"))?
+        + "\n";
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{file_name}.waylode-tmp-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, serialized)
+        .map_err(|e| format!("could not write temporary file {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("could not replace {}: {e}", path.display())
+    })
+}
+
+/// Strips all Waylode-owned hooks from an existing `hooks` JSON object while
+/// leaving every foreign user hook untouched. Returns the number of Waylode
+/// hook handlers removed.
+fn strip_waylode_hooks(hooks_obj: &mut Map<String, Value>) -> usize {
+    let mut removed = 0usize;
+    let event_keys: Vec<String> = hooks_obj.keys().cloned().collect();
+    for event in event_keys {
+        let Some(groups) = hooks_obj.get_mut(&event).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for group in groups.iter_mut() {
+            if let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = list.len();
+                list.retain(|h| !is_waylode_hook_entry(h));
+                removed += before - list.len();
+            }
+        }
+        groups.retain(|group| {
+            group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|list| !list.is_empty())
+        });
+        if groups.is_empty() {
+            hooks_obj.remove(&event);
+        }
+    }
+    removed
+}
+
+/// Installs or upgrades Waylode hooks in `settings_path` (`settings.json`).
+///
+/// Existing non-Waylode hooks and all other top-level keys are preserved
+/// verbatim. Any prior Waylode/GitPulse hook entries (including legacy
+/// absolute-path entries) are replaced cleanly without duplicates. Refuses
+/// symlinked or malformed JSON files fail-closed.
+pub fn merge_settings_hooks_in_file(
+    settings_path: &Path,
+    new_hooks: &Value,
+    dry_run: bool,
+) -> Result<SettingsHookChange, String> {
+    let new_map = new_hooks
+        .as_object()
+        .ok_or("new_hooks must be a JSON object")?;
+    let original = read_settings_object_checked(settings_path)?;
+    let mut updated = original.clone();
+
+    let mut hooks_map = match updated.get("hooks") {
+        None => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(format!(
+                "{} has a non-object `hooks` field; refusing to overwrite",
+                settings_path.display()
+            ));
+        }
+    };
+
+    let migrated_legacy = strip_waylode_hooks(&mut hooks_map);
+    let merged = merge_hooks(
+        Some(&Value::Object(hooks_map)),
+        Value::Object(new_map.clone()),
+    );
+    updated.insert("hooks".to_owned(), merged);
+
+    let changed = updated != original || !settings_path.exists();
+    if changed && !dry_run {
+        write_settings_object_atomic(settings_path, &updated)?;
+    }
+    Ok(SettingsHookChange {
+        path: settings_path.to_path_buf(),
+        changed,
+        migrated_legacy,
+        removed: 0,
+        events_written: new_map.len(),
+    })
+}
+
+/// Removes all Waylode/GitPulse hooks from `settings_path` (`settings.json`),
+/// preserving every foreign user hook and every other top-level setting.
+pub fn remove_waylode_hooks_from_settings(
+    settings_path: &Path,
+    dry_run: bool,
+) -> Result<SettingsHookChange, String> {
+    if matches!(
+        std::fs::symlink_metadata(settings_path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(SettingsHookChange {
+            path: settings_path.to_path_buf(),
+            changed: false,
+            migrated_legacy: 0,
+            removed: 0,
+            events_written: 0,
+        });
+    }
+    let original = read_settings_object_checked(settings_path)?;
+    let mut updated = original.clone();
+    let mut removed = 0usize;
+    if let Some(hooks_val) = updated.get_mut("hooks") {
+        let Some(hooks_map) = hooks_val.as_object_mut() else {
+            return Err(format!(
+                "{} has a non-object `hooks` field; refusing to edit",
+                settings_path.display()
+            ));
+        };
+        removed = strip_waylode_hooks(hooks_map);
+        if hooks_map.is_empty() {
+            updated.remove("hooks");
+        }
+    }
+    let changed = updated != original;
+    if changed && !dry_run {
+        write_settings_object_atomic(settings_path, &updated)?;
+    }
+    Ok(SettingsHookChange {
+        path: settings_path.to_path_buf(),
+        changed,
+        migrated_legacy: 0,
+        removed,
+        events_written: 0,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod notify_tests;
 
@@ -1090,5 +1425,112 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn radar_settings_hooks_portable_emits_bare_commands_with_zero_host_prefixes() {
+        let binary = Path::new("/Users/alice/Waylode.app/Contents/MacOS/waylode-hook");
+        let hooks =
+            radar_settings_hooks_for(binary, false, crate::agent_connect::CommandMode::Portable)
+                .unwrap();
+        let serialized = serde_json::to_string(&hooks).unwrap();
+        assert!(
+            !serialized.contains("/Users/alice"),
+            "portable hooks must not contain host paths: {serialized}"
+        );
+        assert!(
+            !serialized.contains("CLAUDE_PLUGIN_ROOT"),
+            "portable hooks must strip plugin launcher wrapper: {serialized}"
+        );
+        for (event, groups) in hooks.as_object().unwrap() {
+            for group in groups.as_array().unwrap() {
+                for handler in group["hooks"].as_array().unwrap() {
+                    let cmd = handler["command"].as_str().unwrap();
+                    assert!(
+                        cmd.starts_with("waylode-hook "),
+                        "{event} handler must be bare waylode-hook: {cmd}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            hooks["WorktreeCreate"][0]["hooks"][0]["command"],
+            "waylode-hook worktree-create"
+        );
+        assert_eq!(
+            hooks["WorktreeRemove"][0]["hooks"][0]["command"],
+            "waylode-hook worktree-remove"
+        );
+    }
+
+    #[test]
+    fn radar_settings_hooks_absolute_embeds_quoted_binary_path() {
+        let binary = Path::new("/Applications/Waylode App.app/Contents/MacOS/waylode-hook");
+        let hooks =
+            radar_settings_hooks_for(binary, false, crate::agent_connect::CommandMode::Absolute)
+                .unwrap();
+        let cmd = hooks["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            cmd,
+            "'/Applications/Waylode App.app/Contents/MacOS/waylode-hook' collision-guard"
+        );
+    }
+
+    #[test]
+    fn merge_and_remove_settings_hooks_preserve_foreign_hooks_and_migrate_legacy() {
+        let dir = temp("merge-remove");
+        let settings_path = dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "^Bash$",
+                            "hooks": [
+                                {"type": "command", "command": "/usr/local/bin/my-linter check"},
+                                {"type": "command", "command": "'/Applications/Waylode.app/Contents/MacOS/waylode-hook' command-gate", "timeout": 10}
+                            ]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let binary = Path::new("/Applications/Waylode.app/Contents/MacOS/waylode-hook");
+        let portable =
+            radar_settings_hooks_for(binary, false, crate::agent_connect::CommandMode::Portable)
+                .unwrap();
+        let change = merge_settings_hooks_in_file(&settings_path, &portable, false).unwrap();
+        assert!(change.changed);
+        assert_eq!(change.migrated_legacy, 1);
+
+        let after_install: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(after_install["theme"], "dark");
+        let serialized = serde_json::to_string(&after_install).unwrap();
+        assert!(serialized.contains("/usr/local/bin/my-linter check"));
+        assert!(!serialized.contains("/Applications/Waylode.app"));
+        assert!(serialized.contains("waylode-hook command-gate"));
+
+        // Second install is idempotent.
+        let second = merge_settings_hooks_in_file(&settings_path, &portable, false).unwrap();
+        assert!(!second.changed);
+
+        // Uninstall removes Waylode hooks and preserves the foreign linter hook.
+        let rm = remove_waylode_hooks_from_settings(&settings_path, false).unwrap();
+        assert!(rm.changed);
+        assert!(rm.removed > 0);
+        let after_remove: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(after_remove["theme"], "dark");
+        let serialized_rm = serde_json::to_string(&after_remove).unwrap();
+        assert!(serialized_rm.contains("/usr/local/bin/my-linter check"));
+        assert!(!serialized_rm.contains("waylode-hook"));
     }
 }

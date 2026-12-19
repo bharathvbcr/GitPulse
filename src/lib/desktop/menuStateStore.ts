@@ -1,14 +1,14 @@
 import { get, readable, writable } from "svelte/store";
 import { repoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore, type InterfacePrefs } from "../stores/interfaceStore";
+import { keymapStore } from "../stores/keymapStore";
 import { themeStore, type ThemePreference } from "../stores/themeStore";
-import { updateCheckInFlight } from "../updates/updateCheck";
+import { updateCheckInFlight } from "../updates/repoUrl";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { featureStore } from "../features/featureStore";
 import { hostPlatform } from "../stores/platformStore";
-import { keymapStore } from "../stores/keymapStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
 import { expandedStacks } from "../repos/stackState";
@@ -49,6 +49,7 @@ function computeMenuState(
   inboxThreads: readonly AgentInboxThread[],
   disabledFeatures: readonly string[],
   os: HostOS,
+  globalKeys: Readonly<Record<string, string>>,
 ): MenuState {
   const agentProjection = projectMenuAgentState(
     sessions,
@@ -73,6 +74,7 @@ function computeMenuState(
     agentProjection,
     disabledFeatures,
     os,
+    globalKeys,
   );
   const { state, problem } = sendableMenuState(built);
   if (problem !== null && !reported.has(problem)) {
@@ -96,6 +98,7 @@ const INITIAL_MENU_STATE: MenuState = fallbackMenuState({
     undefined,
     undefined,
     get(hostPlatform).os,
+    keymapStore.getState().keys.global,
   ),
 });
 
@@ -139,10 +142,11 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   let started = false;
   let disabledFeatures: readonly string[] = get(featureStore).disabled;
   let os: HostOS = get(hostPlatform).os;
+  let globalKeys: Readonly<Record<string, string>> = keymapStore.getState().keys.global;
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os));
+    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os, globalKeys));
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -231,7 +235,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     terminalSessions.subscribe((value) => { records = value; publish(); }),
     featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
     hostPlatform.subscribe((value) => { os = value.os; publish(); }),
-    keymapStore.subscribe(() => publish()),
+    keymapStore.subscribe((value) => { globalKeys = value.keys.global; publish(); }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),

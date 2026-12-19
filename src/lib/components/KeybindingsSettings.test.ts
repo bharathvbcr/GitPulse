@@ -54,10 +54,10 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
 
     // ShortcutsModal reflects custom rebind
     const modal = render(ShortcutsModal, { props: { isOpen: true } });
-    expect(modal.body).toContain("Open Command Palette");
-    expect(modal.body).toContain(">J<");
-    expect(modal.body).toContain("Stage all changes");
-    expect(modal.body).toContain("Create new branch");
+    expect(modal.body).toContain("Command palette");
+    expect(modal.body).toContain("Shift+J");
+    expect(modal.body).toContain("Stage file");
+    expect(modal.body).toContain("Create branch");
 
     // Command palette catalog reflects custom rebind
     const commands = buildCommands(get(repoStore), () => {});
@@ -79,6 +79,7 @@ describe("KeybindingsSettings & unified shortcut sync", () => {
       undefined,
       [],
       "windows",
+      keymapStore.getState().keys.global,
     );
     expect(menu.accelerators?.["tab-code"]).toBe("Ctrl+Shift+8");
   });

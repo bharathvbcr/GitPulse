@@ -16,8 +16,6 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
-  import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
@@ -64,7 +62,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { elementHidden, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -78,6 +76,10 @@
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
+  // Idle shedding, resource budgets, update checks, GitHub alert scans, and
+  // window geometry persistence all start after first paint so they stay out
+  // of the startup entry chunk (lazyChunks.test.ts).
+  const loadPostMountBoot = () => import("./lib/boot/postMountBoot");
   // The action table imports the palette's stores and icons; loading it on first
   // use keeps it out of the entry chunk (lazyChunks.test.ts).
   const loadActionRegistry = () => import("./lib/palette/actionRegistry");
@@ -99,7 +101,7 @@
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
-    refreshToolsStatus,
+    seedToolConfig,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -116,13 +118,8 @@
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
-  import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
-  import {
-    startIdleShedder,
-    stopIdleShedder,
-    waitForBootListeners,
-    type WakePayload,
-  } from "./lib/runtime/idleShedderWiring";
+  import { waitForBootListeners } from "./lib/runtime/bootListeners";
+  import type { WakePayload } from "./lib/runtime/idleShedderWiring";
 
   // Views the app does not need to start. Each becomes its own chunk, so
   // opening a repository no longer parses the coverage, health, storage,
@@ -190,18 +187,16 @@
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
+  import { fetchBootSnapshot, type BootSnapshot } from "./lib/boot/bootSnapshot";
+  import { markMainReady } from "./lib/boot/bootReady";
+  import { seedHostPlatform } from "./lib/stores/platformStore";
+  import {
+    ensureHarnessProbed,
+    ensureToolsStatusProbed,
+    schedulePostReadyIdle,
+  } from "./lib/boot/postReady";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
-  import {
-    REPOSITORY_URL,
-    checkForAppUpdate,
-    createRecheckGate,
-    describeUpdateCheck,
-    maybeNotifyUpdate,
-  } from "./lib/updates/updateCheck";
-  import {
-    loadGithubAlerts,
-    maybeNotifyGithubAlerts,
-  } from "./lib/health/githubAlerts";
+  import { REPOSITORY_URL } from "./lib/updates/repoUrl";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -209,24 +204,19 @@
   import { applyTabWidth } from "./lib/ui/codeDisplay";
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
-  import { installWindowStatePersistence } from "./lib/desktop/windowState";
-  import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
+  import { askChoice, askConfirm, askText, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
-  import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
   import type { WorktreeInfo } from "./lib/branches/types";
   import {
-    KEY_ACTION_BY_ID,
-    canonicalAction,
     dispatchKeymapSurfaceAction,
     keymapStore,
-    normalizeChord,
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
   import { initKeybindingsBridge } from "./lib/keyboard/keybindingsBridge";
@@ -253,6 +243,7 @@
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSetting = $state<string | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -291,13 +282,20 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId, setting?: string) {
+    ensureToolsStatusProbed();
+    const normalizedSetting = typeof setting === "string" && setting.length > 0 ? setting : null;
     requestedSettingsSection = section;
+    requestedSettingsSetting = normalizedSetting;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", {
+        detail: normalizedSetting ? { section, setting: normalizedSetting } : { section },
+      }),
+    );
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -730,18 +728,24 @@
       warmLazyChunks();
     }
 
-    startIdleShedder({
-      hasOpenModal: () =>
-        isRebaseModalOpen ||
-        isCloneModalOpen ||
-        isSettingsModalOpen ||
-        isShortcutsOpen ||
-        isDiagnosticsOpen ||
-        isBranchCleanupOpen ||
-        get(setupWizard).open,
-      onFlushBeforeHibernate: flushBeforeExit,
-    });
-    track(() => stopIdleShedder());
+    void loadPostMountBoot()
+      .then(({ startPostMountBoot }) => {
+        if (listeners.disposed) return;
+        startPostMountBoot({
+          track,
+          isDisposed: () => listeners.disposed,
+          hasOpenModal: () =>
+            isRebaseModalOpen ||
+            isCloneModalOpen ||
+            isSettingsModalOpen ||
+            isShortcutsOpen ||
+            isDiagnosticsOpen ||
+            isBranchCleanupOpen ||
+            get(setupWizard).open,
+          onFlushBeforeHibernate: flushBeforeExit,
+        });
+      })
+      .catch((error) => diagnostics.warn("boot:post-mount", error));
 
     track(installBackgroundScope({
       subscribe: repoStore.subscribe,
@@ -802,15 +806,17 @@
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
-    // unknown `git switch`. A probe shed under load says nothing either way
-    // and is not reported as a problem.
-    void repoStore.gitPreflight().then(
-      (preflight) => {
-        const problem = preflightProblem(preflight);
-        if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
-      },
-      (error) => diagnostics.warn("boot:git-preflight", error),
-    );
+    // unknown `git switch`. Deferred until after `cmd_main_ready` so spawning
+    // `git --version` does not contend with cold-launch first paint.
+    const runDeferredGitPreflight = () => {
+      void repoStore.gitPreflight().then(
+        (preflight) => {
+          const problem = preflightProblem(preflight);
+          if (problem && !listeners.disposed) toastStore.error(problem, undefined, 0);
+        },
+        (error) => diagnostics.warn("boot:git-preflight", error),
+      );
+    };
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
     // File-backed keybindings (~/.config/waylode/keybindings.json) with live reload & localStorage fallback.
@@ -837,12 +843,15 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
       const typed = section as SettingsSectionId;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
       requestedSettingsSection = typed;
+      requestedSettingsSetting = setting;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(typed, setting ?? undefined);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -855,11 +864,12 @@
     track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
     window.addEventListener("gitpulse:rebase", openRebaseDialog);
     track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
-    const openToolsSetup = () => openSetupWizard("devmap", "explain");
+    const openToolsSetup = () => {
+      ensureToolsStatusProbed();
+      openSetupWizard("devmap", "explain");
+    };
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -960,9 +970,97 @@
         case "diff.prev_hunk":
         case "diff.stage_line":
         case "diff.unstage_line":
+        case "git.stage_hunk":
+        case "git.unstage_hunk":
+        case "git.graph_next":
+        case "git.graph_prev":
         case "code.goto_definition":
           if (dispatchKeymapSurfaceAction(action)) return true;
           return fromLeader;
+        case "git.stage_file": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            void repoStore.stageFile(filePath);
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.unstage_file": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            void repoStore.unstageFile(filePath);
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.discard_changes": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            const target = repoStore.captureTarget();
+            void askConfirm({
+              title: "Discard changes",
+              message: `Discard all uncommitted changes to ${filePath}? This cannot be undone.`,
+              confirmLabel: "Discard changes",
+            }).then((confirmed) => {
+              if (confirmed) void repoStore.discardChanges(filePath, target);
+            });
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.quick_commit":
+          if (!$repoStore.currentPath) return fromLeader;
+          void import("./lib/commit/quickCommit").then(({ promptQuickCommit }) => promptQuickCommit());
+          return true;
+        case "git.amend_commit":
+          if (!$repoStore.currentPath) return fromLeader;
+          repoStore.setAmending(!$repoStore.isAmending);
+          toastStore.info($repoStore.isAmending ? "Amend commit mode enabled." : "Amend commit mode disabled.");
+          return true;
+        case "git.fetch":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.fetch();
+          return true;
+        case "git.pull":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.pull();
+          return true;
+        case "git.push":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.push();
+          return true;
+        case "git.stash_save":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.stashSave();
+          return true;
+        case "git.stash_pop":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.stashPop();
+          return true;
+        case "git.create_branch": {
+          if (!$repoStore.currentPath) return fromLeader;
+          const target = repoStore.captureTarget();
+          void askText({
+            title: "Create branch",
+            message: "New branch name",
+            placeholder: "feat/name",
+            confirmLabel: "Create",
+          }).then((name) => {
+            if (name?.trim()) void repoStore.createBranch(name.trim(), undefined, target);
+          });
+          return true;
+        }
+        case "git.checkout_branch":
+          if (!$repoStore.currentPath) return fromLeader;
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          openCommandPalette();
+          void tick().then(() => {
+            window.dispatchEvent(new CustomEvent("gitpulse:palette", { detail: { initialQuery: "@" } }));
+          });
+          return true;
         // These three go through the action registry, the owner of their
         // spec 005 gates: a leader stroke must not open a surface or the dock
         // that Settings turned off or hid.
@@ -994,17 +1092,15 @@
         case "zen.toggle":
           interfaceStore.toggleZenMode();
           return true;
-        case "search.find":
-          if (
-            fieldOwnsFindChord({
-              hasRepository: Boolean($repoStore.currentPath),
-              defaultPrevented: false,
-            })
-          ) {
-            focusPageSearch();
-            return true;
-          }
-          return false;
+        case "zoom.in":
+          interfaceStore.zoomIn();
+          return true;
+        case "zoom.out":
+          interfaceStore.zoomOut();
+          return true;
+        case "zoom.reset":
+          interfaceStore.resetZoom();
+          return true;
         case "view.work":
         case "view.code":
         case "view.history":
@@ -1016,109 +1112,8 @@
             repoStore.setActiveTab(tab);
             return true;
           }
-          return false;
+          return fromLeader;
         }
-        case "git.refresh":
-          if ($repoStore.currentPath) {
-            void repoStore.refresh();
-            return true;
-          }
-          return false;
-        case "git.stage_all":
-          if ($repoStore.currentPath) {
-            void repoStore.stageAll();
-            return true;
-          }
-          return false;
-        case "git.unstage_all":
-          if ($repoStore.currentPath) {
-            void repoStore.unstageAll();
-            return true;
-          }
-          return false;
-        case "git.commit":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          if ($repoStore.currentPath) {
-            void import("./lib/commit/quickCommit").then(({ promptQuickCommit }) => promptQuickCommit());
-            return true;
-          }
-          return false;
-        case "git.amend":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          if ($repoStore.currentPath) {
-            interfaceStore.setGlobalSurface("repository");
-            repoStore.setActiveTab("work");
-            return true;
-          }
-          return false;
-        case "git.discard":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          return fromLeader;
-        case "git.fetch":
-          if ($repoStore.currentPath) {
-            void repoStore.fetch();
-            return true;
-          }
-          return false;
-        case "git.pull":
-          if ($repoStore.currentPath && $repoStore.currentBranch) {
-            void repoStore.pull();
-            return true;
-          }
-          return false;
-        case "git.push":
-          if ($repoStore.currentPath && $repoStore.currentBranch) {
-            void repoStore.push();
-            return true;
-          }
-          return false;
-        case "git.stash_save":
-          if ($repoStore.currentPath) {
-            void repoStore.stashSave();
-            return true;
-          }
-          return false;
-        case "git.stash_pop":
-          if ($repoStore.currentPath) {
-            void repoStore.stashPop();
-            return true;
-          }
-          return false;
-        case "git.branch_create":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          if ($repoStore.currentPath) {
-            void import("./lib/stores/modalStore").then(async ({ askText }) => {
-              const name = await askText({
-                title: "Create branch",
-                message: "New branch name",
-                placeholder: "feat/name",
-                confirmLabel: "Create",
-              });
-              if (name?.trim()) await repoStore.createBranch(name.trim());
-            });
-            return true;
-          }
-          return false;
-        case "git.branch_checkout":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          if ($repoStore.currentPath) {
-            openCommandPalette();
-            return true;
-          }
-          return false;
-        case "git.graph_next":
-        case "git.graph_prev":
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          return fromLeader;
-        case "zoom.in":
-          interfaceStore.zoomIn();
-          return true;
-        case "zoom.out":
-          interfaceStore.zoomOut();
-          return true;
-        case "zoom.reset":
-          interfaceStore.resetZoom();
-          return true;
         default:
           return false;
       }
@@ -1130,14 +1125,13 @@
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
-      const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        const leaderAction = keymapStore.resolveLeaderStroke(e, os);
+        const leaderAction = keymapStore.resolveLeaderStroke(e);
         if (leaderAction) dispatchKeyAction(leaderAction, true);
         return;
       }
@@ -1152,7 +1146,7 @@
 
       if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (appBracketPrefix) {
-          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global", os);
+          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global");
           if (seqHit?.kind === "unbound") {
             appBracketPrefix = null;
             e.preventDefault();
@@ -1179,56 +1173,47 @@
         appBracketPrefix = null;
       }
 
-      // Unified keymap resolution: honors file-backed keybindings.json, Settings
-      // rebinds, platform overrides, and explicit unbinds for every action.
-      const activeScope =
-        !isInput && $repoStore.currentPath && $repoStore.activeTab === "history"
-          ? ("view:history" as const)
-          : ("global" as const);
-      const keymapHit = keymapStore.resolve(e, activeScope, macos, os);
+      // Single unified keymap resolution: handles all global bindings, Settings
+      // rebinds, unbinds, allowInInput rules, and spec 005 feature gates.
+      const keymapHit = keymapStore.resolveGlobal(e, {
+        isInput: Boolean(isInput),
+        mac: macos,
+        disabledFeatures,
+      });
       if (keymapHit?.kind === "unbound") {
-        if (!isInput) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-      } else if (keymapHit?.kind === "action") {
-        const desc = KEY_ACTION_BY_ID.get(keymapHit.action);
-        const inputAllowed = !isInput || Boolean(desc?.allowInInput);
-        const featureAllowed =
-          !desc?.feature || featureReason(desc.feature, disabledFeatures) === undefined;
-        if (inputAllowed && featureAllowed && !isImeComposition(e)) {
-          if (keymapHit.action === "palette.open" && paletteMounted) {
-            // Let the mounted palette handle its own toggle shortcut.
-          } else if (dispatchKeyAction(keymapHit.action)) {
-            e.preventDefault();
-            return;
-          }
-        }
+        e.preventDefault();
+        e.stopPropagation();
+        return;
       }
 
-      // Preserve lenient built-in defaults (e.g. Ctrl+= on macOS for zoom) only
-      // when that action still uses its default chord in keymapStore.
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
-        if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
-        const canonical = canonicalAction(b.id);
-        const boundChord = keymapStore.chordForAction(canonical, os);
-        if (!boundChord) return false;
-        const defaultChord = os === "macos" ? b.defaultMac : b.defaultOther;
-        if (normalizeChord(boundChord, macos) !== normalizeChord(defaultChord, macos)) {
-          return false;
-        }
-        return eventMatchesBinding(e, b, os);
-      });
-
-      if (matched) {
-        const canonical = canonicalAction(matched.id);
-        if (canonical === "palette.open" && paletteMounted) {
-          // Mounted palette owns its toggle shortcut.
-        } else if (dispatchKeyAction(canonical)) {
-          e.preventDefault();
-          return;
+      if (keymapHit?.kind === "action") {
+        switch (keymapHit.action) {
+          case "palette.open":
+            if (!paletteMounted) {
+              e.preventDefault();
+              openCommandPalette();
+              return;
+            }
+            break;
+          case "search.find":
+            if (
+              !isImeComposition(e) &&
+              fieldOwnsFindChord({
+                hasRepository: Boolean($repoStore.currentPath),
+                defaultPrevented: e.defaultPrevented,
+              })
+            ) {
+              e.preventDefault();
+              focusPageSearch();
+              return;
+            }
+            break;
+          default:
+            if (dispatchKeyAction(keymapHit.action)) {
+              e.preventDefault();
+              return;
+            }
+            break;
         }
       }
 
@@ -1269,21 +1254,7 @@
     window.addEventListener("keydown", handleGlobalKeydown);
     track(() => window.removeEventListener("keydown", handleGlobalKeydown));
 
-    // Window geometry is remembered like everything else about a session.
-    // Detached from runBootSequence: a slow monitor enumeration must not delay
-    // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
-      (dispose) => track(dispose),
-      (error) => diagnostics.warn("boot:window-state", error),
-    );
-
     if (isTauri()) {
-      loadModsBoot()
-        .then((boot) => boot.startMods(track, reportMods))
-        .catch((error) => {
-          diagnostics.warn("boot:mods", error);
-          reportMods(modsFailureMessage("start", error));
-        });
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -1310,6 +1281,7 @@
           if (outcome.ok) return;
           if (record.taskRunId) {
             try {
+              const { openTaskForRun } = await import("./lib/workbench/taskOpen");
               await openTaskForRun(record.taskRunId);
               return;
             } catch {
@@ -1324,6 +1296,7 @@
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
         try {
+          const { openTaskForRun } = await import("./lib/workbench/taskOpen");
           await openTaskForRun(runId);
           return;
         } catch {
@@ -1448,11 +1421,30 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    let featuresSeededFromSnapshot = false;
+    let toolConfigSeededFromSnapshot = false;
+    const applyBootSnapshot = (snapshot: BootSnapshot) => {
+      if (snapshot.features.ok && snapshot.features.data) {
+        featureStore.hydrate(snapshot.features.data);
+        featuresSeededFromSnapshot = true;
+      } else if (snapshot.features.error) {
+        featureStore.recordError(snapshot.features.error);
+      }
+      if (snapshot.toolConfig.ok && snapshot.toolConfig.data) {
+        seedToolConfig(snapshot.toolConfig.data);
+        toolConfigSeededFromSnapshot = true;
+      }
+      if (snapshot.windowState.ok && snapshot.windowState.data) {
+        seedHostPlatform(snapshot.windowState.data.hostPlatform);
+      }
+    };
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
+        bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
+        applyBootSnapshot,
         takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreWorkspace: () => repoStore.restoreWorkspace({ deferBackground: true }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
@@ -1508,11 +1500,12 @@
     );
 
     // The action journal follows the durable ledger rather than accumulating
-    // in memory. Every guarded mutation announces its cursor; the store pages
-    // from where it left off, so a missed notification costs nothing.
+    // in memory. Every guarded mutation announces its cursor; active repos
+    // debounce into a combined sync while inactive repos are marked dirty and
+    // catch up lazily on tab focus.
     const ledgerListenReady = listen<LedgerAppended>("ledger-appended", (event) => {
       const path = event.payload?.repo_path;
-      if (path) void harnessStore.syncLedger(path);
+      if (path) harnessStore.onLedgerAppended(path);
     }).then(
       // `track` takes the unlisten, not the promise of one. Routing it through
       // the tracker is what makes a listener that resolves *after* teardown
@@ -1530,6 +1523,32 @@
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),
     );
+
+    const schedulePostReadyWork = () => {
+      if (listeners.disposed) return;
+      markMainReady();
+      void repoStore.hydrateBackgroundTabs();
+      runDeferredGitPreflight();
+      if (!toolConfigSeededFromSnapshot) void refreshToolConfig();
+      if (!featuresSeededFromSnapshot) void featureStore.load();
+      if (isTauri()) {
+        loadModsBoot()
+          .then((boot) => {
+            if (!listeners.disposed) boot.startMods(track, reportMods);
+          })
+          .catch((error) => {
+            diagnostics.warn("boot:mods", error);
+            reportMods(modsFailureMessage("start", error));
+          });
+      }
+      track(
+        schedulePostReadyIdle(() => {
+          if (listeners.disposed) return;
+          ensureHarnessProbed();
+          ensureToolsStatusProbed();
+        }),
+      );
+    };
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
@@ -1551,155 +1570,19 @@
         })
         .then(() => {
           clearWakeSkeletonHint();
+          schedulePostReadyWork();
         })
         .catch((error) => {
           clearWakeSkeletonHint();
           diagnostics.warn("boot:main-ready", error);
+          schedulePostReadyWork();
         });
     } else {
       clearWakeSkeletonHint();
+      void bootPromise.finally(() => {
+        schedulePostReadyWork();
+      });
     }
-
-    // GitHub Dependabot / code scanning at repository open. Detached from
-    // boot the same way as the release check: a slow `gh api` must not delay
-    // workspace restore. Preference off means no request at all.
-    //
-    // The scan belongs to Insights → Health, so it also needs that section on
-    // (Settings → Features). It waits for Rust's answer so a stale last-known
-    // copy cannot start a request the user turned off.
-    void featureStore.load();
-    const githubScanWanted = () => {
-      const features = get(featureStore);
-      return (
-        get(interfaceStore).autoScanGithubAlerts &&
-        (features.loaded || features.error !== null) &&
-        !sectionDisabled("insights", "health", features.disabled)
-      );
-    };
-    let githubScanPath = "";
-    const notifiedGithub = new Map<string, string>();
-    const scanGithubAlerts = (path: string) => {
-      void maybeNotifyGithubAlerts({
-        repoPath: path,
-        enabled: githubScanWanted(),
-        load: loadGithubAlerts,
-        notified: notifiedGithub,
-        notify: (_snapshot, message) => {
-          toastStore.warning(
-            message,
-            {
-              label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
-            },
-            12_000,
-          );
-        },
-        onError: (message) => diagnostics.warn("github-alerts:check", message),
-      });
-    };
-    track(
-      repoStore.subscribe((state) => {
-        const path = state.currentPath;
-        if (!path || path === githubScanPath) return;
-        githubScanPath = path;
-        scanGithubAlerts(path);
-      }),
-    );
-    // Turning the setting on for a repository that is already open has to
-    // scan too: repoStore will not fire again until the path changes.
-    let githubAlertsEnabled = githubScanWanted();
-    const reconsiderGithubScan = () => {
-      const enabled = githubScanWanted();
-      const turnedOn = enabled && !githubAlertsEnabled;
-      githubAlertsEnabled = enabled;
-      if (!turnedOn) return;
-      const path = get(repoStore).currentPath;
-      if (path) scanGithubAlerts(path);
-    };
-    track(interfaceStore.subscribe(reconsiderGithubScan));
-    track(featureStore.subscribe(reconsiderGithubScan));
-
-    // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
-    // the preference is off, so the default build never contacts the network
-    // about itself. Detached from the boot sequence deliberately: a slow or
-    // unreachable remote must not delay the workspace restoring.
-    const runBackgroundUpdateCheck = (bypassThrottle = false) => {
-      if (listeners.disposed) return;
-      const prefs = get(interfaceStore);
-      const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
-      const stillValid = () => {
-        if (listeners.disposed) return false;
-        const current = get(interfaceStore);
-        const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
-        return current.checkForUpdates && currentChannel === expectedChannel;
-      };
-      void maybeNotifyUpdate({
-        prefs: {
-          checkForUpdates: prefs.checkForUpdates,
-          lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
-          dismissedUpdateVersion: prefs.dismissedUpdateVersion,
-        },
-        now: Date.now(),
-        check: () => checkForAppUpdate(),
-        markChecked: (at) => {
-          if (stillValid()) interfaceStore.markUpdateChecked(at);
-        },
-        notify: (result) => {
-          if (!stillValid()) return;
-          toastStore.action(
-            describeUpdateCheck(result).message,
-            "View release",
-            async () => {
-              try {
-                await openExternal(result.releaseUrl);
-                // Dismiss only after the browser hand-off actually succeeds.
-                if (!listeners.disposed) {
-                  interfaceStore.dismissUpdateVersion(result.latestVersion);
-                }
-              } catch (err) {
-                diagnostics.warn("update:open", err);
-                toastStore.error(`Couldn't open release page. ${formatError(err)}`);
-                return false;
-              }
-            },
-            12000,
-          );
-        },
-        onError: (message) => {
-          if (!listeners.disposed) diagnostics.warn("update:check", message);
-        },
-      });
-    };
-
-    runBackgroundUpdateCheck();
-
-    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
-    let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
-    track(
-      interfaceStore.subscribe((prefs) => {
-        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
-        const channelChanged =
-          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
-        prevCheckForUpdates = prefs.checkForUpdates;
-        prevIncludeBetaUpdates = prefs.includeBetaUpdates;
-        if (turnedOn || channelChanged) {
-          runBackgroundUpdateCheck(channelChanged);
-        }
-      }),
-    );
-
-    // The adaptive timer stops while the window is in the background (hidden or
-    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
-    // period is kept here: a tick runs the check only once an hour has passed
-    // since the last one (a failed check does not burn the 24 h throttle, so
-    // without this an offline machine would retry every tick).
-    const updateRecheckDue = createRecheckGate(Date.now);
-    track(
-      createAdaptiveTimer(() => {
-        if (listeners.disposed || !updateRecheckDue()) return;
-        runBackgroundUpdateCheck();
-      }, 60_000),
-    );
 
     return () => {
       listeners.dispose();
@@ -2141,7 +2024,7 @@
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
     onPermissions={() => void openSettingsSection("permissions")}
-    onAgentSettings={() => void openSettingsSection("agents")}
+    onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}
     tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
@@ -2205,7 +2088,7 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, requestedSetting: requestedSettingsSetting, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; requestedSettingsSetting = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />

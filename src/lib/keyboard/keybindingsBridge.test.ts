@@ -76,13 +76,11 @@ describe("keybindingsBridge", () => {
     vi.unstubAllGlobals();
   });
 
-  it("migrates legacy interfaceStore overrides and falls back to localStorage in non-Tauri web previews", () => {
+  it("falls back to localStorage in non-Tauri web previews without invoking IPC", () => {
     mockIsTauri.mockReturnValue(false);
-    interfaceStore.setKeymapOverride("palette.open", "⌘J");
 
     const teardown = initKeybindingsBridge();
     expect(mockInvoke).not.toHaveBeenCalled();
-    expect(keymapStore.getState().keys.global["⌘J"]).toBe("palette.open");
 
     // Rebinding persists back to localStorage
     keymapStore.rebindAction("global", "git.fetch", "Alt+Shift+F");
@@ -91,7 +89,7 @@ describe("keybindingsBridge", () => {
     teardown();
   });
 
-  it("reads keybindings.json via Tauri, migrates legacy overrides once, and reacts to live watcher events", async () => {
+  it("reads keybindings.json via Tauri, migrates existing overrides once, and reacts to live watcher events", async () => {
     mockIsTauri.mockReturnValue(true);
     let listenerCb: ((ev: { payload: UserConfigSnapshot }) => void) | undefined;
     mockListen.mockImplementation(
@@ -103,7 +101,7 @@ describe("keybindingsBridge", () => {
       },
     );
 
-    interfaceStore.setKeymapOverride("palette.open", "⌘J");
+    keymapStore.rebindAction("global", "palette.open", "CmdOrCtrl+J");
 
     mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "cmd_keybindings_read") {
@@ -139,7 +137,7 @@ describe("keybindingsBridge", () => {
     const writeCall = mockInvoke.mock.calls.find(([cmd]) => cmd === "cmd_keybindings_write");
     expect(writeCall).toBeDefined();
     const writtenKeys = (writeCall?.[1] as { keys: UserKeysConfig }).keys;
-    expect(writtenKeys.global["⌘J"]).toBe("palette.open");
+    expect(writtenKeys.global["CmdOrCtrl+J"]).toBe("palette.open");
 
     // Live filesystem reload event updates keymapStore immediately
     expect(listenerCb).toBeDefined();

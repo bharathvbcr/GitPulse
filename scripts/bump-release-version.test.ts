@@ -149,6 +149,7 @@ describe("bump-release-version", () => {
     const dir = await scratchRepo("beta-to-beta", "0.4.0-beta.1");
     const result = bumpReleaseVersion({ root: dir, version: "0.4.0-beta.2" });
     expect(result.ok).toBe(true);
+    if (!("channel" in result)) throw new Error(`the bump was refused: ${result.violations.join("; ")}`);
     expect(result.channel).toBe("beta");
     expect(result.wixVersion).toBe("0.4.0.2");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
@@ -178,6 +179,7 @@ describe("bump-release-version", () => {
       date: "2026-12-01",
     });
     expect(result.ok).toBe(true);
+    if (!("channel" in result)) throw new Error(`the bump was refused: ${result.violations.join("; ")}`);
     expect(result.channel).toBe("stable");
     expect(result.wixVersion).toBeNull();
     expect(result.bundleTargets).toBe("all");
@@ -199,6 +201,7 @@ describe("bump-release-version", () => {
     const dir = await scratchRepo("stable-to-beta", "0.4.0");
     const result = bumpReleaseVersion({ root: dir, version: "0.5.0-beta.1" });
     expect(result.ok).toBe(true);
+    if (!("channel" in result)) throw new Error(`the bump was refused: ${result.violations.join("; ")}`);
     expect(result.wixVersion).toBe("0.5.0.1");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
 

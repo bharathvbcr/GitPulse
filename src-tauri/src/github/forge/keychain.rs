@@ -27,6 +27,22 @@ pub(crate) fn load_non_interactive(
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
 
+    #[cfg(unix)]
+    if crate::cred_broker::is_configured() {
+        if !crate::cred_broker::is_authorized_reader() {
+            return Err("Forge token broker access is not authorized for this binary".to_string());
+        }
+        let Some(secret) = crate::cred_broker::fetch_forge_token(service, account)? else {
+            return Ok(None);
+        };
+        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
+        return if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Zeroizing::new(trimmed)))
+        };
+    }
+
     #[cfg(target_os = "macos")]
     {
         if crate::harness::login_keychain::refusal().is_some() {
@@ -61,6 +77,9 @@ pub(crate) fn load_non_interactive(
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        if let Some(secret) = crate::headless_credentials::read_forge_token(service, account)? {
+            return Ok(Some(secret));
+        }
         let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
             return Ok(None);
         };
@@ -98,5 +117,59 @@ pub(crate) fn load_non_interactive(
             Path::new(""),
         );
         Ok(None)
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn load_non_interactive_reads_headless_fd_and_0600_sealed_file_and_rejects_0644() {
+        let _guard = crate::test_support::env::env_serial();
+        crate::headless_credentials::reset_fd_secrets_for_test();
+        std::env::remove_var(crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV);
+        std::env::remove_var(crate::headless_credentials::CREDENTIALS_FILE_ENV);
+
+        // 1. FD-backed forge token works without secret-tool.
+        crate::headless_credentials::seed_fd_secrets_for_test(&[(
+            "dev.vbcr.waylode.forge:github",
+            "tok-fd-forge-secret-012345",
+        )]);
+        assert_eq!(
+            load_non_interactive("dev.vbcr.waylode.forge", "github")
+                .unwrap()
+                .map(|s| s.to_string()),
+            Some("tok-fd-forge-secret-012345".to_string())
+        );
+
+        // 2. Sealed 0600 file works without secret-tool.
+        crate::headless_credentials::reset_fd_secrets_for_test();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("forge.json");
+        std::fs::write(
+            &path,
+            r#"{"dev.vbcr.waylode.forge:gitlab":"tok-sealed-forge-secret-67890"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::env::set_var(
+            crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV,
+            &path,
+        );
+        assert_eq!(
+            load_non_interactive("dev.vbcr.waylode.forge", "gitlab")
+                .unwrap()
+                .map(|s| s.to_string()),
+            Some("tok-sealed-forge-secret-67890".to_string())
+        );
+
+        // 3. World-readable 0644 file fails closed.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_non_interactive("dev.vbcr.waylode.forge", "gitlab").is_err());
+
+        std::env::remove_var(crate::headless_credentials::FORGE_CREDENTIALS_FILE_ENV);
+        crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

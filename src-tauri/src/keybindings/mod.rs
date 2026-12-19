@@ -187,7 +187,11 @@ fn sanitize_escape_hatch(keys: &mut UserKeysConfig) -> bool {
         stripped |= strip_escape_hatch_from_map(view_map);
     }
     if let Some(platform) = keys.platform.as_mut() {
-        for os_over in [&mut platform.macos, &mut platform.windows, &mut platform.linux] {
+        for os_over in [
+            &mut platform.macos,
+            &mut platform.windows,
+            &mut platform.linux,
+        ] {
             if let Some(ov) = os_over.as_mut() {
                 if let Some(m) = ov.global.as_mut() {
                     stripped |= strip_escape_hatch_from_map(m);
@@ -251,9 +255,9 @@ pub fn validate_keybindings_json(raw: &str) -> KeybindingsValidationResult {
         ));
     }
     if let Some(ref preset) = keys.preset {
-        if preset != "default" && preset != "vim-triage" {
+        if preset != "default" && preset != "vim-triage" && preset != "git-keyboard" {
             errors.push(format!(
-                "Unknown keymap preset \"{preset}\" (expected \"default\" or \"vim-triage\")."
+                "Unknown keymap preset \"{preset}\" (expected \"default\", \"vim-triage\", or \"git-keyboard\")."
             ));
         }
     }
@@ -540,10 +544,7 @@ impl KeybindingsState {
     }
 
     #[cfg(feature = "gui")]
-    pub fn start_watcher<R: tauri::Runtime>(
-        &self,
-        app: tauri::AppHandle<R>,
-    ) -> Result<(), String> {
+    pub fn start_watcher<R: tauri::Runtime>(&self, app: tauri::AppHandle<R>) -> Result<(), String> {
         let dir = self.config_dir();
         let watcher = KeybindingsWatcher::start(app, dir, Arc::clone(&self.inner))?;
         let mut guard = self
@@ -624,8 +625,9 @@ impl KeybindingsWatcher {
 
                 loop {
                     let wait = if pending {
-                        let elapsed = last_event
-                            .map_or(Duration::ZERO, |t| Instant::now().saturating_duration_since(t));
+                        let elapsed = last_event.map_or(Duration::ZERO, |t| {
+                            Instant::now().saturating_duration_since(t)
+                        });
                         Some(quiet.saturating_sub(elapsed))
                     } else {
                         None
@@ -821,7 +823,9 @@ mod tests {
         let mut keys = UserKeysConfig::default();
         keys.global
             .insert("CmdOrCtrl+Shift+U".to_string(), "git.push".to_string());
-        state.write_keys(keys, false, false).expect("write through symlink");
+        state
+            .write_keys(keys, false, false)
+            .expect("write through symlink");
 
         assert!(
             fs::symlink_metadata(&link_path)

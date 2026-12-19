@@ -106,6 +106,9 @@ pub async fn cmd_unwatch_repo(
     state: State<'_, WatcherState>,
     repo_path: String,
 ) -> Result<(), IpcError> {
+    if let Ok(mut cache) = crate::graph::global_graph_cache().lock() {
+        cache.evict_repo(&repo_path);
+    }
     let watcher_state = state.inner().clone();
     off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
 }

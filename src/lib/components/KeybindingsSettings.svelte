@@ -21,6 +21,7 @@
     type KeymapPresetId,
   } from "../stores/keymapStore";
   import { validateKeybindingsJson } from "../keyboard/keybindingsBridge";
+  import { validateScopedRebind } from "../keyboard/keymapEditing";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -37,7 +38,7 @@
   } = $props();
 
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
-  let activeScope = $state<EditableScope>("global");
+  let selectedScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
 
@@ -47,8 +48,9 @@
   let importError = $state<string | null>(null);
 
   const PRESET_OPTIONS: readonly { value: KeymapPresetId; label: string; title: string }[] = [
-    { value: "default", label: "Default", title: "Standard Waylode keymap with full Git and triage chords" },
-    { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks and graph, gd definition, Space leader)" },
+    { value: "default", label: "Default", title: "Standard Waylode keymap with Git workflow and triage chords" },
+    { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks, gd definition, Space leader)" },
+    { value: "git-keyboard", label: "Git Keyboard", title: "Keyboard-first Git workflow preset (j/k commit graph, Git leader keys)" },
   ];
 
   const ALL_SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
@@ -93,8 +95,8 @@
   );
 
   const effectiveActiveScope = $derived<EditableScope>(
-    visibleScopeOptions.some((sc) => sc.value === activeScope)
-      ? activeScope
+    visibleScopeOptions.some((sc) => sc.value === selectedScope)
+      ? selectedScope
       : (visibleScopeOptions[0]?.value ?? "global"),
   );
 
@@ -107,6 +109,7 @@
     recordError = null;
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      recordError = null;
       return;
     }
     if (isEscapeHatchEvent(event)) {
@@ -115,6 +118,19 @@
     }
     if (scope === "leader") {
       if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const verdict = validateScopedRebind(
+          "leader",
+          actionId,
+          event.key,
+          $keymapStore.keys.leader,
+          $hostPlatform.os,
+          canonicalAction,
+        );
+        if (!verdict.ok) {
+          recordError = `${event.key} was not applied: ${verdict.reason}.`;
+          return;
+        }
+        recordError = null;
         keymapStore.rebindAction("leader", actionId, event.key);
         recordingAction = null;
       }
@@ -122,6 +138,19 @@
     }
     const chord = eventToConfigChord(event, isMacOS());
     if (!chord) return;
+    const verdict = validateScopedRebind(
+      scope,
+      actionId,
+      chord,
+      $keymapStore.keys[scope],
+      $hostPlatform.os,
+      canonicalAction,
+    );
+    if (!verdict.ok) {
+      recordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    recordError = null;
     keymapStore.rebindAction(scope, actionId, chord);
     recordingAction = null;
   }
@@ -201,7 +230,11 @@
           class="gp-btn"
           data-size="sm"
           data-testid="keybindings-reset-all"
-          onclick={() => keymapStore.resetToDefaults()}
+          onclick={() => {
+            keymapStore.resetToDefaults();
+            recordingAction = null;
+            recordError = null;
+          }}
         >
           <RotateCcw size={11} />
           <span>Reset keymap</span>
@@ -215,7 +248,11 @@
             ariaLabel="Keymap preset"
             options={PRESET_OPTIONS}
             value={$keymapStore.preset}
-            onselect={(preset) => keymapStore.applyPreset(preset)}
+            onselect={(preset) => {
+              keymapStore.applyPreset(preset);
+              recordingAction = null;
+              recordError = null;
+            }}
           />
         </div>
         <label class="flex flex-col gap-1 text-meta text-textMuted">
@@ -252,7 +289,6 @@
           </button>
         </div>
       {/if}
-
       {#if recordError}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
           <AlertTriangle size={13} class="shrink-0" />
@@ -278,10 +314,11 @@
             type="button"
             role="tab"
             aria-selected={effectiveActiveScope === sc.value}
+            data-testid="keybindings-scope-{sc.value}"
             class="gp-btn {effectiveActiveScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
             data-size="sm"
             onclick={() => {
-              activeScope = sc.value;
+              selectedScope = sc.value;
               recordingAction = null;
               recordError = null;
             }}

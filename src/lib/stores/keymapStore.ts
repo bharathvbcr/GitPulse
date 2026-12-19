@@ -1,9 +1,18 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import { featureReason } from "../features/clamp";
+import {
+  UNIFIED_ACTION_CATALOG,
+  acceptedKeymapOverrides,
+  chordToConfigChord,
+  eventMatchesLenientDefault,
+  findActionSpec,
+  type KeybindingSpec,
+} from "../keyboard/keymap";
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
-export type KeymapPresetId = "default" | "vim-triage";
+export type KeymapPresetId = "default" | "vim-triage" | "git-keyboard";
 export type KeymapPlatformId = "macos" | "windows" | "linux";
 
 export interface ScopedKeyOverrides {
@@ -32,7 +41,7 @@ export interface UserUiConfig {
 }
 
 export interface UserKeysConfig {
-  version: number;
+  version?: number;
   preset?: KeymapPresetId;
   leader_key?: string;
   global: Record<string, string>;
@@ -86,7 +95,7 @@ export interface KeyActionDescriptor {
   label: string;
   scope: "global" | "diff" | "terminal" | "tasks" | "leader";
   description: string;
-  category?: "Navigation" | "Workspace" | "Views" | "Appearance" | "Git" | "Diff" | "Agents";
+  category?: KeybindingSpec["category"];
   allowInInput?: boolean;
   feature?: string;
   nativeMenuId?: string;
@@ -98,61 +107,18 @@ export const UNBIND_VALUE = "unbind";
 
 const STORAGE_KEY = "waylode.keymap.v1";
 
-/** Canonical unified action catalog shown in Settings Keybindings Editor, ShortcutsModal & LeaderHud. */
-export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
-  // Navigation & Workspace
-  { id: "palette.open", label: "Command palette", scope: "global", category: "Navigation", description: "Open command palette", allowInInput: true },
-  { id: "shortcuts.open", label: "Keyboard shortcuts", scope: "global", category: "Navigation", description: "Open shortcuts sheet", allowInInput: true },
-  { id: "settings.open", label: "Settings", scope: "global", category: "Workspace", description: "Open Settings modal", allowInInput: true },
-  { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", category: "Workspace", description: "Show or hide terminal dock", allowInInput: true, feature: "hide:terminal" },
-  { id: "search.find", label: "Find in Page / Commit Search", scope: "global", category: "Navigation", description: "Search commits, open file, or diff", allowInInput: true },
-  { id: "zen.toggle", label: "Toggle Zen Mode", scope: "global", category: "Appearance", description: "Toggle distraction-free Zen mode" },
-  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", category: "Workspace", description: "Hide secondary views and focus Work + Mavi + Dock" },
-  // Views & Surfaces
-  { id: "agents.open", label: "Open Agents", scope: "global", category: "Views", description: "Open Agents surface", feature: "surface:agents" },
-  { id: "fleet.open", label: "Open Fleet", scope: "global", category: "Views", description: "Open Fleet surface", feature: "surface:fleet" },
-  { id: "view.work", label: "Open Work", scope: "global", category: "Views", description: "Switch to Work view", feature: "view:work", nativeMenuId: "tab-work" },
-  { id: "view.code", label: "Open Code", scope: "global", category: "Views", description: "Switch to Code view", feature: "view:code", nativeMenuId: "tab-code" },
-  { id: "view.history", label: "Open History", scope: "global", category: "Views", description: "Switch to History view", feature: "view:history", nativeMenuId: "tab-history" },
-  { id: "view.insights", label: "Open Insights", scope: "global", category: "Views", description: "Switch to Insights view", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", scope: "global", category: "Views", description: "Switch to Mavi view", feature: "view:mavi", nativeMenuId: "tab-mavi" },
-  // Git Workflow
-  { id: "git.refresh", label: "Refresh repository status", scope: "global", category: "Git", description: "Refresh working tree status and branches" },
-  { id: "git.stage_all", label: "Stage all changes", scope: "global", category: "Git", description: "Stage every modified and untracked file" },
-  { id: "git.unstage_all", label: "Unstage all changes", scope: "global", category: "Git", description: "Unstage every staged file" },
-  { id: "git.commit", label: "Commit changes", scope: "global", category: "Git", description: "Open quick commit or submit staged changes" },
-  { id: "git.amend", label: "Amend last commit", scope: "global", category: "Git", description: "Amend the previous commit with staged changes" },
-  { id: "git.discard", label: "Discard changes", scope: "global", category: "Git", description: "Discard unstaged changes for the selected file" },
-  { id: "git.fetch", label: "Fetch remotes", scope: "global", category: "Git", description: "Fetch updates from all configured remotes" },
-  { id: "git.pull", label: "Pull from remote", scope: "global", category: "Git", description: "Pull fast-forward updates from upstream" },
-  { id: "git.push", label: "Push to remote", scope: "global", category: "Git", description: "Push current branch commits to upstream" },
-  { id: "git.stash_save", label: "Stash working tree", scope: "global", category: "Git", description: "Save uncommitted changes to a new stash" },
-  { id: "git.stash_pop", label: "Pop latest stash", scope: "global", category: "Git", description: "Apply and remove the latest stash entry" },
-  { id: "git.branch_create", label: "Create branch", scope: "global", category: "Git", description: "Create a new Git branch" },
-  { id: "git.branch_checkout", label: "Checkout branch", scope: "global", category: "Git", description: "Switch to another Git branch" },
-  { id: "git.graph_next", label: "Next commit in graph", scope: "global", category: "Git", description: "Select the next commit in the history graph" },
-  { id: "git.graph_prev", label: "Previous commit in graph", scope: "global", category: "Git", description: "Select the previous commit in the history graph" },
-  // Agents & Triage
-  { id: "agent.next", label: "Next agent", scope: "global", category: "Agents", description: "Cycle to next agent session" },
-  { id: "agent.prev", label: "Previous agent", scope: "global", category: "Agents", description: "Cycle to previous agent session" },
-  { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", category: "Agents", description: "Jump to next agent needing input" },
-  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", category: "Agents", description: "Approve active Mavi permission prompt" },
-  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", category: "Agents", description: "Deny active Mavi permission prompt" },
-  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", category: "Agents", description: "Jump to next Mavi thread awaiting input (]w)" },
-  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", category: "Agents", description: "Jump to previous Mavi thread awaiting input ([w)" },
-  { id: "worktree.next_review", label: "Next worktree review", scope: "global", category: "Agents", description: "Step to next worktree in review stepper (]l)" },
-  { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", category: "Agents", description: "Step to previous worktree in review stepper ([l)" },
-  // Diff
-  { id: "diff.next_file", label: "Next diff file", scope: "diff", category: "Diff", description: "Jump to next file in diff rail (]f)" },
-  { id: "diff.prev_file", label: "Previous diff file", scope: "diff", category: "Diff", description: "Jump to previous file in diff rail ([f)" },
-  { id: "diff.stage_line", label: "Stage diff line", scope: "diff", category: "Diff", description: "Stage selected line or hunk (s)" },
-  { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", category: "Diff", description: "Unstage selected line or hunk (u)" },
-  // Code & Appearance
-  { id: "code.goto_definition", label: "Go to definition", scope: "global", category: "Navigation", description: "Jump to symbol definition (F12 / gd)" },
-  { id: "zoom.in", label: "Zoom in", scope: "global", category: "Appearance", description: "Increase interface zoom", allowInInput: true },
-  { id: "zoom.out", label: "Zoom out", scope: "global", category: "Appearance", description: "Decrease interface zoom", allowInInput: true },
-  { id: "zoom.reset", label: "Actual size", scope: "global", category: "Appearance", description: "Reset interface zoom", allowInInput: true },
-];
+/** Canonical action catalog shown in Settings Keybindings Editor, ShortcutsModal & LeaderHud. */
+export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = UNIFIED_ACTION_CATALOG;
+
+function buildDefaultScopeMap(scope: "global" | "diff"): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const spec of UNIFIED_ACTION_CATALOG) {
+    if (spec.scope === scope && spec.defaultConfig) {
+      map[spec.defaultConfig] = spec.id;
+    }
+  }
+  return map;
+}
 
 export const KEY_ACTION_BY_ID: ReadonlyMap<string, KeyActionDescriptor> = new Map(
   KEY_ACTION_CATALOG.map((entry) => [entry.id, entry]),
@@ -189,54 +155,10 @@ export const DEFAULT_KEYS: UserKeysConfig = {
   version: 2,
   preset: "default",
   leader_key: "Ctrl+Space",
-  global: {
-    "CmdOrCtrl+K": "palette.open",
-    "CmdOrCtrl+/": "shortcuts.open",
-    "CmdOrCtrl+,": "settings.open",
-    "Ctrl+`": "terminal.dock",
-    "CmdOrCtrl+F": "search.find",
-    "Alt+Shift+Z": "zen.toggle",
-    "CmdOrCtrl+]": "agent.next",
-    "CmdOrCtrl+[": "agent.prev",
-    "CmdOrCtrl+Shift+U": "agent.next_urgent",
-    "CmdOrCtrl+Shift+A": "agents.open",
-    "CmdOrCtrl+Shift+F": "fleet.open",
-    "CmdOrCtrl+Shift+Z": "focus.toggle",
-    "CmdOrCtrl+Enter": "mavi.approve",
-    "CmdOrCtrl+Backspace": "mavi.deny",
-    "]w": "mavi.next_waiting",
-    "[w": "mavi.prev_waiting",
-    "]l": "worktree.next_review",
-    "[l": "worktree.prev_review",
-    F10: "view.work",
-    F12: "code.goto_definition",
-    "CmdOrCtrl+=": "zoom.in",
-    "CmdOrCtrl+-": "zoom.out",
-    "CmdOrCtrl+0": "zoom.reset",
-    "CmdOrCtrl+R": "git.refresh",
-    "CmdOrCtrl+Shift+S": "git.stage_all",
-    "CmdOrCtrl+Alt+U": "git.unstage_all",
-    "CmdOrCtrl+Shift+Enter": "git.commit",
-    "CmdOrCtrl+Shift+M": "git.amend",
-    "CmdOrCtrl+Shift+Backspace": "git.discard",
-    "CmdOrCtrl+Shift+K": "git.fetch",
-    "CmdOrCtrl+Shift+P": "git.pull",
-    "CmdOrCtrl+Shift+L": "git.push",
-    "CmdOrCtrl+Alt+S": "git.stash_save",
-    "CmdOrCtrl+Alt+P": "git.stash_pop",
-    "CmdOrCtrl+Shift+B": "git.branch_create",
-    "CmdOrCtrl+Alt+B": "git.branch_checkout",
-    "Alt+ArrowDown": "git.graph_next",
-    "Alt+ArrowUp": "git.graph_prev",
-  },
+  global: buildDefaultScopeMap("global"),
   terminal: {},
   tasks: {},
-  diff: {
-    s: "diff.stage_line",
-    u: "diff.unstage_line",
-    "]f": "diff.next_file",
-    "[f": "diff.prev_file",
-  },
+  diff: buildDefaultScopeMap("diff"),
   views: {
     code: {
       gd: "code.goto_definition",
@@ -306,6 +228,44 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
   platform: DEFAULT_PLATFORM_OVERRIDES,
 };
 
+/**
+ * Opt-in Git Keyboard preset: preserves standard global chords while adding
+ * single-key commit graph navigation (`j`/`k` in History) and Git workflow
+ * leader shortcuts for staging, committing, syncing, stashing, and branching.
+ */
+export const GIT_KEYBOARD_KEYS: UserKeysConfig = {
+  version: 2,
+  global: {
+    ...DEFAULT_KEYS.global,
+  },
+  terminal: {},
+  tasks: {},
+  diff: {
+    ...DEFAULT_KEYS.diff,
+    j: "diff.next_hunk",
+    k: "diff.prev_hunk",
+  },
+  views: {
+    ...DEFAULT_KEYS.views,
+    history: {
+      j: "git.graph_next",
+      k: "git.graph_prev",
+    },
+  },
+  leader: {
+    ...DEFAULT_KEYS.leader,
+    c: "git.quick_commit",
+    m: "git.amend_commit",
+    g: "git.push",
+    l: "git.pull",
+    r: "git.fetch",
+    s: "git.stash_save",
+    S: "git.stash_pop",
+    b: "git.checkout_branch",
+    B: "git.create_branch",
+  },
+};
+
 const ALIAS_MAP: Readonly<Record<string, string>> = {
   "waylode.palette": "palette.open",
   "gitpulse.palette": "palette.open",
@@ -320,6 +280,8 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "dock.toggle": "terminal.dock",
   "terminal-dock": "terminal.dock",
   "terminal.toggle": "terminal.dock",
+  "surface.agents": "agents.open",
+  "surface.fleet": "fleet.open",
   "agents.next": "agent.next",
   "agent-next": "agent.next",
   "agents.prev": "agent.prev",
@@ -327,9 +289,7 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "agents.urgent": "agent.next_urgent",
   "agent-next-urgent": "agent.next_urgent",
   "agent.urgent": "agent.next_urgent",
-  "surface.agents": "agents.open",
   agents: "agents.open",
-  "surface.fleet": "fleet.open",
   fleet: "fleet.open",
   "focus.mode": "focus.toggle",
   "agent.focus": "focus.toggle",
@@ -337,13 +297,13 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
   refresh: "git.refresh",
-  quick_commit: "git.commit",
+  quick_commit: "git.quick_commit",
   fetch: "git.fetch",
   pull: "git.pull",
   push: "git.push",
   stash: "git.stash_save",
   stash_pop: "git.stash_pop",
-  new_branch: "git.branch_create",
+  new_branch: "git.create_branch",
 };
 
 export function canonicalAction(raw: string): string {
@@ -407,7 +367,15 @@ export function normalizeChord(raw: string, mac: boolean): string | null {
   for (const m of parts) {
     const l = m.trim().toLowerCase();
     if (l === "cmdorctrl" || l === "commandorcontrol" || l === "mod") mods.add(mac ? "cmd" : "ctrl");
-    else if (l === "cmd" || l === "command" || l === "meta" || l === "super") mods.add("cmd");
+    else if (l === "viewmod") {
+      if (mac) {
+        mods.add("alt");
+        mods.add("cmd");
+      } else {
+        mods.add("ctrl");
+        mods.add("shift");
+      }
+    } else if (l === "cmd" || l === "command" || l === "meta" || l === "super") mods.add("cmd");
     else if (l === "ctrl" || l === "control") mods.add("ctrl");
     else if (l === "alt" || l === "option" || l === "opt") mods.add("alt");
     else if (l === "shift") mods.add("shift");
@@ -584,7 +552,24 @@ export function cloneKeysConfig(source: UserKeysConfig): UserKeysConfig {
 }
 
 function cloneDefaultKeys(preset: KeymapPresetId = "default"): UserKeysConfig {
-  return cloneKeysConfig(preset === "vim-triage" ? VIM_TRIAGE_KEYS : DEFAULT_KEYS);
+  if (preset === "vim-triage") return cloneKeysConfig(VIM_TRIAGE_KEYS);
+  if (preset === "git-keyboard") return cloneKeysConfig(GIT_KEYBOARD_KEYS);
+  return cloneKeysConfig(DEFAULT_KEYS);
+}
+
+/** Merge newly-introduced catalog defaults into a persisted keymap without overwriting user customizations or unbinds. */
+function mergeMissingDefaults(keys: UserKeysConfig, preset: KeymapPresetId): UserKeysConfig {
+  const defaults = cloneDefaultKeys(preset);
+  const next = cloneKeysConfig(keys);
+  for (const scope of ["global", "diff"] as const) {
+    const bucket = next[scope];
+    const existingActions = new Set(Object.values(bucket).map((act) => canonicalAction(act)));
+    for (const [chord, action] of Object.entries(defaults[scope])) {
+      if (chord in bucket || existingActions.has(canonicalAction(action))) continue;
+      bucket[chord] = action;
+    }
+  }
+  return next;
 }
 
 function resolvePlatformId(mac: boolean, os?: HostOS): KeymapPlatformId {
@@ -842,7 +827,6 @@ export function migrateLegacyKeymapOverrides(
     if (!chord) continue;
     const action = canonicalAction(rawAction);
     if (action === UNBIND_VALUE) continue;
-    // Remove any existing chord for this action in global & platform overrides
     for (const [existingChord, existingAct] of Object.entries(next.global)) {
       if (canonicalAction(existingAct) === action) {
         delete next.global[existingChord];
@@ -865,21 +849,46 @@ export function migrateLegacyKeymapOverrides(
   return { keys: next, migratedCount };
 }
 
-function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; leaderKey: string } {
+function loadPersistedState(): {
+  keys: UserKeysConfig;
+  preset: KeymapPresetId;
+  leaderKey: string;
+  migratedLegacyOverrides: boolean;
+} {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    if (!raw) return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
+    if (!raw) {
+      return {
+        keys: cloneDefaultKeys(),
+        preset: "default",
+        leaderKey: "Ctrl+Space",
+        migratedLegacyOverrides: false,
+      };
+    }
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const preset: KeymapPresetId = parsed.preset === "vim-triage" ? "vim-triage" : "default";
+    const preset: KeymapPresetId =
+      parsed.preset === "vim-triage"
+        ? "vim-triage"
+        : parsed.preset === "git-keyboard"
+          ? "git-keyboard"
+          : "default";
     const leaderKey = typeof parsed.leaderKey === "string" ? parsed.leaderKey.trim() : "Ctrl+Space";
-    const keys = parsed.keys ? sanitizeUserKeysConfig(parsed.keys) : cloneDefaultKeys(preset);
-    return { keys, preset, leaderKey };
+    const keys = parsed.keys
+      ? mergeMissingDefaults(sanitizeUserKeysConfig(parsed.keys), preset)
+      : cloneDefaultKeys(preset);
+    const migratedLegacyOverrides = parsed.migratedLegacyOverrides === true;
+    return { keys, preset, leaderKey, migratedLegacyOverrides };
   } catch {
-    return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
+    return {
+      keys: cloneDefaultKeys(),
+      preset: "default",
+      leaderKey: "Ctrl+Space",
+      migratedLegacyOverrides: false,
+    };
   }
 }
 
-function persistState(state: KeymapState): void {
+function persistState(state: KeymapState, migratedLegacyOverrides = false): void {
   try {
     globalThis.localStorage?.setItem(
       STORAGE_KEY,
@@ -887,6 +896,7 @@ function persistState(state: KeymapState): void {
         keys: state.keys,
         preset: state.preset,
         leaderKey: state.leaderKey,
+        migratedLegacyOverrides,
       }),
     );
   } catch {
@@ -898,6 +908,7 @@ const LEADER_TIMEOUT_MS = 2500;
 
 function createKeymapStore() {
   const initial = loadPersistedState();
+  let migratedLegacyOverrides = initial.migratedLegacyOverrides;
   let state: KeymapState = {
     keys: initial.keys,
     preset: initial.preset,
@@ -917,7 +928,7 @@ function createKeymapStore() {
   ) {
     state = next;
     if (save) {
-      persistState(next);
+      persistState(next, migratedLegacyOverrides);
       if (
         persistenceHandler &&
         !options?.skipFilePersist &&
@@ -994,21 +1005,145 @@ function createKeymapStore() {
     return target !== null && eventToChord(e) === target;
   }
 
-  function lookupChordForAction(
+  function chordForAction(
     actionId: string,
-    os: HostOS,
-    scope: KeyScope = "global",
+    scope?: KeyScope,
   ): string | null {
-    return chordForAction(state, scope, actionId, os);
+    const canonical = canonicalAction(actionId);
+    const spec = findActionSpec(canonical);
+    const effectiveScope: KeyScope = scope ?? (spec?.scope === "leader" ? "global" : spec?.scope) ?? "global";
+    const scopes: Record<string, string>[] = [];
+    if (effectiveScope === "terminal") scopes.push(state.keys.terminal);
+    else if (effectiveScope === "tasks") scopes.push(state.keys.tasks);
+    else if (effectiveScope === "diff") scopes.push(state.keys.diff);
+    else if (effectiveScope.startsWith("view:")) {
+      const v = state.keys.views[effectiveScope.slice(5)];
+      if (v) scopes.push(v);
+    }
+    if (effectiveScope === "global" || scopes.length === 0) {
+      scopes.push(state.keys.global);
+    }
+
+    for (const map of scopes) {
+      for (const [chord, rawAction] of Object.entries(map)) {
+        if (canonicalAction(rawAction) === canonical) {
+          return chord;
+        }
+      }
+    }
+    return null;
   }
 
   function chordTokensForAction(
     actionId: string,
     os: HostOS,
-    scope: KeyScope = "global",
+    scope?: KeyScope,
   ): string[] | null {
-    const chord = lookupChordForAction(actionId, os, scope);
-    return chord ? chordToKeyTokens(chord, os) : null;
+    const chord = chordForAction(actionId, scope);
+    if (!chord) return null;
+    if (!chord.includes("+") && chord.length === 2 && (chord.startsWith("[") || chord.startsWith("]") || chord.startsWith("g"))) {
+      return [chord[0], chord[1]];
+    }
+    const tokens = chordToKeyTokens(chord, os);
+    return tokens.length > 0 ? tokens : [chord];
+  }
+
+  function formattedChordForAction(
+    actionId: string,
+    os: HostOS,
+    scope?: KeyScope,
+  ): string | null {
+    const tokens = chordTokensForAction(actionId, os, scope);
+    if (!tokens || tokens.length === 0) return null;
+    if (os === "macos") {
+      const symbolOnly = tokens.every((t) => ["⌘", "⌥", "⇧", "⌃"].includes(t) || t.length === 1 || t === "Enter" || t === "⌫" || /^F\d+$/.test(t));
+      return symbolOnly ? tokens.join("") : tokens.join("+");
+    }
+    return tokens.join("+");
+  }
+
+  function isActionOverridden(actionId: string, os: HostOS = isMacOS() ? "macos" : "linux"): boolean {
+    const canonical = canonicalAction(actionId);
+    const spec = findActionSpec(canonical);
+    if (!spec) return false;
+    const current = chordForAction(canonical, spec.scope === "leader" ? "global" : spec.scope);
+    if (!current) return true;
+    const mac = os === "macos";
+    return normalizeChord(current, mac) !== normalizeChord(spec.defaultConfig, mac);
+  }
+
+  function resetActionToDefault(actionId: string): void {
+    const canonical = canonicalAction(actionId);
+    const spec = findActionSpec(canonical);
+    if (!spec) return;
+    rebindAction(spec.scope === "leader" ? "global" : spec.scope, canonical, spec.defaultConfig);
+  }
+
+  function resolveGlobal(
+    e: KeyEventLike,
+    opts: { isInput: boolean; mac?: boolean; disabledFeatures?: readonly string[] },
+  ): KeyMatchResult {
+    if (isEscapeHatchEvent(e)) return null;
+    const mac = opts.mac ?? isMacOS();
+    const disabled = opts.disabledFeatures ?? [];
+    const hit = lookupMap(state.keys.global, eventToChord(e), mac);
+    if (hit?.kind === "unbound") {
+      return opts.isInput ? null : hit;
+    }
+    if (hit?.kind === "action") {
+      const spec = findActionSpec(hit.action);
+      if (opts.isInput && !spec?.allowInInput) return null;
+      if (spec?.feature && featureReason(spec.feature, disabled) !== undefined) return null;
+      return hit;
+    }
+    // Historical lenient defaults for un-overridden built-ins (e.g. Ctrl+K on macOS,
+    // Cmd+= with Shift/Alt for zoom, Ctrl+Shift+` for dock).
+    for (const spec of UNIFIED_ACTION_CATALOG) {
+      if (spec.scope !== "global") continue;
+      if (opts.isInput && !spec.allowInInput) continue;
+      if (spec.feature && featureReason(spec.feature, disabled) !== undefined) continue;
+      const bound = chordForAction(spec.id, "global");
+      if (!bound) continue; // explicitly unbound
+      if (normalizeChord(bound, mac) !== normalizeChord(spec.defaultConfig, mac)) continue; // overridden
+      if (eventMatchesLenientDefault(spec.id, e)) {
+        return { kind: "action", action: spec.id };
+      }
+    }
+    return null;
+  }
+
+  function migrateLegacyOverrides(
+    overrides: Readonly<Record<string, string>>,
+    os: HostOS = isMacOS() ? "macos" : "linux",
+    options?: { force?: boolean },
+  ): number {
+    if (migratedLegacyOverrides && !options?.force) return 0;
+    const entries = Object.entries(overrides);
+    migratedLegacyOverrides = true;
+    if (entries.length === 0) {
+      persistState(state, true);
+      return 0;
+    }
+    const { accepted } = acceptedKeymapOverrides(overrides, os);
+    const next = cloneKeysConfig(state.keys);
+    let count = 0;
+    for (const [rawId, rawChord] of Object.entries(accepted)) {
+      const canonical = canonicalAction(rawId);
+      const spec = findActionSpec(canonical);
+      if (!spec) continue;
+      const configChord = chordToConfigChord(rawChord, os);
+      if (!configChord) continue;
+      const bucket = next[spec.scope];
+      for (const [chord, act] of Object.entries(bucket)) {
+        if (canonicalAction(act) === canonical) {
+          delete bucket[chord];
+        }
+      }
+      bucket[configChord] = canonical;
+      count += 1;
+    }
+    publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+    return count;
   }
 
   function rebindAction(
@@ -1117,9 +1252,11 @@ function createKeymapStore() {
       const snapPreset: KeymapPresetId =
         snap.keys?.preset === "vim-triage"
           ? "vim-triage"
-          : snap.keys?.preset === "default"
-            ? "default"
-            : state.preset;
+          : snap.keys?.preset === "git-keyboard"
+            ? "git-keyboard"
+            : snap.keys?.preset === "default"
+              ? "default"
+              : state.preset;
       const leaderRaw = snap.ui?.leader_key ?? snap.keys?.leader_key ?? state.leaderKey;
       publish(
         {
@@ -1140,9 +1277,11 @@ function createKeymapStore() {
       const nextPreset: KeymapPresetId =
         keys.preset === "vim-triage"
           ? "vim-triage"
-          : keys.preset === "default"
-            ? "default"
-            : state.preset;
+          : keys.preset === "git-keyboard"
+            ? "git-keyboard"
+            : keys.preset === "default"
+              ? "default"
+              : state.preset;
       const nextLeader =
         typeof keys.leader_key === "string" ? keys.leader_key.trim() : state.leaderKey;
       publish(
@@ -1181,6 +1320,12 @@ function createKeymapStore() {
     exitLeader,
     isLeaderTrigger,
     resolve,
+    resolveGlobal,
+    migrateLegacyOverrides,
+    chordForAction,
+    formattedChordForAction,
+    isActionOverridden,
+    resetActionToDefault,
     resolveSequence: (
       prefix: string,
       e: KeyEventLike,
@@ -1223,7 +1368,6 @@ function createKeymapStore() {
       const hit = lookupMap(effectiveScopeMap(state.keys, "terminal", platformId), eventToChord(e), mac);
       return hit?.kind === "terminal";
     },
-    chordForAction: lookupChordForAction,
     chordTokensForAction,
     conflicts: (mac = isMacOS(), os?: HostOS) => detectKeybindingConflicts(state.keys, mac, os),
   };

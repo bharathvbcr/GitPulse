@@ -607,6 +607,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     requires: "appleIntelligence",
   },
   {
+    id: "lappi",
+    section: "agents",
+    label: "Lappi",
+    keywords: "lappi decision model commit type pr triage conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
+  },
+  {
     id: "host-load",
     section: "agents",
     label: "Host load",

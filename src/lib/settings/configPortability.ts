@@ -99,7 +99,8 @@ function looksLikeKeybindingsFileRoot(obj: Record<string, unknown>): boolean {
 
 function parseKeybindingsSection(kbRaw: Record<string, unknown>): UserKeysConfig {
   const current = keymapStore.getState();
-  const preset: KeymapPresetId = kbRaw.preset === "vim-triage" ? "vim-triage" : "default";
+  const preset: KeymapPresetId =
+    kbRaw.preset === "vim-triage" || kbRaw.preset === "git-keyboard" ? kbRaw.preset : "default";
   const leaderRaw = typeof kbRaw.leader_key === "string"
     ? kbRaw.leader_key
     : typeof kbRaw.leaderKey === "string"
@@ -199,6 +200,16 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   const hasKeybindings = Boolean(
     rawObj && typeof rawObj === "object" && ("keybindings" in rawObj || looksLikeKeybindingsFileRoot(rawObj)),
   );
+  const legacyOverrides =
+    !hasKeybindings &&
+    rawObj &&
+    typeof rawObj === "object" &&
+    "keymapOverrides" in rawObj &&
+    rawObj.keymapOverrides &&
+    typeof rawObj.keymapOverrides === "object" &&
+    !Array.isArray(rawObj.keymapOverrides)
+      ? (rawObj.keymapOverrides as Record<string, string>)
+      : null;
   const hasEditor = Boolean(rawObj && typeof rawObj === "object" && "editor" in rawObj);
   const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
@@ -207,6 +218,8 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     keymapStore.applyPreset(parsed.keybindings.preset ?? "default");
     keymapStore.setLeaderKey(parsed.keybindings.leader_key ?? "Ctrl+Space");
     keymapStore.applyKeys(parsed.keybindings);
+  } else if (legacyOverrides) {
+    keymapStore.migrateLegacyOverrides(legacyOverrides);
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);
@@ -225,7 +238,7 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   }
 
   return {
-    appliedKeybindings: hasKeybindings,
+    appliedKeybindings: hasKeybindings || Boolean(legacyOverrides),
     appliedEditor: hasEditor,
     appliedNotifications: hasNotifications,
     appliedRecipesCount,

@@ -541,7 +541,7 @@ describe("the package's executables are installable", () => {
     // new [[bin]] becomes required in every bundle the moment it is declared.
     const cargo = readFileSync(path.join(ROOT, "src-tauri", "Cargo.toml"), "utf8");
     const bins = declaredBinaryNames(cargo);
-    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
     for (const bin of spawnedExecutables()) {
       expect(bins, `a manifest spawns ${bin}, which no [[bin]] builds`).toContain(bin);
     }

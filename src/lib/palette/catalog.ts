@@ -3,6 +3,7 @@ import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode,
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import { keymapStore } from "../stores/keymapStore";
 import { askText } from "../stores/modalStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
@@ -31,7 +32,6 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
-import { chordForAction, chordToKeyTokens, keymapStore } from "../stores/keymapStore";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -199,17 +199,10 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
-  const kbState = keymapStore.getState();
-  const hostOs = get(hostPlatform).os;
-  const shortcutFor = (actionId: string, fallback?: string): string | undefined => {
-    const chord = chordForAction(kbState, "global", actionId, hostOs);
-    if (!chord) return fallback;
-    const tokens = chordToKeyTokens(chord, hostOs);
-    if (tokens.length === 0) return fallback;
-    return hostOs === "macos" ? tokens.join("") : tokens.join("+");
-  };
+  const os = get(hostPlatform).os;
+  const shortcutFor = (actionId: string) => keymapStore.formattedChordForAction(actionId, os) ?? undefined;
   const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
-    { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
+    { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], shortcut: shortcutFor(`view.${view.id}`), disabledReason: unavailable, action: () => {
       interfaceStore.setGlobalSurface("repository");
       repoStore.setActiveTab(view.id);
     } },
@@ -304,9 +297,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },
     { id: "clone_repo", label: "Clone repository…", description: "Clone a remote repository to a local folder", category: "Repositories", icon: Download, closeBefore: true, disabledReason: host.onClone ? undefined : "Cloning is unavailable in this window.", action: () => host.onClone?.() },
     { id: "tasks", label: "Open Tasks — global and workspace Kanban boards", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setGlobalSurface("tasks") },
-    { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, shortcut: shortcutFor("view.fleet"), action: () => interfaceStore.setFleetOpen(true) },
-    { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: shortcutFor("view.agents", "⌘⇧A"), action: () => interfaceStore.setAgentsOpen(true) },
-    { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: shortcutFor("terminal.toggle", "⌃`"), disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
+    { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, shortcut: shortcutFor("fleet.open"), action: () => interfaceStore.setFleetOpen(true) },
+    { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: shortcutFor("agents.open"), action: () => interfaceStore.setAgentsOpen(true) },
+    { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: shortcutFor("terminal.dock"), disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
     { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
     {
       id: "mavi:ask-file",
@@ -367,9 +360,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // Sending code to an agent. Each is listed with its reason when it cannot run
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
-    { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: shortcutFor("git.refresh", "⌘R"), disabledReason: unavailable, action: () => repoStore.refresh() },
-    { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.commit", "⌘Enter"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
-    { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, shortcut: shortcutFor("git.branch_create"), closeBefore: true, disabledReason: worktree, action: async () => {
+    { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
+    { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: shortcutFor("git.quick_commit"), closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
+    { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, shortcut: shortcutFor("git.create_branch"), closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
       if (!name?.trim()) return { ok: false };
       return repoStore.createBranch(name.trim(), undefined, target);
@@ -391,7 +384,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, shortcut: shortcutFor("git.stash_pop"), disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
     ...views,
     ...explorerToggles,
-    ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
+    ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, shortcut: entry.mode === "branches" ? shortcutFor("git.checkout_branch") : undefined, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "close_tab", label: "Close repository tab", category: "Repositories", icon: X, shortcut: "⌘⇧W", disabledReason: unavailable, action: () => repoStore.closeActiveTab() },
     { id: "next_tab", label: "Next repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.nextTab() },
     { id: "prev_tab", label: "Previous repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+⇧+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.prevTab() },
@@ -417,23 +410,23 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       action: navigate(tab.path),
     })),
     ...state.recentRepos.filter(path => !isPathAmong(path, state.openTabs.map(tab => tab.path), { caseInsensitive: isCaseInsensitiveFs() })).map(path => ({ id: `recent:${path}`, label: `Open recent ${displayName(path)}`, description: path, category: "Recent repositories", icon: FolderGit2, action: navigate(path) })),
-    { id: "theme", label: "Toggle dark / light theme", category: "Appearance", icon: Moon, keywords: "appearance color", shortcut: shortcutFor("interface.theme"), action: () => themeStore.toggle() },
+    { id: "theme", label: "Toggle dark / light theme", category: "Appearance", icon: Moon, keywords: "appearance color", action: () => themeStore.toggle() },
     { id: "theme_system", label: "Use system appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("system") },
     { id: "theme_light", label: "Use light appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("light") },
     { id: "theme_dark", label: "Use dark appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("dark") },
     { id: "toggle_author_avatars", label: "Toggle author avatars", category: "Appearance", icon: CircleUserRound, action: () => interfaceStore.toggleGraphAvatars() },
-    { id: "zoom_in", label: "Zoom in", keywords: "zoom in", category: "Appearance", icon: Plus, shortcut: shortcutFor("interface.zoom_in", "⌘+"), action: () => interfaceStore.zoomIn() },
-    { id: "zoom_out", label: "Zoom out", keywords: "zoom out", category: "Appearance", icon: Search, shortcut: shortcutFor("interface.zoom_out", "⌘−"), action: () => interfaceStore.zoomOut() },
-    { id: "zoom_reset", label: "Actual size", keywords: "zoom reset", category: "Appearance", icon: RefreshCw, shortcut: shortcutFor("interface.zoom_reset", "⌘0"), action: () => interfaceStore.resetZoom() },
-    { id: "shortcuts", label: "Keyboard shortcuts cheat sheet", category: "Help", icon: Keyboard, shortcut: shortcutFor("shortcuts.open", "⌘/"), closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
+    { id: "zoom_in", label: "Zoom in", keywords: "zoom in", category: "Appearance", icon: Plus, shortcut: shortcutFor("zoom.in"), action: () => interfaceStore.zoomIn() },
+    { id: "zoom_out", label: "Zoom out", keywords: "zoom out", category: "Appearance", icon: Search, shortcut: shortcutFor("zoom.out"), action: () => interfaceStore.zoomOut() },
+    { id: "zoom_reset", label: "Actual size", keywords: "zoom reset", category: "Appearance", icon: RefreshCw, shortcut: shortcutFor("zoom.reset"), action: () => interfaceStore.resetZoom() },
+    { id: "shortcuts", label: "Keyboard shortcuts cheat sheet", category: "Help", icon: Keyboard, shortcut: shortcutFor("shortcuts.open"), closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "terminal_flicker", label: "Mark terminal flicker", description: "Stamp this moment and copy the last minute of terminal resizes, renderer swaps and context losses", keywords: "terminal flicker resize repaint renderer webgl glitch", category: "Help", icon: Bug, closeBefore: true, action: () => import("../terminal/resizeLogDiagnostics").then(({ markTerminalFlicker }) => markTerminalFlicker()).then(({ copied }) => { toastStore.add(copied ? { kind: "success", message: "Terminal flicker marked; the last minute of resizes is on the clipboard." } : { kind: "warning", message: "Terminal flicker marked, but the clipboard refused the report. In the desktop app the resize lines are in the app log." }); }).catch((error: unknown) => { toastStore.add({ kind: "error", message: `Terminal flicker was not marked: ${error instanceof Error ? error.message : String(error)}` }); }) },
     { id: "diagnostics", label: "Open diagnostics", category: "Help", icon: Bug, closeBefore: true, action: () => dispatch("gitpulse:diagnostics") },
     { id: "walkthrough", label: "Open Guided Walkthrough", description: "Replay the interactive walkthrough", keywords: "tour onboarding guide tutorial walkthrough replay", category: "Help", icon: Compass, closeBefore: true, action: () => dispatch("waylode:open-walkthrough") },
-    { id: "settings", label: "Open Settings", category: "Settings", icon: Settings, shortcut: shortcutFor("settings.open", "⌘,"), closeBefore: true, action: () => dispatch("gitpulse:settings") },
+    { id: "settings", label: "Open Settings", category: "Settings", icon: Settings, shortcut: shortcutFor("settings.open"), closeBefore: true, action: () => dispatch("gitpulse:settings") },
     { id: "updates_check", label: "Check for Waylode updates", description: "Compare the installed build against published Waylode releases", keywords: "update upgrade version release check beta", category: "Settings", icon: RefreshCw, closeBefore: true, action: () => checkUpdatesFromMenu() },
     { id: "updates_settings", label: "Open Updates settings", description: "Configure automatic update checks, beta channel, and install guidance", keywords: "update upgrade version release channel beta settings", category: "Settings", icon: Download, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } })); } },
     { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
-    { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
+    { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "agents", setting: "mcp-plugin" } })); } },
     { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
   ]);
 }

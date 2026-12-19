@@ -121,4 +121,24 @@ describe("configPortability", () => {
     expect(keymapStore.getState().leaderKey).toBe("Space");
     expect(keymapStore.getState().keys.global?.["Alt+Shift+P"]).toBe("git.pull");
   });
+
+  it("round-trips the git-keyboard preset and migrates legacy keymapOverrides", () => {
+    keymapStore.applyPreset("git-keyboard");
+    const json = serializeWaylodeConfig(exportWaylodeConfig());
+    keymapStore.resetToDefaults();
+    const summary = importWaylodeConfig(json);
+    expect(summary.appliedKeybindings).toBe(true);
+    expect(keymapStore.getState().preset).toBe("git-keyboard");
+    expect(keymapStore.getState().keys.views.history?.j).toBe("git.graph_next");
+
+    keymapStore.resetToDefaults();
+    const legacySummary = importWaylodeConfig({
+      version: 1,
+      keymapOverrides: {
+        "palette.open": "CmdOrCtrl+J",
+      },
+    });
+    expect(legacySummary.appliedKeybindings).toBe(true);
+    expect(keymapStore.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
+  });
 });
