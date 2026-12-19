@@ -1539,7 +1539,7 @@
                 <button
                   onclick={() => void unbindTask(wt)}
                   title="Clear this worktree's task binding"
-                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100"
+                  class="gp-btn ml-auto shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                   data-variant="ghost"
                   data-size="sm"
                 >unbind</button>
