@@ -8,6 +8,9 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { isMacOS } from "../platform";
+  import { isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
@@ -593,6 +596,21 @@
     graphPanning = false;
   }
 
+  function activateRow(row: VisualCommitRow) {
+    if (row.supernode) {
+      const path = $repoStore.currentPath;
+      if (!path) return;
+      void graphStore.expandSpan(
+        path,
+        row.supernode.span_id,
+        $filterStore.searchQuery,
+        $filterStore.selectedBranch,
+      );
+      return;
+    }
+    repoStore.selectHistoryCommit(row.id);
+  }
+
   function handleCanvasClick(e: MouseEvent) {
     if (suppressGraphClick) {
       suppressGraphClick = false;
@@ -600,8 +618,9 @@
     }
     // Connector hits attribute to the commit that owns the descent, so
     // clicking anywhere along a branch's closing line selects that commit.
+    // Supernode pill hits expand the collapsed span in-place.
     const hit = hitAt(e.clientX, e.clientY);
-    if (hit) repoStore.selectHistoryCommit(hit.row.id);
+    if (hit) activateRow(hit.row);
   }
 
   /**
@@ -770,6 +789,63 @@
       });
     }
     schedulePaint();
+  });
+
+  function stepCommitSelection(delta: 1 | -1): boolean {
+    if (filteredRows.length === 0) return false;
+    const activeId = selectedCommitId ?? $graphStore.selectedCommit?.id ?? null;
+    const currentIndex = activeId ? filteredRows.findIndex((r) => r.id === activeId) : -1;
+    const nextIndex =
+      currentIndex === -1
+        ? delta > 0
+          ? 0
+          : filteredRows.length - 1
+        : Math.max(0, Math.min(filteredRows.length - 1, currentIndex + delta));
+    const nextRow = filteredRows[nextIndex];
+    if (!nextRow) return false;
+    repoStore.selectHistoryCommit(nextRow.id);
+    if (scrollEl) {
+      const targetTop = nextIndex * rowHeight;
+      if (targetTop < scrollEl.scrollTop || targetTop + rowHeight > scrollEl.scrollTop + containerHeight) {
+        scrollEl.scrollTop = Math.max(0, targetTop - Math.floor(containerHeight / 3));
+      }
+    }
+    return true;
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "git.graph_next" && stepCommitSelection(1)) {
+        rawEvent.preventDefault();
+      } else if (action === "git.graph_prev" && stepCommitSelection(-1)) {
+        rawEvent.preventDefault();
+      }
+    };
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      const macos = isMacOS();
+      if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const hit = keymapStore.resolve(event, "view:history", macos);
+      if (hit?.kind === "action") {
+        if (hit.action === "git.graph_next" && stepCommitSelection(1)) {
+          event.preventDefault();
+        } else if (hit.action === "git.graph_prev" && stepCommitSelection(-1)) {
+          event.preventDefault();
+        }
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    window.addEventListener("keydown", onKeydown);
+    return () => {
+      window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+      window.removeEventListener("keydown", onKeydown);
+    };
   });
 
   // The reconciler that keeps this list's selection and the diff's in
@@ -1033,7 +1109,7 @@
             onFocusRow={(element, keyboardVisible) =>
               handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
-            onSelect={() => repoStore.selectHistoryCommit(row.id)}
+            onSelect={() => activateRow(row)}
             suspect={suspectByCommit.get(row.id) ?? null}
             onExpandRun={(runId) => {
               const path = $repoStore.currentPath;

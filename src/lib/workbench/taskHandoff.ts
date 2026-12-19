@@ -27,6 +27,7 @@
  * is exactly the change a preference must not be able to make on its own.
  */
 
+import type { LaunchPreflightVerdict } from "../insights/preflightTypes";
 import { asAgentProvider, PERMISSION_MODES, PROVIDER_LABELS, supportsManaged, type AgentProvider, type PermissionMode, type RunKind } from "./vocabulary";
 import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./openMembership";
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
@@ -240,6 +241,12 @@ export function preferredCheckout(candidates: readonly CheckoutCandidate[]): str
   return candidates[0]?.path ?? "";
 }
 
+export interface HandoffPreflightState {
+  status: "idle" | "checking" | "ready" | "error";
+  verdict: LaunchPreflightVerdict | null;
+  error?: string;
+}
+
 export interface HandoffGate {
   ok: boolean;
   /** Why the launch button is disabled, in one sentence, or "" when it is not. */
@@ -260,6 +267,10 @@ export function handoffGate(input: {
   busy: boolean;
   /** What the reader typed for this launch's model; absent or blank keeps the saved default. */
   model?: ModelOverride;
+  /** Live 3-layer preflight conflict check for this checkout and task scope. */
+  preflight?: HandoffPreflightState;
+  /** Explicit confirmation from the person to launch despite preflight conflicts. */
+  overrideConflicts?: boolean;
 }): HandoffGate {
   if (input.busy) return { ok: false, reason: "A launch is already in progress." };
   if (input.dirty) return { ok: false, reason: "Save your task edits before running an agent." };
@@ -275,6 +286,12 @@ export function handoffGate(input: {
   if (input.model) {
     const override = launchModelOverride(input.settings, input.model);
     if (!override.ok) return { ok: false, reason: override.reason };
+  }
+  if (input.preflight?.verdict?.blocked && !input.overrideConflicts) {
+    return {
+      ok: false,
+      reason: input.preflight.verdict.summary || "Resolve preflight conflicts or confirm override before launching.",
+    };
   }
   return { ok: true, reason: "" };
 }

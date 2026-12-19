@@ -11,6 +11,7 @@ import {
   connectionTargetIndex,
 } from "./graphEdges";
 import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
+import { getLaneSegmentTable, upperBound } from "../graph/binaryGraph";
 
 export interface LaneConnection {
   from_lane: number;
@@ -35,6 +36,22 @@ export interface CollapsedLinearRun {
   end_id: string;
   /** Timestamp of the oldest commit in the collapsed run. */
   end_timestamp: number;
+}
+
+/** Which structural pattern Rust collapsed into a supernode row. */
+export type SupernodeKind = "linear_run" | "merged_side_branch";
+
+/**
+ * Deterministic metadata attached by Rust's coarsening pass to a supernode row.
+ * TypeScript never computes lane coordinates or span boundaries from this — it
+ * only renders the pill on `row.lane` and sends `span_id` back to expand it.
+ */
+export interface SupernodeMetadata {
+  span_id: string;
+  commit_count: number;
+  head_commit_id: string;
+  tail_commit_id: string;
+  kind: SupernodeKind;
 }
 
 export interface VisualCommitRow {
@@ -63,6 +80,11 @@ export interface VisualCommitRow {
    * chain of unlabelled commits. Omitted on normal commit rows.
    */
   collapsed_run?: CollapsedLinearRun;
+  /**
+   * Present when this row is a coarsened supernode representing multiple
+   * collapsed commits. Absent on normal commit rows.
+   */
+  supernode?: SupernodeMetadata | null;
 }
 
 export interface GraphRenderConfig {
@@ -632,12 +654,14 @@ export class GraphRenderer {
 
     const row = rows[idx];
     const live = liveLanesByRow(rows)[idx] ?? collectLiveLanes(row);
+    const pill = this.supernodePillMetrics(row);
     const slop = Math.max(
       (row.is_merge ? mergeNodeRadius : nodeRadius) + 4,
       lineWidth / 2 + 4,
     );
+    const nodeHalfX = pill ? Math.max(slop, pill.width / 2 + 3) : slop;
     const nodeX = this.getLaneX(row.lane);
-    if (Math.abs(x - nodeX) <= slop) {
+    if (Math.abs(x - nodeX) <= nodeHalfX) {
       return { kind: "node", row, connectorTarget: null };
     }
 
@@ -691,7 +715,62 @@ export class GraphRenderer {
   public measureWidth(rows: VisualCommitRow[]): number {
     const { originX, laneWidth, nodeRadius } = this.config;
     const maxLane = maxOccupiedLane(rows);
-    return originX + maxLane * laneWidth + nodeRadius + originX;
+    let maxRightExtent = nodeRadius;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row.supernode || row.lane !== maxLane) continue;
+      const pill = this.supernodePillMetrics(row);
+      if (pill && pill.width / 2 > maxRightExtent) {
+        maxRightExtent = pill.width / 2;
+      }
+    }
+    return originX + maxLane * laneWidth + maxRightExtent + originX;
+  }
+
+  /**
+   * Visual metrics for a supernode badge pill, derived purely from the row's
+   * `supernode.commit_count` and active density config. Returns null for
+   * normal commits. Never computes lane coordinates.
+   */
+  private supernodePillMetrics(
+    row: VisualCommitRow,
+  ): { label: string; width: number; height: number; radius: number; fontPx: number } | null {
+    if (!row.supernode) return null;
+    const count = Math.max(1, Math.floor(row.supernode.commit_count));
+    const label = `+${count}`;
+    const compact = this.config.rowHeight <= 28;
+    const fontPx = compact ? 8 : 9;
+    const height = compact ? 13 : 16;
+    const charWidth = compact ? 4.8 : 5.6;
+    const width = Math.max(height + 4, Math.ceil(label.length * charWidth + (compact ? 7 : 9)));
+    return { label, width, height, radius: height / 2, fontPx };
+  }
+
+  /** Traces a rounded-rectangle pill path centered at `(x, y)`. */
+  private tracePillPath(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number,
+  ): void {
+    const left = x - width / 2;
+    const top = y - height / 2;
+    const right = left + width;
+    const bottom = top + height;
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(left + r, top);
+    ctx.lineTo(right - r, top);
+    ctx.arcTo(right, top, right, top + r, r);
+    ctx.lineTo(right, bottom - r);
+    ctx.arcTo(right, bottom, right - r, bottom, r);
+    ctx.lineTo(left + r, bottom);
+    ctx.arcTo(left, bottom, left, bottom - r, r);
+    ctx.lineTo(left, top + r);
+    ctx.arcTo(left, top, left + r, top, r);
+    ctx.closePath();
   }
 
 
@@ -776,43 +855,86 @@ export class GraphRenderer {
     // extends downward at one x; it breaks when the lane's colour changes (a
     // recycled column's next occupant) or its rows stop being contiguous.
     if (!options.emphasisOnly) {
-      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yCenter = calcY(i);
-        const yTop = yCenter - rowHeight / 2;
-        const yBottom = yCenter + rowHeight / 2;
-        scratchSeenLanes.length = 0;
+      const segTable = getLaneSegmentTable(rows);
+      if (segTable !== null) {
+        const endSeg = upperBound(segTable.startRow, renderEnd);
+        for (let s = endSeg - 1; s >= 0; s--) {
+          if (segTable.prefixMaxEnd[s] <= startIndex) break;
+          const segEnd = segTable.endRowExcl[s];
+          if (segEnd <= startIndex) continue;
+          const clampedStart = Math.max(startIndex, segTable.startRow[s]);
+          const clampedEnd = Math.min(renderEnd, segEnd, rows.length);
+          const lane = segTable.column[s];
+          const colorIndex = segTable.color[s];
+          const x = this.getLaneX(lane);
+          let runStart = -1;
+          for (let i = clampedStart; i < clampedEnd; i++) {
+            if (segTable.laneOfRow(i) === lane) {
+              if (runStart !== -1) {
+                scratchRuns.push(
+                  acquireRun(
+                    colorIndex,
+                    x,
+                    calcY(runStart) - rowHeight / 2,
+                    calcY(i - 1) + rowHeight / 2,
+                  ),
+                );
+                runStart = -1;
+              }
+            } else if (runStart === -1) {
+              runStart = i;
+            }
+          }
+          if (runStart !== -1) {
+            scratchRuns.push(
+              acquireRun(
+                colorIndex,
+                x,
+                calcY(runStart) - rowHeight / 2,
+                calcY(clampedEnd - 1) + rowHeight / 2,
+              ),
+            );
+          }
+        }
+      } else {
+        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+          const row = rows[i];
+          const yCenter = calcY(i);
+          const yTop = yCenter - rowHeight / 2;
+          const yBottom = yCenter + rowHeight / 2;
+          scratchSeenLanes.length = 0;
 
-        for (let l = 0; l < row.active_lanes.length; l++) {
-          const lane = row.active_lanes[l];
-          if (lane === row.lane) continue;
-          if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
-          const colorIndex = row.active_lane_colors[l] ?? lane;
-          const open = scratchOpenRuns.get(lane);
-          if (
-            open &&
-            open.colorIndex === colorIndex &&
-            Math.abs(open.yBottom - yTop) < 0.5
-          ) {
-            open.yBottom = yBottom;
-          } else {
-            if (open) scratchRuns.push(open);
-            scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+          for (let l = 0; l < row.active_lanes.length; l++) {
+            const lane = row.active_lanes[l];
+            if (lane === row.lane) continue;
+            if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
+            const colorIndex = row.active_lane_colors[l] ?? lane;
+            const open = scratchOpenRuns.get(lane);
+            if (
+              open &&
+              open.colorIndex === colorIndex &&
+              Math.abs(open.yBottom - yTop) < 0.5
+            ) {
+              open.yBottom = yBottom;
+            } else {
+              if (open) scratchRuns.push(open);
+              scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+            }
+          }
+          for (const [lane, run] of scratchOpenRuns) {
+            if (!scratchSeenLanes.includes(lane)) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
           }
         }
+        // Flush surviving runs and drain the map in the same pass: leaving
+        // entries here made releaseLaneScratch pool each of them twice, which
+        // aliased two lanes onto one recycled object on the next paint.
         for (const [lane, run] of scratchOpenRuns) {
-          if (!scratchSeenLanes.includes(lane)) {
-            scratchRuns.push(run);
-            scratchOpenRuns.delete(lane);
-          }
+          scratchRuns.push(run);
+          scratchOpenRuns.delete(lane);
         }
-      }
-      // Flush surviving runs and drain the map in the same pass: leaving
-      // entries here made releaseLaneScratch pool each of them twice, which
-      // aliased two lanes onto one recycled object on the next paint.
-      for (const [lane, run] of scratchOpenRuns) {
-        scratchRuns.push(run);
-        scratchOpenRuns.delete(lane);
       }
 
       const appearance = theme.appearance ?? "dark";
@@ -886,20 +1008,32 @@ export class GraphRenderer {
       const x = this.getLaneX(row.lane);
       const color = getBranchColor(row.color_index, theme.appearance ?? "dark");
       const r = row.is_merge ? mergeNodeRadius : nodeRadius;
+      const pill = this.supernodePillMetrics(row);
       const hoverStrength = clamp01(options.hoverStrength ?? 1);
       const selectionStrength = clamp01(options.selectionStrength ?? 1);
 
-      // Cutout so lanes passing behind the node do not touch it. Skipped in
-      // emphasis-only mode: punching a hole here would erase the static layer.
-      if (!options.emphasisOnly) this.paintNodeCutout(ctx, x, y, r, theme);
+      // Cutout so lanes passing behind the node or pill do not touch it.
+      // Skipped in emphasis-only mode: punching a hole here would erase the static layer.
+      if (!options.emphasisOnly) {
+        if (pill) {
+          this.paintSupernodeCutout(ctx, x, y, pill.width, pill.height, pill.radius, theme);
+        } else {
+          this.paintNodeCutout(ctx, x, y, r, theme);
+        }
+      }
 
       if (isHovered && !isSelected && hoverStrength > 0) {
         const previousAlpha = ctx.globalAlpha ?? 1;
         ctx.globalAlpha = previousAlpha * hoverStrength;
         ctx.strokeStyle = theme.muted;
         ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(x, y, emphasisRingRadius(r, hoverStrength), 0, Math.PI * 2);
+        if (pill) {
+          const pad = 2 + 1.5 * hoverStrength;
+          this.tracePillPath(ctx, x, y, pill.width + pad * 2, pill.height + pad * 2, pill.radius + pad);
+        } else {
+          ctx.beginPath();
+          ctx.arc(x, y, emphasisRingRadius(r, hoverStrength), 0, Math.PI * 2);
+        }
         ctx.stroke();
         ctx.globalAlpha = previousAlpha;
       }
@@ -907,8 +1041,13 @@ export class GraphRenderer {
       if (isSelected && selectionStrength > 0) {
         ctx.strokeStyle = theme.selection;
         ctx.lineWidth = 1 + selectionStrength;
-        ctx.beginPath();
-        ctx.arc(x, y, emphasisRingRadius(r, selectionStrength), 0, Math.PI * 2);
+        if (pill) {
+          const pad = 2 + 1.5 * selectionStrength;
+          this.tracePillPath(ctx, x, y, pill.width + pad * 2, pill.height + pad * 2, pill.radius + pad);
+        } else {
+          ctx.beginPath();
+          ctx.arc(x, y, emphasisRingRadius(r, selectionStrength), 0, Math.PI * 2);
+        }
         ctx.stroke();
       }
 
@@ -924,7 +1063,11 @@ export class GraphRenderer {
 
       if (options.emphasisOnly) continue;
 
-      this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+      if (pill) {
+        this.paintSupernodePill(ctx, x, y, pill, color, theme);
+      } else {
+        this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+      }
     }
     // 4. Author avatars. A dedicated column right of the lanes: the caller
     //    owns its X (it sizes the gutter), rows align by node Y, so authorship
@@ -1116,6 +1259,69 @@ export class GraphRenderer {
     ctx.globalCompositeOperation = previous;
   }
 
+  /** The capsule punched under a supernode badge pill so lanes do not touch it. */
+  private paintSupernodeCutout(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number,
+    theme: GraphTheme,
+  ): void {
+    this.knockOut(ctx, theme, () => {
+      this.tracePillPath(ctx, x, y, width + 4, height + 4, radius + 2);
+      ctx.fill();
+    });
+  }
+
+  /**
+   * Compact badge pill for a coarsened supernode row, painted directly on the
+   * Rust-assigned `row.lane`. Restores lineWidth on exit.
+   */
+  private paintSupernodePill(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    pill: { label: string; width: number; height: number; radius: number; fontPx: number },
+    color: string,
+    theme: GraphTheme,
+  ): void {
+    const { lineWidth } = this.config;
+    ctx.save();
+    try {
+      // Opaque surface fill keeps the pill legible over adjacent lanes.
+      ctx.fillStyle = theme.nodeStroke;
+      this.tracePillPath(ctx, x, y, pill.width, pill.height, pill.radius);
+      ctx.fill();
+
+      // Subtle branch-colour tint over the pill body.
+      const prevAlpha = ctx.globalAlpha ?? 1;
+      ctx.globalAlpha = prevAlpha * 0.22;
+      ctx.fillStyle = color;
+      this.tracePillPath(ctx, x, y, pill.width, pill.height, pill.radius);
+      ctx.fill();
+      ctx.globalAlpha = prevAlpha;
+
+      // Crisp branch-colour outline.
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      this.tracePillPath(ctx, x, y, pill.width, pill.height, pill.radius);
+      ctx.stroke();
+
+      // Compact "+N" count label centered inside the pill.
+      ctx.fillStyle = color;
+      const family = theme.fontFamily ?? "ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.font = `700 ${pill.fontPx}px ${family}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pill.label, x, y + pill.fontPx * 0.05);
+    } finally {
+      ctx.restore();
+      ctx.lineWidth = lineWidth;
+    }
+  }
+
   /** The disc punched under a node so lanes do not touch it. */
   private paintNodeCutout(
     ctx: CanvasRenderingContext2D,
@@ -1294,9 +1500,16 @@ export class GraphRenderer {
         const x = this.getLaneX(row.lane);
         const y = calcY(t);
         if (y < -rowHeight || y > viewHeight + rowHeight) continue;
-        const r = row.is_merge ? mergeNodeRadius : nodeRadius;
-        this.paintNodeCutout(ctx, x, y, r, theme);
-        this.paintNodeBodyAndMarks(ctx, row, x, y, getBranchColor(row.color_index, appearance), theme);
+        const pill = this.supernodePillMetrics(row);
+        const color = getBranchColor(row.color_index, appearance);
+        if (pill) {
+          this.paintSupernodeCutout(ctx, x, y, pill.width, pill.height, pill.radius, theme);
+          this.paintSupernodePill(ctx, x, y, pill, color, theme);
+        } else {
+          const r = row.is_merge ? mergeNodeRadius : nodeRadius;
+          this.paintNodeCutout(ctx, x, y, r, theme);
+          this.paintNodeBodyAndMarks(ctx, row, x, y, color, theme);
+        }
       }
     } finally {
       ctx.restore();

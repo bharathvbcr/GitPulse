@@ -29,4 +29,24 @@ describe("InsightsSearchInspector", () => {
     expect(source).toContain('data-testid="badge-walk-incomplete"');
     expect(source).toContain('data-testid="badge-truncated"');
   });
+
+  it("makes MCP inspector rows keyboard-focusable and selectable with Enter or Space", () => {
+    const rowStart = source.indexOf("<tr\n");
+    const rowEnd = source.indexOf('data-testid="mcp-inspector-row"', rowStart);
+    expect(rowStart).toBeGreaterThan(-1);
+    expect(rowEnd).toBeGreaterThan(rowStart);
+    const rowTag = source.slice(rowStart, rowEnd + 40);
+    expect(rowTag).toContain('tabindex="0"');
+    expect(rowTag).toContain("aria-selected={isSelected}");
+    expect(rowTag).toContain("focus-visible:ring-1");
+    expect(rowTag).toContain("onkeydown={(event) => handleRowKeydown(event, entry.seq)}");
+
+    const handler = source.slice(
+      source.indexOf("function handleRowKeydown"),
+      source.indexOf("$effect("),
+    );
+    expect(handler).toContain('event.key === "Enter" || event.key === " "');
+    expect(handler).toContain('if (event.key === " ") event.preventDefault();');
+    expect(handler).toContain("selectedSeq = seq;");
+  });
 });

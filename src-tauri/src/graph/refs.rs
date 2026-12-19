@@ -36,7 +36,7 @@ pub enum RefKind {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefDecoration {
     /// Short name: `main`, `origin/main`, `v1.2.0`.
     pub name: String,
@@ -156,17 +156,27 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
         return Ok(HiddenHistory::default());
     }
 
-    let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
-    let listed = crate::engine::ref_cache::git_text(
-        &repo,
-        all_refs,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            count_arg.as_str(),
-            "refs/",
-        ],
-    )?;
+    let listed = match crate::engine::gix_refs::for_each_ref_oids(&repo, &["refs/"])? {
+        crate::engine::gix_refs::GixRead::Value(rows) => rows
+            .into_iter()
+            .take(HIDDEN_REF_SCAN_CAP)
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        crate::engine::gix_refs::GixRead::Fallback(_) => {
+            let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
+            crate::engine::ref_cache::git_text(
+                &repo,
+                all_refs,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    count_arg.as_str(),
+                    "refs/",
+                ],
+            )?
+        }
+    };
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
@@ -216,14 +226,19 @@ pub fn list_ref_decorations_with_bounds(
     // \x01-separated rather than parsed out of whitespace. For commits,
     // `%(creatordate:unix)` is the committer date; for annotated tags, the
     // tagger date — allowing both recency ranking for bounded ref-scope mode
-    // and newest-N tag capping in a single `for-each-ref` pass.
-    let mut for_each_ref: Vec<&str> = vec![
-        "for-each-ref",
-        "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
-    ];
+    // and newest-N tag capping (REFS_TAG_CAP) in a single pass.
     let patterns = ref_scope::decoration_patterns(scope);
-    for_each_ref.extend_from_slice(patterns);
-    let raw = crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?;
+    let raw = match crate::engine::gix_refs::list_ref_decorations_payload(&repo, patterns)? {
+        crate::engine::gix_refs::GixRead::Value(payload) => payload,
+        crate::engine::gix_refs::GixRead::Fallback(_) => {
+            let mut for_each_ref: Vec<&str> = vec![
+                "for-each-ref",
+                "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
+            ];
+            for_each_ref.extend_from_slice(patterns);
+            crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?
+        }
+    };
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
 
     // A detached HEAD makes this exit 1, which is an answer: no current

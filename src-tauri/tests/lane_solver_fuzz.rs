@@ -628,7 +628,7 @@ fn assert_all_invariants(
     seed: u64,
     label: &str,
 ) -> Vec<VisualCommitRow> {
-    let rows = LaneSolver::new(palette_size).solve(&history.commits);
+    let rows = LaneSolver::new(palette_size).solve(history.commits.to_vec());
     check_all_invariants(history, palette_size, allow_dangling, seed, label, &rows);
     assert_mainline_invariants(&history.commits, &rows, 0, palette_size, seed, label);
     rows
@@ -663,7 +663,7 @@ fn hinted_mainline_invariants_hold_across_seeds() {
             fallback_tip,
         };
         let palette = 1 + (seed % 24) as u32;
-        let rows = LaneSolver::new(palette).solve_with_mainline(&history.commits, &hint);
+        let rows = LaneSolver::new(palette).solve_with_mainline(history.commits.to_vec(), &hint);
         check_all_invariants(&history, palette, false, seed, "hinted", &rows);
         assert_width_is_peak_occupancy(&rows, seed, "hinted");
         let expected_tip = expected_mainline_tip(&history.commits, &hint);
@@ -675,7 +675,7 @@ fn hinted_mainline_invariants_hold_across_seeds() {
             seed,
             "hinted",
         );
-        let again = LaneSolver::new(palette).solve_with_mainline(&history.commits, &hint);
+        let again = LaneSolver::new(palette).solve_with_mainline(history.commits.to_vec(), &hint);
         assert_eq!(rows, again, "hinted solve is nondeterministic; seed={seed}");
     }
 }
@@ -788,7 +788,7 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
             fallback_tip: None,
         };
         let palette = 1 + (seed % 24) as u32;
-        let rows = LaneSolver::new(palette).solve_with_mainline(&simplified, &re_hint);
+        let rows = LaneSolver::new(palette).solve_with_mainline(simplified.to_vec(), &re_hint);
         let filtered = GeneratedHistory {
             commits: simplified.clone(),
             max_columns: history.max_columns,
@@ -843,7 +843,7 @@ fn randomized_dag_invariants_hold_across_seeds() {
         assert_width_is_peak_occupancy(&rows, seed, "randomized_dag");
 
         // DETERMINISM: same input, fresh solver, identical output.
-        let again = LaneSolver::new(palette).solve(&history.commits);
+        let again = LaneSolver::new(palette).solve(history.commits.to_vec());
         assert_eq!(
             rows, again,
             "solver is nondeterministic across runs; seed={seed}"
@@ -874,8 +874,8 @@ fn solver_state_does_not_leak_between_solves() {
         let b = generate_history(seed + 500);
 
         let mut reused = LaneSolver::new(12);
-        let _ = reused.solve(&a.commits);
-        let b_on_reused = reused.solve(&b.commits);
+        let _ = reused.solve(a.commits.to_vec());
+        let b_on_reused = reused.solve(b.commits.to_vec());
         check_all_invariants(
             &b,
             12,
@@ -935,13 +935,13 @@ fn windowed_prefix_solves_agree_on_edge_structure() {
     for seed in 30_000..30_000 + SEEDS {
         let history = generate_history(seed);
         let n = history.commits.len();
-        let full = LaneSolver::new(12).solve(&history.commits);
+        let full = LaneSolver::new(12).solve(history.commits.to_vec());
         for w in [1, n / 3, n / 2, n.saturating_sub(1), n] {
             if w == 0 || w > n {
                 continue;
             }
             let prefix: Vec<RawCommitNode> = history.commits[..w].to_vec();
-            let rows = LaneSolver::new(12).solve(&prefix);
+            let rows = LaneSolver::new(12).solve(prefix.to_vec());
             assert_eq!(rows.len(), w, "seed={seed} w={w}: prefix row count");
             for (i, row) in rows.iter().enumerate() {
                 for (k, conn) in row.connections.iter().enumerate() {
@@ -1018,7 +1018,7 @@ fn reversed_history_does_not_panic_and_marks_back_edges_dangling() {
         let history = generate_history(seed);
         let mut reversed = history.commits.clone();
         reversed.reverse();
-        let rows = LaneSolver::new(12).solve(&reversed);
+        let rows = LaneSolver::new(12).solve(reversed.to_vec());
         assert_eq!(
             rows.len(),
             reversed.len(),
@@ -1091,7 +1091,7 @@ fn linear_run_collapsing_preserves_invariants_and_round_trips_on_expansion() {
         let pinned: HashSet<&str> = pinned_owned.iter().map(String::as_str).collect();
 
         let palette = 1 + (seed % 24) as u32;
-        let baseline_rows = LaneSolver::new(palette).solve_with_mainline(commits, &hint);
+        let baseline_rows = LaneSolver::new(palette).solve_with_mainline(commits.to_vec(), &hint);
 
         let collapsed =
             collapse_linear_runs(commits, &pinned, &LinearRunCollapseOptions::enabled());
@@ -1120,7 +1120,7 @@ fn linear_run_collapsing_preserves_invariants_and_round_trips_on_expansion() {
             max_columns: history.max_columns,
         };
         let mut collapsed_rows =
-            LaneSolver::new(palette).solve_with_mainline(&collapsed.commits, &hint);
+            LaneSolver::new(palette).solve_with_mainline(collapsed.commits.clone(), &hint);
         for (row, meta) in collapsed_rows
             .iter_mut()
             .zip(collapsed.run_metadata.iter().cloned())
@@ -1173,7 +1173,8 @@ fn linear_run_collapsing_preserves_invariants_and_round_trips_on_expansion() {
             expanded.commits, *commits,
             "seed={seed}: expanded commits diverged from raw commits"
         );
-        let expanded_rows = LaneSolver::new(palette).solve_with_mainline(&expanded.commits, &hint);
+        let expanded_rows =
+            LaneSolver::new(palette).solve_with_mainline(expanded.commits.clone(), &hint);
         assert_eq!(
             expanded_rows, baseline_rows,
             "seed={seed}: expanding all collapsed runs did not round-trip to exact uncollapsed layout"

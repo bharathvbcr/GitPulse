@@ -132,6 +132,7 @@
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
+  import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
   import HostLoadInputSetting from "./HostLoadInputSetting.svelte";
@@ -167,10 +168,12 @@
   let {
     isOpen = false,
     requestedSection = null,
+    requestedSetting = null,
     onClose,
   }: {
     isOpen?: boolean;
     requestedSection?: SettingsSectionId | null;
+    requestedSetting?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -198,10 +201,11 @@
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (!isSettingsSectionId(section)) return;
-      query = "";
-      activeSection = section;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
+      void openDestination(section, setting);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
@@ -209,9 +213,10 @@
 
   $effect(() => {
     if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+      const section = requestedSection;
+      const setting = typeof requestedSetting === "string" && requestedSetting.length > 0 ? requestedSetting : null;
       untrack(() => {
-        query = "";
-        activeSection = requestedSection;
+        void openDestination(section, setting);
       });
     }
   });
@@ -470,6 +475,39 @@
     // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
     if (card) revealCard(card);
+  }
+
+  /**
+   * The card holding a specific `data-setting` row within `section`. Looked up
+   * via `dataset.setting` rather than an attribute selector so arbitrary deep-link
+   * values cannot throw, and stopping at the panel so the dialog's own `gp-card`
+   * is never returned.
+   */
+  function settingCard(section: SettingsSectionId, setting: string): HTMLElement | null {
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    if (!panelEl) return null;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === setting,
+    );
+    if (!row) return null;
+    const card = row.closest<HTMLElement>(".gp-card");
+    return card && card !== panelEl && panelEl.contains(card) ? card : row;
+  }
+
+  /**
+   * Switches to `section` and, when a `setting` target is provided, reveals and
+   * focuses its card after the panel renders.
+   */
+  async function openDestination(section: SettingsSectionId, setting?: string | null) {
+    query = "";
+    activeSection = section;
+    if (!setting) return;
+    await tick();
+    if (!isOpen || activeSection !== section) return;
+    const card = settingCard(section, setting);
+    if (!card) return;
+    if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
+    revealCard(card);
   }
 
   /**
@@ -1952,6 +1990,11 @@
                     >
                       Refresh
                     </button>
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                  <div data-setting="lappi" hidden={!shown("lappi")}>
+                    <LappiSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>

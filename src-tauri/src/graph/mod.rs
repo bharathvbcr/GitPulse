@@ -1,12 +1,22 @@
+pub mod binary;
+pub mod coarsen;
 pub mod collapse;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
+pub use binary::{
+    decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
+    GraphPayloadMeta, LaneSegment,
+};
+pub use coarsen::{
+    coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
+    SupernodeMetadata, DEFAULT_COARSEN_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
+};
 pub use collapse::{
     collapse_linear_runs, CollapsedHistory, CollapsedLinearRun, LinearRunCollapseOptions,
-    DEFAULT_COLLAPSE_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
+    DEFAULT_COLLAPSE_THRESHOLD,
 };
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,

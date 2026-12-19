@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { keymapStore } from "./keymapStore";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -524,8 +525,6 @@ export interface InterfacePrefs extends AppearancePrefs {
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
-  /** User keybinding overrides keyed by action id (`action -> chord`). */
-  keymapOverrides: Record<string, string>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
@@ -763,7 +762,6 @@ const DEFAULTS: InterfacePrefs = {
   terminalDockPosition: "bottom",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
-  keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
 };
@@ -774,6 +772,7 @@ const RETIRED_PREF_KEYS = new Set<string>([
   "showWalkthroughButton",
   "showHeaderActionLabels",
   "fleetOpen",
+  "keymapOverrides",
 ]);
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_PRESERVED_UNKNOWN_KEYS = 64;
@@ -809,7 +808,6 @@ function freshDefaults(): InterfacePrefs {
     viewOrder: [...VIEW_TABS],
     hiddenSurfaces: [],
     statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
-    keymapOverrides: {},
     savedProfiles: [],
     fleetHiddenColumns: [...DEFAULTS.fleetHiddenColumns],
     agentsHiddenColumns: [...DEFAULTS.agentsHiddenColumns],
@@ -904,6 +902,10 @@ function readPrefs(): InterfacePrefs {
       if (keptUnknown >= MAX_PRESERVED_UNKNOWN_KEYS) break;
       preservedUnknownKeys[key] = value;
       keptUnknown += 1;
+    }
+    const legacyOverrides = sanitizeKeymapOverrides(parsed.keymapOverrides);
+    if (Object.keys(legacyOverrides).length > 0) {
+      keymapStore.migrateLegacyOverrides(legacyOverrides);
     }
     return {
       ...sanitizeAppearance({
@@ -1072,7 +1074,6 @@ function readPrefs(): InterfacePrefs {
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
-      keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
           ? parsed.activeProfileId
@@ -1473,17 +1474,6 @@ function createInterfaceStore() {
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
       })),
-    setKeymapOverride: (actionId: string, chord: string | null) =>
-      patch((prefs) => {
-        const next = { ...prefs.keymapOverrides };
-        if (chord === null || chord === "") {
-          delete next[actionId];
-        } else {
-          next[actionId] = chord;
-        }
-        return { keymapOverrides: next };
-      }),
-    resetKeymapOverrides: () => patch({ keymapOverrides: {} }),
     setActiveProfile: (activeProfileId: string | null) => patch({ activeProfileId }),
     saveProfile: (profile: SavedInterfaceProfile) =>
       patch((prefs) => {
