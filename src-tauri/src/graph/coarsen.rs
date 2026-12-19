@@ -753,8 +753,8 @@ mod tests {
         assert_eq!(expanded.collapsed_spans, 0);
         assert_eq!(expanded.commits, commits);
 
-        let uncoarsened_rows = LaneSolver::new(12).solve(&commits);
-        let expanded_rows = LaneSolver::new(12).solve(&expanded.commits);
+        let uncoarsened_rows = LaneSolver::new(12).solve(commits.clone());
+        let expanded_rows = LaneSolver::new(12).solve(expanded.commits.clone());
         assert_eq!(expanded_rows, uncoarsened_rows);
     }
 

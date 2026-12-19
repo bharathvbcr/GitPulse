@@ -126,7 +126,7 @@ fn call(
                 .to_string(),
         ),
     };
-    let payload = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+    let response = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
         path.to_string(),
         window,
         None,
@@ -139,29 +139,39 @@ fn call(
         None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
-    let wire = serde_json::to_vec(&payload).expect("serialize").len();
+    let body = tauri::ipc::IpcResponse::body(response)
+        .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
+    let raw_bytes = match &body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+    };
+    let wire = raw_bytes.len();
+    let decoded = waylode_lib::graph::decode_graph_binary(raw_bytes)
+        .unwrap_or_else(|error| panic!("decode_graph_binary failed: {error}"));
     if !strict {
-        return (payload.graph_token, wire);
+        return (decoded.meta.graph_token, wire);
     }
     match arm {
         Arm::NewHit => {
-            assert!(payload.unchanged, "the token should have named the state");
-            assert!(payload.rows.is_empty());
+            assert!(
+                decoded.meta.unchanged,
+                "the token should have named the state"
+            );
+            assert_eq!(decoded.row_count, 0);
         }
         Arm::Old | Arm::NewStale | Arm::NewMoved => {
-            assert!(!payload.unchanged);
+            assert!(!decoded.meta.unchanged);
             assert_eq!(
-                payload.rows.len(),
-                window,
+                decoded.row_count, window,
                 "a short page would time a partial answer"
             );
             assert!(
-                payload.graph_token.is_some(),
+                decoded.meta.graph_token.is_some(),
                 "no token issued: the stamp was unsettled, so this sample is not the path measured"
             );
         }
     }
-    (payload.graph_token, wire)
+    (decoded.meta.graph_token, wire)
 }
 
 fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {

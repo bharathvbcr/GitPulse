@@ -167,6 +167,7 @@ fn sample_view_state() -> LappiViewState {
         settings: LappiSettings::default(),
         collect_forced_off: true,
         socket: Some("/tmp/waylode-lappi.sock".to_string()),
+        socket_available: true,
         store: Some(StoreStatus {
             dir: "/tmp/Lappi/heldout/caller-records".to_string(),
             written: 42,

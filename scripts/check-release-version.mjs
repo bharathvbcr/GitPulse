@@ -118,7 +118,7 @@ const MSI_FIELD_MAX = 65535;
  * Parses a release version into its parts, or null when it is none of the four channel shapes.
  *
  * @param {string} version
- * @returns {{ major: number, minor: number, patch: number, beta: number | null, labs: number | null, nightly: string | null, channel: "stable" | "labs" | "beta" | "nightly" } | null}
+ * @returns {{ major: number, minor: number, patch: number, beta: number | null, labs: number | null, nightly: string | null, channel: "stable" | "beta" | "labs" | "nightly" } | null}
  */
 export function parseReleaseVersion(version) {
   const match = RELEASE_VERSION.exec(version);
@@ -143,9 +143,9 @@ export function isPrerelease(version) {
 
 /** Channels a release of each kind is eligible for (and so writes), most conservative first. */
 export const CHANNELS_WRITTEN = Object.freeze({
-  stable: Object.freeze(["stable", "labs", "beta", "nightly"]),
+  stable: Object.freeze(["stable", "beta", "labs", "nightly"]),
+  beta: Object.freeze(["beta", "labs", "nightly"]),
   labs: Object.freeze(["labs", "nightly"]),
-  beta: Object.freeze(["beta", "nightly"]),
   nightly: Object.freeze(["nightly"]),
 });
 
@@ -153,7 +153,7 @@ export const CHANNELS_WRITTEN = Object.freeze({
  * The channel a version belongs to, or null when it is not a release version.
  *
  * @param {string} version
- * @returns {"stable" | "labs" | "beta" | "nightly" | null}
+ * @returns {"stable" | "beta" | "labs" | "nightly" | null}
  */
 export function channelOf(version) {
   return parseReleaseVersion(version)?.channel ?? null;
@@ -170,8 +170,8 @@ export function compareReleaseVersions(a, b) {
   const rank = (/** @type {string} */ v) => {
     const p = parseReleaseVersion(v);
     if (!p) throw new Error(`not a release version: ${JSON.stringify(v)}`);
-    // beta < labs < nightly < stable for one X.Y.Z: alphabetical prerelease
-    // identifiers, and a version with no pre-release outranks every pre-release.
+    // beta < labs < nightly < stable for one X.Y.Z: "beta" < "labs" < "nightly"
+    // alphabetically, and a version with no pre-release outranks every one that has one.
     const pre =
       p.channel === "stable"
         ? [3, 0]
@@ -271,10 +271,9 @@ export function tagForVersion(version) {
  */
 export function msiVersion(version) {
   const parsed = parseReleaseVersion(version);
-  if (!parsed) return null;
-  const rev = parsed.beta ?? parsed.labs;
-  if (rev === null) return null;
-  return `${parsed.major}.${parsed.minor}.${parsed.patch}.${rev}`;
+  const preNum = parsed?.beta ?? parsed?.labs ?? null;
+  if (!parsed || preNum === null) return null;
+  return `${parsed.major}.${parsed.minor}.${parsed.patch}.${preNum}`;
 }
 
 /**
@@ -291,7 +290,7 @@ export function parseTag(tag) {
   }
   const version = tag.slice(1);
   const parsed = parseReleaseVersion(version);
-  // Nightly (`nightly-*`) and labs (`labs-*`) use their own tag prefixes.
+  // Nightly (`nightly-YYYYMMDD`) and labs (`labs-X.Y.Z-labs.N`) use their own tag prefixes.
   if (!parsed || parsed.channel === "nightly" || parsed.channel === "labs") {
     return {
       ok: false,
@@ -331,7 +330,11 @@ export const NIGHTLY_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "appimage", "
 export function bundleTargetsFor(version) {
   const channel = channelOf(version);
   if (channel === null) return null;
-  return channel === "nightly" ? NIGHTLY_BUNDLE_TARGETS : channel === "beta" || channel === "labs" ? BETA_BUNDLE_TARGETS : "all";
+  return channel === "nightly"
+    ? NIGHTLY_BUNDLE_TARGETS
+    : channel === "beta" || channel === "labs"
+      ? BETA_BUNDLE_TARGETS
+      : "all";
 }
 
 /**
