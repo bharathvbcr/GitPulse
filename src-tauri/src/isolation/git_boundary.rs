@@ -27,11 +27,42 @@ pub struct IsolatedGitLane {
     pub clone_dir: PathBuf,
     pub lane_branch: String,
     pub base_commit: String,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
 }
 
-/// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
-/// container workspace clones do not sit inside sandboxed temp paths.
-pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
+impl IsolatedGitLane {
+    /// Returns non-secret Git author/committer environment variables for the
+    /// isolated container lane (`GIT_AUTHOR_NAME`, `GIT_COMMITTER_NAME`,
+    /// `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_EMAIL`).
+    pub fn git_identity_env(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(name) = self.git_user_name.as_deref() {
+            out.push(("GIT_AUTHOR_NAME".to_owned(), name.to_owned()));
+            out.push(("GIT_COMMITTER_NAME".to_owned(), name.to_owned()));
+        }
+        if let Some(email) = self.git_user_email.as_deref() {
+            out.push(("GIT_AUTHOR_EMAIL".to_owned(), email.to_owned()));
+            out.push(("GIT_COMMITTER_EMAIL".to_owned(), email.to_owned()));
+        }
+        out
+    }
+}
+
+/// Pure resolution of a container lane directory from explicit environment
+/// values so tests do not need to mutate process-global env.
+///
+/// Precedence:
+/// 1. `WAYLODE_CONFIG_DIR` (when non-empty and absolute) -> `<dir>/container-lanes/<leaf>`
+/// 2. `XDG_STATE_HOME` / `HOME` via [`crate::env_compat::xdg_base`] (`.local/state`)
+///    -> `<state>/waylode/container-lanes/<leaf>`
+/// 3. Fallback `/tmp/waylode-container-lanes/<leaf>`
+pub fn container_lane_root_from_env(
+    lane_id: &str,
+    waylode_config_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
     let clean: String = lane_id
         .chars()
         .map(|c| {
@@ -48,13 +79,25 @@ pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
     } else {
         clean
     };
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".waylode")
-            .join("container-lanes")
-            .join(leaf);
+    if let Some(cfg_dir) = crate::env_compat::absolute_base(waylode_config_dir) {
+        return cfg_dir.join("container-lanes").join(leaf);
+    }
+    if let Some(state_dir) = crate::env_compat::xdg_base(xdg_state_home, home, ".local/state") {
+        return state_dir.join("waylode").join("container-lanes").join(leaf);
     }
     PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
+}
+
+/// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
+/// container workspace clones do not sit inside sandboxed temp paths. Honors
+/// `WAYLODE_CONFIG_DIR` and `XDG_STATE_HOME` via [`crate::env_compat`].
+pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
+    container_lane_root_from_env(
+        lane_id,
+        crate::env_compat::var_os_compat("WAYLODE_CONFIG_DIR", "GITPULSE_CONFIG_DIR"),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// Validates container bind mounts, explicitly refusing any RW bind mount that
@@ -342,12 +385,68 @@ pub fn prepare_isolated_shallow_clone(
         |err| format!("failed to create lane branch '{lane_branch}': {err}"),
     )?;
 
+    // Enforce that container lanes cannot push directly back to origin.
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["config", "remote.origin.pushurl", "no_push"],
+            DEFAULT_TIMEOUT,
+        ),
+        "git config remote.origin.pushurl",
+        |err| format!("failed to set remote.origin.pushurl=no_push: {err}"),
+    )?;
+
+    // Propagate non-secret host Git identity (`user.name`, `user.email`) into
+    // the isolated clone so agents can create commits without accessing host config.
+    let (git_user_name, git_user_email) = read_host_git_identity(&host_canon);
+    if let Some(ref name) = git_user_name {
+        let _ = git_in_clone(clone_dir, &["config", "user.name", name], DEFAULT_TIMEOUT);
+    }
+    if let Some(ref email) = git_user_email {
+        let _ = git_in_clone(clone_dir, &["config", "user.email", email], DEFAULT_TIMEOUT);
+    }
+
     Ok(IsolatedGitLane {
         host_repo_root: host_canon,
         clone_dir: clone_dir.to_path_buf(),
         lane_branch: lane_branch.to_owned(),
         base_commit,
+        git_user_name,
+        git_user_email,
     })
+}
+
+const MAX_GIT_IDENTITY_LEN: usize = 256;
+
+fn sanitize_git_identity_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_IDENTITY_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Reads non-secret `user.name` and `user.email` from the host repository's
+/// effective Git config (never reading credentials or signing keys).
+pub fn read_host_git_identity(host_repo_root: &Path) -> (Option<String>, Option<String>) {
+    let read_key = |key: &str| -> Option<String> {
+        let run = git_cli::git_captured_with_env(
+            host_repo_root,
+            &["config", "--get", key],
+            DEFAULT_TIMEOUT,
+            BOUNDARY_ENV,
+        )
+        .ok()?;
+        if !run.success {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&run.stdout);
+        sanitize_git_identity_value(&text)
+    };
+    (read_key("user.name"), read_key("user.email"))
 }
 
 /// Host-side fetch of `lane.lane_branch` from the container's isolated clone back to
@@ -1150,5 +1249,85 @@ mod tests {
         .unwrap();
         let err = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap_err();
         assert!(err.contains("not a plain directory"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_lane_root_honors_waylode_config_dir_and_xdg_state_home() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        // WAYLODE_CONFIG_DIR takes highest precedence when absolute.
+        assert_eq!(
+            container_lane_root_from_env(
+                "lane-1",
+                os("/custom/waylode"),
+                os("/custom/state"),
+                os("/home/user")
+            ),
+            PathBuf::from("/custom/waylode/container-lanes/lane-1")
+        );
+        // Relative WAYLODE_CONFIG_DIR is ignored; absolute XDG_STATE_HOME wins next.
+        assert_eq!(
+            container_lane_root_from_env(
+                "lane-2",
+                os("relative/cfg"),
+                os("/custom/state"),
+                os("/home/user")
+            ),
+            PathBuf::from("/custom/state/waylode/container-lanes/lane-2")
+        );
+        // Relative XDG_STATE_HOME falls through to HOME/.local/state.
+        assert_eq!(
+            container_lane_root_from_env("lane-3", None, os(".state"), os("/home/user")),
+            PathBuf::from("/home/user/.local/state/waylode/container-lanes/lane-3")
+        );
+        // Unusable HOME falls back to /tmp/waylode-container-lanes.
+        assert_eq!(
+            container_lane_root_from_env("lane-4", None, None, os("rel-home")),
+            PathBuf::from("/tmp/waylode-container-lanes/lane-4")
+        );
+    }
+
+    #[test]
+    fn prepare_isolated_shallow_clone_propagates_git_identity_and_blocks_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        crate::test_support::git_in(&host_repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&host_repo, &["config", "user.name", "Lane Author"]);
+        crate::test_support::git_in(&host_repo, &["config", "user.email", "lane@example.com"]);
+        std::fs::write(host_repo.join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane =
+            prepare_isolated_shallow_clone(&host_repo, &clone_dir, "waylode-lane/id-test").unwrap();
+        assert_eq!(lane.git_user_name.as_deref(), Some("Lane Author"));
+        assert_eq!(lane.git_user_email.as_deref(), Some("lane@example.com"));
+        let env = lane.git_identity_env();
+        assert!(env.contains(&("GIT_AUTHOR_NAME".to_owned(), "Lane Author".to_owned())));
+        assert!(env.contains(&(
+            "GIT_COMMITTER_EMAIL".to_owned(),
+            "lane@example.com".to_owned()
+        )));
+
+        let pushurl = git_in_clone(
+            &clone_dir,
+            &["config", "--get", "remote.origin.pushurl"],
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&pushurl.stdout).trim(), "no_push");
+
+        let clone_name = git_in_clone(
+            &clone_dir,
+            &["config", "--get", "user.name"],
+            DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&clone_name.stdout).trim(),
+            "Lane Author"
+        );
     }
 }

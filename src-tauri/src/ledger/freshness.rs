@@ -451,7 +451,10 @@ pub fn record_catch_up(
     if !super::is_initialised(ledger_repo) {
         return Ok(());
     }
-    let worktree = super::transcript_key(std::path::Path::new(worktree_path));
+    let worktree = super::portable_worktree_key(
+        std::path::Path::new(ledger_repo),
+        std::path::Path::new(worktree_path),
+    );
     let completed_at = record.completed.then(|| ids::iso8601_utc(now_ms));
     let failed = |e: rusqlite::Error| LedgerError::new("catch_up_state_failed", e.to_string());
     with_conn(ledger_repo, |conn| {
