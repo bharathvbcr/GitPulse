@@ -384,6 +384,18 @@ const NO_TS_MIRROR = new Map<string, string>([
     "FusionError",
     "the Study 007 research prototype (engine/research_patch_fusion), compiled only with the research-patch-fusion Cargo feature, gated behind WAYLODE_RESEARCH_PATCH_FUSION=1 and wired to no IPC command, MCP tool or frontend",
   ],
+  [
+    "WatchdogError",
+    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+  ],
+  [
+    "WatchdogAlertKind",
+    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+  ],
+  [
+    "WatchdogSeverity",
+    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
