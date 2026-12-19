@@ -396,6 +396,36 @@ pub async fn cmd_collision_risk(
     off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
 }
 
+/// Evaluates the unified 3-layer pre-execution conflict gate (claims, dirty
+/// worktrees, 1-hop DevMap CSR neighbors, and ODB merge-tree / branch
+/// divergence) purely from local repository state so the desktop UI can preview
+/// preflight verdicts before launching an agent.
+#[tauri::command(async)]
+pub async fn cmd_launch_preflight(
+    repo_path: String,
+    checkout_path: Option<String>,
+    target_branch: Option<String>,
+    candidate_files: Option<Vec<String>>,
+    candidate_symbols: Option<Vec<String>>,
+    isolate_worktree: Option<bool>,
+) -> Result<crate::engine::agent_bus::LaunchPreflightVerdict, IpcError> {
+    off_thread(move || {
+        let req = crate::engine::agent_bus::LaunchPreflightRequest {
+            repo_path,
+            checkout_path,
+            target_branch,
+            candidate_files: candidate_files.unwrap_or_default(),
+            candidate_symbols: candidate_symbols.unwrap_or_default(),
+            exclude_agent_id: None,
+            exclude_session_id: None,
+            exclude_run_id: None,
+            isolate_worktree: isolate_worktree.unwrap_or(false),
+        };
+        crate::engine::agent_bus::evaluate_launch_preflight(&req)
+    })
+    .await
+}
+
 /// The cheap facet for a whole workspace of repositories, in one round trip.
 ///
 /// Two `git` spawns per repository plus a read-only look at each repository's
