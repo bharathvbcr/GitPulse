@@ -146,7 +146,7 @@ describe("OSC 133 block chip", () => {
     expect(el.style.pointerEvents).toBe("none"); // only the chip takes the pointer
     expect(chipOf(el).children[0].classes.has("gp-block-chip__actions")).toBe(true);
     expect(chipOf(el).children.at(-1)!.classes.has("gp-block-chip__badge")).toBe(true);
-    const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../styles/terminal.css", import.meta.url), "utf8");
     expect(css).toMatch(/\.gp-block-chip:hover \.gp-block-chip__actions,\s*\.gp-block-chip:focus-within \.gp-block-chip__actions/);
     expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\) \{\s*\.gp-block-chip__actions \{\s*transition/);
     expect(css).toMatch(/\.gp-block-chip__btn:focus-visible/);

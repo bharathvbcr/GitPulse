@@ -340,11 +340,21 @@
             return structuredClone(hostLoadStatus);
           }
           if (cmd === "cmd_host_relief_status") return { state: "absent" };
-          if (cmd === "cmd_lappi_settings") {
-            return {
-              settings: { ask_on_ambiguous_commit_type: false, record_caller_data: false },
-              collect_forced_off: false, socket: null, store: null, transport_supported: false,
-            };
+          if (cmd === "cmd_lappi_settings" || cmd === "cmd_lappi_settings_save") {
+            if (!window.__gpLappi) {
+              window.__gpLappi = {
+                settings: { ask_on_ambiguous_commit_type: false, ask_on_pr_triage: false, record_caller_data: false },
+                collect_forced_off: false,
+                socket: "/tmp/qd.sock",
+                socket_available: false,
+                store: { dir: "/tmp/Lappi/heldout/caller-records", written: 0, dropped: 0, stopped: null, last_error: null },
+                transport_supported: true,
+              };
+            }
+            if (cmd === "cmd_lappi_settings_save" && args?.settings) {
+              window.__gpLappi.settings = structuredClone(args.settings);
+            }
+            return structuredClone(window.__gpLappi);
           }
           if (cmd === "cmd_manvi_steward_status" || cmd === "cmd_manvi_steward_save" || cmd === "cmd_manvi_steward_set_repo" || cmd === "cmd_manvi_steward_run_now") {
             if (!window.__gpSteward) {

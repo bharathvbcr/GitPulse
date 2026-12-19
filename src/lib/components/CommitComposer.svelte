@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { ensureHarnessProbed } from "../boot/postReady";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import {
     harnessStore,
@@ -282,7 +283,10 @@
 <!-- Full width and flush to the sidebar's foot: rounded top corners and the
      surface step mark it off the list above (no rule), and the sidebar's own
      rounded edge clips its bottom. -->
-<div class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0">
+<div
+  class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0"
+  onfocusin={() => ensureHarnessProbed()}
+>
   <div class="flex items-center justify-between">
     <span class="gp-label">Commit</span>
     <button

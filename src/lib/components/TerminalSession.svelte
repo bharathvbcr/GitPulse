@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import "../styles/terminal.css";
   import type { HostOS } from "../platform";
   import { platformChord } from "../ui/platformCopy";
   import { isHtmlFile } from "../files/htmlPreview";

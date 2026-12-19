@@ -204,6 +204,7 @@ describe("restoring more repositories than the watch pool", () => {
     const native = backend();
     const store = makeStore(native.invoke, storage);
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
     expect(native.watched.size).toBe(WATCH_POOL_SIZE);
@@ -236,6 +237,7 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
   });
@@ -259,6 +261,7 @@ describe("restore cost does not grow with the workspace", () => {
     let publishes = 0;
     const stop = store.subscribe(() => { publishes += 1; });
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     stop();
     return { store, native, publishes };
   }

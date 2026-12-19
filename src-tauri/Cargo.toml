@@ -37,6 +37,10 @@ research-patch-fusion = []
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PUSH_WATCHDOG=1` at runtime.
 research-push-watchdog = []
+# Stage 3 GPUI merge gate (`crates/waylode-gpui-views/STAGE3_REPORT.md`): keeps
+# `crates/waylode-gpui-views` isolated from default and headless builds until
+# Stages 1 & 2 receive owner sign-off.
+gpui-views = []
 
 [lib]
 name = "waylode_lib"
@@ -113,6 +117,9 @@ serde_json = "1.0"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+# Fast non-cryptographic hashing for lane_solver lookup tables.
+# Pinned to the exact version already resolved in Cargo.lock (2.1.3), adding zero crates.
+rustc-hash = "2.1.3"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
@@ -529,6 +536,12 @@ test = false
 
 [[bench]]
 name = "graph_spawns"
+required-features = ["gui"]
+harness = false
+test = false
+
+[[bench]]
+name = "startup_boot"
 required-features = ["gui"]
 harness = false
 test = false
