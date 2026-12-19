@@ -136,12 +136,18 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            crate::headless_credentials::read_trust_anchor_32(account)
+                .map_err(TrustAnchorError::Unavailable)
+        }
+        #[cfg(not(unix))]
         {
             let _ = account;
-            Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
-            ))
+            Err(TrustAnchorError::Unavailable(format!(
+                "OS Secret Service trust anchor is not provisioned on this platform. {}",
+                crate::headless_credentials::TRUST_ANCHOR_REMEDIATION_HINT
+            )))
         }
     }
 }
@@ -550,5 +556,70 @@ impl RevocationCache {
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod headless_trust_anchor_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn platform_trust_anchor_verifies_ready_with_headless_fd_and_fails_closed_on_bad_file() {
+        let _guard = crate::test_support::env::env_serial();
+        crate::headless_credentials::reset_fd_secrets_for_test();
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV);
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_DIR_ENV);
+
+        let anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.remote-trust");
+        // Unprovisioned must fail closed with remediation hint.
+        let err = anchor.verify_ready().unwrap_err();
+        assert!(
+            err.to_string().contains("WAYLODE_CREDENTIAL_FD"),
+            "expected remediation hint, got: {err}"
+        );
+
+        // Agent-writable 0600 or world-readable 0644 file must fail closed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("anchors.json");
+        std::fs::write(
+            &file,
+            format!(
+                r#"{{"{}":"{}","{}":"{}","{}":"{}"}}"#,
+                IDENTITY_PUB_ACCOUNT,
+                "11".repeat(32),
+                HOST_ED25519_SEED_ACCOUNT,
+                "22".repeat(32),
+                HOST_NOISE_X25519_ACCOUNT,
+                "33".repeat(32),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::env::set_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV, &file);
+        assert!(anchor.verify_ready().is_err());
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(anchor.verify_ready().is_err());
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV);
+
+        // Claimed FD with valid 32-byte anchors passes verify_ready and returns expected bytes.
+        crate::headless_credentials::seed_fd_secrets_for_test(&[
+            (IDENTITY_PUB_ACCOUNT, &"aa".repeat(32)),
+            (HOST_ED25519_SEED_ACCOUNT, &"bb".repeat(32)),
+            (HOST_NOISE_X25519_ACCOUNT, &"cc".repeat(32)),
+        ]);
+        assert!(matches!(
+            anchor.keychain_status(),
+            KeychainStatus::Unlocked { .. }
+        ));
+        anchor
+            .verify_ready()
+            .expect("headless FD trust anchors should pass verify_ready");
+        assert_eq!(anchor.pinned_identity_key_ed25519().unwrap(), [0xaa; 32]);
+        assert_eq!(*anchor.host_device_ed25519_seed().unwrap(), [0xbb; 32]);
+        assert_eq!(*anchor.host_noise_static_x25519().unwrap(), [0xcc; 32]);
+
+        crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

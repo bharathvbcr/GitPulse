@@ -1306,6 +1306,10 @@ fn main() {
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
+    if let Err(err) = waylode_lib::harness::declare_headless_key_owner() {
+        log::error!(target: "mcp", "failed to claim headless credentials: {err}");
+        exit_reaping(1);
+    }
 
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));

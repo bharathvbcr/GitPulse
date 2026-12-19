@@ -45,6 +45,7 @@ pub mod github;
 pub mod grants;
 pub mod graph;
 pub mod harness;
+pub mod headless_credentials;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
