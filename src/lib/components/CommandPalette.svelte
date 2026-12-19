@@ -14,6 +14,8 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { hostPlatform } from "../stores/platformStore";
+  import { isMacOS } from "../platform";
+  import { keymapStore } from "../stores/keymapStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -229,11 +231,17 @@
     return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
   }
 
-  function requestOpen() {
+  function requestOpen(eventOrQuery?: Event | string) {
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    const initial =
+      typeof eventOrQuery === "string"
+        ? eventOrQuery
+        : typeof (eventOrQuery as CustomEvent<{ initialQuery?: string }> | undefined)?.detail?.initialQuery === "string"
+          ? (eventOrQuery as CustomEvent<{ initialQuery?: string }>).detail.initialQuery!
+          : "";
+    dialogQuery = initial; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
   }
@@ -257,7 +265,10 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    const paletteHit = !dropdown
+      ? keymapStore.resolveGlobal(event, { isInput: false, mac: isMacOS() })
+      : null;
+    if (paletteHit?.kind === "action" && paletteHit.action === "palette.open") {
       // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
       if (shellOwnsKey(event)) return;
       if (modalOccupied()) return;

@@ -1,14 +1,44 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { dropElements, stripMarkupComments, stripMarkupTags } from "../dom/markupText";
 import { functionBody } from "../stores/sourceScan";
 import { render } from "svelte/server";
 import { folderToggleAction } from "../branches/flattenRows";
 import { groupBranches } from "../branches/groupBranches";
 import type { BranchInfo, BranchSection } from "../branches/types";
+import type { RepoState } from "../stores/repoStore";
 import BranchList from "./BranchList.svelte";
+
+const mockRepo = vi.hoisted(() => ({
+  error: null as string | null,
+  isLoading: false,
+  statusUnavailableSince: null as number | null,
+}));
+
+vi.mock("../stores/repoStore", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../stores/repoStore")>();
+  return {
+    ...real,
+    repoStore: {
+      ...real.repoStore,
+      subscribe: (run: (value: RepoState) => void) =>
+        real.repoStore.subscribe((value) =>
+          run({
+            ...value,
+            error: mockRepo.error,
+            isLoading: mockRepo.isLoading,
+            statusUnavailableSince: mockRepo.statusUnavailableSince,
+          }),
+        ),
+    },
+  };
+});
+
+afterEach(() => {
+  Object.assign(mockRepo, { error: null, isLoading: false, statusUnavailableSince: null });
+});
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
@@ -703,5 +733,56 @@ describe("BranchList keyboard reveal", () => {
     expect(body).toContain("containerEl.scrollTop");
     expect(body).toContain("containerEl.clientHeight");
     expect(body).not.toContain("viewportHeight");
+  });
+});
+
+describe("BranchList status guards", () => {
+  it("renders 'No branches found' when healthy and empty", () => {
+    const { body } = render(BranchList);
+    expect(body).toContain("No branches found");
+    expect(body).not.toContain("Loading branches…");
+    expect(body).not.toContain("Branch status unavailable");
+  });
+
+  it("renders loading EmptyState instead of 'No branches found' while loading", () => {
+    mockRepo.isLoading = true;
+    const { body } = render(BranchList);
+    expect(body).toContain("Loading branches…");
+    expect(body).not.toContain("No branches found");
+  });
+
+  it("renders error EmptyState with Retry instead of 'No branches found' on read failure", () => {
+    mockRepo.error = "failed to list refs";
+    const { body } = render(BranchList);
+    expect(body).toContain("Couldn't load branches");
+    expect(body).toContain("failed to list refs");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("No branches found");
+  });
+
+  it("renders stale EmptyState with Retry instead of 'No branches found' when statusUnavailableSince is set", () => {
+    mockRepo.statusUnavailableSince = Date.UTC(2026, 9, 31, 12, 0, 0);
+    const { body } = render(BranchList);
+    expect(body).toContain("Branch status unavailable");
+    expect(body).toContain("Repository status stopped updating and may be out of date.");
+    expect(body).toContain(">Retry<");
+    expect(body).not.toContain("No branches found");
+  });
+
+  it("enforces error > isLoading > statusUnavailableSince precedence and wires Retry to repoStore.refresh", () => {
+    mockRepo.error = "ref error";
+    mockRepo.isLoading = true;
+    mockRepo.statusUnavailableSince = 12345;
+    const errBody = render(BranchList).body;
+    expect(errBody).toContain("Couldn't load branches");
+    expect(errBody).not.toContain("Loading branches…");
+    expect(errBody).not.toContain("Branch status unavailable");
+
+    mockRepo.error = null;
+    const loadBody = render(BranchList).body;
+    expect(loadBody).toContain("Loading branches…");
+    expect(loadBody).not.toContain("Branch status unavailable");
+
+    expect((source.match(/onClick: \(\) => void repoStore\.refresh\(\)/g) ?? []).length).toBeGreaterThanOrEqual(2);
   });
 });

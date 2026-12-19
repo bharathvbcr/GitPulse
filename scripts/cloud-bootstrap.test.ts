@@ -411,17 +411,71 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("finds the pin in ci.yml", () => expect(pin).toBeDefined());
 
-  it("exits 0 with UNAVAILABLE (never AVAILABLE) when cargo is missing, and 1 under --strict", () => {
+  it("exits 0 with UNAVAILABLE (never AVAILABLE) when cargo is missing under --from-source, and 1 under --strict", () => {
     const s = sandbox();
-    const r = s.run(setup, [], {}, false);
+    const r = s.run(setup, ["--from-source"], {}, false);
     expect(r.status).toBe(0);
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
+    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): not installed by setup\.sh/);
     expect(r.stdout).not.toMatch(/desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
-    expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
+    expect(s.run(setup, ["--from-source", "--strict"], {}, false).status).toBe(1);
+  });
+
+  it("downloads and SHA-256 verifies a prebuilt archive by default without invoking cargo, and rejects tampered checksums", () => {
+    const s = sandbox();
+    const cargoLog = path.join(s.dir, "cargo.log");
+    s.stub("cargo", `echo "unexpected cargo $*" >> "${cargoLog}"\nexit 1`);
+
+    const arch = process.arch === "arm64" ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
+    const archiveName = `devmap-${arch}.tar.xz`;
+    const feedDir = path.join(s.dir, "feed");
+    const pkgDir = path.join(s.dir, `pkg/devmap-${arch}`);
+    mkdirSync(feedDir, { recursive: true });
+    mkdirSync(pkgDir, { recursive: true });
+    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep"]) {
+      const p = path.join(pkgDir, bin);
+      writeFileSync(p, `#!/bin/sh\necho "${bin} 0.3.2"\n`);
+      chmodSync(p, 0o755);
+    }
+    const tarRes = spawnSync("tar", ["-C", path.join(s.dir, "pkg"), "-cJf", path.join(feedDir, archiveName), `devmap-${arch}`], { encoding: "utf8" });
+    expect(tarRes.status).toBe(0);
+    const shaRes = spawnSync("sha256sum", [archiveName], { cwd: feedDir, encoding: "utf8" });
+    expect(shaRes.status).toBe(0);
+    writeFileSync(path.join(feedDir, `${archiveName}.sha256`), shaRes.stdout);
+
+    const curlLog = path.join(s.dir, "curl.log");
+    s.stub(
+      "curl",
+      `echo "$*" >> "${curlLog}"\nout=""\nurl=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\nbase="$(basename "$url")"\ncp "${feedDir}/$base" "$out"`,
+    );
+
+    const first = s.run(setup, [], { DEVMAP_VERSION: "v0.3.2", DEVMAP_RELEASE_BASE: "https://example.invalid/releases" });
+    expect(first.status).toBe(0);
+    expect(first.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: AVAILABLE devmap 0\.3\.2 .*installed from SHA-256-verified archive v0\.3\.2/);
+    expect(existsSync(cargoLog)).toBe(false);
+    expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(true);
+    expect(existsSync(path.join(s.home, "bin/dcstore"))).toBe(true);
+
+    // Second run is idempotent and skips downloading.
+    const countAfterFirst = readFileSync(curlLog, "utf8").trim().split("\n").length;
+    const second = s.run(setup, [], { DEVMAP_VERSION: "v0.3.2", DEVMAP_RELEASE_BASE: "https://example.invalid/releases" });
+    expect(second.stdout.trim().split("\n").at(-1)).toMatch(/already installed from verified archive v0\.3\.2/);
+    expect(readFileSync(curlLog, "utf8").trim().split("\n")).toHaveLength(countAfterFirst);
+
+    // Tampered checksum must fail closed and not install.
+    writeFileSync(path.join(feedDir, `${archiveName}.sha256`), `${"0".repeat(64)}  ${archiveName}\n`);
+    const sBad = sandbox();
+    sBad.stub(
+      "curl",
+      `out=""\nurl=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2;; -*) shift;; *) url="$1"; shift;; esac; done\nbase="$(basename "$url")"\ncp "${feedDir}/$base" "$out"`,
+    );
+    const bad = sBad.run(setup, ["--strict"], { DEVMAP_VERSION: "v0.3.2", DEVMAP_RELEASE_BASE: "https://example.invalid/releases" });
+    expect(bad.status).toBe(1);
+    expect(bad.stdout.trim().split("\n").at(-1)).toMatch(/SHA-256 verification failed/);
+    expect(existsSync(path.join(sBad.home, "bin/devmap"))).toBe(false);
   });
 
   it("does not carry a stale v0.2.3 release fallback", () => {
@@ -433,14 +487,14 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(r.status).toBe(2);
   });
 
-  it("installs from the ci.yml pin with --locked, and a second run does not rebuild", () => {
+  it("installs from the ci.yml pin with --locked under --from-source, and a second run does not rebuild", () => {
     const s = sandbox();
     const log = path.join(s.dir, "cargo.log");
     s.stub(
       "cargo",
       `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`,
     );
-    const first = s.run(setup, []);
+    const first = s.run(setup, ["--from-source"]);
     expect(first.status).toBe(0);
     expect(first.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
     const calls = readFileSync(log, "utf8");
@@ -448,7 +502,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(calls).toContain("--locked");
     expect(calls).toContain("devmap-cli");
 
-    const second = s.run(setup, []);
+    const second = s.run(setup, ["--from-source"]);
     expect(second.stdout.trim().split("\n").at(-1)).toMatch(/already installed at pinned rev/);
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
   });
@@ -464,16 +518,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     writeFileSync(path.join(binDir, "devmap"), '#!/bin/bash\necho "devmap 9.9.9"\n');
     chmodSync(path.join(binDir, "devmap"), 0o755);
     writeFileSync(path.join(legacyState, "stamp"), `source ${PIN}\n`);
-    const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    const r = s.run(setup, ["--from-source"], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
     expect(r.status).toBe(0);
     expect(r.stdout.trim().split("\n").at(-1)).toMatch(/already installed at pinned rev/);
     expect(existsSync(log)).toBe(false);
   });
 
-  it("reports UNAVAILABLE when the cargo build fails", () => {
+  it("reports UNAVAILABLE when the cargo build fails under --from-source", () => {
     const s = sandbox();
     s.stub("cargo", "echo 'segfault in rustc' >&2\nexit 101");
-    const r = s.run(setup, []);
+    const r = s.run(setup, ["--from-source"]);
     expect(r.status).toBe(0);
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo install .* failed with exit status 101/);
@@ -486,7 +540,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("bounds the stderr tail it reports to 5 lines and 600 characters", () => {
     const s = sandbox();
     s.stub("cargo", `for i in 1 2 3 4 5 6 7 8; do echo "line$i ${"x".repeat(200)}" >&2; done\nexit 1`);
-    const last = (s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "");
+    const last = (s.run(setup, ["--from-source"]).stdout.trim().split("\n").at(-1) ?? "");
     const tail = last.split("last output: ")[1] ?? "";
     expect(tail.length).toBeLessThanOrEqual(600);
     expect(last).not.toContain("line1 ");
@@ -496,29 +550,29 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("names a network error only when the output shows one", () => {
     const s = sandbox();
     s.stub("cargo", "echo 'fatal: unable to access https://github.com/x: Could not resolve host: github.com' >&2\nexit 101");
-    expect(s.run(setup, []).stdout).toMatch(/output shows a network error/);
+    expect(s.run(setup, ["--from-source"]).stdout).toMatch(/output shows a network error/);
   });
 
   it("still says timed out when the build overruns its timeout", () => {
     const s = sandbox();
     s.stub("cargo", "exec sleep 30");
-    const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
+    const r = s.run(setup, ["--from-source"], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(r.status).toBe(0);
     expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/);
   });
 
-  it("rebuilds when the pin changes", () => {
+  it("rebuilds when the pin changes under --from-source", () => {
     const s = sandbox();
     const log = path.join(s.dir, "cargo.log");
     s.stub("cargo", `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`);
-    s.run(setup, [], { DEVMAP_REV: "a".repeat(40) });
-    s.run(setup, [], { DEVMAP_REV: "b".repeat(40) });
+    s.run(setup, ["--from-source"], { DEVMAP_REV: "a".repeat(40) });
+    s.run(setup, ["--from-source"], { DEVMAP_REV: "b".repeat(40) });
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
   });
 
   it("refuses a malformed pin rather than installing something unpinned", () => {
     const s = sandbox();
-    const r = s.run(setup, [], { DEVMAP_REV: "main" });
+    const r = s.run(setup, ["--from-source"], { DEVMAP_REV: "main" });
     expect(r.stdout).toMatch(/UNAVAILABLE: could not resolve a 40-character DEVMAP_REV/);
   });
 
@@ -526,7 +580,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   const lastLine = (out: string) => out.trim().split("\n").at(-1) ?? "";
 
   it("keeps its exit-0 contract with no HOME at all", () => {
-    const r = spawnSync("/bin/bash", [setup], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin" } });
+    const r = spawnSync("/bin/bash", [setup, "--from-source"], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin" } });
     expect(r.status).toBe(0);
     expect(r.stderr).not.toMatch(/unbound variable/);
     expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE/);
@@ -538,17 +592,17 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const blocker = path.join(s.dir, "file");
     writeFileSync(blocker, "x");
     const env = { DEVMAP_BIN_DIR: path.join(blocker, "bin") };
-    const r = s.run(setup, [], env);
+    const r = s.run(setup, ["--from-source"], env);
     expect(r.status).toBe(0);
     expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE: cannot create/);
-    expect(s.run(setup, ["--strict"], env).status).toBe(1);
+    expect(s.run(setup, ["--from-source", "--strict"], env).status).toBe(1);
   });
 
   it("as root installs a real 0755 copy and a world-readable stamp in waylode-devmap, not a symlink into root's home", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
     s.stub("id", 'echo 0');
-    const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    const r = s.run(setup, ["--from-source"], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
     expect(r.status).toBe(0);
     const bin = path.join(s.dir, "sysroot/usr/local/bin/devmap");
     const stamp = path.join(s.dir, "sysroot/usr/local/share/waylode-devmap/stamp");
@@ -563,10 +617,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("says where the pin came from, and an explicit DEVMAP_REV wins", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
-    expect(lastLine(s.run(setup, []).stdout)).toContain(`pin ${PIN.slice(0, 12)} from repo ci.yml`);
+    expect(lastLine(s.run(setup, ["--from-source"]).stdout)).toContain(`pin ${PIN.slice(0, 12)} from repo ci.yml`);
     const s2 = sandbox();
     s2.stub("cargo", cargoOk);
-    expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain("pin eeeeeeeeeeee from env DEVMAP_REV");
+    expect(lastLine(s2.run(setup, ["--from-source"], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain("pin eeeeeeeeeeee from env DEVMAP_REV");
   });
 
   it("labels a pin fetched from GitHub main when the repo is not present (WAYLODE_RAW_BASE and legacy GITPULSE_RAW_BASE)", () => {
@@ -576,20 +630,80 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const pasted = path.join(s.dir, "pasted/setup.sh");
     mkdirSync(path.dirname(pasted));
     copyFileSync(setup, pasted);
-    expect(lastLine(s.run(pasted, []).stdout)).toContain("pin dddddddddddd from github main ci.yml");
+    expect(lastLine(s.run(pasted, ["--from-source"]).stdout)).toContain("pin dddddddddddd from github main ci.yml");
   });
 
   it("kills the build's children, not just cargo, when it overruns", () => {
     const s = sandbox();
     const pidFile = path.join(s.dir, "child.pid");
     s.stub("cargo", `sleep 30 &\necho $! > "${pidFile}"\nwait`);
-    const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
+    const r = s.run(setup, ["--from-source"], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(lastLine(r.stdout)).toMatch(/timed out after 1s/);
     expect(() => process.kill(Number(readFileSync(pidFile, "utf8").trim()), 0)).toThrow();
   });
 
   it("the devcontainer setup calls the same installer", () => {
     expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
+  });
+});
+
+describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud-init.yaml, and Containerfile.headless", () => {
+  const bootstrap = path.join(root, "scripts/cloud/bootstrap.sh");
+  const cloudInit = path.join(root, "scripts/cloud/cloud-init.yaml");
+  const containerfile = path.join(root, "Containerfile.headless");
+
+  it("bootstrap.sh is valid POSIX sh and seeds repository trust only outside agent sessions", () => {
+    const syntax = spawnSync("/bin/sh", ["-n", bootstrap], { encoding: "utf8" });
+    expect(syntax.status).toBe(0);
+
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    mkdirSync(binDir, { recursive: true });
+    const trustLog = path.join(s.dir, "trust.log");
+    const mcpBin = path.join(binDir, "waylode-mcp");
+    writeFileSync(mcpBin, `#!/bin/sh\necho "$*" >> "${trustLog}"\n`);
+    chmodSync(mcpBin, 0o755);
+
+    // Outside an agent session, --trust-folder invokes `waylode-mcp trust --yes --folder <dir>`.
+    const ok = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--skip-manvi", "--trust-folder", "/tmp/workspace"],
+      { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: s.home } },
+    );
+    expect(ok.status).toBe(0);
+    expect(readFileSync(trustLog, "utf8").trim()).toBe("trust --yes --folder /tmp/workspace");
+
+    // Inside an agent session (CLAUDECODE=1), trust seeding is refused.
+    const refused = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--skip-manvi", "--trust-folder", "/tmp/workspace"],
+      { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: s.home, CLAUDECODE: "1" } },
+    );
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
+  });
+
+  it("cloud-init.yaml installs git and openssh-server without tmux or embedded secrets", () => {
+    const yaml = readFileSync(cloudInit, "utf8");
+    expect(yaml.startsWith("#cloud-config")).toBe(true);
+    expect(yaml).toContain("git");
+    expect(yaml).toContain("openssh-server");
+    expect(yaml).not.toMatch(/^\s*-\s*tmux\b/m);
+    expect(yaml).not.toMatch(/BEGIN (OPENSSH|RSA|EC) PRIVATE KEY/);
+    expect(yaml).not.toMatch(/ghp_|sk-ant-|AKIA/);
+  });
+
+  it("Containerfile.headless packages all 10 headless binaries without GUI/display deps", () => {
+    const df = readFileSync(containerfile, "utf8");
+    const nonComments = df
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    for (const bin of ["git", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+      expect(nonComments, bin).toContain(bin);
+    }
+    expect(nonComments).toContain("--no-default-features");
+    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston/i);
   });
 });
 

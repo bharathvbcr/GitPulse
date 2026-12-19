@@ -152,6 +152,36 @@ pub fn capture_command(
     )
 }
 
+/// Runs `program` with bounded pipes, a hard timeout, and bytes written to
+/// stdin (for example `gh api --method POST ... --input -`).
+pub(crate) fn capture_command_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    stdin: &[u8],
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command_in(
+        program,
+        args,
+        cwd,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::Inherited,
+    );
+    let out = run_bounded(cmd, program, timeout, Some(stdin))?.require_complete(program)?;
+    Ok(CapturedOutput {
+        stdout: out.stdout,
+        stderr: out.stderr,
+        success: out.success,
+        status_code: out.status_code,
+    })
+}
+
 /// [`capture_command_with_env`] for a tool that reads repository-controlled
 /// config (npm, bun): the child gets an allowlisted environment instead of the
 /// process's, so `NPM_TOKEN`, `GITHUB_TOKEN`, `AWS_*` and the like cannot be
@@ -1262,6 +1292,28 @@ fn forced_failure_matches(cmd: &Command) -> bool {
             .as_deref()
             .is_some_and(|wanted| cmd.get_args().any(|arg| arg == wanted))
     })
+}
+
+/// True when a test forced all spawns to fail or specifically forced spawns
+/// containing `arg` (e.g. `"symbolic-ref"`, `"for-each-ref"`, `"remote"`,
+/// `"--shortstat"`) to fail. In-process `gix` readers fall back to `git_cli`
+/// when this holds so forced-failure tests still observe the exact refusal.
+#[cfg(test)]
+pub(crate) fn forced_failure_matches_arg(arg: &str) -> bool {
+    FORCE_SPAWN_FAILURE.get()
+        || FORCED_FAILURE_ARG.with(|slot| slot.borrow().as_deref() == Some(arg))
+}
+
+/// True when a test forced all spawns to fail or forced spawns whose needle
+/// contains `needle` (e.g. `"ahead-behind:"`).
+#[cfg(test)]
+pub(crate) fn forced_failure_matches_substr(needle: &str) -> bool {
+    FORCE_SPAWN_FAILURE.get()
+        || FORCED_FAILURE_ARG.with(|slot| {
+            slot.borrow()
+                .as_deref()
+                .is_some_and(|arg| arg.contains(needle))
+        })
 }
 
 /// [`with_forced_spawn_failure`], calling `hook` at each forced failure.

@@ -20,7 +20,6 @@
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
   import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
-  import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -33,7 +32,7 @@
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
-  import { loadBlastRadiusPanel } from "./lazyLoaders";
+  import { loadBlastRadiusPanel, loadMarkdownBody } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -334,7 +333,7 @@
           $previewSummary.unavailableFiles > 0 ||
           $previewSummary.brokenCallerTotal > 0
             ? 'text-warn'
-            : 'text-textSecondary'}"
+            : 'text-textMuted'}"
         >
           {$previewSummary.headline}
         </p>
@@ -361,7 +360,7 @@
                     : 'bg-warn'}"
                 aria-hidden="true"
               ></span>
-              <span class="min-w-0 shrink truncate font-mono text-textSecondary">
+              <span class="min-w-0 shrink truncate font-mono text-textMuted">
                 {formatPathParts(file.file_path).name}
               </span>
               <span
@@ -390,7 +389,7 @@
                 <li
                   class="rounded bg-surface px-1.5 py-1 font-mono text-micro leading-relaxed text-textMuted"
                 >
-                  <div class="truncate text-textSecondary" title={file.file_path}>
+                  <div class="truncate text-textMuted" title={file.file_path}>
                     {file.file_path}
                   </div>
                   <div>
@@ -535,9 +534,13 @@
         {/if}
         <span>{verdictLabel(lastVerdict)}</span>
       </div>
-      <MarkdownBody
-        source={verdictDetail(lastVerdict)}
-        class="text-micro text-textMuted pl-4"
+      <LazyMount
+        load={loadMarkdownBody}
+        name="Verdict details"
+        props={{
+          source: verdictDetail(lastVerdict),
+          class: "text-micro text-textMuted pl-4",
+        }}
       />
     </div>
   {/if}

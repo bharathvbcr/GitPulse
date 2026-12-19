@@ -16,7 +16,6 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
@@ -214,12 +213,11 @@
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
   import { installWindowStatePersistence } from "./lib/desktop/windowState";
-  import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
+  import { askChoice, askConfirm, askText, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
-  import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
@@ -253,6 +251,7 @@
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSetting = $state<string | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -291,14 +290,20 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId, setting?: string) {
     ensureToolsStatusProbed();
+    const normalizedSetting = typeof setting === "string" && setting.length > 0 ? setting : null;
     requestedSettingsSection = section;
+    requestedSettingsSetting = normalizedSetting;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", {
+        detail: normalizedSetting ? { section, setting: normalizedSetting } : { section },
+      }),
+    );
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -836,12 +841,15 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (typeof section !== "string" || section.length === 0) return;
       const typed = section as SettingsSectionId;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
       requestedSettingsSection = typed;
+      requestedSettingsSetting = setting;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(typed, setting ?? undefined);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -961,9 +969,97 @@
         case "diff.prev_hunk":
         case "diff.stage_line":
         case "diff.unstage_line":
+        case "git.stage_hunk":
+        case "git.unstage_hunk":
+        case "git.graph_next":
+        case "git.graph_prev":
         case "code.goto_definition":
           if (dispatchKeymapSurfaceAction(action)) return true;
           return fromLeader;
+        case "git.stage_file": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            void repoStore.stageFile(filePath);
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.unstage_file": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            void repoStore.unstageFile(filePath);
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.discard_changes": {
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          const filePath = $repoStore.selectedFilePath;
+          if ($repoStore.currentPath && filePath) {
+            const target = repoStore.captureTarget();
+            void askConfirm({
+              title: "Discard changes",
+              message: `Discard all uncommitted changes to ${filePath}? This cannot be undone.`,
+              confirmLabel: "Discard changes",
+            }).then((confirmed) => {
+              if (confirmed) void repoStore.discardChanges(filePath, target);
+            });
+            return true;
+          }
+          return fromLeader;
+        }
+        case "git.quick_commit":
+          if (!$repoStore.currentPath) return fromLeader;
+          void import("./lib/commit/quickCommit").then(({ promptQuickCommit }) => promptQuickCommit());
+          return true;
+        case "git.amend_commit":
+          if (!$repoStore.currentPath) return fromLeader;
+          repoStore.setAmending(!$repoStore.isAmending);
+          toastStore.info($repoStore.isAmending ? "Amend commit mode enabled." : "Amend commit mode disabled.");
+          return true;
+        case "git.fetch":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.fetch();
+          return true;
+        case "git.pull":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.pull();
+          return true;
+        case "git.push":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.push();
+          return true;
+        case "git.stash_save":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.stashSave();
+          return true;
+        case "git.stash_pop":
+          if (!$repoStore.currentPath) return fromLeader;
+          void repoStore.stashPop();
+          return true;
+        case "git.create_branch": {
+          if (!$repoStore.currentPath) return fromLeader;
+          const target = repoStore.captureTarget();
+          void askText({
+            title: "Create branch",
+            message: "New branch name",
+            placeholder: "feat/name",
+            confirmLabel: "Create",
+          }).then((name) => {
+            if (name?.trim()) void repoStore.createBranch(name.trim(), undefined, target);
+          });
+          return true;
+        }
+        case "git.checkout_branch":
+          if (!$repoStore.currentPath) return fromLeader;
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          openCommandPalette();
+          void tick().then(() => {
+            window.dispatchEvent(new CustomEvent("gitpulse:palette", { detail: { initialQuery: "@" } }));
+          });
+          return true;
         // These three go through the action registry, the owner of their
         // spec 005 gates: a leader stroke must not open a surface or the dock
         // that Settings turned off or hid.
@@ -985,6 +1081,9 @@
         case "terminal.dock":
           if ($repoStore.currentPath) runGatedAction("dock.toggle");
           return true;
+        case "zen.toggle":
+          interfaceStore.toggleZenMode();
+          return true;
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -994,28 +1093,23 @@
         case "zoom.reset":
           interfaceStore.resetZoom();
           return true;
+        case "view.work":
+        case "view.code":
+        case "view.history":
+        case "view.insights":
+        case "view.mavi": {
+          const tab = action.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          if ($repoStore.currentPath && !viewDisabled(tab, get(featureStore).disabled)) {
+            interfaceStore.setGlobalSurface("repository");
+            repoStore.setActiveTab(tab);
+            return true;
+          }
+          return fromLeader;
+        }
         default:
           return false;
       }
     };
-
-    /**
-     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
-     * gates) answers. `keymapStore` also binds chords for them by default; the
-     * global handler leaves those to the app keymap so there is one owner per
-     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
-     */
-    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
-      "palette.open",
-      "shortcuts.open",
-      "settings.open",
-      "terminal.dock",
-      "agents.open",
-      "fleet.open",
-      "zoom.in",
-      "zoom.out",
-      "zoom.reset",
-    ]);
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
@@ -1023,13 +1117,7 @@
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
-      const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
-        if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
-        return eventMatchesBinding(e, b, os);
-      });
 
       if (!isInput && keymapStore.getState().leaderActive) {
         e.preventDefault();
@@ -1077,25 +1165,21 @@
         appBracketPrefix = null;
       }
 
-      // A chord the reader unbound in the Keybindings editor stays unbound
-      // even where the app keymap below has a default for it.
-      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      // Single unified keymap resolution: handles all global bindings, Settings
+      // rebinds, unbinds, allowInInput rules, and spec 005 feature gates.
+      const keymapHit = keymapStore.resolveGlobal(e, {
+        isInput: Boolean(isInput),
+        mac: macos,
+        disabledFeatures,
+      });
       if (keymapHit?.kind === "unbound") {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
 
-      if (matched) {
-        switch (matched.id) {
-          case "zoom.in":
-          case "zoom.out":
-          case "zoom.reset":
-            e.preventDefault();
-            if (matched.id === "zoom.in") interfaceStore.zoomIn();
-            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
-            else interfaceStore.resetZoom();
-            return;
+      if (keymapHit?.kind === "action") {
+        switch (keymapHit.action) {
           case "palette.open":
             if (!paletteMounted) {
               e.preventDefault();
@@ -1103,45 +1187,6 @@
               return;
             }
             break;
-          case "shortcuts.open":
-          case "settings.open":
-            e.preventDefault();
-            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
-            else isSettingsModalOpen = true;
-            return;
-          case "dock.toggle":
-            if ($repoStore.currentPath) {
-              e.preventDefault();
-              repoStore.toggleTerminal();
-              return;
-            }
-            break;
-          case "zen.toggle":
-            e.preventDefault();
-            interfaceStore.toggleZenMode();
-            return;
-          case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
-          case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
-          case "view.work":
-          case "view.code":
-          case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
-            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
-              e.preventDefault();
-              interfaceStore.setGlobalSurface("repository");
-              repoStore.setActiveTab(tab);
-              return;
-            }
-            break;
-          }
           case "search.find":
             if (
               !isImeComposition(e) &&
@@ -1155,17 +1200,12 @@
               return;
             }
             break;
-        }
-      }
-
-      if (keymapHit?.kind === "action") {
-        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
-          // `resolveKeymap` above owns these chords (Settings overrides and
-          // feature gates, palette toggle included); answering them here too
-          // would bypass a hidden feature or a rebinding.
-        } else if (dispatchKeyAction(keymapHit.action)) {
-          e.preventDefault();
-          return;
+          default:
+            if (dispatchKeyAction(keymapHit.action)) {
+              e.preventDefault();
+              return;
+            }
+            break;
         }
       }
 
@@ -1247,6 +1287,7 @@
           if (outcome.ok) return;
           if (record.taskRunId) {
             try {
+              const { openTaskForRun } = await import("./lib/workbench/taskOpen");
               await openTaskForRun(record.taskRunId);
               return;
             } catch {
@@ -1261,6 +1302,7 @@
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
         try {
+          const { openTaskForRun } = await import("./lib/workbench/taskOpen");
           await openTaskForRun(runId);
           return;
         } catch {
@@ -2095,7 +2137,7 @@
     onPalette={openCommandPalette}
     onShortcuts={() => (isShortcutsOpen = true)}
     onPermissions={() => void openSettingsSection("permissions")}
-    onAgentSettings={() => void openSettingsSection("agents")}
+    onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}
     tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
@@ -2159,7 +2201,7 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, requestedSetting: requestedSettingsSetting, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; requestedSettingsSetting = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
