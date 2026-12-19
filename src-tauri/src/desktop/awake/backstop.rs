@@ -762,7 +762,7 @@ pub fn run_backstop_transaction(
 
 /// CLI entrypoint for `waylode --awake-backstop [--force]`, returning process exit code.
 pub fn run_backstop_cli(force: bool) -> i32 {
-    let Some(config_dir) = crate::tool_config::default_config_dir() else {
+    let Some(config_dir) = crate::path_layout::state_dir() else {
         return EXIT_FAILED;
     };
     let floor = crate::tool_config::awake_settings_in(&config_dir).battery_end_floor;

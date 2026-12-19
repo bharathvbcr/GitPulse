@@ -2813,7 +2813,7 @@ fn mailbox_id(kind: &str) -> String {
 
 #[cfg(target_os = "macos")]
 fn judged_by_app(cwd: &str, command: &str) -> Option<ScopedVerdict> {
-    judged_by_app_in(crate::tool_config::default_config_dir()?, cwd, command)
+    judged_by_app_in(crate::path_layout::runtime_dir()?, cwd, command)
 }
 
 /// [`judged_by_app`] against the app that owns profile directory `dir`.
@@ -3262,7 +3262,7 @@ fn scanned_by_app(root: &str, target: &str) -> Result<CollisionRisk, String> {
 /// has running, and parallel tests must not reach each other's.
 #[cfg(all(target_os = "macos", not(test)))]
 fn scan_profile(_root: &str) -> Option<PathBuf> {
-    crate::tool_config::default_config_dir()
+    crate::path_layout::runtime_dir()
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -5413,7 +5413,7 @@ fn run_session_brief_with(
         let route = lease_wrapper::route_session(
             &input.session_id,
             std::env::var_os("CLAUDE_ENV_FILE").as_deref(),
-            crate::tool_config::default_config_dir().as_deref(),
+            crate::path_layout::state_dir().as_deref(),
             crate::env_compat::var_os_compat(lease_wrapper::BIN_ENV, lease_wrapper::LEGACY_BIN_ENV)
                 .is_some(),
         );
