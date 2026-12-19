@@ -198,6 +198,33 @@ pub async fn cmd_discard_changes(
     .await
 }
 
+/// Restores a single file's working-tree content from a historical commit (or
+/// its first parent when `parent` is true, to recover a file deleted in that
+/// commit). Judges both the exact `git restore` command line and the target
+/// file path before touching the working tree.
+#[tauri::command(async)]
+pub async fn cmd_restore_file_from_commit(
+    repo_path: String,
+    commit_id: String,
+    file_path: String,
+    parent: Option<bool>,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let use_parent = parent.unwrap_or(false);
+        let repo = validate_repo(&repo_path)?;
+        let _dest = crate::engine::git_cli::sandbox_join(&repo, &file_path)?;
+        let argv_owned =
+            GitWriter::restore_file_from_commit_argv(&commit_id, &file_path, use_parent)?;
+        let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let cmd_policy = guard(&repo_path, &argv)?;
+        let file_policy = guard_file(&repo_path, &file_path, "modify")?;
+        let policy = strictest_verdict(cmd_policy, file_policy);
+        GitWriter::restore_file_from_commit(&repo_path, &commit_id, &file_path, use_parent)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// The file operation `GitWriter::discard_changes` will actually perform.
 ///
 /// It runs `git restore` and `git clean -f` against the same path, so the act

@@ -194,4 +194,119 @@ describe("keymapStore (Primary, decoupled)", () => {
     });
     expect(consumed).toBe(true);
   });
+
+  it("rebinds all 9 previously ignored global app actions and stops matching their old defaults", () => {
+    const cases: Array<{
+      action: string;
+      newChord: string;
+      newEvent: Partial<KeyEventLike>;
+      oldEvent: Partial<KeyEventLike>;
+    }> = [
+      { action: "palette.open", newChord: "CmdOrCtrl+J", newEvent: { key: "j", metaKey: true }, oldEvent: { key: "k", metaKey: true } },
+      { action: "shortcuts.open", newChord: "CmdOrCtrl+Shift+/", newEvent: { key: "/", metaKey: true, shiftKey: true }, oldEvent: { key: "/", metaKey: true } },
+      { action: "settings.open", newChord: "CmdOrCtrl+;", newEvent: { key: ";", metaKey: true }, oldEvent: { key: ",", metaKey: true } },
+      { action: "terminal.dock", newChord: "Ctrl+Shift+J", newEvent: { key: "J", ctrlKey: true, shiftKey: true }, oldEvent: { key: "`", ctrlKey: true } },
+      { action: "zoom.in", newChord: "CmdOrCtrl+Alt+=", newEvent: { key: "=", metaKey: true, altKey: true }, oldEvent: { key: "=", metaKey: true } },
+      { action: "zoom.out", newChord: "CmdOrCtrl+Alt+-", newEvent: { key: "-", metaKey: true, altKey: true }, oldEvent: { key: "-", metaKey: true } },
+      { action: "zoom.reset", newChord: "CmdOrCtrl+Alt+0", newEvent: { key: "0", metaKey: true, altKey: true }, oldEvent: { key: "0", metaKey: true } },
+      { action: "fleet.open", newChord: "CmdOrCtrl+Shift+O", newEvent: { key: "O", metaKey: true, shiftKey: true }, oldEvent: { key: "F", metaKey: true, shiftKey: true } },
+      { action: "agents.open", newChord: "CmdOrCtrl+Shift+E", newEvent: { key: "E", metaKey: true, shiftKey: true }, oldEvent: { key: "A", metaKey: true, shiftKey: true } },
+    ];
+
+    for (const c of cases) {
+      keymapStore.resetToDefaults();
+      keymapStore.rebindAction("global", c.action, c.newChord);
+      expect(
+        keymapStore.resolveGlobal(ev(c.newEvent), { isInput: false, mac: true }),
+        `${c.action} new chord`,
+      ).toEqual({ kind: "action", action: c.action });
+      expect(
+        keymapStore.resolveGlobal(ev(c.oldEvent), { isInput: false, mac: true }),
+        `${c.action} old default must not fire`,
+      ).toBeNull();
+    }
+  });
+
+  it("includes all 15 Git workflow actions and supports the Git Keyboard preset", () => {
+    const expectedGitActions = [
+      "git.stage_file",
+      "git.unstage_file",
+      "git.stage_hunk",
+      "git.unstage_hunk",
+      "git.quick_commit",
+      "git.amend_commit",
+      "git.discard_changes",
+      "git.fetch",
+      "git.pull",
+      "git.push",
+      "git.stash_save",
+      "git.stash_pop",
+      "git.create_branch",
+      "git.checkout_branch",
+      "git.graph_next",
+      "git.graph_prev",
+    ];
+    for (const actionId of expectedGitActions) {
+      expect(keymapStore.chordForAction(actionId), actionId).not.toBeNull();
+    }
+
+    // Global Git shortcuts resolve by default
+    expect(
+      keymapStore.resolveGlobal(ev({ key: "Enter", metaKey: true, shiftKey: true }), { isInput: false, mac: true }),
+    ).toEqual({ kind: "action", action: "git.quick_commit" });
+    expect(
+      keymapStore.resolveGlobal(ev({ key: "G", metaKey: true, shiftKey: true }), { isInput: false, mac: true }),
+    ).toEqual({ kind: "action", action: "git.push" });
+    expect(keymapStore.resolveSequence("]", ev({ key: "c" }), "global")).toEqual({
+      kind: "action",
+      action: "git.graph_next",
+    });
+
+    // Diff-scoped Git staging/discard shortcuts resolve in diff scope
+    expect(keymapStore.resolve(ev({ key: "S", shiftKey: true }), "diff", true)).toEqual({
+      kind: "action",
+      action: "git.stage_file",
+    });
+    expect(keymapStore.resolve(ev({ key: "a" }), "diff", true)).toEqual({
+      kind: "action",
+      action: "git.stage_hunk",
+    });
+    expect(keymapStore.resolve(ev({ key: "D", shiftKey: true }), "diff", true)).toEqual({
+      kind: "action",
+      action: "git.discard_changes",
+    });
+
+    // Git Keyboard preset adds history j/k navigation and Git leader bindings
+    keymapStore.applyPreset("git-keyboard");
+    expect(keymapStore.getState().preset).toBe("git-keyboard");
+    expect(keymapStore.resolve(ev({ key: "j" }), "view:history", true)).toEqual({
+      kind: "action",
+      action: "git.graph_next",
+    });
+    expect(keymapStore.resolve(ev({ key: "k" }), "view:history", true)).toEqual({
+      kind: "action",
+      action: "git.graph_prev",
+    });
+    keymapStore.enterLeader();
+    expect(keymapStore.resolveLeaderStroke(ev({ key: "c" }))).toBe("git.quick_commit");
+  });
+
+  it("migrates legacy keymapOverrides aliases into canonical keymapStore bindings", () => {
+    const migrated = keymapStore.migrateLegacyOverrides(
+      {
+        "palette.open": "⌘J",
+        "dock.toggle": "⌃⇧`",
+        "surface.fleet": "⌘⇧O",
+        "surface.agents": "⌘⇧E",
+        "zen.toggle": "A", // invalid bare letter -> ignored
+      },
+      "macos",
+      { force: true },
+    );
+    expect(migrated).toBe(4);
+    expect(keymapStore.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
+    expect(keymapStore.chordForAction("terminal.dock")).toBe("Ctrl+Shift+`");
+    expect(keymapStore.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+O");
+    expect(keymapStore.chordForAction("agents.open")).toBe("CmdOrCtrl+Shift+E");
+  });
 });

@@ -59,7 +59,7 @@ static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default location of [`STATE_SNAPSHOT_NAME`] in GitPulse's config directory.
 pub fn default_state_snapshot_path() -> Option<PathBuf> {
-    Some(crate::tool_config::default_config_dir()?.join(STATE_SNAPSHOT_NAME))
+    Some(crate::path_layout::state_dir()?.join(STATE_SNAPSHOT_NAME))
 }
 
 /// Maximum distinct subagents tracked per parent session in [`HubSessionState`].

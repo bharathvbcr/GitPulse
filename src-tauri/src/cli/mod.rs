@@ -1,9 +1,10 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`).
 
 pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod status;
+pub mod workspace;
 pub mod worktree;
 
 use std::ffi::OsString;
@@ -29,6 +30,7 @@ pub enum CliCommand {
         serve_stdio: bool,
         repo: Option<String>,
     },
+    Workspace(workspace::WorkspaceCommand),
     Help(&'static str),
 }
 
@@ -99,6 +101,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
         _ => None,
     }
 }
@@ -231,6 +234,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::Workspace(sub) => workspace::run(sub),
     }
 }
 
@@ -355,6 +359,73 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_workspace_options() {
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "export",
+                "--repo",
+                "/vm-a/repo",
+                "--output",
+                "/tmp/ws.tar",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Export {
+                    repo: Some("/vm-a/repo".into()),
+                    output: "/tmp/ws.tar".into(),
+                    config_dir: None,
+                    json: true,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "import",
+                "--archive=/tmp/ws.tar",
+                "--repo=/vm-b/repo"
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Import {
+                    archive: "/tmp/ws.tar".into(),
+                    repo: Some("/vm-b/repo".into()),
+                    config_dir: None,
+                    json: false,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "rebind",
+                "--old-root",
+                "/vm-a/repo",
+                "--new-root",
+                "/vm-b/repo",
+                "--config-dir",
+                "/vm-b/config"
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Rebind {
+                    old_root: "/vm-a/repo".into(),
+                    new_root: "/vm-b/repo".into(),
+                    config_dir: Some("/vm-b/config".into()),
+                    json: false,
+                }
+            )))
+        );
+        assert!(matches!(
+            parse_args(&os(&["workspace", "rebind", "--old-root", "/vm-a/repo"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "bogus"])),
             Some(Err(_))
         ));
     }

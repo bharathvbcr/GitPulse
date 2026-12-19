@@ -24,6 +24,7 @@ gui = [
     "dep:tauri-plugin-opener",
     "dep:tauri-plugin-autostart",
     "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-updater",
     "dep:rfd",
     "dep:wry",
 ]
@@ -31,6 +32,11 @@ gui = [
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PATCH_FUSION=1` at runtime.
 research-patch-fusion = []
+# Study 008 opt-in research prototype for proactive collision push advisories
+# and deterministic stall/oscillation/drift watchdog.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_PUSH_WATCHDOG=1` at runtime.
+research-push-watchdog = []
 
 [lib]
 name = "waylode_lib"
@@ -101,6 +107,7 @@ path = "src/bin/waylode-ptyd.rs"
 # GLib 0.22. Upstream provenance and local changes: framework/PATCHES.json.
 tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"], optional = true }
 tauri-plugin-opener = { version = "2.7.2", optional = true }
+tauri-plugin-updater = { version = "2.14.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Fast non-cryptographic hasher for LaneSolver row lookups; already resolved
@@ -190,6 +197,9 @@ devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
 # Keep `default-features = false` — this must not pull tree-sitter grammars.
 devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+# Dual-era MCP protocol negotiation shared with DevCouncil (`devmap-serve`),
+# keeping `waylode-mcp` conformant with `protocols/mcp/negotiation.v1.json`.
+mcp-negotiation = { path = "vendored/mcp-negotiation" }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on
@@ -228,7 +238,7 @@ tauri-plugin-autostart = { version = "2.7.0", optional = true }
 # In-process working-tree status (`engine::gix_status`): eliminates per-scan
 # `git status` spawns and `fsmonitor--daemon.ipc` hangs while falling back cleanly
 # to `git` on unsupported edge cases. Keep `default-features = false` (no `fsmonitor`).
-gix = { version = "0.91.0", default-features = false, features = ["status", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"] }
+gix = { version = "0.91.0", default-features = false, features = ["status", "blob-diff", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"] }
 
 # Process-group control for children we spawn (`src/procguard`).
 #
@@ -371,6 +381,15 @@ required-features = ["research-patch-fusion"]
 [[test]]
 name = "research_patch_fusion"
 required-features = ["research-patch-fusion"]
+
+[[example]]
+name = "waylode-push-watchdog"
+path = "examples/waylode-push-watchdog.rs"
+required-features = ["research-push-watchdog"]
+
+[[test]]
+name = "research_push_watchdog"
+required-features = ["research-push-watchdog"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every
@@ -613,6 +632,11 @@ name = "worktree_create"
 harness = false
 test = false
 
+[[bench]]
+name = "fleet_coordination"
+harness = false
+test = false
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"
@@ -644,6 +668,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "ipc_bridge_integration"
+required-features = ["gui"]
+
+[[test]]
+name = "coarsen_invariants"
 required-features = ["gui"]
 
 [[test]]
@@ -692,5 +720,9 @@ required-features = ["gui"]
 
 [[test]]
 name = "terminal_session_survival"
+required-features = ["gui"]
+
+[[test]]
+name = "bridge_migration"
 required-features = ["gui"]
 

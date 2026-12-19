@@ -23,9 +23,10 @@
 //! probing anything; the frontend holds its next ask until the wait ends, so
 //! every edit inside it is folded into one build.
 //!
-//! * A productive build rests `max(30 s, 2 x its duration)`, capped at 10 min
-//!   ([`rest_after_build`]). It used to *clear* the wait instead, so an agent
-//!   editing continuously kept a build running back to back.
+//! * A productive base build rests `max(30 s, 2 x its duration)`, capped at 10 min
+//!   ([`rest_after_build`]). Fast stacked zero-copy worktree delta syncs
+//!   (`devmap sync-delta`) use a shorter adaptive rest of `max(2 s, 2 x duration)`,
+//!   capped at 30 s ([`rest_after_stacked_delta`]), scoped per canonical worktree lane.
 //! * An `unchanged: true` echo waits for its exponential cooldown (1 s → 2 s →
 //!   4 s → … capped at 60 s) directly without the 30-second productive rest
 //!   floor. A failed build waits at least `rest_after_build(elapsed)` and
@@ -47,9 +48,10 @@
 //!
 //! [`start_refresh`] — what the command calls — runs an authorized build on a
 //! background thread and answers [`LiveRefreshDecision::Started`]; the next
-//! ask collects the outcome. One live build runs at a time across every
-//! repository ([`LiveBuildSlot`]), the bound the frontend's single queue slot
-//! used to provide by awaiting each build.
+//! ask collects the outcome. [`LiveBuildSlot`] enforces single-flight
+//! serialization per canonical repository/worktree path, allowing distinct
+//! repositories and stacked worktree lanes to refresh concurrently while
+//! preventing duplicate builds on the same checkout.
 //!
 //! The `devmap status` probe is off the command too. It runs on its own thread
 //! and the ask waits [`PROBE_GRACE`] for it, so an ordinary probe is answered in
@@ -170,11 +172,17 @@ const OBSOLETE_PAYLOAD_REASON: &str = "stored extraction payload is obsolete";
 
 const COOLDOWN_CAP_SECS: u64 = 60;
 
-/// Shortest rest after any live build, however quick.
+/// Shortest rest after any full/incremental base live build, however quick.
 pub(crate) const LIVE_REST_FLOOR: Duration = Duration::from_secs(30);
 
-/// Longest rest a build's own duration can earn ("~10 min" in the audit).
+/// Longest rest a base build's own duration can earn ("~10 min" in the audit).
 pub(crate) const LIVE_REST_CAP: Duration = Duration::from_secs(10 * 60);
+
+/// Shortest rest after a fast stacked zero-copy worktree delta sync (`devmap sync-delta`).
+pub(crate) const STACKED_DELTA_REST_FLOOR: Duration = Duration::from_secs(2);
+
+/// Longest rest a stacked delta sync's own duration can earn.
+pub(crate) const STACKED_DELTA_REST_CAP: Duration = Duration::from_secs(30);
 
 /// Rest after a live build that ran past [`cli::BUILD_DEADLINE`].
 pub(crate) const TOO_SLOW_REST: Duration = Duration::from_secs(10 * 60);
@@ -225,24 +233,38 @@ fn lock_live_waits() -> std::sync::MutexGuard<'static, HashMap<String, LiveWait>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Canonical key for per-worktree/per-repository wait tracking.
+///
+/// Scopes stacked delta sync cooldowns to each canonical worktree lane so
+/// concurrent edits in unrelated lanes never block each other, while preventing
+/// symlink or path-alias bypasses for the same checkout.
+fn canonical_wait_key(repo_path: &str) -> String {
+    canonical_repo_path(Path::new(repo_path))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Drop every live-build wait for `repo_path` (explicit build/refresh).
 ///
 /// The user asking for a build is the one signal that outranks the governor,
 /// including a "too slow" pause: they have chosen to spend the time.
 pub fn clear_live_echo_cooldown(repo_path: &str) {
-    lock_live_waits().remove(repo_path);
+    let key = canonical_wait_key(repo_path);
+    lock_live_waits().remove(&key);
     forget_probe(repo_path);
 }
 
 /// Query the current consecutive echo/failure streak for a repository.
 pub fn live_echo_streak(repo_path: &str) -> u32 {
-    lock_live_waits().get(repo_path).map_or(0, |w| w.streak)
+    let key = canonical_wait_key(repo_path);
+    lock_live_waits().get(&key).map_or(0, |w| w.streak)
 }
 
 /// Reset the echo/failure streak to zero for `repo_path` without dropping the active wait.
 pub fn reset_live_echo_streak(repo_path: &str) {
+    let key = canonical_wait_key(repo_path);
     let mut map = lock_live_waits();
-    if let Some(entry) = map.get_mut(repo_path) {
+    if let Some(entry) = map.get_mut(&key) {
         entry.streak = 0;
     }
 }
@@ -275,6 +297,14 @@ pub(crate) fn rest_after_build(elapsed: Duration) -> Duration {
         .clamp(LIVE_REST_FLOOR, LIVE_REST_CAP)
 }
 
+/// Adaptive rest after a fast stacked zero-copy delta sync (`devmap sync-delta`)
+/// that took `elapsed`: `max(2 s, 2 x elapsed)`, capped at [`STACKED_DELTA_REST_CAP`].
+pub(crate) fn rest_after_stacked_delta(elapsed: Duration) -> Duration {
+    elapsed
+        .saturating_mul(2)
+        .clamp(STACKED_DELTA_REST_FLOOR, STACKED_DELTA_REST_CAP)
+}
+
 /// Rest after the `streak`-th consecutive timed-out build (0 for the first):
 /// 10 min, doubling, capped at an hour.
 pub(crate) fn too_slow_rest(streak: u32) -> Duration {
@@ -284,8 +314,9 @@ pub(crate) fn too_slow_rest(streak: u32) -> Duration {
 }
 
 fn live_wait(repo_path: &str, now: Instant) -> Option<(Duration, WaitKind)> {
+    let key = canonical_wait_key(repo_path);
     let map = lock_live_waits();
-    let entry = map.get(repo_path)?;
+    let entry = map.get(&key)?;
     if entry.until <= now {
         return None;
     }
@@ -299,9 +330,11 @@ fn raise_live_wait(
     finished: Instant,
     elapsed: Duration,
     kind: WaitKind,
+    is_stacked_delta: bool,
 ) -> Duration {
+    let key = canonical_wait_key(repo_path);
     let mut map = lock_live_waits();
-    let previous = map.get(repo_path);
+    let previous = map.get(&key);
     let streak = match (kind, previous) {
         (WaitKind::Echo | WaitKind::Failure, Some(prev))
             if matches!(prev.kind, WaitKind::Echo | WaitKind::Failure) =>
@@ -316,16 +349,21 @@ fn raise_live_wait(
         }
         _ => 0,
     };
+    let productive_rest = if is_stacked_delta {
+        rest_after_stacked_delta(elapsed)
+    } else {
+        rest_after_build(elapsed)
+    };
     let wait = match kind {
-        WaitKind::Rest => rest_after_build(elapsed),
+        WaitKind::Rest => productive_rest,
         WaitKind::Echo => Duration::from_secs(cooldown_secs_for_streak(streak)),
         WaitKind::Failure => {
-            rest_after_build(elapsed).max(Duration::from_secs(cooldown_secs_for_streak(streak)))
+            productive_rest.max(Duration::from_secs(cooldown_secs_for_streak(streak)))
         }
         WaitKind::TooSlow => too_slow_rest(too_slow_streak),
     };
     map.insert(
-        repo_path.to_string(),
+        key,
         LiveWait {
             until: finished + wait,
             streak,
@@ -1652,16 +1690,17 @@ fn live_refresh_gated(
             };
         }
     };
+    let manifest = rebuild == LiveRebuildKind::Manifest;
+    let use_stacked_delta_sync =
+        !manifest && is_stacked_zero_copy_lane(std::path::Path::new(repo_path));
     let settle = LiveSettle {
         repo_path: repo_path.to_string(),
         decision,
         facts,
         artifacts_missing,
+        is_stacked_delta: use_stacked_delta_sync,
         started: now,
     };
-    let manifest = rebuild == LiveRebuildKind::Manifest;
-    let use_stacked_delta_sync =
-        !manifest && is_stacked_zero_copy_lane(std::path::Path::new(repo_path));
     let prepared = match permit {
         Some(permit) if use_stacked_delta_sync => permit.prepare_sync_delta(),
         Some(permit) => permit.prepare(manifest),
@@ -1764,6 +1803,9 @@ struct LiveSettle {
     decision: LiveRefreshDecision,
     facts: LiveRefreshFacts,
     artifacts_missing: bool,
+    /// True when this run is a fast stacked zero-copy delta sync (`devmap sync-delta`)
+    /// rather than a full/incremental base index build.
+    is_stacked_delta: bool,
     /// When the ask that authorized the build was made (the governor's clock).
     started: Instant,
 }
@@ -1795,7 +1837,13 @@ impl LiveSettle {
                 // unless it waits like a failed one. A writer-slot race is
                 // somebody else's build, not a failure of this one.
                 let wait = (decision != LiveRefreshDecision::SkipBuilding).then(|| {
-                    raise_live_wait(&self.repo_path, finished, elapsed, WaitKind::Failure)
+                    raise_live_wait(
+                        &self.repo_path,
+                        finished,
+                        elapsed,
+                        WaitKind::Failure,
+                        self.is_stacked_delta,
+                    )
                 });
                 return LiveRefreshOutcome {
                     decision,
@@ -1833,7 +1881,13 @@ impl LiveSettle {
         } else {
             WaitKind::Rest
         };
-        let wait = raise_live_wait(&self.repo_path, finished, elapsed, kind);
+        let wait = raise_live_wait(
+            &self.repo_path,
+            finished,
+            elapsed,
+            kind,
+            self.is_stacked_delta,
+        );
         let failure = (!build.ok).then(|| {
             super::cli::failure_detail(&build.stdout, &build.stderr, "devmap refresh failed".into())
         });
@@ -2536,6 +2590,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: start,
         };
         let echo = BuildOutcome {
@@ -2589,6 +2644,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: start,
         };
         let echo = BuildOutcome {
@@ -2658,6 +2714,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: start,
         };
         let echo = BuildOutcome {
@@ -2704,6 +2761,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: start,
         };
         let echo = BuildOutcome {
@@ -3042,6 +3100,103 @@ exit 2
     }
 
     #[test]
+    fn stacked_delta_rest_is_shorter_adaptive_and_lane_scoped() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+
+        assert_eq!(
+            rest_after_stacked_delta(Duration::ZERO),
+            STACKED_DELTA_REST_FLOOR
+        );
+        assert_eq!(
+            rest_after_stacked_delta(Duration::from_millis(500)),
+            STACKED_DELTA_REST_FLOOR
+        );
+        assert_eq!(
+            rest_after_stacked_delta(Duration::from_secs(4)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            rest_after_stacked_delta(Duration::from_secs(20)),
+            STACKED_DELTA_REST_CAP
+        );
+        assert_eq!(
+            rest_after_stacked_delta(Duration::MAX),
+            STACKED_DELTA_REST_CAP
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let lane_a = dir.path().join("lane-a");
+        let lane_b = dir.path().join("lane-b");
+        std::fs::create_dir(&lane_a).unwrap();
+        std::fs::create_dir(&lane_b).unwrap();
+        let lane_a_str = lane_a.to_string_lossy().into_owned();
+        let lane_b_str = lane_b.to_string_lossy().into_owned();
+        let start = Instant::now();
+
+        let settle_a = LiveSettle {
+            repo_path: lane_a_str.clone(),
+            decision: LiveRefreshDecision::Refresh,
+            facts: facts(true, false, true, false),
+            artifacts_missing: false,
+            is_stacked_delta: true,
+            started: start,
+        };
+        let productive = BuildOutcome {
+            ok: true,
+            binary: "/bin/devmap".into(),
+            lookup: cli::DevmapLookup::PathSearch,
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            report: Some(json!({"ok": true, "unchanged": false})),
+        };
+
+        // Fast 100ms stacked delta sync sets 2s floor, not 30s base floor.
+        let outcome_a = settle_a.record(Ok(productive), Duration::from_millis(100));
+        assert_eq!(
+            outcome_a.cooldown_remaining_ms,
+            Some(duration_ms(STACKED_DELTA_REST_FLOOR)),
+            "{outcome_a:?}"
+        );
+        assert!(
+            live_wait(&lane_a_str, start + Duration::from_millis(500)).is_some(),
+            "lane A should be in its short cooldown"
+        );
+        assert!(
+            live_wait(&lane_b_str, start + Duration::from_millis(500)).is_none(),
+            "lane A cooldown must not block unrelated lane B"
+        );
+        // After 2.5s lane A's short cooldown has expired.
+        assert!(
+            live_wait(&lane_a_str, start + Duration::from_millis(2_500)).is_none(),
+            "lane A short cooldown should expire within seconds"
+        );
+
+        // Timed-out stacked delta sync still triggers WaitKind::TooSlow backoff.
+        let timed_out = BuildOutcome {
+            ok: false,
+            binary: "/bin/devmap".into(),
+            lookup: cli::DevmapLookup::PathSearch,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: "timed out".into(),
+            timed_out: true,
+            report: None,
+        };
+        let slow_outcome = settle_a.record(Ok(timed_out), cli::BUILD_DEADLINE);
+        assert!(slow_outcome.index_too_slow, "{slow_outcome:?}");
+        assert_eq!(
+            slow_outcome.cooldown_remaining_ms,
+            Some(duration_ms(TOO_SLOW_REST))
+        );
+    }
+
+    #[test]
     fn a_timed_out_build_pauses_at_least_ten_minutes_and_doubles_to_an_hour() {
         assert_eq!(too_slow_rest(0), Duration::from_secs(10 * 60));
         assert_eq!(too_slow_rest(1), Duration::from_secs(20 * 60));
@@ -3082,6 +3237,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: start,
         };
         // The outcome `PreparedBuild::run_then` hands over when the child
@@ -3537,6 +3693,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: Instant::now(),
         };
         let started = Instant::now();
@@ -3599,6 +3756,7 @@ exit 2
             decision: LiveRefreshDecision::Refresh,
             facts: facts(true, false, true, false),
             artifacts_missing: false,
+            is_stacked_delta: false,
             started: Instant::now(),
         };
         run_detached_build(slot, settle, Instant::now(), |settler| {

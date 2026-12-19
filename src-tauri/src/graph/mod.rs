@@ -1,9 +1,14 @@
+pub mod coarsen;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod session_cache;
 pub mod simplify;
 
+pub use coarsen::{
+    coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
+    SupernodeMetadata, DEFAULT_COARSEN_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
+};
 pub use lane_solver::{
     mainline_chain_ids, IntoCommitVec, LaneConnection, LaneSolver, MainlineHint, RawCommitNode,
     VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,

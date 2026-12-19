@@ -281,6 +281,8 @@ export interface GraphErrorRequest {
   refining: boolean;
 }
 
+export type CoarsenMode = "auto" | "on" | "off";
+
 export interface GraphState {
   rows: VisualCommitRow[];
   commits: VisualCommitRow[];
@@ -325,6 +327,10 @@ export interface GraphState {
   crossingEdges: CrossingEdge[];
   /** Bounded sparse client-side row cache indexed by absolute row index. */
   rowWindow: ReadonlyMap<number, VisualCommitRow>;
+  /** Active coarsening mode for this repository (`auto` | `on` | `off`). */
+  coarsenMode: CoarsenMode;
+  /** Span IDs explicitly expanded by the user in this repository view. */
+  expandedSpanIds: string[];
 }
 
 /** Initial viewport slice rows requested from `cmd_get_commit_graph`. */
@@ -396,6 +402,7 @@ interface CachedGraph {
   refs: RefDecoration[];
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
+  selectedCommitParentIndex: number | null;
   selectedCommitDetails: SelectedCommitDetails | null;
   selectedCommitDetailsStatus: CommitDetailsStatus;
   selectedCommitDetailsError: string | null;
@@ -408,6 +415,8 @@ interface CachedGraph {
    */
   refScope: RefScope;
   maxCommits: number;
+  coarsenMode: CoarsenMode;
+  expandedSpanIds: string[];
   hasMore: boolean;
   warnings: string[];
   notices: string[];
@@ -489,6 +498,8 @@ function emptyVisible(
     sliceStart: 0,
     crossingEdges: [],
     rowWindow: new Map<number, VisualCommitRow>(),
+    coarsenMode: "auto",
+    expandedSpanIds: [],
   };
 }
 
@@ -518,6 +529,9 @@ function rowSignature(row: SignatureRow): string {
     row.is_merge ? "1" : "0",
     row.is_root ? "1" : "0",
     row.is_mainline ? "1" : "0",
+    row.supernode
+      ? `${row.supernode.span_id}#${row.supernode.commit_count}#${row.supernode.kind}`
+      : "",
   ].join("|");
 }
 
@@ -611,6 +625,13 @@ export function createGraphStore(
     cacheLimit?: number;
   } = {}
 ) {
+  const coarsenModes = new Map<string, CoarsenMode>();
+  const expandedSpansByRepo = new Map<string, string[]>();
+  const coarsenModeFor = (path: string): CoarsenMode => coarsenModes.get(path) ?? "auto";
+  const expandedSpansFor = (path: string): string[] => expandedSpansByRepo.get(path) ?? [];
+  const sameSpanList = (a: readonly string[], b: readonly string[]): boolean =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
   let cacheLimit = Math.max(1, Math.floor(deps.cacheLimit ?? GRAPH_CACHE_LIMIT));
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   // Normalized at the seam: a persisted preference is user data, and the IPC
@@ -789,7 +810,8 @@ export function createGraphStore(
     repoPath: string,
     token: number,
     commitId: string,
-    seq?: number
+    seq?: number,
+    parentIndex: number | null = null
   ) {
     const stillWanted = () =>
       isCurrent(repoPath, token) && (seq === undefined || selectionCurrent(repoPath, seq));
@@ -816,6 +838,7 @@ export function createGraphStore(
       const details = await invokeFn<CommitDetails>("cmd_get_commit_details", {
         repoPath,
         commitId,
+        ...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {}),
       });
       if (!stillWanted()) return;
       record({
@@ -984,6 +1007,8 @@ export function createGraphStore(
       cache.delete(path);
       shed.delete(path);
       pinned.delete(path);
+      coarsenModes.delete(path);
+      expandedSpansByRepo.delete(path);
       // Prune the ordering maps too: entries for closed repos would otherwise
       // grow without bound. A missing entry orphans every outstanding token
       // for this path (undefined === token is false), which is exactly what
@@ -1011,12 +1036,24 @@ export function createGraphStore(
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: {
+        forceLimit?: number;
+        refScope?: RefScope;
+        withoutToken?: boolean;
+        coarsenMode?: CoarsenMode;
+        expandedSpanIds?: string[];
+      } = {}
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
       const token = bump(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
+      const coarsenMode = opts.coarsenMode ?? coarsenModeFor(repoPath);
+      const expandedSpanIds = opts.expandedSpanIds
+        ? [...new Set(opts.expandedSpanIds)].sort()
+        : expandedSpansFor(repoPath);
+      coarsenModes.set(repoPath, coarsenMode);
+      expandedSpansByRepo.set(repoPath, expandedSpanIds);
       // Stale-while-revalidate: a background reload of the SAME view must
       // not flash the progress bar over the cached rows. A blank slate, or
       // rows that answer a different query or branch than the one asked
@@ -1028,7 +1065,9 @@ export function createGraphStore(
         cached !== undefined &&
         (cached.query !== query ||
           cached.revision !== revision ||
-          cached.refScope !== refScope);
+          cached.refScope !== refScope ||
+          cached.coarsenMode !== coarsenMode ||
+          !sameSpanList(cached.expandedSpanIds, expandedSpanIds));
       if ((!cached || refining) && visiblePath === repoPath) {
         update((s) => ({
           ...s,
@@ -1036,6 +1075,8 @@ export function createGraphStore(
           error: null,
           errorRequest: null,
           visiblePath: repoPath,
+          coarsenMode,
+          expandedSpanIds,
         }));
       }
       const controller = new AbortController();
@@ -1057,17 +1098,24 @@ export function createGraphStore(
       try {
         let pending: Promise<CommitGraphPayload>;
         try {
+          const invokeArgs: Record<string, unknown> = {
+            repoPath,
+            maxCommits: max,
+            query: query || null,
+            revision: revision || null,
+            refScope,
+            knownToken,
+            viewportRows: INITIAL_VIEWPORT_ROWS,
+          };
+          if (coarsenMode !== "auto") {
+            invokeArgs.coarsenMode = coarsenMode;
+          }
+          if (expandedSpanIds.length > 0) {
+            invokeArgs.expandedSpanIds = expandedSpanIds;
+          }
           pending = invokeFn<CommitGraphPayload>(
             "cmd_get_commit_graph",
-            {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
-              viewportRows: INITIAL_VIEWPORT_ROWS,
-            },
+            invokeArgs,
             { signal: controller.signal },
           );
         } finally {
@@ -1138,7 +1186,9 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
-            previous.maxCommits === max
+            previous.maxCommits === max &&
+            previous.coarsenMode === coarsenMode &&
+            sameSpanList(previous.expandedSpanIds, expandedSpanIds)
           ) {
             const refs = payload.refs ?? [];
             const notices = payload.notices ?? [];
@@ -1194,7 +1244,9 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
-            previous.maxCommits === max
+            previous.maxCommits === max &&
+            previous.coarsenMode === coarsenMode &&
+            sameSpanList(previous.expandedSpanIds, expandedSpanIds)
           ) {
             if (payload.handle) previous.graphHandle = payload.handle;
             settleVisible(repoPath);
@@ -1218,12 +1270,16 @@ export function createGraphStore(
           // downstream caches (canvas strips) survive untouched. The state
           // moved without moving the page, so the token is the new one.
           previous.graphToken = payload.graph_token ?? null;
+          previous.coarsenMode = coarsenMode;
+          previous.expandedSpanIds = expandedSpanIds;
           if (payload.handle && payload.handle !== previous.graphHandle) {
             previous.graphHandle = payload.handle;
             if (visiblePath === repoPath) {
               update((s) => ({
                 ...s,
                 graphHandle: previous.graphHandle,
+                coarsenMode: previous.coarsenMode,
+                expandedSpanIds: previous.expandedSpanIds,
                 isLoading: false,
                 error: null,
                 errorRequest: null,
@@ -1268,6 +1324,10 @@ export function createGraphStore(
           refs: payload.refs ?? [],
           headId: payload.head_id,
           selectedCommit,
+          selectedCommitParentIndex:
+            previous && selectedCommit && previous.selectedCommit?.id === selectedCommit.id
+              ? previous.selectedCommitParentIndex
+              : null,
           selectedCommitDetails: keepDetails,
           selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
           selectedCommitDetailsError: null,
@@ -1275,6 +1335,8 @@ export function createGraphStore(
           revision,
           refScope,
           maxCommits: max,
+          coarsenMode,
+          expandedSpanIds,
           hasMore: payload.has_more === true,
           warnings: payload.warnings ?? [],
           notices: payload.notices ?? [],
@@ -1316,6 +1378,8 @@ export function createGraphStore(
             sliceStart: next.sliceStart,
             crossingEdges: next.crossingEdges,
             rowWindow: next.rowWindow,
+            coarsenMode: next.coarsenMode,
+            expandedSpanIds: next.expandedSpanIds,
             error: null,
             errorRequest: null,
             isLoading: false,
@@ -1335,7 +1399,7 @@ export function createGraphStore(
         // graph-load below.
 
         if (selectedCommit) {
-          await fetchDetails(repoPath, token, selectedCommit.id);
+          await fetchDetails(repoPath, token, selectedCommit.id, undefined, next.selectedCommitParentIndex);
         }
       } catch (err: unknown) {
         if (!isCurrent(repoPath, token)) return;
@@ -1486,6 +1550,37 @@ export function createGraphStore(
       await api.loadGraph(repoPath, query, revision, { forceLimit: next });
       return true;
     },
+    /** Expands a collapsed supernode span on demand by re-solving the window in Rust. */
+    expandSpan: async (
+      repoPath: string,
+      spanId: string,
+      query = "",
+      revision: string | null = null,
+    ) => {
+      if (!repoPath || !spanId) return;
+      const current = expandedSpansFor(repoPath);
+      if (current.includes(spanId)) return;
+      const nextSpans = [...current, spanId].sort();
+      await api.loadGraph(repoPath, query, revision, {
+        expandedSpanIds: nextSpans,
+        withoutToken: true,
+      });
+    },
+    /** Switches coarsening mode (`auto` | `on` | `off`) and reloads the window. */
+    setCoarsenMode: async (
+      repoPath: string,
+      mode: CoarsenMode,
+      query = "",
+      revision: string | null = null,
+    ) => {
+      if (!repoPath) return;
+      if (coarsenModeFor(repoPath) === mode) return;
+      await api.loadGraph(repoPath, query, revision, {
+        coarsenMode: mode,
+        expandedSpanIds: mode === "off" ? [] : expandedSpansFor(repoPath),
+        withoutToken: true,
+      });
+    },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */
     selectCommit: (commit: VisualCommitRow, repoPath?: string) => select(commit, repoPath, false),
     /**
@@ -1494,9 +1589,31 @@ export function createGraphStore(
      */
     retryDetails: (repoPath?: string) => {
       const path = repoPath ?? visiblePath;
-      const commit = (path ? cache.get(path)?.selectedCommit : undefined) ?? latestState?.selectedCommit ?? null;
+      const cached = path ? cache.get(path) : undefined;
+      const commit = cached?.selectedCommit ?? latestState?.selectedCommit ?? null;
       if (!commit) return Promise.resolve();
-      return select(commit, repoPath, path !== null && pinned.get(path) === commit.id);
+      const parentIndex = cached?.selectedCommit?.id === commit.id ? cached.selectedCommitParentIndex : null;
+      return select(commit, repoPath, path !== null && pinned.get(path) === commit.id, parentIndex);
+    },
+    /**
+     * Reloads the selected commit's details (file list and churn totals)
+     * against the chosen 1-based merge parent index.
+     */
+    reloadDetailsForParent: async (
+      commitId: string,
+      parentIndex: number | null,
+      repoPath?: string
+    ) => {
+      const path = repoPath ?? visiblePath;
+      if (!path || !commitId) return;
+      const normalized = parentIndex != null && parentIndex > 1 ? parentIndex : null;
+      const cached = cache.get(path);
+      if (cached && cached.selectedCommit?.id === commitId) {
+        cached.selectedCommitParentIndex = normalized;
+      }
+      const token = generations.get(path) ?? 0;
+      const seq = selectionSeq(path);
+      await fetchDetails(path, token, commitId, seq, normalized);
     },
     /**
      * Selects a commit by id, whether or not the loaded rows draw it.
@@ -1521,30 +1638,39 @@ export function createGraphStore(
     },
   };
 
-  async function select(commit: VisualCommitRow, repoPath: string | undefined, pin: boolean) {
+  async function select(
+    commit: VisualCommitRow,
+    repoPath: string | undefined,
+    pin: boolean,
+    parentIndex: number | null = null
+  ) {
     const path = repoPath ?? visiblePath;
     if (path) {
       if (pin) pinned.set(path, commit.id);
       else pinned.delete(path);
     }
+    const normalizedParent = parentIndex != null && parentIndex > 1 ? parentIndex : null;
     // The status describes the selected commit, so it cannot outlive a
     // change of selection: only details already held for this commit keep
     // their verdict, anything else starts over (the fetch below says "loading").
     update((s) => ({
       ...s,
       selectedCommit: commit,
-      ...(commit && s.selectedCommitDetails?.id === commit.id
+      ...(commit && s.selectedCommitDetails?.id === commit.id && normalizedParent === null
         ? {}
         : { selectedCommitDetailsStatus: "idle" as const, selectedCommitDetailsError: null }),
     }));
     if (path && visiblePath === path) {
       const cached = cache.get(path);
-      if (cached) cached.selectedCommit = commit;
+      if (cached) {
+        cached.selectedCommit = commit;
+        cached.selectedCommitParentIndex = normalizedParent;
+      }
     }
     if (path && commit) {
       const token = generations.get(path) ?? 0;
       const seq = selectionSeq(path);
-      await fetchDetails(path, token, commit.id, seq);
+      await fetchDetails(path, token, commit.id, seq, normalizedParent);
     }
   }
 

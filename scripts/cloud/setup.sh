@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install DevMap for a Claude Code cloud environment, an SSH host, or the dev
-# container. Idempotent. One owner of the pin: DEVMAP_REV in
-# .github/workflows/ci.yml (read from there, never copied into this file).
+# container. Idempotent.
 #
-# DevMap is the only Waylode tool this can provide on Linux. `waylode-mcp`
-# (legacy `gitpulse-mcp`) has no published Linux build, so it is NOT installed
-# here; docs/CLOUD_SESSIONS.md describes building the headless one from source.
+# By default, downloads the version-locked, SHA-256-verified prebuilt release
+# archive for x86_64 or aarch64. Cold `cargo install --git` source compilation
+# is only run when explicitly requested via `--from-source` (or
+# `DEVMAP_FROM_SOURCE=1`), pinned to `DEVMAP_REV` in `.github/workflows/ci.yml`.
 #
 # Default exit status is 0 even when DevMap could not be installed (or anything
 # else went wrong), because a setup script that exits non-zero blocks the whole
@@ -13,7 +13,7 @@
 # "devmap: UNAVAILABLE: <reason>". Only --strict (or DEVMAP_SETUP_STRICT=1)
 # turns UNAVAILABLE into exit 1.
 #
-#   scripts/cloud/setup.sh [--strict]
+#   scripts/cloud/setup.sh [--strict] [--from-source]
 #
 # Layout: as root (a cloud VM) devmap is a real 0755 copy in /usr/local/bin and
 # the stamp is in /usr/local/share/waylode-devmap (falling back to legacy
@@ -22,25 +22,30 @@
 # $HOME/.local/share/waylode-devmap.
 #
 # Environment (all optional):
-#   DEVMAP_REV                  pinned commit; wins over ci.yml
+#   DEVMAP_VERSION              pinned release tag for prebuilt archive (v0.3.2)
+#   DEVMAP_RELEASE_BASE         base URL for DevCouncil release archives
+#   DEVMAP_FROM_SOURCE          set to 1 to build from source via cargo
+#   DEVMAP_REV                  pinned commit for --from-source; wins over ci.yml
 #   DEVMAP_BIN_DIR              where `devmap` lands
 #   DEVMAP_STATE_DIR            stamp + build scratch
 #   DEVMAP_SYSROOT              prefix for the root layout (tests)
 #   DEVMAP_INSTALL_TIMEOUT      seconds for the cargo build     (1800)
-#   DEVMAP_DOWNLOAD_TIMEOUT     seconds for fetching ci.yml     (120)
+#   DEVMAP_DOWNLOAD_TIMEOUT     seconds for fetching archives/ci.yml (120)
 #   WAYLODE_RAW_BASE            where ci.yml is fetched from when the script is
 #                               pasted without the repo (fallback: GITPULSE_RAW_BASE)
 set -Eeuo pipefail
 
 STRICT="${DEVMAP_SETUP_STRICT:-0}"
+FROM_SOURCE="${DEVMAP_FROM_SOURCE:-0}"
 for arg in "$@"; do
   case "$arg" in
     --strict) STRICT=1 ;;
+    --from-source) FROM_SOURCE=1 ;;
     *) echo "setup.sh: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
-NO_MCP="waylode-mcp (legacy gitpulse-mcp): no published Linux build; not installed by this script (a headless build from source is in docs/CLOUD_SESSIONS.md)"
+NO_MCP="waylode-mcp (legacy gitpulse-mcp): not installed by setup.sh (use scripts/cloud/bootstrap.sh or docs/CLOUD_SESSIONS.md)"
 
 # Last-line outcome. Never prints AVAILABLE for anything that was not verified.
 unavailable() {
@@ -57,6 +62,8 @@ DOWNLOAD_TIMEOUT="${DEVMAP_DOWNLOAD_TIMEOUT:-120}"
 RAW_BASE_ENV="${WAYLODE_RAW_BASE:-${GITPULSE_RAW_BASE:-}}"
 RAW_BASE="${RAW_BASE_ENV:-https://raw.githubusercontent.com/bharathvbcr/GitPulse/main}"
 DEVCOUNCIL_GIT="https://github.com/bharathvbcr/DevCouncil"
+DEVMAP_VERSION="${DEVMAP_VERSION:-v0.3.2}"
+DEVMAP_RELEASE_BASE="${DEVMAP_RELEASE_BASE:-https://github.com/bharathvbcr/DevCouncil/releases/download}"
 
 # --- layout -----------------------------------------------------------------
 uid="$(id -u 2>/dev/null || echo 1)"
@@ -137,8 +144,9 @@ write_stamp() {
   chmod 0644 "$STAMP" || true
 }
 
-place_binary() { # $1 = source file
-  install -m 0755 "$1" "$BIN_DIR/devmap" || unavailable "cannot install devmap into $BIN_DIR"
+place_binary() { # $1 = source file, $2 = optional target name (default: devmap)
+  local target="${2:-devmap}"
+  install -m 0755 "$1" "$BIN_DIR/$target" || unavailable "cannot install $target into $BIN_DIR"
 }
 
 report_ok() { # $1 = how
@@ -158,6 +166,76 @@ existing_stamp() {
   fi
 }
 
+verify_sha256() {
+  local checksum_file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$checksum_file"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c "$checksum_file"
+  else
+    return 1
+  fi
+}
+
+# --- Default path: SHA-256-verified prebuilt release archive ----------------
+if [ "$FROM_SOURCE" != "1" ]; then
+  if [ -x "$BIN_DIR/devmap" ] && [ "$(existing_stamp)" = "archive $DEVMAP_VERSION" ] \
+    && "$BIN_DIR/devmap" --version >/dev/null 2>&1; then
+    report_ok "already installed from verified archive $DEVMAP_VERSION"
+  fi
+
+  mkdir -p "$BIN_DIR" "$STATE_DIR" 2>/dev/null || unavailable "cannot create $BIN_DIR or $STATE_DIR (not writable?)"
+  chmod 0755 "$STATE_DIR" 2>/dev/null || true
+
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64) RUST_TRIPLE="x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64) RUST_TRIPLE="aarch64-unknown-linux-gnu" ;;
+    *) unavailable "unsupported architecture $arch (pass --from-source to build with cargo)" ;;
+  esac
+
+  if ! command -v curl >/dev/null 2>&1; then
+    unavailable "curl not found for prebuilt archive download (pass --from-source to build with cargo)"
+  fi
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    unavailable "sha256sum/shasum not found to verify archive integrity"
+  fi
+
+  archive="devmap-${RUST_TRIPLE}.tar.xz"
+  tmp_dir="$(mktemp -d)" || unavailable "cannot create a temp directory"
+  trap 'rm -rf "$tmp_dir"' EXIT
+
+  dl_rc=0
+  curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}" -o "$tmp_dir/${archive}" 2>/dev/null || dl_rc=$?
+  if [ "$dl_rc" -ne 0 ]; then
+    unavailable "failed to download prebuilt archive ${archive} (${DEVMAP_VERSION}) (pass --from-source to build with cargo)"
+  fi
+  curl -fsSL --max-time "$DOWNLOAD_TIMEOUT" "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}.sha256" -o "$tmp_dir/${archive}.sha256" 2>/dev/null || dl_rc=$?
+  if [ "$dl_rc" -ne 0 ]; then
+    unavailable "failed to download checksum ${archive}.sha256 (${DEVMAP_VERSION})"
+  fi
+
+  if ! (cd "$tmp_dir" && verify_sha256 "${archive}.sha256" >/dev/null 2>&1); then
+    unavailable "SHA-256 verification failed for ${archive} (${DEVMAP_VERSION})"
+  fi
+
+  mkdir -p "$tmp_dir/extract"
+  if ! tar -xJf "$tmp_dir/${archive}" -C "$tmp_dir/extract" --strip-components=1 2>/dev/null; then
+    unavailable "failed to extract ${archive}"
+  fi
+  if [ ! -f "$tmp_dir/extract/devmap" ]; then
+    unavailable "prebuilt archive ${archive} did not contain devmap"
+  fi
+  for bin in devmap dcstore dcverify dcgrep; do
+    if [ -f "$tmp_dir/extract/$bin" ]; then
+      place_binary "$tmp_dir/extract/$bin" "$bin"
+    fi
+  done
+  write_stamp "archive $DEVMAP_VERSION"
+  report_ok "installed from SHA-256-verified archive $DEVMAP_VERSION"
+fi
+
+# --- Explicit --from-source fallback: pinned cargo install ------------------
 resolve_rev
 REV_OK=0
 if [ "${#REV}" -eq 40 ] && [ -z "${REV//[0-9a-f]/}" ]; then REV_OK=1; fi

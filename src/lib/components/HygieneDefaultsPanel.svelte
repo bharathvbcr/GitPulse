@@ -56,7 +56,7 @@
     </p>
   {/if}
 
-  <label class="flex flex-wrap items-center gap-2 text-textSecondary">
+  <label class="flex flex-wrap items-center gap-2 text-textMuted">
     <Clock size={12} /> Default retention · keep output modified within
     <select
       aria-label="Default retention for every repository"
@@ -78,18 +78,18 @@
   />
 
   <div class="rounded-xl border border-edge p-3 text-textMuted">
-    <p class="font-medium text-textSecondary">Which setting reaches which repository</p>
+    <p class="font-medium text-textMuted">Which setting reaches which repository</p>
     <ul class="mt-1.5 list-disc space-y-1 pl-4">
       <li>
-        <strong class="text-textSecondary">Default retention</strong> — every repository you
+        <strong class="text-textMuted">Default retention</strong> — every repository you
         preview cleanup in, unless that repository overrides it.
       </li>
       <li>
-        <strong class="text-textSecondary">A repository's override</strong> — that repository
+        <strong class="text-textMuted">A repository's override</strong> — that repository
         alone. Set it in Insights → Storage; it never changes the default or the schedule.
       </li>
       <li>
-        <strong class="text-textSecondary">The scheduled cleaner below</strong> — every
+        <strong class="text-textMuted">The scheduled cleaner below</strong> — every
         repository under its own roots, including ones not open in Waylode. It keeps its own
         retention because the schedule runs without this window.
       </li>

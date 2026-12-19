@@ -88,6 +88,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
         // Optional in the schema, but with neither the handler answers before
         // it looks at the repository.
         "waylode_codeintel_blast" => json!({ "since": "HEAD" }),
+        "devmap_blast" => json!({ "since": "HEAD" }),
         "waylode_agent_handoff" => json!({
             "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"]
         }),
@@ -240,6 +241,7 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         .collect();
     for stale in [
         "waylode_codeintel_blast",
+        "devmap_blast",
         "waylode_agent_handoff",
         "waylode_agent_result",
         "waylode_land_proposals",
