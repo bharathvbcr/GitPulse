@@ -63,6 +63,7 @@ pub mod lease_env;
 #[cfg(unix)]
 pub mod lease_wrapper;
 pub mod permission_bridge;
+pub mod pre_push;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
 /// of the heavy table (`heavy_commands::leased`) the lease wrapper acts on and
@@ -451,6 +452,8 @@ impl HookInput {
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
+            string_at(tool_input, "path"),
+            string_at(tool_input, "target_file"),
             string_at(tool_input, "notebook_path"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
@@ -551,7 +554,7 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
             Some(insights::IncomingEdit::WholeFile)
         }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![string_at(
             input,
             "old_string",
         )])),
@@ -1173,10 +1176,32 @@ pub struct SharedClaimHolder {
     pub lane_agent: Option<String>,
 }
 
-/// Claim-store findings for one path. They are notices unless `shared_holder`
-/// is populated in a shared worktree and `shared_checkout_guard` is `Ask` or
-/// `Enforce`. They never become `others`, so a cross-worktree declared claim is
-/// not itself a collision ask.
+/// An active cross-worktree `ClaimSource::Declared` plan or symbol claim on
+/// the target path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredClaimConflict {
+    pub run_id: String,
+    pub worktree: String,
+    pub session_id: Option<String>,
+    pub claimed_symbols: Vec<String>,
+}
+
+/// A sibling worktree holding committed-but-unmerged edits to the target path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommittedConflict {
+    pub worktree: String,
+    pub branch: String,
+    pub session: String,
+    pub merge_conflict: bool,
+}
+
+/// Claim-store and committed-divergence findings for one path.
+///
+/// Cross-worktree `declared_claims` and `committed_others` escalate to
+/// `PermissionDecision::Ask` (unless `declared_claims` are proven disjoint via
+/// `claimed_symbols` + `incoming_symbols`, in which case they downgrade to a
+/// notice). Same-worktree `shared_holder` continues to follow
+/// `shared_checkout_guard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimNotices {
     /// Holder and declared-run lines, already worded.
@@ -1195,6 +1220,13 @@ pub struct ClaimNotices {
     /// worktree (`None` on `owner_unknown`, dead holder, expired claim, or
     /// unreadable store).
     pub shared_holder: Option<SharedClaimHolder>,
+    /// Active cross-worktree `ClaimSource::Declared` claims targeting this path.
+    pub declared_claims: Vec<DeclaredClaimConflict>,
+    /// Symbols targeted by the incoming edit when resolvable; empty means
+    /// file-level / unknown so symbol-level declared claims conservatively Ask.
+    pub incoming_symbols: Vec<String>,
+    /// Sibling worktrees holding committed-but-unmerged edits to this path.
+    pub committed_others: Vec<CommittedConflict>,
 }
 
 /// The collision-guard contract, over facts someone else gathered.
@@ -1221,6 +1253,12 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
     }
 
     if facts.others.is_empty() {
+        if !claims.committed_others.is_empty() {
+            return committed_divergence_decision(facts, claims);
+        }
+        if !claims.declared_claims.is_empty() {
+            return declared_claim_decision(facts, claims);
+        }
         return negative_claim_decision(facts, claims);
     }
 
@@ -1271,6 +1309,172 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         };
     }
 
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Ask, reason)),
+        system_message: None,
+    }
+}
+
+fn symbols_overlap(declared: &[String], incoming: &[String]) -> Vec<String> {
+    let mut matched = Vec::new();
+    for inc in incoming {
+        let inc_norm = inc.trim();
+        if inc_norm.is_empty() {
+            continue;
+        }
+        let inc_leaf = inc_norm.rsplit("::").next().unwrap_or(inc_norm);
+        for dec in declared {
+            let dec_norm = dec.trim();
+            if dec_norm.is_empty() {
+                continue;
+            }
+            let dec_leaf = dec_norm.rsplit("::").next().unwrap_or(dec_norm);
+            if inc_norm == dec_norm || inc_leaf == dec_leaf {
+                if !matched.iter().any(|m| m == dec_norm) {
+                    matched.push(dec_norm.to_string());
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn committed_divergence_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
+    let target = or_unknown(&facts.target);
+    let mut reason = format!(
+        "GitPulse: {target} has committed-but-unmerged changes in {} sibling worktree{} of this repository.\n",
+        claims.committed_others.len(),
+        if claims.committed_others.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    for other in &claims.committed_others {
+        reason.push_str(&format!("  - {}", other.worktree));
+        if !other.branch.is_empty() {
+            reason.push_str(&format!(" [branch {}]", other.branch));
+        }
+        if !other.session.is_empty() {
+            reason.push_str(&format!(" [session {}]", other.session));
+        }
+        if other.merge_conflict {
+            reason.push_str(" [merge-tree conflict]");
+        }
+        reason.push('\n');
+    }
+    reason.push_str(
+        "Editing it here may conflict with committed sibling work when these branches meet.",
+    );
+    if !facts.partial.is_empty() {
+        reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
+    }
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Ask, reason)),
+        system_message: None,
+    }
+}
+
+fn declared_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
+    let target = or_unknown(&facts.target);
+    let mut escalating: Vec<(&DeclaredClaimConflict, Vec<String>)> = Vec::new();
+    let mut disjoint: Vec<&DeclaredClaimConflict> = Vec::new();
+
+    for claim in &claims.declared_claims {
+        if !claim.claimed_symbols.is_empty() && !claims.incoming_symbols.is_empty() {
+            let shared = symbols_overlap(&claim.claimed_symbols, &claims.incoming_symbols);
+            if shared.is_empty() {
+                disjoint.push(claim);
+            } else {
+                escalating.push((claim, shared));
+            }
+        } else {
+            escalating.push((claim, Vec::new()));
+        }
+    }
+
+    let mut gaps = Vec::new();
+    if !facts.partial.is_empty() {
+        gaps.push(facts.partial.clone());
+    }
+    if !claims.store_error.is_empty() {
+        gaps.push(format!(
+            "the claim store could not be read ({})",
+            claims.store_error
+        ));
+    }
+    if !claims.store_degraded.is_empty() {
+        gaps.push(format!(
+            "the claim store was degraded ({})",
+            claims.store_degraded
+        ));
+    }
+
+    if escalating.is_empty() {
+        let mut details = format!(
+            "GitPulse: {target} has active declared symbol claims in another worktree, \
+             but this edit targets disjoint symbol(s) ({}).\n",
+            claims.incoming_symbols.join(", ")
+        );
+        for claim in &disjoint {
+            details.push_str(&format!(
+                "  - {} [worktree {}] [claimed symbols: {}]\n",
+                claim.run_id,
+                claim.worktree,
+                claim.claimed_symbols.join(", ")
+            ));
+        }
+        if !gaps.is_empty() {
+            details.push_str(&format!("(Scan was incomplete: {}.)", gaps.join("; ")));
+        }
+        let summary = format!(
+            "GitPulse: {target} is claimed in another worktree for disjoint symbols ({}); proceeding without Ask.",
+            disjoint
+                .iter()
+                .flat_map(|c| c.claimed_symbols.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: None,
+                permission_decision_reason: None,
+                additional_context: Some(details),
+            }),
+            system_message: Some(summary),
+        };
+    }
+
+    let mut reason = format!(
+        "GitPulse: {target} is actively claimed by {} other worktree plan{}.\n",
+        escalating.len(),
+        if escalating.len() == 1 { "" } else { "s" }
+    );
+    for (claim, shared) in &escalating {
+        reason.push_str(&format!("  - claimed by run {}", claim.run_id));
+        if !claim.worktree.is_empty() {
+            reason.push_str(&format!(" [worktree {}]", claim.worktree));
+        }
+        if let Some(sid) = claim.session_id.as_deref().filter(|s| !s.is_empty()) {
+            reason.push_str(&format!(" [session {sid}]"));
+        }
+        if !shared.is_empty() {
+            reason.push_str(&format!(" [overlapping symbols: {}]", shared.join(", ")));
+        } else if !claim.claimed_symbols.is_empty() {
+            reason.push_str(&format!(
+                " [claimed symbols: {}]",
+                claim.claimed_symbols.join(", ")
+            ));
+        }
+        reason.push('\n');
+    }
+    reason.push_str(
+        "Confirm before editing so parallel lanes do not collide on a planned file or symbol.",
+    );
+    if !gaps.is_empty() {
+        reason.push_str(&format!("\n(Scan was incomplete: {}.)", gaps.join("; ")));
+    }
     HookOutput {
         hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Ask, reason)),
         system_message: None,
@@ -1871,6 +2075,7 @@ fn claim_notices(
     let mut lines = Vec::new();
     let mut seen_observed = std::collections::HashSet::new();
     let mut seen_declared = std::collections::HashSet::new();
+    let mut declared_claims: Vec<DeclaredClaimConflict> = Vec::new();
     let mut shared_holder: Option<SharedClaimHolder> = None;
     for claim in rows.iter().rev() {
         if claim.path != wanted && claim.path != target {
@@ -1930,6 +2135,14 @@ fn claim_notices(
                 }
                 if seen_declared.insert(run.to_string()) {
                     lines.push(format!("claimed by run {run}"));
+                    if !same_path(&claim.worktree, root) {
+                        declared_claims.push(DeclaredClaimConflict {
+                            run_id: run.to_string(),
+                            worktree: claim.worktree.clone(),
+                            session_id: claim.session_id.clone(),
+                            claimed_symbols: claim.claimed_symbols.clone(),
+                        });
+                    }
                 }
                 if let (Some(agent), Some(holder_sid), Some(shared)) =
                     (lane_agent, claim.session_id.as_deref(), shared_wt)
@@ -1972,6 +2185,9 @@ fn claim_notices(
         store_degraded,
         unreadable_lines: read.skipped > 0,
         shared_holder,
+        declared_claims,
+        incoming_symbols: Vec::new(),
+        committed_others: Vec::new(),
     }
 }
 
@@ -2254,7 +2470,56 @@ fn collision_guard_evaluated(
     // family's store (and skips its own claims); an unrelated repository's
     // claims are in that repository's store.
     let claims_root = if other == Some(false) { &root } else { &here };
-    let notices = claim_notices(claims_root, &risk, &target, &input.session_id);
+    let mut notices = claim_notices(claims_root, &risk, &target, &input.session_id);
+
+    // Bounded committed-divergence check: catches sibling worktrees that
+    // already committed edits to `target` (which `git status` no longer sees).
+    if facts.ok && facts.others.is_empty() {
+        let committed_budget = budget
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_millis(1_500));
+        let committed =
+            crate::insights::merge_conflicts::committed_divergence_for_path_with_worktrees(
+                &root_arg,
+                &here,
+                &target,
+                committed_budget,
+                (!risk.worktrees.is_empty()).then_some(risk.worktrees.as_slice()),
+            );
+        if !committed.ok && !committed.incomplete_reason.is_empty() {
+            if facts.partial.is_empty() {
+                facts.partial = committed.incomplete_reason;
+            } else {
+                facts.partial = format!("{}; {}", facts.partial, committed.incomplete_reason);
+            }
+        }
+        notices.committed_others = committed
+            .diverged
+            .into_iter()
+            .map(|d| CommittedConflict {
+                session: agent_session_slug(&d.worktree).unwrap_or_default(),
+                worktree: d.worktree,
+                branch: d.branch,
+                merge_conflict: d.merge_conflict,
+            })
+            .collect();
+    }
+
+    // If a cross-worktree declared claim specifies symbols and we have an
+    // incoming edit snippet, try to resolve the edited symbol(s) conservatively
+    // so disjoint symbol edits can downgrade to a notice while overlapping or
+    // unresolved edits escalate to Ask.
+    if !notices.declared_claims.is_empty()
+        && notices
+            .declared_claims
+            .iter()
+            .any(|c| !c.claimed_symbols.is_empty())
+    {
+        if let Some(incoming) = input.incoming.as_ref() {
+            notices.incoming_symbols = resolve_incoming_declared_symbols(&root, &target, incoming);
+        }
+    }
+
     let (guard_waivable, guard_enforced) =
         shared_checkout_guard_decision(&facts, &notices, shared_mode);
     let output = merge_outputs(scoped, guard_waivable);
@@ -2311,6 +2576,96 @@ fn classify_incoming_edit(
         contended_lines: Vec::new(),
         stale: false,
     })
+}
+
+/// Conservatively resolves the symbol name(s) touched by an incoming edit
+/// snippet so disjoint symbol-level declared claims can downgrade to notices.
+/// Returns empty whenever the target is a whole-file write, ambiguous, or
+/// cannot be mapped to a concrete declaration, ensuring false disjoints never occur.
+fn resolve_incoming_declared_symbols(
+    root: &Path,
+    target: &str,
+    incoming: &insights::IncomingEdit,
+) -> Vec<String> {
+    let insights::IncomingEdit::Replacing(snippets) = incoming else {
+        return Vec::new();
+    };
+    if snippets.is_empty() || snippets.iter().any(|s| s.trim().is_empty()) {
+        return Vec::new();
+    }
+    let path = root.join(target);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.len() > 2 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut resolved = Vec::new();
+    for snippet in snippets {
+        let mut matches = content.match_indices(snippet.as_str());
+        let Some((pos, _)) = matches.next() else {
+            return Vec::new();
+        };
+        if matches.next().is_some() {
+            return Vec::new();
+        }
+        let line_idx = content[..pos].bytes().filter(|&b| b == b'\n').count();
+        let lines: Vec<&str> = content.lines().collect();
+        let Some(sym) = enclosing_declaration_symbol(&lines, line_idx) else {
+            return Vec::new();
+        };
+        if !resolved.iter().any(|existing| existing == &sym) {
+            resolved.push(sym);
+        }
+    }
+    resolved
+}
+
+fn enclosing_declaration_symbol(lines: &[&str], line_idx: usize) -> Option<String> {
+    for idx in (0..=line_idx.min(lines.len().saturating_sub(1))).rev() {
+        let trimmed = lines[idx].trim_start();
+        if let Some(name) = extract_decl_name(trimmed) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn extract_decl_name(line: &str) -> Option<String> {
+    let stripped = line
+        .trim_start_matches("export ")
+        .trim_start_matches("default ")
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("pub(super) ")
+        .trim_start_matches("pub ")
+        .trim_start_matches("async ")
+        .trim_start_matches("unsafe ")
+        .trim_start_matches("const ");
+    for kw in [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "function ",
+        "class ",
+        "def ",
+        "func ",
+    ] {
+        if let Some(rest) = stripped.strip_prefix(kw) {
+            let ident: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
+    None
 }
 
 /// Which checkout a file belongs to, relative to the session's own.
@@ -7552,6 +7907,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            worktrees: Vec::new(),
         }
     }
 
@@ -8214,6 +8570,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            worktrees: Vec::new(),
         };
         let facts = collision_facts(&risk, Path::new("/repo"), "a.txt", &|_| String::new());
         assert!(facts.ok, "one worktree was read, so the scan ran");
@@ -8282,6 +8639,7 @@ mod tests {
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            worktrees: Vec::new(),
         };
         let facts = collision_facts(&risk, Path::new("/repo"), "src/lib.rs", &no_sessions);
         assert!(!facts.ok);
@@ -8473,14 +8831,199 @@ mod tests {
         let output = guard_here(&call);
         let text = said(&output);
         assert!(text.contains("claimed by run run-x"), "{text}");
-        assert!(
+        assert_eq!(
             output
                 .hook_specific_output
                 .as_ref()
-                .and_then(|specific| specific.permission_decision)
-                .is_none(),
-            "{text}"
+                .and_then(|specific| specific.permission_decision),
+            Some(PermissionDecision::Ask),
+            "cross-worktree declared claim must escalate to Ask: {text}"
         );
+    }
+
+    #[test]
+    fn declared_claim_escalates_to_ask_and_disjoint_symbols_downgrade_to_notice() {
+        let clean = CollisionFacts {
+            ok: true,
+            error: String::new(),
+            target: "src/shared.rs".into(),
+            others: Vec::new(),
+            partial: String::new(),
+            entity: None,
+        };
+
+        // 1. Whole-file cross-worktree declared claim -> Ask.
+        let whole_file = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: Vec::new(),
+            }],
+            ..ClaimNotices::default()
+        };
+        let whole_out = collision_decision_with_claims(&clean, &whole_file);
+        assert_eq!(
+            whole_out
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask)
+        );
+        assert!(said(&whole_out).contains("lane:worker-a"));
+
+        // 2. Overlapping symbol claim -> Ask.
+        let overlapping = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: vec!["parse_header".into()],
+            }],
+            incoming_symbols: vec!["parse_header".into()],
+            ..ClaimNotices::default()
+        };
+        let overlap_out = collision_decision_with_claims(&clean, &overlapping);
+        assert_eq!(
+            overlap_out
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask)
+        );
+        assert!(said(&overlap_out).contains("parse_header"));
+
+        // 3. Disjoint symbol claim -> passive notice (no Ask).
+        let disjoint = ClaimNotices {
+            lines: vec!["claimed by run lane:worker-a".into()],
+            declared_claims: vec![DeclaredClaimConflict {
+                run_id: "lane:worker-a".into(),
+                worktree: "/wt-a".into(),
+                session_id: Some("sess-a".into()),
+                claimed_symbols: vec!["parse_header".into()],
+            }],
+            incoming_symbols: vec!["render_footer".into()],
+            ..ClaimNotices::default()
+        };
+        let disjoint_out = collision_decision_with_claims(&clean, &disjoint);
+        assert!(
+            disjoint_out
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision)
+                .is_none(),
+            "disjoint symbol claim must downgrade to notice: {:?}",
+            disjoint_out
+        );
+        assert!(said(&disjoint_out).contains("disjoint"));
+
+        // 4. Cursor and Antigravity host rendering for Ask.
+        let cursor_json: Value = serde_json::from_str(
+            &whole_out
+                .render_for_host_kind(HostKind::Cursor, PRE_TOOL_USE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cursor_json["permission"], "ask");
+        assert!(cursor_json["user_message"]
+            .as_str()
+            .unwrap()
+            .contains("lane:worker-a"));
+
+        let agy_json: Value = serde_json::from_str(
+            &whole_out
+                .render_for_host_kind(HostKind::Antigravity, PRE_TOOL_USE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy_json["decision"], "force_ask");
+        assert!(agy_json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lane:worker-a"));
+
+        // 5. Bypass permissions mode still waives declared-claim Ask.
+        let mut bypass_input = HookInput::default();
+        bypass_input.permission_mode = BYPASS_PERMISSIONS.into();
+        let waived = under_bypass(&bypass_input, whole_out);
+        assert!(waived
+            .hook_specific_output
+            .as_ref()
+            .and_then(|s| s.permission_decision)
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_divergence_in_sibling_worktree_triggers_ask_for_cursor_and_antigravity() {
+        let repo = crate::test_support::git_repo();
+        let root = repo.path();
+        std::fs::write(root.join("shared.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        crate::test_support::git_in(root, &["add", "shared.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "initial shared.rs"]);
+
+        let sibling_dir = tempfile::tempdir().unwrap();
+        let sibling_wt = sibling_dir.path().join("wt-sibling");
+        crate::test_support::git_in(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/sibling-committed",
+                sibling_wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(sibling_wt.join("shared.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        crate::test_support::git_in(&sibling_wt, &["add", "shared.rs"]);
+        crate::test_support::git_in(&sibling_wt, &["commit", "-m", "sibling committed edit"]);
+
+        // Main worktree is clean, sibling worktree is ALSO clean (already committed!).
+        let file = root.join("shared.rs");
+        let cursor_payload = json!({
+            "hook_event_name": "preToolUse",
+            "cursor_version": "2.0.0",
+            "conversation_id": "cursor-sess-1",
+            "cwd": root.to_string_lossy(),
+            "tool_name": "Write",
+            "tool_input": { "file_path": file.to_string_lossy() }
+        });
+        let cursor_input = HookInput::from_value(&cursor_payload);
+        let output = guard_here(&cursor_input);
+        assert_eq!(
+            output
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask),
+            "committed sibling edit must trigger Ask: {:?}",
+            output
+        );
+        let rendered_cursor: Value = serde_json::from_str(
+            &output
+                .render_for_invocation("collision-guard", &cursor_input)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered_cursor["permission"], "ask");
+        assert!(rendered_cursor["user_message"]
+            .as_str()
+            .unwrap()
+            .contains("feat/sibling-committed"));
+
+        let rendered_agy: Value = serde_json::from_str(
+            &output
+                .render_for_host_kind(HostKind::Antigravity, PRE_TOOL_USE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rendered_agy["decision"], "force_ask");
+        assert!(rendered_agy["reason"]
+            .as_str()
+            .unwrap()
+            .contains("feat/sibling-committed"));
     }
 
     #[cfg(unix)]
@@ -11524,6 +12067,7 @@ done
             claims_total: 0,
             claims_truncated: false,
             truncated_worktrees: Vec::new(),
+            worktrees: Vec::new(),
         };
         snapshot.ledger.recording = false;
         snapshot.ledger.recording_state = "unknown".to_string();
@@ -16172,12 +16716,12 @@ done
             text.contains("claimed by run lane:alice"),
             "expected lane claim in collision-guard output: {text}"
         );
-        assert!(
+        assert_eq!(
             out.hook_specific_output
                 .as_ref()
-                .and_then(|s| s.permission_decision)
-                .is_none(),
-            "cross-worktree declared lane claim is advisory notice only: {text}"
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Ask),
+            "cross-worktree declared lane claim must escalate to Ask: {text}"
         );
     }
 
