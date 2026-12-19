@@ -1801,13 +1801,21 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
     await_menu_outcome(receiver).await
 }
 
-#[tauri::command(async)]
-pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
+/// Consumes and returns the pending external open path from `DesktopState`.
+///
+/// Shared by [`cmd_take_pending_open`] and `cmd_boot_snapshot` so both
+/// commands follow identical single-consumer semantics.
+pub fn take_pending_open_from_state(state: &DesktopState) -> Option<String> {
     let mut pending = state
         .pending_open
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     pending.take()
+}
+
+#[tauri::command(async)]
+pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
+    take_pending_open_from_state(&state)
 }
 
 /// Records the recent-repository list and rebuilds the native menu from it.

@@ -9,6 +9,7 @@
 
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { whenMainReady } from "../boot/bootReady";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -46,11 +47,18 @@
   let menuEl = $state<HTMLElement | null>(null);
 
   onMount(() => {
-    // One probe at startup: the sweep is a handful of loopback connections and
-    // a handshake, and the answer decides what the commit box can offer.
+    // One probe at startup, deferred until `cmd_main_ready` has settled so the
+    // loopback sweep and AI status probe never contend with cold-launch first
+    // paint or active-tab hydration.
     if (startupProbed) return;
     startupProbed = true;
-    void harnessStore.refresh();
+    let disposed = false;
+    void whenMainReady().then(() => {
+      if (!disposed) void harnessStore.refresh();
+    });
+    return () => {
+      disposed = true;
+    };
   });
 
   /**

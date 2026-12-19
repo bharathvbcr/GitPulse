@@ -346,7 +346,7 @@ pub fn run() {
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
-        .manage(mods::ModsState::load_default())
+        .manage(mods::ModsState::deferred())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -385,20 +385,10 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                    }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
-            }
+            // Arm the once-barrier so trust readers, hooks, MCP, and terminals
+            // wait for migration if they touch the store before the post-window
+            // worker runs, without blocking window creation on disk I/O.
+            repository_trust::arm_deferred_migration();
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is
@@ -570,20 +560,6 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
-            if !mods::is_safe_mode() {
-                if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
-                        let mut guard = mods_state
-                            .watcher
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(w);
-                    }
-                }
-            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -658,6 +634,11 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            // Non-window disk setup runs off the main thread after the main
+            // window is built so cold launch reaches first paint without
+            // waiting on mod registry scans, trust-store migration, plugin
+            // sync, or mod watcher setup.
+            spawn_post_window_setup(app.handle().clone());
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -940,6 +921,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_boot_snapshot,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
@@ -1158,4 +1140,41 @@ pub fn run() {
             }
             desktop::handle_run_event(app, &event);
         });
+}
+
+/// Runs non-window disk setup off the main thread after the main window has
+/// been built: trust-store migration (synchronized with trust readers via
+/// `repository_trust::ensure_migrated_if_armed`), Antigravity plugin sync,
+/// deferred mod registry warming, and mod watcher startup.
+#[cfg(feature = "gui")]
+fn spawn_post_window_setup(app: tauri::AppHandle) {
+    if let Err(error) =
+        supervisor::spawn_once("post-window-setup", "post-window setup", move || {
+            use tauri::Manager as _;
+            if let Err(error) = repository_trust::persistent_root() {
+                log::warn!(
+                    target: "trust",
+                    "repository trust migration skipped: {error}",
+                    error = error.message()
+                );
+            }
+            workbench::agy_plugin::apply_from_settings();
+            let mods_state = app.state::<mods::ModsState>();
+            let root = mods_state.warm();
+            if !mods::is_safe_mode() {
+                if let Ok(w) = mods::watcher::ModWatcher::start(app.clone(), &root) {
+                    let mut guard = mods_state
+                        .watcher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(w);
+                }
+            }
+        })
+    {
+        log::warn!(
+            target: "setup",
+            "post-window setup did not start: {error}"
+        );
+    }
 }

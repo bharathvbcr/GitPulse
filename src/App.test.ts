@@ -573,3 +573,46 @@ describe("title-bar overflow", () => {
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
 });
+
+describe("coalesced boot snapshot and deferred startup wiring", () => {
+  const { script } = scriptAndTemplate(source);
+  const harnessBadgeSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib", "components", "HarnessBadge.svelte"),
+    "utf8",
+  );
+
+  it("coalesces static shell boot via fetchBootSnapshot and defers background tabs during restore", () => {
+    expect(script).toContain("bootSnapshot: isTauri() ? fetchBootSnapshot : undefined");
+    expect(script).toContain("applyBootSnapshot");
+    expect(script).toContain("repoStore.restoreWorkspace({ deferBackground: true })");
+  });
+
+  it("defers sidecar probes, mods boot, and background tab hydration until runPostReadyWork after cmd_main_ready", () => {
+    const onMountStart = script.indexOf("onMount(() => {");
+    expect(onMountStart).toBeGreaterThan(-1);
+    const onMountBody = script.slice(onMountStart);
+    const postReadyStart = onMountBody.indexOf("const runPostReadyWork = () => {");
+    expect(postReadyStart).toBeGreaterThan(-1);
+    const mainReadyCall = onMountBody.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    expect(mainReadyCall).toBeGreaterThan(postReadyStart);
+    const postReadyBody = onMountBody.slice(postReadyStart, mainReadyCall);
+
+    expect(postReadyBody).toContain("markMainReady()");
+    expect(postReadyBody).toContain("refreshToolsStatus()");
+    expect(postReadyBody).toContain("runDeferredGitPreflight()");
+    expect(postReadyBody).toContain("loadModsBoot()");
+    expect(postReadyBody).toContain("repoStore.hydrateDeferredTabs()");
+
+    // In Tauri mode, cmd_main_ready is invoked after runBootSequence and
+    // runPostReadyWork is scheduled in its .finally() so zero sidecar probes
+    // or background tab hydrations fire before cmd_main_ready.
+    const afterMainReady = onMountBody.slice(mainReadyCall);
+    expect(afterMainReady).toContain("runPostReadyWork()");
+  });
+
+  it("gates HarnessBadge initial probe on whenMainReady so cmd_harness_status waits for cmd_main_ready", () => {
+    expect(harnessBadgeSource).toContain("whenMainReady");
+    expect(harnessBadgeSource).toMatch(/whenMainReady\(\)\.then\(\(\) => \{[\s\S]*harnessStore\.refresh\(\)/);
+  });
+});
+

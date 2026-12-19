@@ -639,21 +639,80 @@ fn stored<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Comm
         .map_err(CommandError::from)
 }
 
+static DEFERRED_MIGRATION_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MIGRATED_ROOTS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+/// Arms the deferred repository-trust migration once-barrier.
+///
+/// Called by desktop startup before window creation so startup performs zero
+/// synchronous migration disk I/O before the window appears. The post-window
+/// worker and any trust reader/writer that runs before it finishes both
+/// synchronize through [`ensure_migrated_if_armed`]. Headless read-only
+/// processes (`waylode-mcp`, `wayloded`) never arm this flag and stay strictly
+/// read-only.
+pub fn arm_deferred_migration() {
+    DEFERRED_MIGRATION_ARMED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns whether deferred migration is currently armed.
+pub fn is_deferred_migration_armed() -> bool {
+    DEFERRED_MIGRATION_ARMED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Runs [`migrate_store`] at most once per root when deferred migration has
+/// been armed, blocking concurrent trust readers/writers until migration finishes.
+pub fn ensure_migrated_if_armed(root: &Path) {
+    if !DEFERRED_MIGRATION_ARMED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let set = MIGRATED_ROOTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let mut guard = set
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.contains(root) {
+        return;
+    }
+    if let Err(error) = migrate_store(root) {
+        log::warn!(
+            target: "trust",
+            "repository trust migration failed: {error}",
+            error = error.message()
+        );
+    }
+    guard.insert(root.to_path_buf());
+}
+
+/// Resets the deferred migration barrier for isolated tests.
+pub fn reset_deferred_migration_for_test() {
+    DEFERRED_MIGRATION_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(set) = MIGRATED_ROOTS.get() {
+        let mut guard = set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+}
+
 /// The `-v1` names the *storage layout* — a directory of per-record JSON files
 /// — which has not changed; what a record contains carries its own version.
 /// Renaming this would orphan the approvals [`legacy_record`] deliberately
 /// still reads, which is the whole of the upgrade path.
 pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
-    #[cfg(test)]
-    {
-        Ok(crate::test_support::hermetic_config_dir().join("repository-trust-v1"))
-    }
-    #[cfg(not(test))]
-    {
-        crate::tool_config::default_config_dir()
-            .map(|dir| dir.join("repository-trust-v1"))
-            .ok_or_else(|| "Cannot resolve Waylode repository trust storage".into())
-    }
+    let root = {
+        #[cfg(test)]
+        {
+            crate::test_support::hermetic_config_dir().join("repository-trust-v1")
+        }
+        #[cfg(not(test))]
+        {
+            crate::tool_config::default_config_dir()
+                .map(|dir| dir.join("repository-trust-v1"))
+                .ok_or_else(|| "Cannot resolve Waylode repository trust storage")?
+        }
+    };
+    ensure_migrated_if_armed(&root);
+    Ok(root)
 }
 
 /// Legacy `GitPulse/repository-trust-v1` directory for read-only fallback while
