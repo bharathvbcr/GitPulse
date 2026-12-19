@@ -496,6 +496,7 @@ fn rust_self_and_super_paths_resolve_relative_to_their_module() {
     assert_eq!(
         resolver
             .resolve_import_path("src/deep/mod.rs", "rust", "self::leaf")
+            .map(ResolvedImportTarget::into_path)
             .as_deref(),
         Some("src/deep/leaf.rs"),
         "`self::` stays inside the current module directory"
@@ -503,6 +504,7 @@ fn rust_self_and_super_paths_resolve_relative_to_their_module() {
     assert_eq!(
         resolver
             .resolve_import_path("src/deep/mod.rs", "rust", "super::sibling")
+            .map(ResolvedImportTarget::into_path)
             .as_deref(),
         Some("src/sibling.rs"),
         "`super::` walks up one directory"

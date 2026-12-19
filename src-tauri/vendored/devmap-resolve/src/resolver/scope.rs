@@ -452,6 +452,58 @@ impl Resolver {
         files.len() <= 1
     }
 
+    /// Whether a Rust `type_name` (and optional receiver `@mod` qualifier) refers
+    /// to an external crate or Rust stdlib root in `caller_file` rather than a
+    /// local type declared in `caller_file`.
+    ///
+    /// Same-file declarations stay local even if a nested test module in the
+    /// same file imports an external namesake.
+    pub(super) fn rust_type_is_external_in_caller(
+        &self,
+        caller_file: &str,
+        type_name: &str,
+        receiver_mod_qualifier: Option<&str>,
+    ) -> bool {
+        let declared_in_caller = self.symbol_index.get(type_name).into_iter().flatten().any(
+            |(path, kind, candidate_family, _)| {
+                path == caller_file
+                    && LangFamily::Rust.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    )
+            },
+        );
+        if declared_in_caller {
+            return false;
+        }
+        if let Some(qualifier) = receiver_mod_qualifier {
+            let root = Self::path_root(qualifier);
+            if crate::builtins::is_reserved_module_root(LangFamily::Rust, root) {
+                return true;
+            }
+            if let Some(imports) = self.external_imports.get(caller_file) {
+                if imports.contains_key(qualifier) || imports.contains_key(root) {
+                    return true;
+                }
+            }
+            if self
+                .external_module_roots
+                .get(caller_file)
+                .is_some_and(|roots| roots.contains(root))
+            {
+                return true;
+            }
+        }
+        self.external_imports
+            .get(caller_file)
+            .is_some_and(|imports| imports.contains_key(type_name))
+    }
+
     /// The indexed type declares no member of this name on itself, on any
     /// supertype, or — for Rust — on a type it derefs to.
     ///
@@ -460,10 +512,17 @@ impl Resolver {
     /// a type this index can see uniquely. A method that exists but is
     /// ambiguous is present — `contains_key`, not a unique hit — so an
     /// abstention is not relabelled as a missing member.
+    ///
+    /// For Rust, also returns false when `caller_file` imports `type_name` or
+    /// its receiver `@mod` qualifier from an external crate or reserved stdlib
+    /// root, so unrelated single-file local namesakes do not suppress
+    /// `UnresolvedClass::External` classification.
     pub(super) fn indexed_type_lacks_member(
         &self,
         family: LangFamily,
+        caller_file: &str,
         type_name: &str,
+        receiver_mod_qualifier: Option<&str>,
         method: &str,
     ) -> bool {
         let mut files: BTreeSet<&str> = BTreeSet::new();
@@ -495,7 +554,15 @@ impl Resolver {
         {
             return false;
         }
-        files.len() == 1 && !self.member_reachable(family, type_name, method)
+        if files.len() != 1 {
+            return false;
+        }
+        if family == LangFamily::Rust
+            && self.rust_type_is_external_in_caller(caller_file, type_name, receiver_mod_qualifier)
+        {
+            return false;
+        }
+        !self.member_reachable(family, type_name, method)
     }
 
     pub(super) fn type_declares_any_method(&self, family: LangFamily, type_name: &str) -> bool {

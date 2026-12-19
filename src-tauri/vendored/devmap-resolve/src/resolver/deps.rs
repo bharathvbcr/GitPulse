@@ -352,6 +352,19 @@ pub(super) enum TableId {
     PhpTypeMembers = 143,
     TypeFields = 144,
     Contracts = 145,
+    CppTemplateFnFacts = 146,
+    CppBindingTypeArgs = 147,
+    CSharpNamespaceFiles = 148,
+    SvelteStoreBindings = 149,
+    SvelteStoreTypes = 150,
+    SvelteStoreTypesByName = 151,
+    SvelteStoreFactories = 152,
+    RustSliceImplTypes = 153,
+    RustCargoExternalRoots = 154,
+    RustDeclaredMethodNames = 155,
+    RustLocalBindings = 156,
+    StructuralTypes = 157,
+    StructuralAliasesByName = 158,
 }
 
 #[inline]

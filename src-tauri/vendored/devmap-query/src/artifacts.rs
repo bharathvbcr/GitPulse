@@ -1014,7 +1014,13 @@ pub(crate) fn refuse_foreign_artifact(
     engine_pointer: &str,
     artifact_label: &str,
 ) -> anyhow::Result<()> {
-    if path.exists() && !force && is_foreign_artifact(path, engine_pointer)? {
+    // Only a regular file can hold a foreign artifact. Anything else at the
+    // path (a directory, a socket) is left to the managed write, which refuses
+    // it as "not a regular file"; reading it here instead surfaced a raw
+    // `Is a directory` from the identity probe. `metadata` follows a symlink,
+    // as the `exists` check this replaces did.
+    let regular_file = fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    if regular_file && !force && is_foreign_artifact(path, engine_pointer)? {
         anyhow::bail!(
             "refuse to overwrite a non-devmap-rust {artifact_label} at {} (pass --force to replace)",
             path.display()
@@ -1252,6 +1258,61 @@ fn write_guides_for_mode(
     }
 }
 
+/// The file an output path names, for comparing two outputs before either
+/// exists: the parent directory resolved as [`directory_identity`] does,
+/// joined with the file name (a link at the name itself is replaced by the
+/// write, not followed).
+///
+/// Limit: names that differ only in letter case, in the part that does not
+/// exist yet or in the file name, compare unequal although a case-insensitive
+/// file system would make them one file.
+fn output_identity(path: &Path) -> std::path::PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => directory_identity(parent).join(name),
+        _ => directory_identity(path),
+    }
+}
+
+/// A directory path resolved as far as it exists: the deepest existing
+/// ancestor through the file system (links, `.` and `..` included), the rest
+/// lexically. A `..` in the rest removes the previous component, or climbs
+/// from the resolved ancestor, so two spellings of one directory that does
+/// not exist yet compare equal. Nothing in the rest exists, so no link there
+/// can be resolved.
+fn directory_identity(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    let parts: Vec<Component<'_>> = path.components().collect();
+    for split in (0..=parts.len()).rev() {
+        let prefix: PathBuf = parts[..split].iter().collect();
+        let prefix = if prefix.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            prefix
+        };
+        let Ok(mut resolved) = prefix.canonicalize() else {
+            continue;
+        };
+        for part in &parts[split..] {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        return resolved;
+    }
+    path.components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect()
+}
+
 /// Convenience wrapper for [`write_consumer_artifacts`] with [`NoopArtifactHooks`].
 pub fn write_consumer_artifacts_default(
     store: &devmap_store::Store,
@@ -1295,6 +1356,32 @@ pub fn write_consumer_artifacts(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| request.path.to_path_buf());
 
+    let dest = crate::resolve_manifest_output(repo_root.as_deref(), request.output);
+    let graph_dest = crate::resolve_manifest_output(repo_root.as_deref(), request.graph_output);
+    let compact_dest = request
+        .compact_graph_output
+        .map(|destination| crate::resolve_manifest_output(repo_root.as_deref(), destination));
+    // Two roles at one file would let the later write replace the earlier
+    // while the stamp records both as current: refuse before writing anything.
+    let mut requested: Vec<(&str, &Path)> = vec![("repo map", dest.as_path())];
+    if request.include_code_graph {
+        requested.push(("code graph", graph_dest.as_path()));
+        if let Some(compact) = &compact_dest {
+            requested.push(("compact code graph", compact.as_path()));
+        }
+    }
+    for (index, (role, path)) in requested.iter().enumerate() {
+        for (other_role, other_path) in &requested[..index] {
+            if output_identity(path) == output_identity(other_path) {
+                anyhow::bail!(
+                    "the {other_role} and the {role} outputs name the same file ({}); give \
+                     each output its own path",
+                    path.display()
+                );
+            }
+        }
+    }
+
     let guides = write_guides_for_mode(store, &request, &tree)?;
     check_artifact_cancel(&request)?;
 
@@ -1331,12 +1418,6 @@ pub fn write_consumer_artifacts(
                 )
             }
         };
-
-    let dest = crate::resolve_manifest_output(repo_root.as_deref(), request.output);
-    let graph_dest = crate::resolve_manifest_output(repo_root.as_deref(), request.graph_output);
-    let compact_dest = request
-        .compact_graph_output
-        .map(|destination| crate::resolve_manifest_output(repo_root.as_deref(), destination));
 
     let mut inputs: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     inputs.insert("generation_id".into(), gen_id.into());
@@ -2266,4 +2347,227 @@ fn is_inventory_capped(inputs: &BTreeMap<String, serde_json::Value>) -> bool {
     inputs
         .get("inventory_capped_from")
         .is_some_and(|value| !value.is_null())
+}
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+mod existing_guide_tests {
+    use super::*;
+
+    /// The background refresh (`GuideRefreshMode::ExistingOnly`) must still
+    /// publish the map when an existing guide cannot be read; the guide is
+    /// reported as refused instead of failing the whole refresh.
+    #[test]
+    fn an_unreadable_existing_guide_does_not_block_the_background_map_refresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-existing-guide-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let source = "def helper(x):\n    return x + 1\n";
+        fs::write(dir.join("lib.py"), source).unwrap();
+        // Not UTF-8: the guide reader refuses it.
+        let agents = dir.join("AGENTS.md");
+        fs::write(&agents, [0xff, 0xfe, b'#', b'\n']).unwrap();
+
+        let db = dir.join("devmap-test.sqlite");
+        let store = devmap_store::Store::open(&db).unwrap();
+        let extractions = vec![devmap_extract::extract_file("lib.py", source)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolved);
+        store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolved,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                "unavailable",
+            )
+            .unwrap();
+
+        let output = dir.join("out/repo_map.json");
+        let graph_output = dir.join("out/code_graph.json");
+        let outcome = write_consumer_artifacts_default(
+            &store,
+            ConsumerArtifactRequest {
+                path: &dir,
+                db: &db,
+                output: &output,
+                graph_output: &graph_output,
+                compact_graph_output: None,
+                include_code_graph: false,
+                force: false,
+                supplied_stamps: None,
+                inventory: crate::freshness::InventoryLimits::default(),
+                guides: GuideRefreshMode::ExistingOnly,
+                cancel: None,
+                build_cancel: None,
+            },
+        )
+        .expect("an unreadable guide must not fail the map refresh");
+
+        assert!(output.is_file(), "repo_map.json was not written");
+        let agents_outcome = outcome
+            .guides
+            .iter()
+            .find(|o| o.path == agents)
+            .expect("AGENTS.md outcome");
+        assert!(
+            matches!(
+                agents_outcome.disposition,
+                crate::guides::GuideDisposition::Refused(_)
+            ),
+            "{:?}",
+            agents_outcome.disposition
+        );
+        assert_eq!(fs::read(&agents).unwrap(), vec![0xff, 0xfe, b'#', b'\n']);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two outputs at one path would let the later write replace the earlier
+    /// one while the stamp records both as current. The writer refuses before
+    /// it writes anything.
+    #[test]
+    fn two_outputs_at_one_path_are_refused_before_any_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-same-output-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let source = "def helper(x):\n    return x + 1\n";
+        fs::write(dir.join("lib.py"), source).unwrap();
+
+        let db = dir.join("devmap-test.sqlite");
+        let store = devmap_store::Store::open(&db).unwrap();
+        let extractions = vec![devmap_extract::extract_file("lib.py", source)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolved);
+        store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolved,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                "unavailable",
+            )
+            .unwrap();
+
+        let request = |output: &'_ Path, graph_output: &'_ Path| {
+            write_consumer_artifacts_default(
+                &store,
+                ConsumerArtifactRequest {
+                    path: &dir,
+                    db: &db,
+                    output,
+                    graph_output,
+                    compact_graph_output: None,
+                    include_code_graph: true,
+                    force: true,
+                    supplied_stamps: None,
+                    inventory: crate::freshness::InventoryLimits::default(),
+                    guides: GuideRefreshMode::None,
+                    cancel: None,
+                    build_cancel: None,
+                },
+            )
+        };
+
+        // The same file, spelled once absolute and once relative to the root.
+        let output = dir.join("out/artifact.json");
+        let error = request(&output, Path::new("out/./artifact.json"))
+            .expect_err("one path for both outputs must be refused");
+        assert!(
+            error.to_string().contains("same file"),
+            "unexpected error: {error}"
+        );
+        assert!(!output.exists(), "an output was written before the refusal");
+        assert!(
+            !artifact_stamp_path(&db).exists(),
+            "a stamp was written for refused outputs"
+        );
+
+        // Distinct paths still write both.
+        // The same not-yet-existing file, spelled through a `..` under a
+        // directory that does not exist yet: creating the directories would
+        // make both spellings one file.
+        let fresh = dir.join("new/map.json");
+        let error = request(&fresh, Path::new("new/sub/../map.json"))
+            .expect_err("one not-yet-existing path for both outputs must be refused");
+        assert!(
+            error.to_string().contains("same file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !dir.join("new").exists(),
+            "a directory was created before the refusal"
+        );
+
+        let graph_output = dir.join("out/code_graph.json");
+        request(&output, &graph_output).expect("distinct outputs are written");
+        assert!(output.is_file() && graph_output.is_file());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two spellings of one path whose directories do not exist yet compare
+    /// equal: the deepest existing ancestor is resolved through the file
+    /// system and the rest is normalised lexically, with a `..` that climbs
+    /// past the missing part continuing from the resolved ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn output_identity_normalises_the_part_that_does_not_exist_yet() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-output-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("real/deep")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::os::unix::fs::symlink(dir.join("real/deep"), dir.join("link")).unwrap();
+
+        let same =
+            |a: &str, b: &str| output_identity(&dir.join(a)) == output_identity(&dir.join(b));
+
+        // `..` inside the missing part.
+        assert!(same("new/map.json", "new/sub/../map.json"));
+        assert!(same("new/map.json", "new/./sub/.././map.json"));
+        // `..` that climbs out of the missing part into the existing ancestor.
+        assert!(same("map.json", "new/../map.json"));
+        assert!(same("map.json", "new/sub/../../map.json"));
+        // `..` that climbs past the missing part continues from the resolved
+        // link target, not from the link's lexical parent.
+        assert!(same("real/m.json", "link/missing/../../m.json"));
+        assert!(!same("m.json", "link/missing/../../m.json"));
+        // Distinct files stay distinct.
+        assert!(!same("new/map.json", "new/sub/map.json"));
+        assert!(!same("new/a.json", "new/sub/../b.json"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

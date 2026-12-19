@@ -73,6 +73,7 @@ fn push_field_symbol(
         declaration_hash: None,
         return_type: None,
         php_namespace: None,
+        is_test_scoped: false,
     });
 }
 
@@ -290,13 +291,18 @@ fn extract_ts_interface_property(
     file_symbol_name: &str,
     symbols: &mut Vec<ExtractedSymbol>,
 ) {
-    let Some(body) = bounded_parent(node).filter(|p| p.kind() == "interface_body") else {
+    let Some(body) = bounded_parent(node) else {
         return;
     };
-    let Some(iface) = bounded_parent(body).filter(|p| p.kind() == "interface_declaration") else {
+    let owner_node = match body.kind() {
+        "interface_body" => bounded_parent(body).filter(|p| p.kind() == "interface_declaration"),
+        "object_type" => bounded_parent(body).filter(|p| p.kind() == "type_alias_declaration"),
+        _ => None,
+    };
+    let Some(owner_node) = owner_node else {
         return;
     };
-    let Some(owner_name) = get_child_text(iface, "name", source) else {
+    let Some(owner_name) = get_child_text(owner_node, "name", source) else {
         return;
     };
     let Some(name_node) = node.child_by_field_name("name") else {
@@ -306,7 +312,7 @@ fn extract_ts_interface_property(
         return;
     }
     let name = get_node_text(name_node, source);
-    let is_exported = js_symbol_is_exported(iface, source);
+    let is_exported = js_symbol_is_exported(owner_node, source);
     push_field_symbol(
         file_symbol_name,
         &owner_name,

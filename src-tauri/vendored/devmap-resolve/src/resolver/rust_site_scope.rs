@@ -86,7 +86,7 @@ use devmap_extract::model::{
 };
 use devmap_extract::{RustCrateManifest, RustDependency};
 
-use super::{LangFamily, ReexportGlobCutoff, Resolution, Resolver};
+use super::{LangFamily, ReexportGlobCutoff, Resolution, ResolvedImportTarget, Resolver};
 
 /// The crates whose macro of this name is the real one, for the macros taken to
 /// emit no item and no `use` (and, for `thread_local!`, none but the `static`s it
@@ -1688,7 +1688,10 @@ impl Resolver {
         else {
             return false;
         };
-        self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
+        self.resolve_import_path(file, "rust", spec)
+            .map(ResolvedImportTarget::into_path)
+            .as_deref()
+            == Some(target_file)
             && self
                 .rust_site_scope
                 .get(target_file)
@@ -2374,7 +2377,10 @@ impl Resolver {
         depth: usize,
         walk: &mut OriginWalk<'a>,
     ) {
-        let Some(target_file) = self.resolve_import_path(file, "rust", &glob.specifier) else {
+        let Some(target_file) = self
+            .resolve_import_path(file, "rust", &glob.specifier)
+            .map(ResolvedImportTarget::into_path)
+        else {
             return;
         };
         if target_file == file {
@@ -2589,8 +2595,9 @@ impl Resolver {
                             None => {}
                         },
                     }
-                } else if let Some(target_file) =
-                    self.resolve_import_path(file, "rust", &g.specifier)
+                } else if let Some(target_file) = self
+                    .resolve_import_path(file, "rust", &g.specifier)
+                    .map(ResolvedImportTarget::into_path)
                 {
                     if target_file != file {
                         let (published, complete) =
@@ -4458,7 +4465,10 @@ impl Resolver {
         if std_only {
             return false;
         }
-        match self.resolve_import_path(file, "rust", specifier) {
+        match self
+            .resolve_import_path(file, "rust", specifier)
+            .map(ResolvedImportTarget::into_path)
+        {
             Some(target) => {
                 let target_key = self.rust_crate_key(&target);
                 if target_key == key {
@@ -4853,8 +4863,9 @@ impl Resolver {
                 {
                     continue;
                 }
-                let resolved =
-                    self.resolve_import_path(&ext.file_path, "rust", &imp.module_specifier);
+                let resolved = self
+                    .resolve_import_path(&ext.file_path, "rust", &imp.module_specifier)
+                    .map(ResolvedImportTarget::into_path);
                 if imp.alias.as_deref() == Some(".") {
                     if let Some(target) = resolved.filter(|target| target != &ext.file_path) {
                         globs.push(RustGlobUse {

@@ -664,12 +664,13 @@ impl Resolver {
                 .python_import_binding(file, scope, root)
                 .filter(|_| !self.is_value_import(file, root))
                 .map(|(module_file, _)| module_file.clone())
-                .or_else(|| self.resolve_import_path(file, "python", &bind.module_spec()))?,
-            Some(middle) => self.resolve_import_path(
-                file,
-                "python",
-                &format!("{}.{middle}", bind.module_spec()),
-            )?,
+                .or_else(|| {
+                    self.resolve_import_path(file, "python", &bind.module_spec())
+                        .map(ResolvedImportTarget::into_path)
+                })?,
+            Some(middle) => self
+                .resolve_import_path(file, "python", &format!("{}.{middle}", bind.module_spec()))
+                .map(ResolvedImportTarget::into_path)?,
         };
         let (declaring_file, declared) = self.declaring_site(&module_file, class_name);
         self.lookup_in_package(&declaring_file, &declared)
@@ -848,7 +849,10 @@ impl Resolver {
     /// source roots shadows it, and so does one beside the importer in a
     /// directory that is no package (a script's directory is on `sys.path`).
     fn python_stdlib_name_is_shadowed(&self, file: &str, module: &str) -> bool {
-        let Some(found) = self.resolve_import_path(file, "python", module) else {
+        let Some(found) = self
+            .resolve_import_path(file, "python", module)
+            .map(ResolvedImportTarget::into_path)
+        else {
             return false;
         };
         let dir = Self::parent_dir(file);
@@ -896,7 +900,10 @@ impl Resolver {
     /// declares, imports or file-scope binds, and anything at all when it has a
     /// star import of its own.
     fn python_star_may_define(&self, file: &str, spec: &str, name: &str) -> bool {
-        let Some(module) = self.resolve_import_path(file, "python", spec) else {
+        let Some(module) = self
+            .resolve_import_path(file, "python", spec)
+            .map(ResolvedImportTarget::into_path)
+        else {
             return true;
         };
         // An `__all__` built any way but one literal list exports what the

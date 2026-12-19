@@ -412,6 +412,50 @@ pub fn current_git_head(root: &Path) -> anyhow::Result<String> {
     run_git_head_with_deadline("git", root)
 }
 
+/// Default base-branch refs retained as pinned baseline generations when
+/// pruning after a build.
+const DEFAULT_BASELINE_REFS: &[&str] = &["origin/main", "main", "origin/master", "master"];
+
+/// Resolve commit SHAs for common base branches (`origin/main`, `main`,
+/// `origin/master`, `master`) in `root`, deduplicated and bounded by
+/// [`crate::schema::MAX_PINNED_BASELINE_GENERATIONS`].
+///
+/// Best-effort: returns an empty list when `root` is not a git repository or
+/// none of the refs exist, so non-git fixtures and offline builds are never
+/// slowed down or failed.
+pub fn resolve_base_branch_head_shas(root: &Path) -> Vec<String> {
+    use devmap_extract::subprocess::{git, run_bounded, Bounds};
+
+    let mut shas = Vec::new();
+    for rev in DEFAULT_BASELINE_REFS {
+        if shas.len() >= crate::schema::MAX_PINNED_BASELINE_GENERATIONS {
+            break;
+        }
+        let Ok(mut command) = git(root, ["rev-parse", "--verify", "--quiet", rev]) else {
+            continue;
+        };
+        let bounds = Bounds {
+            deadline: GIT_HEAD_DEADLINE,
+            stdout_cap: 4096,
+            stderr_cap: 4096,
+        };
+        let Ok(captured) = run_bounded(&mut command, bounds) else {
+            continue;
+        };
+        if !captured.status.success() {
+            continue;
+        }
+        let sha = captured.stdout_lossy().trim().to_string();
+        if (7..=64).contains(&sha.len())
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !shas.contains(&sha)
+        {
+            shas.push(sha);
+        }
+    }
+    shas
+}
+
 /// Whether a pending-queue entry is a control token rather than a path.
 ///
 /// The daemon's git-HEAD sentinel is `"\0devmap:git-head-changed"`. A leading
@@ -916,6 +960,22 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest loaded per-generation symbol, file-metadata, and bounded
+    /// unattributed-site summary snapshot, keyed by generation id.
+    summary_snapshot: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
+        )>,
+    >,
+    /// The latest loaded per-generation scoped attribution bucket index, keyed
+    /// by generation id.
+    scoped_attribution_cache: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>,
+        )>,
+    >,
     /// The latest generation's trimmed non-empty docstrings keyed by symbol
     /// qualified name, cached per generation id.
     ///
@@ -2135,6 +2195,31 @@ struct UnresolvedTuple<'a> {
     receiver: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// Row counts recorded in `generation_intel_meta` for a committed v44 generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedIntelMeta {
+    pub god_nodes_total: usize,
+    pub import_cycles_total: usize,
+    pub file_coupling_total: usize,
+}
+
+/// Lightweight node projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherNodeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+/// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherEdgeRow {
+    pub a: CypherNodeRow,
+    pub rel_edge_kind: String,
+    pub b: CypherNodeRow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub path: String,
@@ -2142,6 +2227,19 @@ pub struct StoredFile {
     pub content_hash: u64,
     pub parse_outcome: ParseOutcome,
     pub engine: ExtractionEngine,
+}
+
+impl StoredFile {
+    /// Whether this file was cleanly parsed by a call-capable extractor
+    /// (neither call-blind nor partial/failed/fallback).
+    pub fn is_clean_call_indexed(&self) -> bool {
+        matches!(self.parse_outcome, ParseOutcome::Clean)
+            && !devmap_extract::model::is_call_blind(
+                &self.language,
+                &self.engine,
+                &self.parse_outcome,
+            )
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2203,6 +2301,20 @@ pub struct GenerationWriteOpts {
     /// Normalized package boundaries, member prefixes, and declared inter-package
     /// dependencies to persist for this generation.
     pub package_manifests: Option<devmap_extract::PackageManifestSet>,
+    /// Precomputed whole-tree architectural snapshot (layers, subsystems, file
+    /// membership, and cross-subsystem edges) derived from the full merged
+    /// extractions before acquiring the SQLite write transaction.
+    ///
+    /// Required on differential writes that carry forward untouched files
+    /// (`!full_rewrite && !carry.is_empty()`), because a differential caller may
+    /// pass only the freshly re-extracted slice to `save_generation_*`. When
+    /// `None`, the store derives architecture from the passed `extractions` only
+    /// on full rewrites or when `carry` is empty, and refuses differential writes
+    /// that would otherwise silently truncate the v36 architecture tables.
+    ///
+    /// Any `generation_id` set on the snapshot before the transaction is ignored;
+    /// the store always stamps the committed `gen_id`.
+    pub architecture: Option<crate::architecture::StoredArchitecture>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2681,6 +2793,49 @@ pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
 /// The symbol's place in its payload for `ask_fts`, as SQL.
 pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
 
+/// The payload an `ask_body_fts` rowid names, as SQL.
+pub(crate) const ASK_BODY_FTS_PAYLOAD_SQL: &str = "(ask_body_fts.rowid >> 24)";
+
+/// The symbol's place in its payload for `ask_body_fts`, as SQL.
+pub(crate) const ASK_BODY_FTS_ORD_SQL: &str = "(ask_body_fts.rowid & 16777215)";
+
+/// Options controlling `Store::ask_fts_candidates`.
+#[derive(Debug, Clone, Default)]
+pub struct AskFtsOptions<'a> {
+    /// When `Some`, restricts candidates, BM25 IDF scoring, and term-presence
+    /// probes to symbols in the given repository-relative paths.
+    pub allowed_paths: Option<&'a std::collections::HashSet<String>>,
+    /// When `Some`, restricts candidates, `total_matches`, `scoped_symbols`,
+    /// term-presence probes, and `doc_freqs` to symbols whose `kind` is in the set.
+    pub allowed_kinds: Option<&'a std::collections::HashSet<String>>,
+    /// When `true`, restricts FTS5 matching, BM25 scoring, and term-presence
+    /// probes to `name` and `qualified_name` columns (ignoring `docstring`).
+    pub names_only: bool,
+    /// When `true` (stacked worktree delta merging), populates `doc_freqs` and
+    /// `avg_doc_len` so delta candidates can be scored on the same BM25 scale.
+    pub need_bm25_stats: bool,
+}
+
+/// Lightweight per-generation kind summary used to validate requested kinds
+/// and populate `ScopeReport` counts without loading symbol rows.
+#[derive(Debug, Clone)]
+pub struct GenerationKindStats {
+    /// Distinct symbol kinds present in the path/language scope (or whole
+    /// generation when `allowed_paths` is `None`).
+    pub present_kinds: BTreeSet<String>,
+    /// Total symbol count across the whole generation.
+    pub total_symbols: u32,
+    /// Distinct files with at least one symbol across the whole generation.
+    pub total_symbol_files: u32,
+    /// Symbol count matching both `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_symbols: u32,
+    /// Distinct files containing at least one symbol matching both
+    /// `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_kind_files: u32,
+    /// Analysis disclosure for the generation, if available.
+    pub analysis: Option<AnalysisDisclosure>,
+}
+
 /// One candidate symbol returned by `ask_fts` BM25 seeding.
 #[derive(Debug, Clone)]
 pub struct AskFtsCandidate {
@@ -2693,6 +2848,8 @@ pub struct AskFtsCandidate {
     pub qualified_name_tokens: String,
     /// Pre-tokenized `docstring` terms from `ask_fts`.
     pub docstring_tokens: String,
+    /// Pre-tokenized bounded symbol `body` terms from `ask_body_fts`.
+    pub body_tokens: String,
 }
 
 /// Candidate page and corpus-level term presence returned by `ask_fts`.
@@ -2953,6 +3110,9 @@ struct StoredPayload<'a> {
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
+    /// Byte length of the source text scanned for HTTP client call sites, or
+    /// `None` when source text was not available at write time.
+    route_sites_bytes: Option<i64>,
 }
 
 /// Relations the current schema creates that a reader must tolerate *absent*,
@@ -3025,6 +3185,27 @@ pub struct StoredGraphRoute {
     pub span_start: usize,
     pub span_end: usize,
     pub middleware_json: Option<String>,
+}
+
+/// One indexed HTTP client call site row (or unreadable-shape marker row when
+/// `url` is empty and `unreadable_count > 0`) read from `payload_route_sites`.
+#[derive(Debug, Clone)]
+pub struct StoredRouteSite {
+    pub path: String,
+    pub line: usize,
+    pub url: String,
+    pub verb: String,
+    pub response_var: String,
+    pub keys_json: String,
+    pub unreadable_count: usize,
+}
+
+/// Indexed HTTP client call sites and file totals for the latest generation.
+#[derive(Debug, Clone, Default)]
+pub struct StoredRouteSiteScan {
+    pub files_eligible: usize,
+    pub source_bytes_read: u64,
+    pub rows: Vec<StoredRouteSite>,
 }
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
@@ -3106,6 +3287,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "route_sites_bytes",
         ],
     ),
     (
@@ -3167,6 +3349,59 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "generation_summary_snapshots",
+        &["generation_id", "format_version", "snapshot_blob"],
+    ),
+    (
+        "generation_scoped_attribution_buckets",
+        &[
+            "generation_id",
+            "scope_kind",
+            "scope_id",
+            "callee_name",
+            "sites_json",
+            "overflow_count",
+        ],
+    ),
+    (
+        "generation_intel_meta",
+        &[
+            "generation_id",
+            "god_nodes_total",
+            "import_cycles_total",
+            "file_coupling_total",
+        ],
+    ),
+    (
+        "generation_god_nodes",
+        &[
+            "generation_id",
+            "file_id",
+            "id",
+            "degree",
+            "fan_in",
+            "fan_out",
+            "body_nodes",
+            "byte_span",
+        ],
+    ),
+    (
+        "generation_import_cycles",
+        &["generation_id", "ordinal", "length", "nodes_json"],
+    ),
+    (
+        "generation_file_coupling",
+        &[
+            "generation_id",
+            "path",
+            "fan_in",
+            "call_fan_in",
+            "symbol_count",
+            "total_body_nodes",
+            "total_symbol_bytes",
+        ],
+    ),
+    (
         "generation_status_summary",
         &[
             "generation_id",
@@ -3220,6 +3455,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
+            "test_reachability",
+            "test_caller_count",
         ],
     ),
     (
@@ -3369,6 +3606,19 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "payload_route_sites",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "line",
+            "url",
+            "verb",
+            "response_var",
+            "keys_json",
+            "unreadable_count",
+        ],
+    ),
+    (
         "file_rows",
         &["row_id", "file_id", "payload_id", "valid_from", "valid_to"],
     ),
@@ -3438,6 +3688,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
     ("ask_fts", &["name", "qualified_name", "docstring"]),
+    ("ask_body_fts", &["body"]),
     (
         "build_history",
         &[

@@ -4,17 +4,22 @@
 //! Kept separate from [`crate::doc_drift`], which stays focused on Markdown
 //! documentation link and symbol-span drift.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use devmap_analyze::{
-    analyze_architecture, diff_architecture, ArchDiff, BoundaryConfig, BoundaryViolation,
-    SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+    analyze_architecture_with_context, diff_architecture_with_context, ArchContext, ArchDiff,
+    BoundaryConfig, BoundaryViolation, SubsystemCycle, SubsystemGranularity,
+    DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
 };
 use devmap_resolve::model::ResolvedEdge;
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::Cancel;
 use crate::engine::resolved_edge_from_stored;
+use crate::model::{IndexState, RecoveryAction};
+use crate::query_view::QueryView;
 
 /// Default repo-relative path for declarative boundary rules.
 pub const DEFAULT_BOUNDARIES_CONFIG: &str = ".devcouncil/boundaries.toml";
@@ -33,6 +38,12 @@ pub struct ArchCheckOptions {
     pub min_confidence: Option<f32>,
     /// Optional baseline generation ID to diff against using `edge_rows`.
     pub since_generation: Option<u32>,
+    /// Optional subsystem grouping granularity (`package`, `directory`, or
+    /// `layer`). Defaults to config's `defaults.granularity` or `package`.
+    pub granularity: Option<SubsystemGranularity>,
+    /// Optional maximum number of `subsystem_cycles` and `boundary_violations`
+    /// returned in each list. Exact totals and `passed` verdicts are preserved.
+    pub limit: Option<usize>,
 }
 
 /// Generation-over-generation architectural diff section of [`ArchCheckReport`].
@@ -52,9 +63,17 @@ pub struct ArchDiffReport {
 /// `devmap_arch_check`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchCheckReport {
+    /// Machine-readable health state of the index backing this report.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<u32>,
+    pub granularity: SubsystemGranularity,
     pub min_confidence: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
@@ -80,19 +99,36 @@ pub fn arch_check_report(
     store: &Store,
     opts: &ArchCheckOptions,
 ) -> anyhow::Result<ArchCheckReport> {
+    arch_check_report_on_view(store, &Cancel::default(), opts)
+}
+
+/// Run an architectural check against a unified [`QueryView`] (plain store or
+/// stacked worktree overlay).
+pub(crate) fn arch_check_report_on_view(
+    view: &dyn QueryView,
+    cancel: &Cancel,
+    opts: &ArchCheckOptions,
+) -> anyhow::Result<ArchCheckReport> {
+    cancel.check()?;
     if let Some(conf) = opts.min_confidence {
         if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
             anyhow::bail!("min_confidence must be a finite number in 0.0..=1.0, got {conf}");
         }
     }
+    if opts.limit == Some(0) {
+        anyhow::bail!("limit must be at least 1, got 0");
+    }
 
-    let Some(gen_id) = store.latest_generation_id()? else {
+    let Some(gen_id) = view.latest_generation_id()? else {
         let min_conf = opts
             .min_confidence
             .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
         return Ok(ArchCheckReport {
+            index_state: IndexState::Unbuilt,
+            recovery_action: Some(RecoveryAction::build_index()),
             available: false,
             generation_id: None,
+            granularity: opts.granularity.unwrap_or_default(),
             min_confidence: min_conf,
             config_path: None,
             subsystems_analyzed: 0,
@@ -104,44 +140,82 @@ pub fn arch_check_report(
             boundary_violations_total: 0,
             max_cycles: None,
             budget_exceeded: false,
-            passed: true,
+            passed: false,
             diff: None,
             note: Some("no generation is persisted — run `devmap build` first".to_string()),
         });
     };
 
-    let repo_root = store.latest_generation_repo_root()?;
+    let repo_root = view.latest_repo_root()?;
     let (loaded_path, config) =
         load_boundary_config(repo_root.as_deref(), opts.config_path.as_deref())?;
 
+    let granularity = opts
+        .granularity
+        .or_else(|| config.as_ref().and_then(|c| c.defaults.granularity))
+        .unwrap_or_default();
+    let default_layer_checks = config
+        .as_ref()
+        .and_then(|c| c.defaults.default_layer_checks)
+        .unwrap_or(true);
     let min_confidence = opts
         .min_confidence
         .or_else(|| config.as_ref().and_then(|c| c.defaults.min_confidence))
         .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+    let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
 
-    let stored_edges = store.latest_edges(min_confidence)?;
-    let current_edges: Vec<ResolvedEdge> = stored_edges
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<_>>()?;
+    let mut current_edges = Vec::new();
+    if let Some((_, index)) = view.generation_edges_with_id(cancel)? {
+        for id in 0..index.len() as u32 {
+            cancel.check_every(id as usize + 1)?;
+            if !index.admits(id, min_confidence) {
+                continue;
+            }
+            current_edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+        }
+    }
+    cancel.check()?;
 
-    let analysis =
-        analyze_architecture(&current_edges, config.as_ref(), min_confidence, usize::MAX);
+    let current_ctx = build_arch_context(
+        view.persisted_store(),
+        None,
+        granularity,
+        default_layer_checks,
+    )?;
+    let analysis = analyze_architecture_with_context(
+        &current_edges,
+        config.as_ref(),
+        min_confidence,
+        opts.limit.unwrap_or(usize::MAX),
+        &current_ctx,
+    );
 
     let diff = if let Some(since_id) = opts.since_generation {
-        let retained = store.retained_generation_ids()?;
-        match store.edges_for_generation(since_id, min_confidence)? {
+        let retained = view.retained_generation_ids()?;
+        match view.edges_for_generation(since_id, min_confidence)? {
             Some(base_stored) => {
                 let base_edges: Vec<ResolvedEdge> = base_stored
                     .into_iter()
-                    .map(resolved_edge_from_stored)
+                    .enumerate()
+                    .map(|(idx, edge)| {
+                        cancel.check_every(idx + 1)?;
+                        resolved_edge_from_stored(edge)
+                    })
                     .collect::<anyhow::Result<_>>()?;
-                let arch_diff = diff_architecture(
+                let baseline_ctx = build_arch_context(
+                    view.persisted_store(),
+                    Some(since_id),
+                    granularity,
+                    default_layer_checks,
+                )?;
+                let arch_diff = diff_architecture_with_context(
                     &base_edges,
                     &current_edges,
                     config.as_ref(),
                     min_confidence,
                     DEFAULT_DIFF_EDGE_CAP,
+                    &baseline_ctx,
+                    &current_ctx,
                 );
                 Some(ArchDiffReport {
                     baseline_generation: since_id,
@@ -167,10 +241,14 @@ pub fn arch_check_report(
         None
     };
 
-    let passed = analysis.passed();
+    let diff_available = diff.as_ref().is_none_or(|d| d.available);
+    let passed = analysis.passed() && diff_available;
     Ok(ArchCheckReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         available: true,
         generation_id: Some(gen_id),
+        granularity,
         min_confidence,
         config_path: loaded_path,
         subsystems_analyzed: analysis.subsystems_analyzed,
@@ -185,6 +263,47 @@ pub fn arch_check_report(
         passed,
         diff,
         note: None,
+    })
+}
+
+fn build_arch_context(
+    store: &Store,
+    generation_id: Option<u32>,
+    granularity: SubsystemGranularity,
+    default_layer_checks: bool,
+) -> anyhow::Result<ArchContext> {
+    let manifests = match generation_id {
+        Some(gen_id) => store.package_manifests_for_generation(gen_id)?,
+        None => store.latest_package_manifests()?,
+    };
+    let package_roots: Vec<String> = manifests
+        .non_root_packages()
+        .into_iter()
+        .map(|pkg| pkg.root_dir.clone())
+        .filter(|dir| !dir.is_empty() && dir != ".")
+        .collect();
+
+    let stored_arch = match generation_id {
+        Some(gen_id) => Some(store.architecture_for_generation(gen_id)?),
+        None => store.latest_architecture()?,
+    };
+    let mut layer_ranks = BTreeMap::new();
+    let mut subsystem_layers = BTreeMap::new();
+    if let Some(arch) = stored_arch {
+        for layer in arch.layers {
+            layer_ranks.insert(layer.layer_name, layer.rank);
+        }
+        for sub in arch.subsystems {
+            subsystem_layers.insert(sub.subsystem_id, sub.layer_name);
+        }
+    }
+
+    Ok(ArchContext {
+        granularity,
+        package_roots,
+        subsystem_layers,
+        layer_ranks,
+        default_layer_checks,
     })
 }
 
@@ -230,4 +349,241 @@ fn load_boundary_config(
     }
 
     Ok((None, None))
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_analyze::{analyze, DEFAULT_LAYER_DIRECTION_ACTION};
+    use devmap_extract::model::{Confidence, EdgeKind};
+    use devmap_extract::{extract_file, PackageBoundary, PackageManifestSet};
+    use devmap_store::GenerationWriteOpts;
+
+    fn temp_store(tag: &str) -> (PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-query-arch-check-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("index.sqlite")).unwrap();
+        (dir, store)
+    }
+
+    fn resolved_edge(src: &str, dst: &str, kind: EdgeKind, confidence: f32) -> ResolvedEdge {
+        ResolvedEdge {
+            source_file: src.to_string(),
+            target_file: dst.to_string(),
+            source_symbol: format!("{src}::src"),
+            target_symbol: format!("{dst}::dst"),
+            edge_kind: kind,
+            confidence: Confidence(confidence),
+            resolution: None,
+            details: None,
+            evidence: None,
+            access_mode: None,
+        }
+    }
+
+    #[test]
+    fn arch_check_report_respects_granularity_wired_to_and_default_layer_checks() {
+        let (dir, store) = temp_store("granularity-layers");
+        let extractions = vec![
+            extract_file("rust/devmap-store/src/a.rs", "pub fn a() {}\n"),
+            extract_file("rust/devmap-store/src/db/b.rs", "pub fn b() {}\n"),
+            extract_file("rust/devmap-serve/src/api.rs", "pub fn api() {}\n"),
+            extract_file(
+                "backend/go_orchestrator/dc/client.go",
+                "package dc\nfunc Client() {}\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).unwrap();
+        resolution.edges.extend(vec![
+            // Intra-crate cycle inside rust/devmap-store
+            resolved_edge(
+                "rust/devmap-store/src/a.rs",
+                "rust/devmap-store/src/db/b.rs",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            resolved_edge(
+                "rust/devmap-store/src/db/b.rs",
+                "rust/devmap-store/src/a.rs",
+                EdgeKind::Calls,
+                1.0,
+            ),
+            // Layer inversion: data (devmap-store) -> api (devmap-serve)
+            resolved_edge(
+                "rust/devmap-store/src/db/b.rs",
+                "rust/devmap-serve/src/api.rs",
+                EdgeKind::Calls,
+                0.95,
+            ),
+            // Polyglot WiredTo seam: Go -> Rust api
+            resolved_edge(
+                "backend/go_orchestrator/dc/client.go",
+                "rust/devmap-serve/src/api.rs",
+                EdgeKind::WiredTo,
+                0.9,
+            ),
+        ]);
+        let analysis = analyze(&extractions, &resolution);
+        let manifests = PackageManifestSet::from_packages(vec![
+            PackageBoundary {
+                package_id: "cargo:rust/devmap-store".to_string(),
+                name: "devmap-store".to_string(),
+                ecosystem: "cargo".to_string(),
+                root_dir: "rust/devmap-store".to_string(),
+                manifest_path: "rust/devmap-store/Cargo.toml".to_string(),
+                is_root: false,
+                member_prefixes: vec!["rust/devmap-store".to_string()],
+                dependencies: Vec::new(),
+            },
+            PackageBoundary {
+                package_id: "cargo:rust/devmap-serve".to_string(),
+                name: "devmap-serve".to_string(),
+                ecosystem: "cargo".to_string(),
+                root_dir: "rust/devmap-serve".to_string(),
+                manifest_path: "rust/devmap-serve/Cargo.toml".to_string(),
+                is_root: false,
+                member_prefixes: vec!["rust/devmap-serve".to_string()],
+                dependencies: Vec::new(),
+            },
+            PackageBoundary {
+                package_id: "go:backend/go_orchestrator".to_string(),
+                name: "go_orchestrator".to_string(),
+                ecosystem: "go".to_string(),
+                root_dir: "backend/go_orchestrator".to_string(),
+                manifest_path: "backend/go_orchestrator/go.mod".to_string(),
+                is_root: false,
+                member_prefixes: vec!["backend/go_orchestrator".to_string()],
+                dependencies: Vec::new(),
+            },
+        ]);
+        let opts = GenerationWriteOpts {
+            repo_root: Some(dir.to_string_lossy().into_owned()),
+            package_manifests: Some(manifests),
+            ..Default::default()
+        };
+        store
+            .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+            .unwrap();
+
+        // Default package mode: 0 intra-crate cycles, WiredTo included, 1 default layer violation.
+        let pkg = arch_check_report(&store, &ArchCheckOptions::default()).unwrap();
+        assert_eq!(pkg.granularity, SubsystemGranularity::Package);
+        assert_eq!(pkg.subsystem_cycles_total, 0);
+        assert_eq!(pkg.cross_subsystem_edges_total, 2); // store->serve + go->serve (wired_to)
+        assert_eq!(pkg.boundary_violations_total, 1);
+        assert_eq!(
+            pkg.boundary_violations[0].action,
+            DEFAULT_LAYER_DIRECTION_ACTION
+        );
+        assert!(!pkg.passed);
+
+        // Directory mode reproduces the intra-crate cycle.
+        let dir_report = arch_check_report(
+            &store,
+            &ArchCheckOptions {
+                granularity: Some(SubsystemGranularity::Directory),
+                ..ArchCheckOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dir_report.granularity, SubsystemGranularity::Directory);
+        assert_eq!(dir_report.subsystem_cycles_total, 1);
+
+        // Layer mode groups into `data`, `api`, `other`.
+        let layer_report = arch_check_report(
+            &store,
+            &ArchCheckOptions {
+                granularity: Some(SubsystemGranularity::Layer),
+                ..ArchCheckOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(layer_report.granularity, SubsystemGranularity::Layer);
+        assert_eq!(layer_report.subsystem_cycles_total, 0);
+        assert_eq!(layer_report.boundary_violations_total, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arch_check_report_on_empty_store_is_unbuilt_and_failed() {
+        let (dir, store) = temp_store("empty-unbuilt");
+        let report = arch_check_report(&store, &ArchCheckOptions::default()).unwrap();
+        assert!(!report.available);
+        assert!(!report.passed);
+        assert_eq!(report.index_state, IndexState::Unbuilt);
+        assert!(report.recovery_action.is_some());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["index_state"], serde_json::json!("unbuilt"));
+        assert!(json["recovery_action"]["command"].is_string());
+        assert_eq!(json["passed"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arch_check_report_with_missing_since_generation_is_failed() {
+        let (dir, store) = temp_store("missing-since");
+        let extractions = vec![
+            extract_file("pkg/api/handler.py", "def handle():\n    return 1\n"),
+            extract_file("pkg/core/service.py", "def run():\n    return 2\n"),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = analyze(&extractions, &resolution);
+        let opts = GenerationWriteOpts {
+            repo_root: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let gen_id = store
+            .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+            .unwrap();
+
+        let baseline = arch_check_report(&store, &ArchCheckOptions::default()).unwrap();
+        assert!(baseline.available);
+        assert!(baseline.passed);
+        assert!(baseline.diff.is_none());
+
+        let missing_gen = gen_id + 99;
+        let report = arch_check_report(
+            &store,
+            &ArchCheckOptions {
+                since_generation: Some(missing_gen),
+                ..ArchCheckOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report.available,
+            "missing --since must keep report.available true to distinguish from unbuilt store"
+        );
+        assert_eq!(report.index_state, IndexState::Ready);
+        assert!(
+            !report.passed,
+            "missing --since baseline must mark report.passed as false"
+        );
+        let diff = report.diff.expect("diff section expected when --since set");
+        assert!(!diff.available);
+        assert_eq!(diff.baseline_generation, missing_gen);
+        assert_eq!(diff.current_generation, gen_id);
+        assert!(diff.retained_generations.contains(&gen_id));
+        let reason = diff
+            .unavailable_reason
+            .as_deref()
+            .expect("unavailable_reason must be preserved");
+        assert!(
+            reason.contains(&missing_gen.to_string()) && reason.contains("not retained"),
+            "unexpected unavailable_reason: {reason}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

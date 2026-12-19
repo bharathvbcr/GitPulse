@@ -349,82 +349,117 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
         .get("subsystems")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let auxiliary_raw = repo_map
+        .get("auxiliary_areas")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+
+    let parse_area_entry =
+        |sub: &Value, include_category: bool| -> Option<(String, Map<String, Value>)> {
+            if !sub.is_object() {
+                return None;
+            }
+            let area = normalize(&as_str(sub, "area"));
+            if area.is_empty() {
+                return None;
+            }
+
+            let mut roles = Map::new();
+            if let Some(role_files) = sub.get("role_files").and_then(Value::as_object) {
+                for (role, paths) in role_files {
+                    if let Some(items) = paths.as_array() {
+                        roles.insert(
+                            role.clone(),
+                            Value::Array(
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .take(ROLE_FILES_CAP)
+                                    .map(|p| Value::String(p.to_string()))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+
+            let entry_points = string_list(sub, "entry_points", ENTRY_CRITICAL_CAP);
+            let boundary_surfaces = boundary_surface_list(sub, ENTRY_CRITICAL_CAP);
+            let is_entry = !entry_points.is_empty();
+            let is_boundary_hub = !is_entry && !boundary_surfaces.is_empty();
+
+            let mut entry = Map::new();
+            entry.insert("id".into(), json!(area));
+            entry.insert("area".into(), json!(area));
+            entry.insert(
+                "name".into(),
+                json!(area.rsplit_once('/').map(|(_, n)| n).unwrap_or(&area)),
+            );
+            if include_category {
+                entry.insert("category".into(), json!(as_str(sub, "category")));
+            }
+            entry.insert("summary".into(), json!(as_str(sub, "summary")));
+            entry.insert("entry_points".into(), json!(entry_points));
+            entry.insert("boundary_surfaces".into(), Value::Array(boundary_surfaces));
+            entry.insert("boundary_hub".into(), json!(is_boundary_hub));
+            entry.insert(
+                "critical_files".into(),
+                json!(string_list(sub, "critical_files", ENTRY_CRITICAL_CAP)),
+            );
+            entry.insert(
+                "neighbors".into(),
+                json!(string_list(sub, "neighbors", usize::MAX)
+                    .iter()
+                    .map(|n| normalize(n))
+                    .collect::<Vec<_>>()),
+            );
+            entry.insert(
+                "handoff_paths".into(),
+                json!(string_list(sub, "handoff_paths", usize::MAX)),
+            );
+            entry.insert("role_files".into(), Value::Object(roles));
+            Some((area, entry))
+        };
 
     let mut subsystems: Vec<Map<String, Value>> = Vec::new();
     let mut areas: Vec<String> = Vec::new();
     for sub in subsystems_raw {
-        if !sub.is_object() {
-            continue;
+        if let Some((area, entry)) = parse_area_entry(sub, false) {
+            areas.push(area);
+            subsystems.push(entry);
         }
-        let area = normalize(&as_str(sub, "area"));
-        if area.is_empty() {
-            continue;
-        }
-        areas.push(area.clone());
-
-        let mut roles = Map::new();
-        if let Some(role_files) = sub.get("role_files").and_then(Value::as_object) {
-            for (role, paths) in role_files {
-                if let Some(items) = paths.as_array() {
-                    roles.insert(
-                        role.clone(),
-                        Value::Array(
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .take(ROLE_FILES_CAP)
-                                .map(|p| Value::String(p.to_string()))
-                                .collect(),
-                        ),
-                    );
-                }
-            }
-        }
-
-        let entry_points = string_list(sub, "entry_points", ENTRY_CRITICAL_CAP);
-        let boundary_surfaces = boundary_surface_list(sub, ENTRY_CRITICAL_CAP);
-        let is_entry = !entry_points.is_empty();
-        let is_boundary_hub = !is_entry && !boundary_surfaces.is_empty();
-
-        let mut entry = Map::new();
-        entry.insert("id".into(), json!(area));
-        entry.insert("area".into(), json!(area));
-        entry.insert(
-            "name".into(),
-            json!(area.rsplit_once('/').map(|(_, n)| n).unwrap_or(&area)),
-        );
-        entry.insert("summary".into(), json!(as_str(sub, "summary")));
-        entry.insert("entry_points".into(), json!(entry_points));
-        entry.insert("boundary_surfaces".into(), Value::Array(boundary_surfaces));
-        entry.insert("boundary_hub".into(), json!(is_boundary_hub));
-        entry.insert(
-            "critical_files".into(),
-            json!(string_list(sub, "critical_files", ENTRY_CRITICAL_CAP)),
-        );
-        entry.insert(
-            "neighbors".into(),
-            json!(string_list(sub, "neighbors", usize::MAX)
-                .iter()
-                .map(|n| normalize(n))
-                .collect::<Vec<_>>()),
-        );
-        entry.insert(
-            "handoff_paths".into(),
-            json!(string_list(sub, "handoff_paths", usize::MAX)),
-        );
-        entry.insert("role_files".into(), Value::Object(roles));
-        subsystems.push(entry);
     }
 
-    let area_set: BTreeSet<String> = areas.iter().cloned().collect();
+    let mut auxiliary_areas: Vec<Map<String, Value>> = Vec::new();
+    let mut aux_areas_list: Vec<String> = Vec::new();
+    for aux in auxiliary_raw {
+        if let Some((area, entry)) = parse_area_entry(aux, true) {
+            aux_areas_list.push(area);
+            auxiliary_areas.push(entry);
+        }
+    }
+
+    let mut combined_areas: Vec<String> = areas.clone();
+    combined_areas.extend(aux_areas_list.iter().cloned());
+    let area_set: BTreeSet<String> = combined_areas.iter().cloned().collect();
+    let prod_area_set: BTreeSet<String> = areas.iter().cloned().collect();
 
     let file_rows = repo_map
         .get("files")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
-    let files = attribute_files_to_areas(file_rows, &areas);
+    let files = attribute_files_to_areas(file_rows, &combined_areas);
+    let in_subsystems_count: usize = prod_area_set
+        .iter()
+        .map(|area| {
+            files
+                .by_area
+                .get(area)
+                .map_or(0, |counts| counts.values().sum())
+        })
+        .sum();
 
-    for sub in subsystems.iter_mut() {
+    for sub in subsystems.iter_mut().chain(auxiliary_areas.iter_mut()) {
         let id = sub["id"].as_str().unwrap_or_default().to_string();
         let counts = files.by_area.get(&id).cloned().unwrap_or_default();
         let total: usize = counts.values().sum();
@@ -477,10 +512,10 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             let dst = if area_set.contains(neighbor) {
                 Some(neighbor.to_string())
             } else {
-                match_area(neighbor, &areas)
+                match_area(neighbor, &combined_areas)
             };
             let Some(dst) = dst else { continue };
-            if dst == src {
+            if dst == src || !prod_area_set.contains(&dst) {
                 continue;
             }
             let key = (src.clone(), dst.clone(), "neighbor");
@@ -493,7 +528,7 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
         }
         for handoff in s["handoff_paths"].as_array().unwrap_or(&empty) {
             let text = handoff.as_str().unwrap_or_default();
-            let (h_src, h_dst, display) = resolve_handoff(text, &areas);
+            let (h_src, h_dst, display) = resolve_handoff(text, &combined_areas);
             let mut source = h_src.unwrap_or_else(|| src.clone());
             let Some(h_dst) = h_dst else {
                 unresolved.push(json!({"from": src, "text": display}));
@@ -503,6 +538,12 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
                 source = src.clone();
             }
             if h_dst == source {
+                continue;
+            }
+            if !prod_area_set.contains(&h_dst) {
+                // Resolved cleanly to an auxiliary area; keep out of the
+                // production node graph links (which only have `nodes` for
+                // production subsystems) without marking it unresolved.
                 continue;
             }
             let key = (source.clone(), h_dst.clone(), "handoff");
@@ -563,6 +604,7 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
         "nodes": nodes,
         "links": links,
         "subsystems": subsystems.into_iter().map(Value::Object).collect::<Vec<_>>(),
+        "auxiliary_areas": auxiliary_areas.into_iter().map(Value::Object).collect::<Vec<_>>(),
         "unresolved_handoffs": unresolved.listed,
         "unresolved_handoffs_total": unresolved.total,
         "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
@@ -594,13 +636,14 @@ pub fn build_preview_payload(repo_map: &Value) -> Value {
             // whole repository.
             "coverage": {
                 "indexed_total": files.repo_languages.values().sum::<usize>(),
-                "in_subsystems": files.attributed,
+                "in_subsystems": in_subsystems_count,
             },
             "generated_head": as_str(repo_map, "generated_head"),
             "graph_html": "graph/graph.html",
             "handoff_paths_computed": handoff_paths_computed(repo_map),
             "role_files_computed": role_files_computed(repo_map),
             "boundary_surfaces_computed": boundary_surfaces_computed(repo_map),
+            "auxiliary_areas_computed": auxiliary_areas_computed(repo_map),
         },
     })
 }
@@ -668,6 +711,23 @@ fn boundary_surfaces_computed(repo_map: &Value) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|items| !items.is_empty())
     })
+}
+
+/// Whether this map carries evidence that `auxiliary_areas` were computed.
+fn auxiliary_areas_computed(repo_map: &Value) -> bool {
+    let marked = repo_map
+        .get("meta")
+        .and_then(|m| m.get("devmap_rust"))
+        .and_then(|m| m.get("auxiliary_areas_computed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if marked {
+        return true;
+    }
+    repo_map
+        .get("auxiliary_areas")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
 }
 
 fn marker_or_evidence(repo_map: &Value, marker: &str, has_evidence: fn(&Value) -> bool) -> bool {
@@ -1148,5 +1208,47 @@ mod tests {
             .unwrap()
             .contains("DevCouncil Repo Map"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tiered_auxiliary_areas_surface_separately_and_resolve_cross_tier_handoffs() {
+        let map = json!({
+            "subsystems": [
+                {
+                    "area": "backend/contracts",
+                    "summary": "contracts",
+                    "neighbors": ["docs/devmap/design/probes/rust-type-paths"],
+                    "handoff_paths": [
+                        "backend/contracts/schema.py -> docs/devmap/design/probes/rust-type-paths/probe.py"
+                    ],
+                    "role_files": {}
+                }
+            ],
+            "auxiliary_areas": [
+                {
+                    "area": "docs/devmap/design/probes/rust-type-paths",
+                    "category": "probe",
+                    "summary": "rust probe",
+                    "neighbors": ["backend/contracts"],
+                    "handoff_paths": [],
+                    "role_files": {}
+                }
+            ],
+            "files": [
+                {"path": "backend/contracts/schema.py", "area": "backend/contracts", "language": "python", "kind": "code"},
+                {"path": "docs/devmap/design/probes/rust-type-paths/probe.py", "area": "docs/devmap/design/probes/rust-type-paths", "language": "python", "kind": "code"}
+            ],
+            "meta": {"devmap_rust": {"auxiliary_areas_computed": true, "handoff_paths_computed": true}}
+        });
+        let payload = build_preview_payload(&map);
+        assert_eq!(payload["subsystems"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["auxiliary_areas"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["auxiliary_areas"][0]["category"], "probe");
+        assert_eq!(payload["meta"]["auxiliary_areas_computed"], true);
+        assert_eq!(
+            payload["unresolved_handoffs_total"], 0,
+            "cross-tier handoff targeting an auxiliary area must resolve cleanly"
+        );
+        assert_eq!(payload["meta"]["coverage"]["in_subsystems"], 1);
     }
 }

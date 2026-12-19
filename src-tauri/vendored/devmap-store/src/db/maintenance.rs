@@ -608,11 +608,19 @@ impl Store {
             NeedsCleanClone(rusqlite::Error),
         }
 
-        // `ask_fts` (schema v32) is rebuilt alongside `nodes_fts` when the
-        // schema has it, in place and in the clean clone alike.
+        // `ask_fts` (schema v32) and `ask_body_fts` (schema v45) are rebuilt
+        // alongside `nodes_fts` when the schema has them, in place and in the
+        // clean clone alike.
         let ask_definition: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let ask_body_definition: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_body_fts'",
                 [],
                 |row| row.get(0),
             )
@@ -657,6 +665,19 @@ impl Store {
                     };
                 }
             }
+            if let Some(ask_body_def) = ask_body_definition.as_deref() {
+                let rebuilt = tx
+                    .execute_batch("DROP TABLE ask_body_fts")
+                    .and_then(|()| tx.execute_batch(ask_body_def))
+                    .and_then(|()| Self::backfill_ask_body_fts(&tx));
+                if let Err(error) = rebuilt {
+                    return if is_corrupt(&error) {
+                        Ok(InPlaceOutcome::NeedsCleanClone(error))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
             if let Err(error) = tx.commit() {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
@@ -681,6 +702,7 @@ impl Store {
                 db_path,
                 &definition,
                 ask_definition.as_deref(),
+                ask_body_definition.as_deref(),
             )?;
         }
 
@@ -711,6 +733,7 @@ impl Store {
         db_path: &std::path::Path,
         fts_definition: &str,
         ask_fts_definition: Option<&str>,
+        ask_body_fts_definition: Option<&str>,
     ) -> Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -748,6 +771,8 @@ impl Store {
                 || Self::FTS_SHADOW_TABLES.contains(&name)
                 || name == "ask_fts"
                 || Self::ASK_FTS_SHADOW_TABLES.contains(&name)
+                || name == "ask_body_fts"
+                || Self::ASK_BODY_FTS_SHADOW_TABLES.contains(&name)
         };
 
         // Read schema definitions from source `sqlite_master`.
@@ -867,6 +892,10 @@ impl Store {
                 tmp_tx.execute_batch(ask_def)?;
                 Self::backfill_ask_fts(&tmp_tx)?;
             }
+            if let Some(ask_body_def) = ask_body_fts_definition {
+                tmp_tx.execute_batch(ask_body_def)?;
+                Self::backfill_ask_body_fts(&tmp_tx)?;
+            }
             tmp_tx.pragma_update(None, "user_version", user_version)?;
             tmp_tx.commit()?;
 
@@ -943,6 +972,8 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM ask_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
+        tx.prepare_cached("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?
+            .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
@@ -950,6 +981,8 @@ impl Store {
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         Ok(fts)
     }
@@ -1011,6 +1044,20 @@ impl Store {
     }
 
     pub fn prune_generations_except_latest(&self, keep_generations: usize) -> Result<usize> {
+        self.prune_generations_keeping(keep_generations, &[])
+    }
+
+    /// Prune old generations while retaining:
+    /// 1. The latest `keep_generations.max(1)` generations by `id DESC`, and
+    /// 2. Up to [`crate::schema::MAX_PINNED_BASELINE_GENERATIONS`] additional
+    ///    generations matching the newest generation for each commit SHA in
+    ///    `pinned_head_shas` (used to retain base-branch snapshots for
+    ///    `--since <base> --delta` regression queries).
+    pub fn prune_generations_keeping(
+        &self,
+        keep_generations: usize,
+        pinned_head_shas: &[&str],
+    ) -> Result<usize> {
         // Foreign keys are off for this transaction and on again after it.
         //
         // `unresolved_rows` declares `source_file_id`, `reason_id` and
@@ -1036,24 +1083,56 @@ impl Store {
         // generation that is now within the retention window.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let gen_ids: Vec<u32> = {
-            let mut stmt = tx.prepare("SELECT id FROM generations ORDER BY id DESC")?;
-            let ids = stmt
-                .query_map([], |row| row.get(0))?
+        let gen_rows: Vec<(u32, String)> = {
+            let mut stmt = tx.prepare("SELECT id, head_sha FROM generations ORDER BY id DESC")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<Vec<_>>>()?;
-            ids
+            rows
         };
 
-        if gen_ids.len() <= keep_generations {
+        if gen_rows.len() <= keep_generations {
             drop(tx);
             conn.restore()?;
             return Ok(0);
         }
 
-        let to_prune = &gen_ids[keep_generations..];
+        let mut retained: std::collections::HashSet<u32> = gen_rows
+            .iter()
+            .take(keep_generations)
+            .map(|(id, _)| *id)
+            .collect();
+
+        let mut extra_pinned = 0usize;
+        for &sha in pinned_head_shas {
+            if extra_pinned >= crate::schema::MAX_PINNED_BASELINE_GENERATIONS {
+                break;
+            }
+            if sha.is_empty() {
+                continue;
+            }
+            if let Some((id, _)) = gen_rows.iter().find(|(_, head)| head == sha) {
+                if retained.insert(*id) {
+                    extra_pinned += 1;
+                }
+            }
+        }
+
+        let to_prune: Vec<u32> = gen_rows
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !retained.contains(id))
+            .collect();
+
+        if to_prune.is_empty() {
+            drop(tx);
+            conn.restore()?;
+            return Ok(0);
+        }
+
         let mut pruned_count = 0;
 
-        for &old_gen in to_prune {
+        for &old_gen in &to_prune {
             tx.execute(
                 "DELETE FROM generation_coverage_gaps WHERE generation_id = ?1",
                 params![old_gen],
@@ -1064,6 +1143,30 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_edge_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_intel_meta WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_god_nodes WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_import_cycles WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_file_coupling WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1115,17 +1218,14 @@ impl Store {
         // What becomes unreachable instead is any row whose validity had already
         // ended by the oldest generation still retained — `valid_to <= cutoff`
         // is exactly "no retained generation can see this". Rows still open, and
-        // rows closed later than the cutoff, are untouched. `keep_generations`
-        // is at least 1 and the early return above proved there are more
-        // generations than that, so `gen_ids[keep_generations - 1]` is the
-        // oldest retained id.
+        // rows closed later than the cutoff, are untouched.
         //
         // `idx_edge_rows_closed` and `idx_unresolved_rows_closed` make this a
         // scan of the closed rows rather than of the whole table. They are the
         // only partial indexes v18 keeps: the matching `valid_to IS NULL` half
         // made SQLite plan every *read* as a MULTI-INDEX OR over 102,083 rowid
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
-        let cutoff = gen_ids[keep_generations - 1];
+        let cutoff = *retained.iter().min().expect("retained is non-empty");
         tx.execute(
             "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],

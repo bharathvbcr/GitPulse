@@ -42,10 +42,11 @@
 //! if a matching symbol exists — it is left unresolved rather than invented.
 
 use super::jvm_dotnet::{receiver_of, record, CallSite};
-use super::scope::receiver_from;
+use super::scope::{receiver_from, MAX_CHAIN_SEGMENTS};
 use crate::model::{
     ExtractedCall, ExtractedReference, ExtractedSymbol, KotlinCallTypeArg, KotlinFnFact,
-    ReferenceKind, ScopeReceiver, SymbolKind, TextRange,
+    ReceiverChain, ReceiverChainStep, ReceiverChainStepKind, ReferenceKind, ScopeReceiver,
+    SymbolKind, TextRange,
 };
 use crate::treesitter::is_anonymous_callable;
 use tree_sitter::Node;
@@ -66,12 +67,12 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
     match node.kind() {
         "call_expression" => {
             let callee = node.named_child(0)?;
-            let (name, receiver) = callee_target(callee, source)?;
+            let (name, receiver, receiver_chain) = callee_target(callee, source)?;
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
-                receiver_chain: None,
+                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -131,12 +132,13 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
             {
                 return None;
             }
-            let (name, receiver) = callee_target(left.child_by_field_name("left")?, source)?;
+            let (name, receiver, receiver_chain) =
+                callee_target(left.child_by_field_name("left")?, source)?;
             Some(CallSite {
                 call: node,
                 name,
                 receiver,
-                receiver_chain: None,
+                receiver_chain,
                 kind: ReferenceKind::Call,
             })
         }
@@ -173,11 +175,12 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
     }
 }
 
-/// `(callee name node, receiver)` for whatever stands in a call's callee slot.
+/// `(callee name node, receiver, receiver_chain)` for whatever stands in a
+/// call's callee slot.
 fn callee_target<'tree>(
     mut callee: Node<'tree>,
     source: &str,
-) -> Option<(Node<'tree>, Option<String>)> {
+) -> Option<(Node<'tree>, Option<String>, Option<ReceiverChain>)> {
     // The grammar binds prefix operators inside the callee slot. Unwrap them
     // without spending native stack space on repository-controlled nesting.
     while callee.kind() == "unary_expression" {
@@ -188,7 +191,7 @@ fn callee_target<'tree>(
             callee.named_child(u32::try_from(callee.named_child_count().checked_sub(1)?).ok()?)?;
     }
     match callee.kind() {
-        "identifier" => Some((callee, None)),
+        "identifier" => Some((callee, None, None)),
         // `o.m()`, `a?.b()`, `obj?.deep?.call()`, `x.let { }`, `it.x()`.
         //
         // `?.` is an anonymous token in this grammar, so a safe call and a
@@ -205,11 +208,13 @@ fn callee_target<'tree>(
             // the bare name instead let same-file resolution bind it to the
             // override itself; refusing it left the base method uncalled.
             if target.kind() == "super_expression" {
-                return Some((name, Some("super".to_string())));
+                return Some((name, Some("super".to_string()), None));
             }
-            let receiver = literal_receiver(target, source)
-                .or_else(|| receiver_of(target, source, "this_expression"));
-            Some((name, receiver))
+            if let Some(lit) = literal_receiver(target, source) {
+                return Some((name, Some(lit), None));
+            }
+            let (receiver, receiver_chain) = kotlin_receiver(target, source);
+            Some((name, receiver, receiver_chain))
         }
         // A trailing lambda applied to a call, or a call of a call. The inner
         // node is visited in its own right and carries the edge.
@@ -220,6 +225,168 @@ fn callee_target<'tree>(
         kind if is_anonymous_callable(kind) || kind == "lambda_literal" => None,
         _ => None,
     }
+}
+
+/// The receiver of a Kotlin navigation call, paired with structured chain
+/// metadata when the target is a chained navigation, method call, or
+/// constructor expression.
+fn kotlin_receiver(target: Node, source: &str) -> (Option<String>, Option<ReceiverChain>) {
+    if let Some(steps) = collect_kotlin_receiver_chain(target, source) {
+        let is_pure_field_chain = steps.len() >= 2
+            && steps[0].kind == ReceiverChainStepKind::Root
+            && steps[1..]
+                .iter()
+                .all(|step| step.kind == ReceiverChainStepKind::Field);
+        let is_type_qualifier = is_pure_field_chain
+            && steps[0].name != "this"
+            && steps
+                .last()
+                .is_some_and(|last| last.name.starts_with(|c: char| c.is_ascii_uppercase()));
+        if is_type_qualifier {
+            let segments: Vec<String> = steps.into_iter().map(|step| step.name).collect();
+            let receiver = segments.last().cloned();
+            return (receiver, Some(ReceiverChain::type_qualifier(segments)));
+        }
+        let chain = ReceiverChain::value_chain(steps);
+        let receiver = receiver_of(target, source, "this_expression");
+        return (receiver, Some(chain));
+    }
+    (receiver_of(target, source, "this_expression"), None)
+}
+
+/// Collects typed steps of a Kotlin receiver chain (`navigation_expression`,
+/// `call_expression`, constructor calls, leading `this` or `identifier`) in
+/// root-to-leaf order, bounded to [`MAX_CHAIN_SEGMENTS`].
+fn collect_kotlin_receiver_chain(mut node: Node, source: &str) -> Option<Vec<ReceiverChainStep>> {
+    const MAX_WALK_ITERATIONS: usize = MAX_CHAIN_SEGMENTS * 2;
+    let mut reversed = Vec::new();
+    for _ in 0..MAX_WALK_ITERATIONS {
+        if reversed.len() >= MAX_CHAIN_SEGMENTS {
+            return None;
+        }
+        match node.kind() {
+            "parenthesized_expression" => {
+                if let Some(ty) = literal_receiver(node, source) {
+                    reversed.push(ReceiverChainStep {
+                        kind: ReceiverChainStepKind::Constructor,
+                        name: ty,
+                    });
+                    reversed.reverse();
+                    return Some(reversed);
+                }
+                if node.named_child_count() != 1 {
+                    return None;
+                }
+                node = node.named_child(0)?;
+            }
+            "postfix_expression" if has_child_kind(node, "!!") => {
+                node = node.named_child(0)?;
+            }
+            "navigation_expression" => {
+                if has_child_kind(node, "::") {
+                    return None;
+                }
+                let count = u32::try_from(node.named_child_count()).ok()?;
+                if count < 2 {
+                    return None;
+                }
+                let target = node.named_child(0)?;
+                if target.kind() == "super_expression" {
+                    return None;
+                }
+                let field = node.named_child(count - 1)?;
+                if field.kind() != "identifier" {
+                    return None;
+                }
+                let name = crate::treesitter::get_node_text(field, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Field,
+                    name,
+                });
+                node = target;
+            }
+            "call_expression" => {
+                let callee = node.named_child(0)?;
+                match callee.kind() {
+                    "navigation_expression" => {
+                        if has_child_kind(callee, "::") {
+                            return None;
+                        }
+                        let count = u32::try_from(callee.named_child_count()).ok()?;
+                        if count < 2 {
+                            return None;
+                        }
+                        let target = callee.named_child(0)?;
+                        if target.kind() == "super_expression" {
+                            return None;
+                        }
+                        let method = callee.named_child(count - 1)?;
+                        if method.kind() != "identifier" {
+                            return None;
+                        }
+                        let name = crate::treesitter::get_node_text(method, source);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        reversed.push(ReceiverChainStep {
+                            kind: ReceiverChainStepKind::MethodCall,
+                            name,
+                        });
+                        node = target;
+                    }
+                    "identifier" => {
+                        let name = crate::treesitter::get_node_text(callee, source);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let kind = if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            ReceiverChainStepKind::Constructor
+                        } else {
+                            ReceiverChainStepKind::MethodCall
+                        };
+                        reversed.push(ReceiverChainStep { kind, name });
+                        reversed.reverse();
+                        return Some(reversed);
+                    }
+                    _ => return None,
+                }
+            }
+            "string_literal" | "number_literal" => {
+                let ty = literal_receiver(node, source)?;
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Constructor,
+                    name: ty,
+                });
+                reversed.reverse();
+                return Some(reversed);
+            }
+            "identifier" => {
+                let name = crate::treesitter::get_node_text(node, source);
+                if name.is_empty() {
+                    return None;
+                }
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name,
+                });
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            "this_expression" => {
+                reversed.push(ReceiverChainStep {
+                    kind: ReceiverChainStepKind::Root,
+                    name: "this".to_string(),
+                });
+                reversed.reverse();
+                return (reversed.len() >= 2).then_some(reversed);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Whether `node` has a direct child of exactly this kind (an anonymous token).

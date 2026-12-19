@@ -79,4 +79,7 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tauri-build and its four codegen crates are pinned to the tauri-v2.13.0
 # revision the local Tauri ports were taken from.
-allow-git = ["https://github.com/tauri-apps/tauri"]
+# tgrep-core (MIT, Microsoft) is pinned by rev in the vendored DevCouncil
+# dc-grep, which devmap-query links for lexical ranked search; it is the same
+# rev DevCouncil builds, and a re-vendor carries it here unchanged.
+allow-git = ["https://github.com/tauri-apps/tauri", "https://github.com/microsoft/tgrep"]

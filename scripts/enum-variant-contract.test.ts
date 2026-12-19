@@ -364,6 +364,30 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "MaintenanceTask",
+    "the git maintenance task names engine/maintenance.rs schedules from trigger_background_maintenance (a fire-and-forget worker on a trusted repository); its run outcome is discarded, no IPC command or MCP tool carries it and no frontend reads it",
+  ],
+  [
+    "MaintenanceSkipReason",
+    "part of the background git maintenance outcome (engine/maintenance.rs), which trigger_background_maintenance discards; no IPC command carries it and no frontend reads it",
+  ],
+  [
+    "MaintenanceTaskStatus",
+    "part of the background git maintenance outcome (engine/maintenance.rs), which trigger_background_maintenance discards; no IPC command carries it and no frontend reads it",
+  ],
+  [
+    "FusionOutcome",
+    "the Study 007 research prototype (engine/research_patch_fusion), compiled only with the research-patch-fusion Cargo feature, gated behind WAYLODE_RESEARCH_PATCH_FUSION=1 and wired to no IPC command, MCP tool or frontend",
+  ],
+  [
+    "FusionError",
+    "the Study 007 research prototype (engine/research_patch_fusion), compiled only with the research-patch-fusion Cargo feature, gated behind WAYLODE_RESEARCH_PATCH_FUSION=1 and wired to no IPC command, MCP tool or frontend",
+  ],
+  [
+    "PackEntryKind",
+    "manifest entry kind inside the offline `waylode workspace pack` / `unpack` archive format (workspace_pack.rs); both writer and reader are Rust CLI code, and no Tauri IPC command or event carries it to the frontend",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

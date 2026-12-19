@@ -85,7 +85,110 @@ use super::*;
 /// `EdgeKind::WiredTo` edges (`Resolution::UniqueNamespaced`) for process
 /// invocations, embedded asset bundles, and static HTTP client-to-route links.
 /// (Its branch stamped 10; the merge takes 17.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "17";
+/// 18: a direct Rust prelude value receiver whose declared type is a prelude
+/// type (`v: Vec<T>`, `s: String`, `opt: Option<T>`) classifies its
+/// unresolved method call as `Builtin` instead of `UninferredReceiver`, so a
+/// reused file's stored unresolved classes are stale. (Its branch did not
+/// bump; the merge takes 18.)
+/// 19: a bare JS/TS destructured call receiver (`useControlPlane()`) types
+/// through the factory's nominal return type unless a local binding, parameter
+/// or nested declaration shadows the callee; a `()`-suffixed dotted member
+/// (`renderer.getConfig()`) types through the method's return type rather than
+/// a same-named field; and `path_root` drops a trailing `()` so a destructured
+/// external helper (`writable()`) classifies `External` unless a local shadows
+/// it. Stored JS/TS edges and unresolved classes are stale. (Pull request #569
+/// did not bump; the wave 7 merge takes 19.)
+/// 20: Rust call-result receivers type through the callee's written return
+/// type, peeling one `Result`/`Option` layer for `.unwrap()`, `.expect()`,
+/// `.unwrap_or*()` and `?` (extraction v130's `?` markers), and an unresolved
+/// call on a repo-local call result or chain whose inferred outer type is a
+/// Rust prelude type classifies `Builtin` unless a repo type shadows it, so
+/// stored Rust edges and unresolved classes are stale. (Pull request #571 did
+/// not bump; the wave 7 merge takes 20.)
+/// 21: Rust `Name` references on an intermediate path segment inside a wider
+/// `Call`, `Type`, `HeritageInterface` or `Name` site's `::`-delimited
+/// path prefix are skipped instead of logged as `module_path` / `external`
+/// misses (the pre-v131 guard beside extraction v131's `TypeQualifier`
+/// segments), so stored Rust unresolved rows are stale. (Pull request #572 did
+/// not bump; the wave 7 merge takes 21.)
+/// 22: a bare call that `local_binding_at` aborts on classifies
+/// `LocalBinding` even when `scope_declares_local` misses an outer-function or
+/// closure-local binding, so it no longer pairs a `builtin` / `no_namesake`
+/// class with the local-binding reason; stored unresolved classes in every
+/// family are stale. (Pull request #575 did not bump; the wave 7 merge takes
+/// 22.)
+/// 23: Go `Name` member references (field accesses and method values) resolve
+/// through extraction v133's `GoFacts::member_sites` and `GoModel` instead of
+/// bare-name receiver matching, `error`-typed receivers answer `.Error()` in
+/// `go_member`, and a call or member on an external package
+/// (`exec.Command(..).Dir`) types `External`, so stored Go edges and
+/// unresolved classes are stale. (Pull request #582 did not bump; the wave 9
+/// merge takes 23.)
+/// 24: a Svelte `$store` receiver in a `.svelte` file (direct or chained)
+/// resolves through extraction v134's `svelte_store_payloads` to the store's
+/// payload type, and a Svelte 5 rune member call (`$derived.by`,
+/// `$state.raw`, `$props.id`, ...) classifies `HostGlobal` (`svelte`)
+/// instead of `uninferred_receiver` / `no_namesake`, so stored JS/TS and
+/// Svelte edges and unresolved classes are stale. (Pull request #586 did not
+/// bump; the wave 11 merge takes 24.)
+/// 25: a JS/TS member call on a builtin value receiver (a binding declared or
+/// initialized as `T[]`, a container generic, a primitive, a `new` builtin
+/// constructor, a `this.<field>` class field, or a `[]` / string / regex
+/// literal; extraction v135) classifies `Builtin` instead of
+/// `uninferred_receiver` unless a corpus declaration of that type name vetoes
+/// it, and JS/TS function-scoped declared types no longer write the file-wide
+/// `@type` fallback, so stored JS/TS edges and unresolved classes are stale.
+/// (Pull request #587 did not bump; the wave 12 merge takes 25.)
+/// 26 is wave 15's resolution epoch, taken once for pull requests #603 and #608.
+/// Pull request #603: bare Kotlin `ReferenceKind::Name` references resolve to top-level
+/// declarations in the same package via `Resolution::SamePackage`, restoring
+/// `References` edges (such as `object` receivers and top-level `val`/`const val`
+/// reads), so stored Kotlin edges are stale.
+/// Pull request #608: `LocalBinding.element_of` resolution extends from `LangFamily::Swift`
+/// to `LangFamily::JsTs`, resolving JS/TS/Svelte `for..of`, array/set
+/// callback, and indexed collection element receivers against
+/// `JS_ELEMENT_SLOT` (`@elem`) facts from extraction v136 to unique visible
+/// nominal classes, interfaces, or structs, so stored JS/TS and Svelte edges
+/// and unresolved classes are stale.
+/// 27: direct Rust value receivers typed as primitives/slices (`[T]`, `str`,
+/// numeric/bool/char), `vec!`/`format!`/string literals, or established stdlib
+/// constructors (extraction v137) classify `Builtin` or `External` (including
+/// reserved `std::`/`core::`/`alloc::` `@mod` roots without external `use`
+/// imports) when not guarded by a repo-local method or extension trait
+/// (including concrete slice impls like `[u8]`), and Rust prelude shadowing
+/// ignores non-type symbols (e.g. `Method` named `Drop`) with Rust
+/// `HeritageInterface` classified in type position, so stored Rust edges and
+/// unresolved classes are stale.
+/// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
+/// 28: per-package external Cargo dependency crate roots from the owning
+/// `Cargo.toml` now seed `Resolver::external_module_roots` for Rust files
+/// (excluding workspace members, own library names, `file_local_roots`, and
+/// `unresolved_inherited` entries), so direct Rust 2018+ external crate calls
+/// and qualified type references without file-level `use` statements classify
+/// as `External` and stored Rust unresolved classes are stale.
+/// 29: standalone HTML joins `LangFamily::JsTs` and resolves root-relative
+/// `/...` `<script src>` specifiers alongside embedded JS/TS/TSX script calls
+/// and imports (extraction v139), so stored HTML edges and unresolved rows are
+/// stale.
+/// 30: unwraps transparent Svelte 5 rune wrappers (`$state`, `$state.raw`,
+/// `$derived`, `untrack`) when indexing module-scope factory initializers and
+/// extends `jsts_collection_element_type` to resolve dotted member collection
+/// expressions (e.g. `tabState.tabs`, `$repoStore.recentRepos`) against
+/// extraction v141's `property_signature` `JS_ELEMENT_SLOT` facts, so stored
+/// JS/TS and Svelte edges and unresolved classes are stale. (Pull request #667
+/// stamped 28 on its branch; its merge after #663 and #664 takes 30.)
+/// 31: Rust `T::default()` locals type through a visible indexed `#[derive(Default)]`
+/// `Struct`/`Enum`, a literal `Self` binding type substitutes the enclosing
+/// `impl`'s declaring type, and Rust `LocalBinding.element_of` (extraction
+/// v142's loop, iterator-closure and Rayon `par_iter*` element links) resolves
+/// through `rust_collection_element_type`, so stored Rust edges and unresolved
+/// classes are stale. (Pull request #672 did not bump; its merge takes 31.)
+/// 32: JS/TS/TSX/Svelte structural object-type table (`structural_types`,
+/// extraction v143) resolves multi-hop factory return shapes, destructured
+/// factory locals, and single-provider structural `type` aliases (including
+/// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
+/// JS/TS/TSX/Svelte edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "32";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -383,14 +486,17 @@ impl Resolver {
                 // returns it — but it is one dependency, so one edge.
                 let mut path_loaded: BTreeSet<String> = BTreeSet::new();
                 for imp in &ext.imports {
-                    let targets = match &imp.path_load {
+                    let targets: Vec<ResolvedImportTarget> = match &imp.path_load {
                         // A `sys.path` entry is not an import of anything.
                         Some(load) if load.kind == PathLoadKind::SearchDirectory => continue,
                         Some(load) => match self.resolve_loaded_module(ext, imp, load) {
                             // Already linked: neither a second edge nor a
                             // spurious "resolved to nothing" row.
                             Some(target) if !path_loaded.insert(target.clone()) => continue,
-                            resolved => resolved.into_iter().collect(),
+                            resolved => resolved
+                                .into_iter()
+                                .map(ResolvedImportTarget::exact)
+                                .collect(),
                         },
                         None => self.resolve_import_targets_or_search_dirs(ext, imp),
                     };
@@ -425,14 +531,25 @@ impl Resolver {
                             site: None,
                         });
                     }
-                    let edge_targets = if ext.language == "go" {
-                        self.go_import_edge_targets(&targets)
+                    let edge_targets: Vec<ResolvedImportTarget> = if ext.language == "go" {
+                        let paths: Vec<String> = targets
+                            .into_iter()
+                            .map(ResolvedImportTarget::into_path)
+                            .collect();
+                        self.go_import_edge_targets(&paths)
+                            .into_iter()
+                            .map(ResolvedImportTarget::exact)
+                            .collect()
                     } else if ext.language == "swift" {
                         self.swift_import_edge_targets(&imp.module_specifier)
+                            .into_iter()
+                            .map(ResolvedImportTarget::exact)
+                            .collect()
                     } else {
                         targets
                     };
-                    for target_f in edge_targets {
+                    for target in edge_targets {
+                        let target_f = target.path;
                         // X41. An import that names the file it is written in
                         // is a real statement about the module tree — `mod
                         // tests { use super::*; }` — and not a dependency
@@ -446,17 +563,27 @@ impl Resolver {
                         if target_f == ext.file_path {
                             continue;
                         }
+                        let resolution = match target.kind {
+                            ImportMatchKind::Exact => Arc::new(Resolution::ImportScoped {
+                                target_symbol: target_f.clone(),
+                                target_file: target_f.clone(),
+                                imported_from: imp.module_specifier.clone(),
+                            }),
+                            ImportMatchKind::BasenameFallback => {
+                                Arc::new(Resolution::UniqueGlobal {
+                                    target_symbol: target_f.clone(),
+                                    target_file: target_f.clone(),
+                                    family,
+                                })
+                            }
+                        };
                         edges.push(ResolvedEdge::resolved(
                             ext.file_path.clone(),
                             target_f.clone(),
                             ext.file_path.clone(),
-                            target_f.clone(),
+                            target_f,
                             EdgeKind::Imports,
-                            Arc::new(Resolution::ImportScoped {
-                                target_symbol: target_f.clone(),
-                                target_file: target_f,
-                                imported_from: imp.module_specifier.clone(),
-                            }),
+                            resolution,
                             Some(imp.raw_import.clone()),
                         ));
                     }
@@ -603,6 +730,11 @@ impl Resolver {
                             }
                         }
                     }
+                    // Set when `local_binding_at` aborts a bare call so the
+                    // unresolved emission block below classifies it as
+                    // `LocalBinding` even when `scope_declares_local` misses an
+                    // outer-function or closure-local binding.
+                    let mut local_binding_miss = false;
                     if call.receiver_expr.is_none() && resolution.is_none() {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
@@ -650,6 +782,7 @@ impl Resolver {
                             let typed_non_invokable = family == LangFamily::Java
                                 || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
+                                local_binding_miss = true;
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
                                 }));
@@ -915,12 +1048,30 @@ impl Resolver {
                             .flatten();
                             // The type is known and declares nothing by that
                             // name: a miss about the member, not the receiver.
+                            let receiver_mod_qualifier = (family == LangFamily::Rust && recv == root)
+                                .then(|| {
+                                    let enclosing =
+                                        call.caller_symbol.as_deref().unwrap_or(&ext.file_path);
+                                    self.declared_receiver_slot(
+                                        &ext.file_path,
+                                        enclosing,
+                                        root,
+                                        site_binding,
+                                        "@mod",
+                                    )
+                                })
+                                .flatten();
                             if family == LangFamily::Rust
                                 && own.is_none()
                                 && inherited.is_none()
                                 && blanket.is_none()
                                 && !self.type_methods.contains_key(&key)
                                 && self.declares_type(family, &class_type)
+                                && !self.rust_type_is_external_in_caller(
+                                    &ext.file_path,
+                                    &class_type,
+                                    receiver_mod_qualifier,
+                                )
                             {
                                 rust_member_miss = true;
                             }
@@ -1032,7 +1183,9 @@ impl Resolver {
                                 && (family != LangFamily::Python || class_is_known)
                                 && self.indexed_type_lacks_member(
                                     family,
+                                    &ext.file_path,
                                     &class_type,
+                                    receiver_mod_qualifier,
                                     &call.callee_name,
                                 )
                             {
@@ -1233,8 +1386,9 @@ impl Resolver {
 
                     // 1c. `super.m()` names the nearest supertype that declares
                     // `m` — static dispatch, so an override in a subtype is not a
-                    // candidate. Kotlin records the receiver as `super`; every
-                    // other family keeps the refusal below.
+                    // candidate. Kotlin uses `super_method_target`; Java uses its
+                    // package-aware `jvm_heritage` route (`java_super_call_resolution`),
+                    // leaving abstentions to the fail-closed super guard below.
                     if resolution.is_none()
                         && family == LangFamily::Kotlin
                         && call.receiver_expr.as_deref() == Some("super")
@@ -1249,6 +1403,14 @@ impl Resolver {
                                     receiver_type,
                                 }));
                             }
+                        }
+                    }
+                    if resolution.is_none()
+                        && ext.language == "java"
+                        && call.receiver_expr.as_deref() == Some("super")
+                    {
+                        if let Some(found) = self.java_super_call_resolution(ext, call) {
+                            resolution = Some(Arc::new(found));
                         }
                     }
 
@@ -1334,7 +1496,10 @@ impl Resolver {
                     // Java. The two languages sit in different families, so the
                     // typed-receiver map cannot join them; the package headers
                     // and the member's own declaration can.
-                    if resolution.is_none() && (family == LangFamily::Kotlin || ext.language == "java") {
+                    if resolution.is_none()
+                        && (family == LangFamily::Kotlin || ext.language == "java")
+                        && call.receiver_expr.as_deref() != Some("super")
+                    {
                         let qualified_recv = call
                             .receiver_chain
                             .as_ref()
@@ -1397,24 +1562,62 @@ impl Resolver {
                                     &call.callee_name,
                                     use_at,
                                 ) {
+                                    jsobjects::ObjectMember::Absent => {
+                                        match self.structural_member_target(
+                                            &ext.file_path,
+                                            call.caller_symbol.as_deref(),
+                                            recv,
+                                            None,
+                                            None,
+                                            chained_call,
+                                            &call.callee_name,
+                                            false,
+                                        ) {
+                                            jsobjects::ObjectMember::Absent => self
+                                                .factory_member_target(
+                                                    &ext.file_path,
+                                                    call.caller_symbol.as_deref(),
+                                                    recv,
+                                                    None,
+                                                    chained_call,
+                                                    &call.callee_name,
+                                                ),
+                                            decided => decided,
+                                        }
+                                    }
+                                    decided => decided,
+                                }
+                            } else if exact_binding.is_some() {
+                                match self.structural_member_target(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    first_binding,
+                                    exact_binding,
+                                    false,
+                                    &call.callee_name,
+                                    false,
+                                ) {
                                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                                         &ext.file_path,
                                         call.caller_symbol.as_deref(),
                                         recv,
-                                        None,
-                                        chained_call,
+                                        exact_binding,
+                                        false,
                                         &call.callee_name,
                                     ),
                                     decided => decided,
                                 }
-                            } else if exact_binding.is_some() {
-                                self.factory_member_target(
+                            } else if first_binding.is_some() {
+                                self.structural_member_target(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     recv,
-                                    exact_binding,
+                                    first_binding,
+                                    None,
                                     false,
                                     &call.callee_name,
+                                    false,
                                 )
                             } else {
                                 jsobjects::ObjectMember::Absent
@@ -1808,6 +2011,23 @@ impl Resolver {
                                 }
                                 cpp_using::CppQualifiedVerdict::Unmatched => {}
                             }
+                        }
+                    }
+
+                    // 2c''-smartptr. C++ stdlib smart-pointer factories
+                    // (`std::make_unique<Service>(...)`, `std::make_shared<Service>(...)`):
+                    // emit a constructor `Calls -> Service` edge when the explicit
+                    // template type argument resolves unambiguously to an in-repo
+                    // nominal type and no in-repo function of that name bound.
+                    if family == LangFamily::CStyle
+                        && cpp_using::is_cpp_extraction(ext)
+                        && resolution
+                            .as_deref()
+                            .is_none_or(|r| matches!(r, Resolution::Unresolved { .. }))
+                    {
+                        if let Some(found) = self.resolve_cpp_stdlib_smart_ptr_ctor(ext, call) {
+                            resolution = Some(Arc::new(found));
+                            cpp_class = None;
                         }
                     }
 
@@ -2657,6 +2877,8 @@ impl Resolver {
                             }
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
+                        } else if local_binding_miss {
+                            UnresolvedClass::LocalBinding
                         } else {
                             cpp_class
                                 .or(csharp_class)
@@ -2792,6 +3014,83 @@ impl Resolver {
                     }
                 }
 
+                // Pre-upgrade cached Rust extractions and hand-built fixtures
+                // may still emit `ReferenceKind::Name` for intermediate segments
+                // of a `scoped_identifier` or `scoped_type_identifier`. Collect
+                // the path-prefix byte ranges and `receiver_expr` strings of
+                // wider Rust `Call`, `Type`, `HeritageInterface`, and `Name`
+                // sites in this file so those intermediate prefix misses are
+                // suppressed without ever suppressing call arguments such as
+                // `foo(bar::baz)`.
+                struct RustPathPrefixTarget<'a> {
+                    prefix_start: usize,
+                    prefix_end: usize,
+                    leaf_span: (usize, usize),
+                    receiver: &'a str,
+                    enclosing_symbol: Option<&'a str>,
+                }
+                let mut rust_path_prefix_targets: Vec<RustPathPrefixTarget<'_>> = Vec::new();
+                if family == LangFamily::Rust {
+                    for call in &ext.calls {
+                        let Some(recv) = call.receiver_expr.as_deref() else {
+                            continue;
+                        };
+                        if recv.is_empty() {
+                            continue;
+                        }
+                        // Tighten the call's prefix end to the callee's own
+                        // `ReferenceKind::Call` span when present so argument
+                        // expressions inside `(...)` (e.g. `a::b::foo(a::b)`)
+                        // stay outside the prefix span.
+                        let call_fn_end = ext
+                            .references
+                            .iter()
+                            .find(|r| {
+                                r.kind == ReferenceKind::Call
+                                    && r.name == call.callee_name
+                                    && r.span.start_byte == call.span.start_byte
+                                    && r.span.end_byte <= call.span.end_byte
+                            })
+                            .map_or(call.span.end_byte, |r| r.span.end_byte);
+                        rust_path_prefix_targets.push(RustPathPrefixTarget {
+                            prefix_start: call.span.start_byte,
+                            prefix_end: call_fn_end,
+                            leaf_span: (call.span.start_byte, call_fn_end),
+                            receiver: recv,
+                            enclosing_symbol: call.caller_symbol.as_deref(),
+                        });
+                    }
+                    for r in &ext.references {
+                        if !matches!(
+                            r.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Name
+                        ) {
+                            continue;
+                        }
+                        let Some(recv) = r.receiver_expr.as_deref() else {
+                            continue;
+                        };
+                        if recv.is_empty() {
+                            continue;
+                        }
+                        let recv_clean = recv.trim_end_matches("::");
+                        // Leaf `Type`/`Name` references span only the terminal
+                        // identifier, so their path prefix sits immediately
+                        // before `r.span.start_byte`; `HeritageInterface` (and
+                        // full-path fixtures) span the whole path.
+                        let prefix_start = r.span.start_byte.saturating_sub(recv_clean.len() + 4);
+                        rust_path_prefix_targets.push(RustPathPrefixTarget {
+                            prefix_start,
+                            prefix_end: r.span.end_byte,
+                            leaf_span: (r.span.start_byte, r.span.end_byte),
+                            receiver: recv,
+                            enclosing_symbol: r.enclosing_symbol.as_deref(),
+                        });
+                    }
+                }
+
                 for reference in &ext.references {
                     // A Rust field's wrapper slot (`model::RUST_HELD_BY`) or
                     // `Weak` upgrade slot (`model::RUST_UPGRADE_SLOT`) is a fact
@@ -2874,7 +3173,14 @@ impl Resolver {
                         edges.extend(self.resolve_entry_name_reference(ext, reference));
                         continue;
                     }
-                    if let Some(edge) = self.resolve_name_reference(ext, family, reference) {
+                    let mut go_ref_unresolved: Option<(UnresolvedClass, String)> = None;
+                    if let Some(edge) = self.resolve_name_reference(
+                        ext,
+                        family,
+                        reference,
+                        go_index.as_ref(),
+                        &mut go_ref_unresolved,
+                    ) {
                         edges.push(edge);
                         continue;
                     }
@@ -2896,6 +3202,48 @@ impl Resolver {
                     if family == LangFamily::Rust && reference.kind == ReferenceKind::TypeQualifier
                     {
                         continue;
+                    }
+                    // Defensive pre-upgrade guard: if a cached pre-v131 Rust
+                    // extraction or hand-built fixture emitted `ReferenceKind::Name`
+                    // on an intermediate path segment (`handlers` / `alpha` in
+                    // `crate::handlers::alpha::cmd()`), skip it when its span
+                    // falls strictly inside the path-prefix range of a wider
+                    // Rust `Call`, `Type`, `HeritageInterface`, or `Name` site
+                    // in the same file AND `receiver::name` is a `::`-delimited
+                    // prefix of that wider site's `receiver_expr`.
+                    if family == LangFamily::Rust && reference.kind == ReferenceKind::Name {
+                        if let Some(recv) = reference.receiver_expr.as_deref() {
+                            let recv_clean = recv.trim_end_matches("::");
+                            let full_prefix = format!("{recv_clean}::{}", reference.name);
+                            let ref_span = (reference.span.start_byte, reference.span.end_byte);
+                            let is_contained_prefix =
+                                rust_path_prefix_targets.iter().any(|target| {
+                                    if ref_span == target.leaf_span {
+                                        return false;
+                                    }
+                                    if target.enclosing_symbol.is_some()
+                                        && reference.enclosing_symbol.is_some()
+                                        && target.enclosing_symbol
+                                            != reference.enclosing_symbol.as_deref()
+                                    {
+                                        return false;
+                                    }
+                                    let within_prefix_span = reference.span.start_byte
+                                        >= target.prefix_start
+                                        && reference.span.end_byte < target.prefix_end;
+                                    if !within_prefix_span {
+                                        return false;
+                                    }
+                                    let wider = target.receiver.trim_end_matches("::");
+                                    wider == full_prefix
+                                        || wider
+                                            .strip_prefix(full_prefix.as_str())
+                                            .is_some_and(|rest| rest.starts_with("::"))
+                                });
+                            if is_contained_prefix {
+                                continue;
+                            }
+                        }
                     }
                     // A Java declaration-level `assigned_to` `Type` reference (`langfields`)
                     // duplicates the leaf `type_identifier` reference inside its span; let
@@ -2961,7 +3309,9 @@ impl Resolver {
                     let position = if matches!(
                         reference.kind,
                         ReferenceKind::Type | ReferenceKind::TypeQualifier
-                    ) {
+                    ) || (family == LangFamily::Rust
+                        && reference.kind == ReferenceKind::HeritageInterface)
+                    {
                         UsePosition::Type {
                             types: reference.assigned_to.as_deref(),
                             scope: reference.enclosing_symbol.as_deref(),
@@ -3055,28 +3405,35 @@ impl Resolver {
                     } else {
                         (None, None)
                     };
+                    let (go_ref_class, go_ref_reason) = match go_ref_unresolved {
+                        Some((class, reason)) => (Some(class), Some(reason)),
+                        None => (None, None),
+                    };
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
                         resolution: Arc::new(Resolution::Unresolved {
-                            reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
-                                format!(
-                                    "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
-                                    reference.kind,
-                                    name,
-                                    ext.file_path,
-                                    family,
-                                    if type_parameter_doubt {
-                                        ": possibly a type parameter"
-                                    } else {
-                                        ""
-                                    }
-                                )
-                            }),
+                            reason: go_ref_reason
+                                .or(java_reason)
+                                .or(csharp_ref_reason)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
+                                        reference.kind,
+                                        name,
+                                        ext.file_path,
+                                        family,
+                                        if type_parameter_doubt {
+                                            ": possibly a type parameter"
+                                        } else {
+                                            ""
+                                        }
+                                    )
+                                }),
                         }),
-                        class: csharp_ref_class.unwrap_or(class),
+                        class: go_ref_class.or(csharp_ref_class).unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
                     });

@@ -19,7 +19,10 @@
   import { invoke } from "../ipc/invoke";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
+  import { getLaunchPreflight } from "../insights/client";
+  import type { LaunchPreflightVerdict } from "../insights/preflightTypes";
   import { isCaseInsensitiveFs } from "../repos/paths";
+  import { loadTaskScopes } from "../tasks/scopes";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
@@ -156,7 +159,21 @@
    * changing the request would risk a second run for the same attempt.
    */
   const locked = $derived(busy || disabled || pending !== null);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
+  let preflightStatus = $state<"idle" | "checking" | "ready" | "error">("idle");
+  let preflightVerdict = $state<LaunchPreflightVerdict | null>(null);
+  let preflightError = $state("");
+  let overrideConflicts = $state(false);
+  let preflightTicket = 0;
+  const gate = $derived(handoffGate({
+    checkout,
+    settings,
+    acknowledgedBypass: acknowledged,
+    dirty,
+    busy: busy || disabled,
+    model: modelOverride,
+    preflight: { status: preflightStatus, verdict: preflightVerdict, error: preflightError },
+    overrideConflicts,
+  }));
   const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
   const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
   /**
@@ -198,6 +215,53 @@
    * treated as held, never as free.
    */
   const useWorktree = $derived(provisionWorktree || holder.kind !== "free");
+
+  $effect(() => {
+    const path = normalizeCheckout(checkout);
+    const currentTaskId = taskId;
+    const isolate = useWorktree;
+    const ticket = ++preflightTicket;
+    overrideConflicts = false;
+    preflightError = "";
+    if (!path) {
+      preflightStatus = "idle";
+      preflightVerdict = null;
+      return;
+    }
+    preflightStatus = "checking";
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          let candidateFiles: string[] = [];
+          try {
+            const scopes = await loadTaskScopes(invoke, path, [currentTaskId]);
+            const found = scopes[currentTaskId];
+            if (found) candidateFiles = [...found.planned_files, ...found.agent_appended_files];
+          } catch {
+            // Task scope metadata is optional; preflight still checks checkout and branch state.
+          }
+          const verdict = await bounded(getLaunchPreflight({
+            repoPath: path,
+            checkoutPath: path,
+            candidateFiles,
+            isolateWorktree: isolate,
+          }));
+          if (!disposed && ticket === preflightTicket) {
+            preflightVerdict = verdict;
+            preflightStatus = "ready";
+            preflightError = "";
+          }
+        } catch (cause) {
+          if (!disposed && ticket === preflightTicket) {
+            preflightVerdict = null;
+            preflightStatus = "error";
+            preflightError = explainError(cause);
+          }
+        }
+      })();
+    }, CHECKOUT_IDENTITY_SETTLE_MS);
+    return () => clearTimeout(timer);
+  });
 
   async function loadHolding(repository: string) {
     const ticket = ++holdingTicket;
@@ -358,6 +422,7 @@
           permission_mode: settings.permission,
           acknowledge_bypass: acknowledged,
           ...(model.choice ? { model_choice: model.choice } : {}),
+          ...(overrideConflicts ? { override_conflicts: true } : {}),
         };
         // Held before it becomes state: `$state` deep-proxies the object, and
         // a proxy cannot be structuredClone'd into the hold.
@@ -568,6 +633,37 @@
     </label>
   {/if}
 
+  {#if preflightVerdict?.blocked}
+    <div class="preflight-box" role="status" data-testid="handoff-preflight-conflicts">
+      <p class="warn">{preflightVerdict.summary}</p>
+      {#if preflightVerdict.offending_paths.length}
+        <p class="meta">Affected files: {preflightVerdict.offending_paths.slice(0, 6).join(", ")}{preflightVerdict.offending_paths.length > 6 ? ` (+${preflightVerdict.offending_paths.length - 6} more)` : ""}</p>
+      {/if}
+      {#if preflightVerdict.holding_lanes.length}
+        <p class="meta">Held by: {preflightVerdict.holding_lanes.slice(0, 4).join(", ")}</p>
+      {/if}
+      {#if preflightVerdict.semantic_hits.length}
+        <p class="meta">Semantic dependency hits: {preflightVerdict.semantic_hits.length}</p>
+      {/if}
+      {#if preflightVerdict.odb_hits.length}
+        <p class="meta">Merge conflicts detected: {preflightVerdict.odb_hits.length}</p>
+      {/if}
+      <label class="ack">
+        <Checkbox
+          ariaLabel="Override preflight conflicts for this run"
+          checked={overrideConflicts}
+          disabled={locked}
+          onchange={(next) => { overrideConflicts = next; }}
+        />
+        Override conflict check and run anyway
+      </label>
+    </div>
+  {:else if preflightVerdict?.degraded}
+    <p role="status" class="meta" data-testid="handoff-preflight-degraded">{preflightVerdict.summary}</p>
+  {:else if preflightStatus === "error" && preflightError}
+    <p role="status" class="meta" data-testid="handoff-preflight-error">Preflight conflict check was unavailable ({preflightError}).</p>
+  {/if}
+
   {#if pending}
     <p role="status" class="warn">
       The preparation result is uncertain. Try this exact run again before creating another.
@@ -600,5 +696,6 @@
   .ack{flex-direction:row;align-items:flex-start;gap:7px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .preflight-box{display:flex;flex-direction:column;gap:6px}
   .discard{margin-left:6px}
 </style>

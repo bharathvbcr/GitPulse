@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -29,7 +29,15 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    expect(recorded.length).toBe(7);
+    // Every top-level regular non-hidden file in contracts/ except CHECKSUMS
+    // itself (including serve.ops.schema.json and locally owned contracts) must
+    // be listed in CHECKSUMS so an unlisted file fails verification.
+    const onDisk = readdirSync(contractsUrl("."))
+      .filter((name) => !name.startsWith(".") && name !== "CHECKSUMS")
+      .filter((name) => statSync(contractsUrl(name)).isFile())
+      .sort();
+    const named = recorded.map((line) => line.split(/\s{2,}/)[1]).sort();
+    expect(named).toEqual(onDisk);
   });
 
   for (const line of recorded) {

@@ -364,6 +364,10 @@ pub fn validate_artifact(kind: ArtifactKind, value: &Value) -> Result<(), Artifa
             }
             require_object_array(kind, value, "subsystems")?;
             require_string_fields(kind, value, "subsystems", &["area"])?;
+            if value.get("auxiliary_areas").is_some() {
+                require_object_array(kind, value, "auxiliary_areas")?;
+                require_string_fields(kind, value, "auxiliary_areas", &["area", "category"])?;
+            }
             validate_modern_repo_map(kind, value)?;
         }
     }
@@ -497,6 +501,99 @@ fn validate_modern_repo_map(kind: ArtifactKind, value: &Value) -> Result<(), Art
             kind,
             "`liveness_meta.subsystems.role_files_total` must equal the sum of `role_file_counts`",
         ));
+    }
+
+    if let Some(auxiliary_areas) = value.get("auxiliary_areas").and_then(Value::as_array) {
+        let Some(aux_counts) = liveness.get("auxiliary_areas").and_then(Value::as_object) else {
+            return Err(ArtifactError::invalid_shape(
+                kind,
+                "`liveness_meta.auxiliary_areas` must be an object when `auxiliary_areas` is present",
+            ));
+        };
+        validate_cap_object(
+            kind,
+            aux_counts,
+            "liveness_meta.auxiliary_areas",
+            "",
+            auxiliary_areas.len(),
+        )?;
+        let mut aux_role_shown = 0usize;
+        let mut aux_role_total = 0usize;
+        let mut saw_role_fields = false;
+        for (index, aux) in auxiliary_areas.iter().enumerate() {
+            let Some(role_files) = aux.get("role_files").and_then(Value::as_object) else {
+                continue;
+            };
+            saw_role_fields = true;
+            let role_counts = aux
+                .get("role_file_counts")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    ArtifactError::invalid_shape(
+                        kind,
+                        format!(
+                            "`auxiliary_areas[{index}].role_file_counts` must be an object when `role_files` is present"
+                        ),
+                    )
+                })?;
+            for (role, paths) in role_files {
+                let shown = paths.as_array().map(Vec::len).ok_or_else(|| {
+                    ArtifactError::invalid_shape(
+                        kind,
+                        format!("`auxiliary_areas[{index}].role_files.{role}` must be an array"),
+                    )
+                })?;
+                let total = role_counts
+                    .get(role)
+                    .and_then(Value::as_u64)
+                    .and_then(|total| usize::try_from(total).ok())
+                    .ok_or_else(|| {
+                        ArtifactError::invalid_shape(
+                            kind,
+                            format!(
+                                "`auxiliary_areas[{index}].role_file_counts.{role}` must be a non-negative integer"
+                            ),
+                        )
+                    })?;
+                if total < shown {
+                    return Err(ArtifactError::invalid_shape(
+                        kind,
+                        format!(
+                            "`auxiliary_areas[{index}].role_file_counts.{role}` ({total}) undercounts its {shown}-item sample"
+                        ),
+                    ));
+                }
+                aux_role_shown = aux_role_shown.checked_add(shown).ok_or_else(|| {
+                    ArtifactError::invalid_shape(
+                        kind,
+                        "`auxiliary_areas[].role_files` aggregate count overflowed",
+                    )
+                })?;
+                aux_role_total = aux_role_total.checked_add(total).ok_or_else(|| {
+                    ArtifactError::invalid_shape(
+                        kind,
+                        "`auxiliary_areas[].role_file_counts` aggregate count overflowed",
+                    )
+                })?;
+            }
+        }
+        if saw_role_fields && aux_counts.contains_key("role_files_shown") {
+            validate_cap_object(
+                kind,
+                aux_counts,
+                "liveness_meta.auxiliary_areas",
+                "role_files_",
+                aux_role_shown,
+            )?;
+            if aux_counts.get("role_files_total").and_then(Value::as_u64)
+                != u64::try_from(aux_role_total).ok()
+            {
+                return Err(ArtifactError::invalid_shape(
+                    kind,
+                    "`liveness_meta.auxiliary_areas.role_files_total` must equal the sum of `role_file_counts`",
+                ));
+            }
+        }
     }
     Ok(())
 }

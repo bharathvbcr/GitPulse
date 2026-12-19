@@ -1,3 +1,4 @@
+use super::gotypes::GoMemberRef;
 use super::*;
 
 impl Resolver {
@@ -19,6 +20,7 @@ impl Resolver {
     /// yields `None` and the reference stays unresolved, which is the honest
     /// answer: naming the member alone would be the bare-name global lookup
     /// this function refuses on purpose.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_member_reference(
         &self,
         ext: &Extraction,
@@ -26,7 +28,57 @@ impl Resolver {
         reference: &ExtractedReference,
         receiver: &str,
         name: &str,
+        go_index: Option<&GoFileIndex>,
+        go_unresolved: &mut Option<(UnresolvedClass, String)>,
     ) -> Option<ResolvedEdge> {
+        // Go: evaluate non-call selector expressions (`recv.Field`,
+        // `recv.Method`) through `GoFacts::member_sites` and `GoModel` before
+        // the legacy bare-name `receiver_type_for` ladder. When `GoModel`
+        // proves the receiver is external or declares no such member, stop
+        // here and suppress bare-name fallbacks.
+        if family == LangFamily::Go && reference.kind == ReferenceKind::Name {
+            if let Some(index) = go_index {
+                match self.go_member_reference(ext, index, reference) {
+                    GoMemberRef::Field {
+                        file,
+                        symbol,
+                        receiver_type,
+                    }
+                    | GoMemberRef::MethodValue {
+                        file,
+                        symbol,
+                        receiver_type,
+                    } => {
+                        return self.reference_edge(
+                            ext,
+                            &file,
+                            &symbol,
+                            reference,
+                            Resolution::ReceiverType {
+                                target_symbol: symbol.clone(),
+                                target_file: file.clone(),
+                                receiver_type,
+                            },
+                        );
+                    }
+                    GoMemberRef::External(module) => {
+                        let reason = format!(
+                            "the receiver's type is declared in {module}, outside the index"
+                        );
+                        *go_unresolved = Some((UnresolvedClass::External { module }, reason));
+                        return None;
+                    }
+                    GoMemberRef::Absent { receiver_type } => {
+                        let reason = format!(
+                            "the receiver is a {receiver_type}, which declares no member {name:?}"
+                        );
+                        *go_unresolved = Some((UnresolvedClass::UnresolvedMember, reason));
+                        return None;
+                    }
+                    GoMemberRef::Pass => {}
+                }
+            }
+        }
         // A `self::name` path is not a value. Resolving it here, and stopping
         // when this module has no such free item, is what keeps the value-self
         // rung below from returning on a miss before the path is considered.
@@ -204,6 +256,11 @@ impl Resolver {
             );
         }
         if let Some(class_type) = receiver_type.filter(|_| !class_is_known) {
+            let go_prod_blocks_test = |target_file: &str| {
+                family == LangFamily::Go
+                    && !ext.file_path.ends_with("_test.go")
+                    && target_file.ends_with("_test.go")
+            };
             if let Some(((target_file, target_symbol), receiver_type)) = self
                 .receiver_field_through_deref(
                     ext,
@@ -216,17 +273,19 @@ impl Resolver {
                     reference.span.start_byte,
                 )
             {
-                return self.reference_edge(
-                    ext,
-                    target_file,
-                    target_symbol,
-                    reference,
-                    Resolution::ReceiverType {
-                        target_symbol: self.qualified_for(target_file, target_symbol),
-                        target_file: target_file.clone(),
-                        receiver_type,
-                    },
-                );
+                if !go_prod_blocks_test(target_file) {
+                    return self.reference_edge(
+                        ext,
+                        target_file,
+                        target_symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(target_file, target_symbol),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        },
+                    );
+                }
             }
             if matches!(
                 family,
@@ -238,17 +297,19 @@ impl Resolver {
                 if let Some((target_file, target_symbol, receiver_type)) =
                     self.inherited_field(family, &class_type, name)
                 {
-                    return self.reference_edge(
-                        ext,
-                        &target_file,
-                        &target_symbol,
-                        reference,
-                        Resolution::ReceiverType {
-                            target_symbol: self.qualified_for(&target_file, &target_symbol),
-                            target_file: target_file.clone(),
-                            receiver_type,
-                        },
-                    );
+                    if !go_prod_blocks_test(&target_file) {
+                        return self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            Resolution::ReceiverType {
+                                target_symbol: self.qualified_for(&target_file, &target_symbol),
+                                target_file: target_file.clone(),
+                                receiver_type,
+                            },
+                        );
+                    }
                 }
             }
             if let Some(((target_file, target_symbol), receiver_type)) = self
@@ -537,24 +598,61 @@ impl Resolver {
                     .is_none()
                     .then_some(reference.span.start_byte);
                 match self.object_member_target(&ext.file_path, receiver, name, use_at) {
+                    jsobjects::ObjectMember::Absent => {
+                        match self.structural_member_target(
+                            &ext.file_path,
+                            reference.enclosing_symbol.as_deref(),
+                            receiver,
+                            None,
+                            None,
+                            chained_call,
+                            name,
+                            true,
+                        ) {
+                            jsobjects::ObjectMember::Absent => self.factory_member_target(
+                                &ext.file_path,
+                                reference.enclosing_symbol.as_deref(),
+                                receiver,
+                                None,
+                                chained_call,
+                                name,
+                            ),
+                            decided => decided,
+                        }
+                    }
+                    decided => decided,
+                }
+            } else if exact_binding.is_some() {
+                match self.structural_member_target(
+                    &ext.file_path,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                    first_binding,
+                    exact_binding,
+                    false,
+                    name,
+                    true,
+                ) {
                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                         &ext.file_path,
                         reference.enclosing_symbol.as_deref(),
                         receiver,
-                        None,
-                        chained_call,
+                        exact_binding,
+                        false,
                         name,
                     ),
                     decided => decided,
                 }
-            } else if exact_binding.is_some() {
-                self.factory_member_target(
+            } else if first_binding.is_some() {
+                self.structural_member_target(
                     &ext.file_path,
                     reference.enclosing_symbol.as_deref(),
                     receiver,
-                    exact_binding,
+                    first_binding,
+                    None,
                     false,
                     name,
+                    true,
                 )
             } else {
                 jsobjects::ObjectMember::Absent
@@ -744,6 +842,8 @@ impl Resolver {
         ext: &Extraction,
         family: LangFamily,
         reference: &ExtractedReference,
+        go_index: Option<&GoFileIndex>,
+        go_unresolved: &mut Option<(UnresolvedClass, String)>,
     ) -> Option<ResolvedEdge> {
         let name = reference.name.rsplit('.').next().unwrap_or(&reference.name);
         if name.is_empty() {
@@ -946,9 +1046,15 @@ impl Resolver {
         // a local one at DETERMINISTIC. A qualifier the ladder cannot follow
         // still falls through — an unindexed module is a gap, not a veto.
         if let Some(qualifier) = self.type_qualifier_of(&ext.file_path, reference) {
-            if let Some(edge) =
-                self.resolve_member_reference(ext, family, reference, qualifier, name)
-            {
+            if let Some(edge) = self.resolve_member_reference(
+                ext,
+                family,
+                reference,
+                qualifier,
+                name,
+                go_index,
+                go_unresolved,
+            ) {
                 return Some(edge);
             }
             // The qualifier could not be followed. Where the file's own import
@@ -983,9 +1089,15 @@ impl Resolver {
         // fabricated-caller defect the call ladder's receiver gate stops.
         let receiver = reference.receiver_expr.as_deref();
         if let Some(receiver) = receiver {
-            if let Some(edge) =
-                self.resolve_member_reference(ext, family, reference, receiver, name)
-            {
+            if let Some(edge) = self.resolve_member_reference(
+                ext,
+                family,
+                reference,
+                receiver,
+                name,
+                go_index,
+                go_unresolved,
+            ) {
                 return Some(edge);
             }
             return None;
@@ -1220,6 +1332,24 @@ impl Resolver {
             // shadowed by a local binding.
             if ext.language == "java" && reference.receiver_expr.is_none() {
                 if let Some(resolution) = self.java_static_receiver_resolution(ext, reference) {
+                    if let Some((target_file, target_symbol)) = resolution.target() {
+                        let (target_file, target_symbol) =
+                            (target_file.to_string(), target_symbol.to_string());
+                        return self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            resolution,
+                        );
+                    }
+                }
+            }
+            if ext.language == "kotlin"
+                && reference.receiver_expr.is_none()
+                && !bound_by_unfollowable_import
+            {
+                if let Some(resolution) = self.kotlin_same_package_name_resolution(ext, reference) {
                     if let Some((target_file, target_symbol)) = resolution.target() {
                         let (target_file, target_symbol) =
                             (target_file.to_string(), target_symbol.to_string());

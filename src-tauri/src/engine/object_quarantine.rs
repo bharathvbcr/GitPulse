@@ -192,14 +192,15 @@ impl ObjectQuarantine {
             return Err(QuarantineError::DeadlineExceeded);
         }
         let timeout = remaining.min(DEFAULT_TIMEOUT);
-        let run = git_captured_quarantined(repo, args, &self.dir, &self.alternates, timeout)
-            .map_err(|e| {
-                if is_run_timeout(e.message()) {
-                    QuarantineError::DeadlineExceeded
-                } else {
-                    QuarantineError::Git(e)
-                }
-            })?;
+        let run =
+            git_captured_quarantined(repo, args, &self.dir, &self.alternates, None, None, timeout)
+                .map_err(|e| {
+                    if is_run_timeout(e.message()) {
+                        QuarantineError::DeadlineExceeded
+                    } else {
+                        QuarantineError::Git(e)
+                    }
+                })?;
         run.require_complete("git").map_err(QuarantineError::Git)
     }
 

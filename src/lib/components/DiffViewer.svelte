@@ -302,6 +302,12 @@
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import {
+    composerDraftStore,
+    confirmDiscardDraft,
+    diffCommentDraftKey,
+    type DiffCommentDraft,
+  } from "../stores/composerDraftStore";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import {
@@ -408,6 +414,7 @@
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { askConfirm } from "../stores/modalStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
@@ -1136,16 +1143,51 @@
     }
     return counts;
   });
-  let commentComposer = $state<{
+  interface DiffCommentAnchor {
     filePath: string;
     startLine: number;
     endLine: number;
     side: ReviewCommentSide;
     snippet: string;
-  } | null>(null);
+  }
+
+  let commentComposer = $state<DiffCommentAnchor | null>(null);
   let commentDraftNote = $state("");
+  let hydratedCommentKey: string | null = null;
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+
+  function commentDraftKeyFor(anchor: DiffCommentAnchor | null): string | null {
+    if (!anchor) return null;
+    return diffCommentDraftKey(
+      reviewScopeKey,
+      anchor.filePath,
+      anchor.side,
+      anchor.startLine,
+      anchor.endLine,
+    );
+  }
+
+  function sameCommentAnchor(a: DiffCommentAnchor, b: DiffCommentAnchor): boolean {
+    return (
+      a.filePath === b.filePath &&
+      a.side === b.side &&
+      a.startLine === b.startLine &&
+      a.endLine === b.endLine
+    );
+  }
+
+  const activeCommentDraftKey = $derived(commentDraftKeyFor(commentComposer));
+
+  $effect(() => {
+    const key = activeCommentDraftKey;
+    if (!key || hydratedCommentKey !== key) return;
+    if (commentDraftNote !== "") {
+      composerDraftStore.set(key, { kind: "diff-comment", note: commentDraftNote });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1163,20 +1205,54 @@
     return { filePath, lineNumber, side, snippet: line.content };
   }
 
-  function openCommentForLine(index: number): void {
+  async function openCommentForAnchor(next: DiffCommentAnchor): Promise<void> {
+    if (commentComposer && sameCommentAnchor(commentComposer, next)) return;
+    if (commentComposer && commentDraftNote.trim().length > 0) {
+      const ok = await confirmDiscardDraft({
+        dirty: true,
+        title: "Switch review comment?",
+        message: "Discard your unsaved comment on the current line to comment on another line?",
+        confirmLabel: "Discard and switch",
+      });
+      if (!ok) return;
+      const prevKey = commentDraftKeyFor(commentComposer);
+      if (prevKey) composerDraftStore.delete(prevKey);
+    }
+    const nextKey = commentDraftKeyFor(next);
+    hydratedCommentKey = nextKey;
+    commentComposer = next;
+    commentDraftNote = nextKey
+      ? (composerDraftStore.get<DiffCommentDraft>(nextKey)?.note ?? "")
+      : "";
+  }
+
+  async function closeCommentComposer(): Promise<void> {
+    const ok = await confirmDiscardDraft({
+      dirty: commentDraftNote.trim().length > 0,
+      title: "Discard review comment?",
+      message: "Your unsaved review comment will be discarded.",
+      confirmLabel: "Discard comment",
+    });
+    if (!ok) return;
+    if (activeCommentDraftKey) composerDraftStore.delete(activeCommentDraftKey);
+    hydratedCommentKey = null;
+    commentComposer = null;
+    commentDraftNote = "";
+  }
+
+  async function openCommentForLine(index: number): Promise<void> {
     const info = lineAnchorInfo(index);
     if (!info) return;
-    commentComposer = {
+    await openCommentForAnchor({
       filePath: info.filePath,
       startLine: info.lineNumber,
       endLine: info.lineNumber,
       side: info.side,
       snippet: info.snippet,
-    };
-    commentDraftNote = "";
+    });
   }
 
-  function openCommentForSelection(): void {
+  async function openCommentForSelection(): Promise<void> {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
     const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
@@ -1185,18 +1261,18 @@
     const sameFile = infos.filter((i) => i.filePath === first.filePath);
     const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
     const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
-    commentComposer = {
+    await openCommentForAnchor({
       filePath: first.filePath,
       startLine,
       endLine,
       side: first.side,
       snippet: sameFile.map((i) => i.snippet).join("\n"),
-    };
-    commentDraftNote = "";
+    });
   }
 
   function submitReviewComment(): void {
     if (!commentComposer || !commentDraftNote.trim()) return;
+    const key = activeCommentDraftKey;
     const input: AddReviewCommentInput = {
       scopeKey: reviewScopeKey,
       filePath: commentComposer.filePath,
@@ -1207,6 +1283,8 @@
       note: commentDraftNote.trim(),
     };
     reviewCommentsStore.add(input);
+    if (key) composerDraftStore.delete(key);
+    hydratedCommentKey = null;
     commentComposer = null;
     commentDraftNote = "";
   }
@@ -1329,6 +1407,16 @@
   }
 
   const details = $derived($graphStore.selectedCommitDetails);
+  const activeParentIndex = $derived($repoStore.selectedCommitParentIndex ?? 1);
+  const mergeParents = $derived(
+    $repoStore.selectionKind === "commit" &&
+      compareBase === null &&
+      details &&
+      details.id === currentCommitId &&
+      details.parent_ids.length > 1
+      ? details.parent_ids
+      : [],
+  );
 
   /**
    * The commit's files, fetched when the graph store does not already hold
@@ -1351,13 +1439,15 @@
   $effect(() => {
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
+    const parentIndex = $repoStore.selectedCommitParentIndex;
+    const fetchKey = commitId ? `${commitId}:${parentIndex ?? 1}` : null;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
     // details already cover this one, or when a comparison is on screen (its
     // files are the comparison's, read below, not the target commit's own).
-    if (!repo || !commitId || compareBase !== null || details?.id === commitId) return;
-    if (fetchedFor === commitId) return;
-    fetchedFor = commitId;
+    if (!repo || !commitId || !fetchKey || compareBase !== null || details?.id === commitId) return;
+    if (fetchedFor === fetchKey) return;
+    fetchedFor = fetchKey;
     filesGuard?.cancel();
     const guard = createAsyncGuard();
     filesGuard = guard;
@@ -1366,6 +1456,7 @@
         const files = await invoke<CommitFileChange[]>("cmd_get_commit_files", {
           repoPath: repo,
           commitId,
+          ...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {}),
         });
         if (!guard.isLive()) return;
         fetchedFiles = { commitId, files, error: null };
@@ -1643,8 +1734,27 @@
     "diff.prev_hunk",
     "diff.stage_line",
     "diff.unstage_line",
+    "git.stage_file",
+    "git.unstage_file",
+    "git.stage_hunk",
+    "git.unstage_hunk",
+    "git.discard_changes",
     "code.goto_definition",
   ]);
+
+  async function discardSelectedFile() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || stagingBlocked) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard changes",
+      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
+      confirmLabel: "Discard changes",
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(path, target);
+    reportFailure(outcome, "Couldn't discard the changes");
+  }
 
   function runDiffKeyAction(action: string): boolean {
     switch (action) {
@@ -1669,6 +1779,26 @@
         if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "git.stage_file":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void toggleSelectedFileStaged();
+        return true;
+      case "git.unstage_file":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void toggleSelectedFileStaged();
+        return true;
+      case "git.stage_hunk":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || !currentHunk) return false;
+        void stageHunk(currentHunk.index);
+        return true;
+      case "git.unstage_hunk":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !currentHunk) return false;
+        void stageHunk(currentHunk.index);
+        return true;
+      case "git.discard_changes":
+        if (!isWorkingTreeFile || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void discardSelectedFile();
         return true;
       case "code.goto_definition": {
         const ident = activeDiffIdentifier();
@@ -2249,6 +2379,7 @@
     [
       $repoStore.selectedFilePath,
       $repoStore.selectedCommitId,
+      $repoStore.selectedCommitParentIndex ?? 1,
       compareBase ?? "",
       $repoStore.selectedIsStaged,
       $repoStore.selectedIgnoreWhitespace,
@@ -2371,7 +2502,7 @@
       toastStore.success("Git LFS objects pulled");
     } catch (err) {
       lfsPullError = formatError(err);
-      toastStore.error("Git LFS pull failed", lfsPullError);
+      toastStore.error(`Git LFS pull failed: ${lfsPullError}`);
     } finally {
       unlisten?.();
       lfsPulling = false;
@@ -2385,6 +2516,10 @@
     repo: string;
     path: string;
     commitId: string | null;
+    /** 1-based merge parent index for commit diffs (default 1). */
+    parentIndex: number;
+    /** Resolved parent OID when commit details are loaded. */
+    parentOid: string | null;
     /** The old side's commit when a comparison is on screen; else the commit's parent. */
     baseId: string | null;
     oldLfsPointer: LfsPointer | null;
@@ -2396,12 +2531,15 @@
     const path = singleSection?.path ?? currentFilePath;
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
+    const parentIndex = activeParentIndex;
+    const parentOid =
+      commitId && details?.id === commitId ? (details.parent_ids[parentIndex - 1] ?? null) : null;
     const baseId = compareBase;
     const pointerDiff = lfsPointerDiff;
     const nonce = lfsPreviewNonce;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
+        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${parentIndex}\u0000${parentOid ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -2420,6 +2558,8 @@
       repo,
       path,
       commitId: commitId || null,
+      parentIndex,
+      parentOid,
       baseId,
       oldLfsPointer: pointerDiff?.oldPointer ?? null,
       newLfsPointer: pointerDiff?.newPointer ?? null,
@@ -2495,15 +2635,24 @@
     repo: string;
     path: string;
     commitId: string | null;
+    parentIndex: number;
+    parentOid: string | null;
     baseId: string | null;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
   }): Promise<void> {
     imageLoading = true;
-    // A comparison's old side is its base; a commit's is its first parent;
-    // the working tree's is HEAD.
-    const previousRev = request.baseId ?? (request.commitId ? `${request.commitId}^` : "HEAD");
+    // A comparison's old side is its base; a commit's is its chosen merge
+    // parent (resolved OID or `commitId^N`); the working tree's is HEAD.
+    const previousRev =
+      request.baseId ??
+      (request.commitId
+        ? (request.parentOid ??
+          (request.parentIndex > 1
+            ? `${request.commitId}^${request.parentIndex}`
+            : `${request.commitId}^`))
+        : "HEAD");
     const [current, previous] = await Promise.all([
       readImageSide(request.repo, request.path, request.commitId, {
         pointer: request.newLfsPointer,
@@ -2907,6 +3056,24 @@
           <WrapText size={13} />
           <span class="hidden md:inline">Wrap</span>
         </button>
+
+        {#if mergeParents.length > 1}
+          <div class="gp-segmented" role="group" aria-label="Merge parent" data-testid="diff-merge-parents">
+            {#each mergeParents as parentId, i (parentId)}
+              {@const parentNum = i + 1}
+              <button
+                type="button"
+                onclick={() => repoStore.setCommitParentIndex(parentNum)}
+                aria-pressed={activeParentIndex === parentNum}
+                data-active={activeParentIndex === parentNum ? "true" : "false"}
+                title={`Diff against Parent ${parentNum} (${shortHash(parentId, 8)})`}
+                class="gp-seg-btn"
+              >
+                Parent {parentNum}
+              </button>
+            {/each}
+          </div>
+        {/if}
 
         <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
           <Checkbox
@@ -3492,7 +3659,7 @@
           class="gp-btn"
           data-variant="ghost"
           data-size="sm"
-          onclick={() => (commentComposer = null)}
+          onclick={() => void closeCommentComposer()}
         >
           Cancel
         </button>
@@ -3511,7 +3678,7 @@
             submitReviewComment();
           } else if (e.key === "Escape") {
             e.preventDefault();
-            commentComposer = null;
+            void closeCommentComposer();
           }
         }}
       ></textarea>
@@ -3613,7 +3780,7 @@
         </button>
         <button
           type="button"
-          onclick={openCommentForSelection}
+          onclick={() => void openCommentForSelection()}
           class="gp-btn"
           data-size="sm"
           data-testid="diff-selection-comment-btn"
@@ -3732,7 +3899,7 @@
             type="button"
             onclick={(e) => {
               e.stopPropagation();
-              openCommentForLine(index);
+              void openCommentForLine(index);
             }}
             onpointerdown={(e) => e.stopPropagation()}
             class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
@@ -3906,7 +4073,7 @@
           type="button"
           onclick={(e) => {
             e.stopPropagation();
-            openCommentForLine(index);
+            void openCommentForLine(index);
           }}
           onpointerdown={(e) => e.stopPropagation()}
           class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0

@@ -115,6 +115,8 @@ impl TraversalStop {
 #[derive(Debug, Clone)]
 pub struct TraversalResult {
     pub visited_nodes: BTreeSet<String>,
+    /// Shortest hop depth from `start_nodes` for each visited node (seeds are at depth 0).
+    pub node_depths: BTreeMap<String, usize>,
     pub traversed_edges: Vec<EdgeIdentity>,
     pub max_depth_reached: usize,
     /// Why the walk ended, if it ended early. See [`TraversalStop`].
@@ -329,6 +331,7 @@ pub fn traverse_graph_indexed<I: GraphIndex + ?Sized>(
 ) -> TraversalResult {
     let reverse = index.reverse();
     let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut node_depths: BTreeMap<&str, usize> = BTreeMap::new();
     let mut enqueued: BTreeSet<&str> = BTreeSet::new(); // G21: Separate enqueued tracking
     let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
     let mut traversed_edges = Vec::new();
@@ -355,6 +358,7 @@ pub fn traverse_graph_indexed<I: GraphIndex + ?Sized>(
         if !visited.insert(curr) {
             continue;
         }
+        node_depths.insert(curr, depth);
         max_depth_reached = max_depth_reached.max(depth);
         let neighbors = index.neighbors(curr);
         // Apply the same policy to the stop probe and the expansion. Reverse
@@ -455,6 +459,10 @@ pub fn traverse_graph_indexed<I: GraphIndex + ?Sized>(
     TraversalResult {
         stop,
         visited_nodes: visited.into_iter().map(str::to_string).collect(),
+        node_depths: node_depths
+            .into_iter()
+            .map(|(node, depth)| (node.to_string(), depth))
+            .collect(),
         traversed_edges,
         max_depth_reached,
     }

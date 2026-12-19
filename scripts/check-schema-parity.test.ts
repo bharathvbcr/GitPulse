@@ -7,6 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  CONTRACT_OWNERSHIP,
   SCHEMAS,
   SERVE_CONTRACT,
   SIDECAR_MANIFEST_GOLDEN,
@@ -15,14 +16,17 @@ import {
   gitpulseToolNames,
   jarvisPin,
   judge,
+  localChecksumsRow,
   manviPin,
   parseArgs,
   pinReading,
+  pinnedContractRow,
   protocolManifestReading,
   readSchemas,
   rustConstant,
   schemasAt,
   serverReading,
+  sharedContractRows,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
@@ -407,6 +411,59 @@ describe("contractRow", () => {
   });
 });
 
+describe("sharedContractRows and CONTRACT_OWNERSHIP", () => {
+  it("declares one canonical owner per shared contract and covers all required contracts", () => {
+    const byId = new Map(CONTRACT_OWNERSHIP.contracts.map((c) => [c.id, c]));
+    expect(byId.size).toBe(CONTRACT_OWNERSHIP.contracts.length);
+    expect(byId.get("serve.ops.schema.json")?.owner).toEqual({ repo: "Manvi", path: "contracts/serve.ops.schema.json" });
+    expect(byId.get("devmap.mcp.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "backend/contracts/devmap.mcp.schema.json" });
+    expect(byId.get("protocols/isolation/v1.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/isolation/v1.schema.json" });
+    expect(byId.get("protocols/test-paths/v1.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/test-paths/v1.json" });
+  });
+
+  it("reports match when all copies are byte-identical and stale for each drifted copy", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-contracts-"));
+    tempDirs.push(root);
+    const dc = path.join(root, "DevCouncil");
+    const manvi = path.join(root, "Manvi");
+    const gp = path.join(root, "GitPulse");
+    const checkouts = { DevCouncil: dc, Manvi: manvi, GitPulse: gp };
+    const write = (base: string, rel: string, body: string) => {
+      const full = path.join(base, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    };
+    for (const entry of CONTRACT_OWNERSHIP.contracts) {
+      const body = `canonical:${entry.id}\n`;
+      write(checkouts[entry.owner.repo], entry.owner.path, body);
+      for (const consumer of entry.consumers) {
+        write(checkouts[consumer.repo], consumer.path, body);
+      }
+    }
+    const clean = sharedContractRows(checkouts);
+    expect(clean.every((r) => r.verdict === "match")).toBe(true);
+
+    // Drift two copies (one in Manvi, one in GitPulse) and confirm both report stale.
+    write(manvi, "contracts/devmap.mcp.schema.json", "stale-manvi\n");
+    write(gp, "src-tauri/src/isolation/v1.schema.json", "stale-isolation\n");
+    const drifted = sharedContractRows(checkouts);
+    const staleReaders = drifted.filter((r) => r.verdict === "stale").map((r) => r.reader);
+    expect(staleReaders).toEqual([
+      "Manvi copy of DevCouncil devmap.mcp.schema.json",
+      "Waylode copy of DevCouncil protocols/isolation/v1.schema.json",
+    ]);
+    expect(summarize(drifted).ok).toBe(false);
+  });
+
+  it("reports absent (never match) when a sibling checkout is missing", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-absent-"));
+    tempDirs.push(root);
+    const rows = sharedContractRows({ DevCouncil: null, Manvi: null, GitPulse: root });
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.verdict === "absent")).toBe(true);
+  });
+});
+
 describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
   // Both checkouts point at directories that do not exist, so a run that is not
   // refused for the bound ends at "no DevCouncil checkout" without touching git.
@@ -474,6 +531,15 @@ pub const TOOL_NAMES: &[&str] = &[
 
   it("parses upstream's TOOLS table and skips commented entries", () => {
     expect(upstreamToolNames(UPSTREAM_SRC)).toEqual(["devmap_status", "devmap_search", "devmap_ask"]);
+  });
+  it("parses upstream's ToolDef table, whose entries carry nested slices", () => {
+    const toolDefs = `const TOOLS: &[ToolDef] = &[
+    ToolDef { name: "devmap_status", cmd: "status", narrowing_params: &["summary"], budget_note: None },
+    // ToolDef { name: "devmap_commented", cmd: "x", narrowing_params: &[] },
+    ToolDef { name: "devmap_search", cmd: "search", blurb: "a ] in a string", narrowing_params: &["budget", "paths"] },
+];
+pub const TOOL_NAMES: &[&str] = &[];`;
+    expect(upstreamToolNames(toolDefs)).toEqual(["devmap_status", "devmap_search"]);
   });
   it("parses GitPulse's TOOL_NAMES and skips doc comments", () => {
     expect(gitpulseToolNames(GITPULSE_SRC)).toEqual(["devmap_search", "devmap_status"]);
@@ -621,4 +687,52 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("pinnedContractRow and localChecksumsRow", () => {
+  it("reports stale when a consumer contract is unpinned or lags canonical producer", () => {
+    const consumer = mkdtempSync(path.join(tmpdir(), "waylode-pin-consumer-"));
+    const producer = mkdtempSync(path.join(tmpdir(), "waylode-pin-producer-"));
+    tempDirs.push(consumer, producer);
+
+    mkdirSync(path.join(consumer, "contracts"), { recursive: true });
+    mkdirSync(path.join(producer, "contracts"), { recursive: true });
+    writeFileSync(path.join(consumer, "contracts", "serve.ops.schema.json"), '{"v":1}\n');
+    writeFileSync(path.join(producer, "contracts", "serve.ops.schema.json"), '{"v":2}\n');
+
+    const unpinned = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: consumer,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: producer,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(unpinned.verdict).toBe("stale");
+    expect(unpinned.detail).toContain("not pinned");
+    expect(unpinned.detail).toContain("drifted from canonical");
+  });
+
+  it("reports absent when producer checkout is missing", () => {
+    const row = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: null,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(row.verdict).toBe("absent");
+  });
+
+  it("reports match for GitPulse's own contracts/CHECKSUMS coverage", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const row = localChecksumsRow(repoRoot);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("contract files verified");
+  });
 });

@@ -71,12 +71,36 @@ impl Store {
         "ask_fts_config",
     ];
 
+    /// The five FTS5 shadow tables backing `ask_body_fts` (schema v45), the
+    /// bounded symbol body-token BM25 seeding index. Checked and rebuilt
+    /// alongside `nodes_fts` and `ask_fts` when present.
+    pub(super) const ASK_BODY_FTS_SHADOW_TABLES: [&str; 5] = [
+        "ask_body_fts_data",
+        "ask_body_fts_idx",
+        "ask_body_fts_content",
+        "ask_body_fts_docsize",
+        "ask_body_fts_config",
+    ];
+
     /// Whether `conn`'s schema has the `ask_fts` index (schema v32 and later).
     pub(super) fn has_ask_fts(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         use rusqlite::OptionalExtension;
         Ok(conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether `conn`'s schema has the `ask_body_fts` index (schema v45 and later).
+    pub(super) fn has_ask_body_fts(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        use rusqlite::OptionalExtension;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ask_body_fts'",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -127,12 +151,25 @@ impl Store {
                 Err(error) => return Err(error),
             }
         }
+        let has_ask_body_fts = Self::has_ask_body_fts(conn)?;
+        if has_ask_body_fts {
+            match conn.query_row("SELECT COUNT(*) FROM ask_body_fts", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                Ok(_) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`ask_body_fts` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
+            }
+        }
 
         // 2. Verify B-tree structure, cell payloads, and overflow pages on each
         //    present shadow table using SQLite's targeted per-table integrity check.
         for table in Self::FTS_SHADOW_TABLES
             .iter()
             .chain(Self::ASK_FTS_SHADOW_TABLES.iter())
+            .chain(Self::ASK_BODY_FTS_SHADOW_TABLES.iter())
         {
             let present = conn
                 .query_row(
@@ -183,6 +220,9 @@ impl Store {
         let mut indexes = vec!["nodes_fts"];
         if has_ask_fts {
             indexes.push("ask_fts");
+        }
+        if has_ask_body_fts {
+            indexes.push("ask_body_fts");
         }
         for index in indexes {
             let vocab_probe = (|| -> rusqlite::Result<()> {

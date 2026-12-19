@@ -74,8 +74,9 @@ pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
 pub use blast::{
-    blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol, Owner,
-    SeedSymbol, TestSignal, UnattributedChange, UnattributedReason, DEFAULT_BLAST_DEPTH,
+    blast, AffectedTestFile, BlastReport, ImpactedFile, ImpactedModule, ImpactedSymbol,
+    NonSymbolKind, Owner, SeedSymbol, TestSignal, UnattributedChange, UnattributedReason,
+    DEFAULT_BLAST_DEPTH,
 };
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
@@ -153,6 +154,11 @@ impl BlobIdentity {
     }
 }
 
+/// Maximum number of candidate qualified IDs listed in
+/// [`Unavailable::SymptomAmbiguous`] before truncating with an `omitted` count.
+/// Kept aligned with `devmap_query::params::MAX_LISTED_ALTERNATIVES`.
+pub const MAX_LISTED_ALTERNATIVES: usize = 20;
+
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }
@@ -170,6 +176,15 @@ pub enum Unavailable {
     GraphEmpty { reason: String },
     /// The symptom named no symbol the graph knows.
     SymptomNotFound { symptom: String },
+    /// The symptom matched multiple distinct symbols; the caller must name one
+    /// by its exact qualified ID (`file::symbol`) rather than letting unrelated
+    /// namesakes be unioned.
+    SymptomAmbiguous {
+        symptom: String,
+        candidates: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        omitted: usize,
+    },
     /// `git` could not be run at all.
     GitUnavailable { reason: String },
     /// Blame was refused for one file, with the reason it was refused for.
@@ -286,6 +301,21 @@ impl Unavailable {
             }
             Unavailable::SymptomNotFound { symptom } => {
                 format!("`{symptom}` matched no symbol in the graph")
+            }
+            Unavailable::SymptomAmbiguous {
+                symptom,
+                candidates,
+                omitted,
+            } => {
+                let mut shown = candidates.clone();
+                if *omitted > 0 {
+                    shown.push(format!("… and {omitted} more"));
+                }
+                format!(
+                    "ambiguous symptom `{symptom}`; use an exact qualified ID (file::symbol); \
+                     candidates: {}",
+                    shown.join(", ")
+                )
             }
             Unavailable::GitUnavailable { reason } => format!("git could not be run: {reason}"),
             Unavailable::BlameRefused { path, reason } => {
@@ -426,6 +456,17 @@ fn bound_reason_bytes(text: &str, max_bytes: usize) -> String {
     format!("{prefix}{ELLIPSIS}")
 }
 
+/// A structured non-fatal diagnostic recorded during a multi-seed graph walk
+/// (such as known seeds with no inbound callers or unresolved-namesake
+/// candidates) that does not invalidate walk completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalkCaveat {
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_count: Option<usize>,
+}
+
 /// Whether a graph walk ran to completion, or stopped/degraded early with an
 /// optional bounded reason.
 ///
@@ -437,6 +478,15 @@ fn bound_reason_bytes(text: &str, max_bytes: usize) -> String {
 pub enum WalkCompleteness {
     /// The walk examined the full reachable set within the requested scope.
     Complete,
+    /// The walk completed within the requested scope, while recording
+    /// structured non-fatal per-seed caveats (such as known seeds with no
+    /// inbound callers or unresolved-namesake diagnostics).
+    CompleteWithCaveats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caveats: Vec<WalkCaveat>,
+    },
     /// The walk was partial or degraded. `reason` carries the bounded cause
     /// when known, or `None` when no specific cause was provided.
     Incomplete {
@@ -449,6 +499,20 @@ impl WalkCompleteness {
     /// Construct a complete walk result.
     pub fn complete() -> Self {
         Self::Complete
+    }
+
+    /// Construct a complete walk result carrying structured non-fatal caveats.
+    pub fn complete_with_caveats(reason: Option<String>, caveats: Vec<WalkCaveat>) -> Self {
+        if caveats.is_empty() && reason.is_none() {
+            return Self::Complete;
+        }
+        let bounded = reason
+            .map(|r| bound_reason_bytes(&r, MAX_WALK_INCOMPLETE_REASON_BYTES))
+            .filter(|r| !r.is_empty());
+        Self::CompleteWithCaveats {
+            reason: bounded,
+            caveats,
+        }
     }
 
     /// Construct an incomplete walk result with a bounded reason string.
@@ -465,29 +529,39 @@ impl WalkCompleteness {
         Self::Incomplete { reason: None }
     }
 
-    /// Returns `true` when the walk completed without gaps or caps.
+    /// Returns `true` when the walk completed without hard gaps or caps.
     pub fn is_complete(&self) -> bool {
-        matches!(self, Self::Complete)
+        matches!(self, Self::Complete | Self::CompleteWithCaveats { .. })
     }
 
     /// Returns `true` when the walk was partial or degraded.
     pub fn is_incomplete(&self) -> bool {
-        !self.is_complete()
+        matches!(self, Self::Incomplete { .. })
     }
 
-    /// Returns the specific incompleteness reason, if any.
+    /// Returns the specific incompleteness or caveat reason, if any.
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Complete => None,
-            Self::Incomplete { reason } => reason.as_deref(),
+            Self::CompleteWithCaveats { reason, .. } | Self::Incomplete { reason } => {
+                reason.as_deref()
+            }
         }
     }
 
-    /// Consumes `self` and returns the specific incompleteness reason, if any.
+    /// Consumes `self` and returns the specific incompleteness or caveat reason, if any.
     pub fn into_reason(self) -> Option<String> {
         match self {
             Self::Complete => None,
-            Self::Incomplete { reason } => reason,
+            Self::CompleteWithCaveats { reason, .. } | Self::Incomplete { reason } => reason,
+        }
+    }
+
+    /// Returns any structured non-fatal caveats attached to a complete walk.
+    pub fn caveats(&self) -> &[WalkCaveat] {
+        match self {
+            Self::CompleteWithCaveats { caveats, .. } => caveats.as_slice(),
+            Self::Complete | Self::Incomplete { .. } => &[],
         }
     }
 }
@@ -728,6 +802,10 @@ pub struct ConeEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuspectReport {
     pub symptom: String,
+    /// Exact qualified symbol ID(s) or file node(s) analyzed. Empty when the
+    /// analysis was refused before resolving a single target.
+    #[serde(default)]
+    pub resolved_targets: Vec<String>,
     /// Ranked most-suspect first.
     pub suspects: Vec<Suspect>,
     /// How many symbols the cone held, and how many of them were blamed.
@@ -757,12 +835,19 @@ impl SuspectReport {
         let complete = unavailable.is_empty();
         Self {
             symptom,
+            resolved_targets: Vec::new(),
             suspects,
             cone_size,
             blamed_symbols,
             unavailable,
             complete,
         }
+    }
+
+    /// Attach the exact resolved target or file node analyzed by this report.
+    pub fn with_resolved_targets(mut self, resolved_targets: Vec<String>) -> Self {
+        self.resolved_targets = resolved_targets;
+        self
     }
 
     /// An empty answer that says why it is empty, for the cases where the

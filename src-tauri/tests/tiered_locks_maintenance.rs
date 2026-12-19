@@ -126,7 +126,7 @@ fn linked_worktrees_stage_and_commit_concurrently_while_common_lock_is_held() {
     // All worktree-local operations finished while `_common_guard` was still held!
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < common::env::coverage_relaxed(Duration::from_secs(30)),
         "worktree-local ops took too long ({elapsed:?})"
     );
     drop(_common_guard);
@@ -330,10 +330,9 @@ fn select_tasks_respects_thresholds() {
 }
 
 #[test]
-fn conditional_fsmonitor_pin_matches_apple_git_flag() {
-    assert!(should_pin_fsmonitor_false(&["status", "-u"], true));
-    assert!(!should_pin_fsmonitor_false(&["status", "-u"], false));
-    assert!(!should_pin_fsmonitor_false(&["config", "--list"], true));
-    assert!(!should_pin_fsmonitor_false(&["version"], true));
-    assert!(!should_pin_fsmonitor_false(&["--version"], true));
+fn fsmonitor_pin_covers_every_git_but_config_and_version() {
+    assert!(should_pin_fsmonitor_false(&["status", "-u"]));
+    assert!(!should_pin_fsmonitor_false(&["config", "--list"]));
+    assert!(!should_pin_fsmonitor_false(&["version"]));
+    assert!(!should_pin_fsmonitor_false(&["--version"]));
 }

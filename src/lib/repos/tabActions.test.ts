@@ -433,3 +433,259 @@ describe("revoking trust says what it does for the repository's scope", () => {
     expect(harness.getInternal().workspace.tabs).toHaveLength(1);
   });
 });
+
+describe("deferred background-tab hydration on restoreWorkspace", () => {
+  function memoryStorage(): {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+    removeItem(key: string): void;
+  } {
+    const map = new Map<string, string>();
+    return {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => map.set(key, value),
+      removeItem: (key) => map.delete(key),
+    };
+  }
+
+  async function buildRestoreHarness(
+    tabPaths: readonly string[],
+    activePath: string,
+    opts: {
+      hydrateImpl?: (id: string, path: string, generation: number) => Promise<void>;
+      acquireWatchImpl?: (id: string, path: string, active: boolean) => Promise<void>;
+    } = {},
+  ) {
+    const { savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: tabPaths.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath,
+      recents: [...tabPaths],
+      lastClosed: [],
+    });
+
+    let internal: InternalState = {
+      workspace: emptyWorkspace(),
+      sessions: {},
+      workspaceError: null,
+    };
+    const sessionBook = createSessionBook((a, b) => sameRepo(a, b, OPTIONS));
+    let openEpoch = 0;
+    const hydrateCalls: string[] = [];
+    const watchCalls: string[] = [];
+
+    const actions = createTabActions({
+      invoke: (async () => null) as never,
+      storage,
+      options: OPTIONS,
+      graph: { showRepo: vi.fn(), loadGraph: vi.fn(async () => {}), evict: vi.fn() },
+      terminals: { countFor: () => 0 },
+      projection: createProjectionCache(),
+      sessionBook,
+      commitDrafts: createCommitDraftStore(),
+      watchCoordinator: {
+        noteTabActivated: vi.fn(async () => {}),
+        admitWatch: vi.fn(() => ({ admitted: true, evicted: null })),
+        hasWatch: vi.fn(() => true),
+        acquireWatch: vi.fn(async (id: string, path: string, active: boolean) => {
+          watchCalls.push(path);
+          if (opts.acquireWatchImpl) {
+            await opts.acquireWatchImpl(id, path, active);
+          }
+        }),
+        unwatch: vi.fn(async () => {}),
+        refreshOwedFor: vi.fn(() => false),
+        onActivated: vi.fn(),
+      },
+      hydration: {
+        resolvePath: vi.fn(async (p: string) => ({
+          path: p,
+          name: p,
+          is_bare: false,
+          common_dir: null,
+        })),
+        resolvedFields: vi.fn((_id, r) => ({
+          path: r.path,
+          name: r.name,
+          isBare: r.is_bare,
+          commonDir: r.common_dir ?? null,
+        })),
+        snapshotIsFresh: vi.fn(() => false),
+        hydrate: vi.fn(async (id: string, path: string, generation: number) => {
+          hydrateCalls.push(path);
+          if (opts.hydrateImpl) {
+            await opts.hydrateImpl(id, path, generation);
+          }
+          const live = internal.sessions[id];
+          if (live && live.generation === generation) {
+            internal = {
+              ...internal,
+              sessions: {
+                ...internal.sessions,
+                [id]: { ...live, hasHydrated: true, isLoading: false },
+              },
+            };
+          }
+        }),
+      },
+      statusPoller: {
+        ensure: vi.fn(),
+        stop: vi.fn(),
+        rearm: vi.fn(),
+        resetDuration: vi.fn(),
+      },
+      getInternal: () => internal,
+      setWorkspaceError: (workspaceError) => {
+        internal = { ...internal, workspaceError };
+      },
+      setSessions: (sessions) => {
+        internal = { ...internal, sessions };
+      },
+      replaceWorkspace: (workspace) => {
+        internal = { ...internal, workspace };
+      },
+      putSession: (session) => {
+        internal = {
+          ...internal,
+          sessions: { ...internal.sessions, [session.id]: session },
+        };
+      },
+      activeSession: () => {
+        const id = internal.workspace.activeId;
+        return id ? internal.sessions[id] : undefined;
+      },
+      applyToSession: (id, generation, patchOrFn) => {
+        const live = internal.sessions[id];
+        if (!live || live.generation !== generation) return false;
+        const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
+        internal = {
+          ...internal,
+          sessions: { ...internal.sessions, [id]: { ...live, ...patch } },
+        };
+        return true;
+      },
+      bumped: (session: RepoSession) => ({
+        ...session,
+        generation: session.generation + 1,
+        statsPending: false,
+      }),
+      resolveTarget: () => null,
+      syncFilterFromSession: vi.fn(),
+      revealGraph: vi.fn(),
+      publish: vi.fn(),
+      holdPublish: () => () => {},
+      commitEdit: vi.fn(),
+      flushPersist: vi.fn(),
+      suspendPersist: () => () => {},
+      resetLoadedWorkspace: () => {},
+      getOpenEpoch: () => openEpoch,
+      bumpOpenEpoch: () => ++openEpoch,
+      setError: vi.fn(),
+      forgetRepository: vi.fn(),
+    });
+
+    return { actions, getInternal: () => internal, hydrateCalls, watchCalls };
+  }
+
+  it("resolves restoreWorkspace right after the active tab while background hydration promises stay unresolved", async () => {
+    const bgResolvers: Array<() => void> = [];
+    const h = await buildRestoreHarness(
+      ["/repo/active", "/repo/bg-1", "/repo/bg-2", "/repo/bg-3"],
+      "/repo/active",
+      {
+        hydrateImpl: async (_id, path) => {
+          if (path === "/repo/active") return;
+          await new Promise<void>((resolve) => {
+            bgResolvers.push(resolve);
+          });
+        },
+      },
+    );
+
+    await h.actions.restoreWorkspace();
+
+    // Only the active tab hydrated before restoreWorkspace resolved.
+    expect(h.hydrateCalls).toEqual(["/repo/active"]);
+    expect(h.watchCalls).toEqual(["/repo/active"]);
+    expect(h.getInternal().workspace.tabs).toHaveLength(4);
+
+    // Start post-ready background hydration; background promises remain pending until released.
+    const bgWork = h.actions.hydrateBackgroundTabs();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(bgResolvers).toHaveLength(3);
+    for (const release of bgResolvers) release();
+    await bgWork;
+    expect(new Set(h.hydrateCalls)).toEqual(
+      new Set(["/repo/active", "/repo/bg-1", "/repo/bg-2", "/repo/bg-3"]),
+    );
+  });
+
+  it("bounds background hydration concurrency to DEFAULT_FAN_OUT", async () => {
+    const { DEFAULT_FAN_OUT } = await import("../async/pool");
+    let inFlight = 0;
+    let peak = 0;
+    const paths = Array.from({ length: 10 }, (_, i) => `/repo/t${i}`);
+    const h = await buildRestoreHarness(paths, paths[0], {
+      hydrateImpl: async (_id, path) => {
+        if (path === paths[0]) return;
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+      },
+    });
+
+    await h.actions.restoreWorkspace();
+    await h.actions.hydrateBackgroundTabs();
+
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(DEFAULT_FAN_OUT);
+    expect(h.hydrateCalls).toHaveLength(paths.length);
+  });
+
+  it("promotes an unhydrated background tab immediately on switch with zero duplicate IPCs", async () => {
+    const h = await buildRestoreHarness(
+      ["/repo/active", "/repo/bg-1", "/repo/bg-2"],
+      "/repo/active",
+    );
+
+    await h.actions.restoreWorkspace();
+    expect(h.hydrateCalls).toEqual(["/repo/active"]);
+
+    // User immediately clicks /repo/bg-1 before post-ready background hydration starts.
+    const bg1Id = h.getInternal().workspace.tabs.find((t) => t.path === "/repo/bg-1")!.id;
+    await h.actions.activateTab(bg1Id);
+    expect(h.hydrateCalls).toEqual(["/repo/active", "/repo/bg-1"]);
+
+    // Post-ready background hydration runs later and must NOT re-hydrate /repo/bg-1.
+    await h.actions.hydrateBackgroundTabs();
+    expect(h.hydrateCalls.filter((p) => p === "/repo/bg-1")).toHaveLength(1);
+    expect(h.watchCalls.filter((p) => p === "/repo/bg-1")).toHaveLength(1);
+    expect(h.hydrateCalls.filter((p) => p === "/repo/bg-2")).toHaveLength(1);
+  });
+
+  it("cancels queued background hydration when a background tab is closed", async () => {
+    const h = await buildRestoreHarness(
+      ["/repo/active", "/repo/bg-1", "/repo/bg-2"],
+      "/repo/active",
+    );
+
+    await h.actions.restoreWorkspace();
+    const bg1Id = h.getInternal().workspace.tabs.find((t) => t.path === "/repo/bg-1")!.id;
+    await h.actions.closeTab(bg1Id);
+
+    await h.actions.hydrateBackgroundTabs();
+    expect(h.hydrateCalls).not.toContain("/repo/bg-1");
+    expect(h.watchCalls).not.toContain("/repo/bg-1");
+    expect(h.hydrateCalls).toContain("/repo/bg-2");
+  });
+});

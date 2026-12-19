@@ -96,6 +96,43 @@ pub enum ResolutionAvailability {
     Unavailable { reason: String },
 }
 
+/// Diff-scoping mode for `--since <REV>` queries across `dead`, `clones`, and
+/// `diagnostics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaMode {
+    /// Scope findings to files changed in `<since>..HEAD` (legacy findings in
+    /// touched files are still included).
+    Touched,
+    /// Compare HEAD generation against the persisted generation for `<since>`
+    /// and report only newly introduced or expanded regressions.
+    Delta,
+}
+
+/// Provenance and completeness disclosure for `--since` / `--delta` queries.
+///
+/// When `delta_incomplete` is `Some`, callers must fail closed rather than
+/// treating an empty finding list as a clean pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaBasis {
+    /// Requested `--since` revision expression.
+    pub since: String,
+    /// Active diff mode (`touched` or `delta`).
+    pub mode: DeltaMode,
+    /// Resolved commit SHA for `since`, when git resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    /// Persisted generation ID matching `base_sha`, when present in the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_generation_id: Option<u32>,
+    /// Persisted generation ID of HEAD (current snapshot), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_generation_id: Option<u32>,
+    /// Structured reason when delta comparison could not complete (fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_incomplete: Option<String>,
+}
+
 /// Whole-tree source freshness attached to a query envelope.
 ///
 /// Status is the surface that *runs* the check. Queries carry the last
@@ -165,6 +202,12 @@ impl PartialEq for SourceFreshness {
 }
 
 impl Eq for SourceFreshness {}
+
+impl Default for SourceFreshness {
+    fn default() -> Self {
+        Self::unverified("source freshness was not checked")
+    }
+}
 
 impl SourceFreshness {
     pub fn unverified(reason: impl Into<String>) -> Self {
@@ -334,6 +377,11 @@ pub struct Response<T> {
     /// see [`Self::unwired_incomplete`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_candidates: Option<Vec<String>>,
+    /// Per-file unwired candidates with calibrated confidence and provenance
+    /// reason (`direct_zero_inbound`, `peeled_dead_chain`, or
+    /// `isolated_import_cycle`). Filtered identically to [`Self::unwired_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates_detailed: Option<Vec<devmap_analyze::UnwiredCandidate>>,
     /// Coverage / exclusion counts for [`Self::unwired_candidates`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
@@ -387,6 +435,10 @@ pub struct Response<T> {
     /// byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_accounting: Option<crate::access::AccessAccounting>,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    /// Omitted when `None` so non-delta envelopes stay byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 impl<T> Response<T> {
@@ -520,7 +572,9 @@ pub fn is_content_bearing_path(path: &str) -> bool {
 }
 
 /// Distinct target names an `impact` answer looks up in the ledger.
-pub const MAX_NAMESAKE_NAMES: usize = 8;
+/// Matches `MAX_RADIUS_LEDGER_KEYS` so multi-seed commits are batched without
+/// truncating at 8 seeds.
+pub const MAX_NAMESAKE_NAMES: usize = 512;
 /// Ledger rows read per name. A generic name (`get`, `run`) matches thousands;
 /// the cap keeps the answer bounded and `truncated` says it bit.
 pub const MAX_NAMESAKE_SITES_PER_NAME: usize = 50;
@@ -703,10 +757,23 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Number of LSH band buckets skipped because they exceeded `MAX_LSH_BUCKET` (256).
+    #[serde(default)]
+    pub lsh_buckets_skipped: usize,
+    /// Number of distinct candidates belonging to at least one skipped LSH bucket.
+    #[serde(default)]
+    pub lsh_candidates_affected: usize,
+    /// True when at least one LSH bucket exceeded `MAX_LSH_BUCKET` (256).
+    #[serde(default)]
+    pub lsh_incomplete: bool,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 /// A bloat-diagnostics report (oversized symbols and god files) with explicit
-/// measurement denominators so unmeasured files never read as clean.
+/// measurement denominators and churn provenance so unmeasured files never read
+/// as clean.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatReport {
     pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
@@ -716,6 +783,9 @@ pub struct BloatReport {
     pub unmeasured_symbols: usize,
     pub total_files: usize,
     pub unmeasured_files: usize,
+    pub churn_computed: bool,
+    pub churn_unavailable_reason: String,
+    pub churn_truncated: bool,
 }
 
 /// Which section of [`GraphIntelReport`] a caller asked for.
@@ -797,11 +867,18 @@ pub struct DiagnosticsReport {
     pub unwired: UnwiredReport,
     pub clones: CloneReport,
     pub graph_intel: DiagnosticsGraphIntel,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolHit {
     pub symbol_name: String,
+    /// Exact canonical symbol node ID (`file::symbol`, including type-owned
+    /// methods such as `file::Thing.method`) copied from `StoredSymbol`.
+    #[serde(default)]
+    pub qualified_name: String,
     pub file_path: String,
     pub kind: String,
     pub span: (u32, u32),
@@ -873,6 +950,31 @@ pub struct BlastLayer {
     pub dispatch: Vec<String>,
 }
 
+/// Deterministic pagination cursor for stepping through [`BlastRadius`] depth
+/// bands without skipping or duplicating symbols.
+///
+/// Binds pagination to a specific store `generation_id` (when known) so a
+/// generation change between page requests fails closed rather than mixing
+/// snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastBandCursor {
+    /// 1-based depth band to resume from.
+    pub depth: usize,
+    /// Exclusive lower bound: resume strictly after this symbol within `depth`.
+    /// `None` starts at the beginning of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_symbol: Option<String>,
+    /// Maximum number of symbols to include per band on this page.
+    /// Defaults to `BLAST_LAYER_NODE_SAMPLE` (50) when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<usize>,
+    /// Store generation ID that produced this cursor. When present on an
+    /// incoming cursor and the current store generation differs, paginated
+    /// queries fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+}
+
 /// What an inbound walk from a set of seeds reaches, banded by distance.
 ///
 /// Distance is the point of the shape: "42 symbols are affected" is far less
@@ -902,6 +1004,16 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Exact count of reached symbols remaining beyond this response across all
+    /// depth bands (due to per-band page limit or token budget). Zero, and
+    /// absent from JSON, when no further symbols remain.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub nodes_omitted: u32,
+    /// Deterministic cursor to fetch the next page of blast-band symbols, or
+    /// `None` when no further symbols remain (or when the budget could not fit
+    /// any symbol on this page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<BlastBandCursor>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.
@@ -931,6 +1043,48 @@ pub struct LayeredImpact {
     pub edges: Response<ResolvedEdge>,
     /// The same walk, banded by distance from the seeds.
     pub blast_radius: BlastRadius,
+}
+
+/// One unsampled distance band from an inbound blast walk.
+///
+/// Unlike [`BlastLayer`], `members` is never sliced to `BLAST_LAYER_NODE_SAMPLE`
+/// or trimmed to a token budget, so programmatic consumers such as regression
+/// analysis see every symbol reached by the walk.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastBand {
+    pub depth: usize,
+    /// Every `(symbol, file)` pair first reached at `depth`, in deterministic order.
+    pub members: std::collections::BTreeSet<(String, String)>,
+    /// Per-symbol path confidence for every symbol in this band, in `0.0..=1.0`.
+    pub node_confidences: BTreeMap<String, f32>,
+    /// Weakest edge confidence that reached this band, or `None` if empty.
+    pub lowest_confidence: Option<f32>,
+    /// Exact count of distinct symbols first reached at this depth.
+    pub node_count: u32,
+}
+
+/// Complete, unsampled result of a multi-seed inbound blast walk.
+///
+/// Mirrors the internal `BlastWalk` used by `affected_tests_inner`, plus the
+/// unresolved-namesake and failed-parse honesty notes that `impact_layered_many`
+/// attaches.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastWalk {
+    /// Resolved `(symbol, file)` start pairs the walk seeded from.
+    pub seeds: Vec<(String, String)>,
+    /// Targets that matched no indexed traversal start.
+    pub unmatched_targets: Vec<String>,
+    /// Every distance band in ascending depth order, unsampled and unbudgeted.
+    pub bands: Vec<UnsampledBlastBand>,
+    /// Distinct nodes reached across all bands, excluding the seeds themselves.
+    pub total_impacted: u32,
+    /// Availability of the walk (`Unavailable` when no targets were given, no
+    /// persisted generation exists, or no target matched a traversal start).
+    pub resolution: ResolutionAvailability,
+    /// Combined fail-closed incompleteness reason: walk caps (`max_depth`,
+    /// `TRAVERSAL_MAX_NODES`, `starts_dropped`), partial unmatched targets,
+    /// coverage gaps, unresolved namesakes, and failed parses.
+    pub walk_incomplete: Option<String>,
 }
 
 /// One matched definition, with its source and both call-graph directions.

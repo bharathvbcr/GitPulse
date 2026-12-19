@@ -256,13 +256,6 @@ pub fn verbs_compatible(route_verb: &str, fetch_verb: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 struct SitePatterns {
-    fetch_open: Regex,
-    fetch_method: Regex,
-    verbed: Regex,
-    wrapper_open: Regex,
-    resp_var: Regex,
-    json_var: Regex,
-    destructure: Regex,
     ts_return: Regex,
     ts_key: Regex,
 }
@@ -270,39 +263,10 @@ struct SitePatterns {
 fn patterns() -> &'static SitePatterns {
     static P: std::sync::OnceLock<SitePatterns> = std::sync::OnceLock::new();
     P.get_or_init(|| SitePatterns {
-        // The open paren of a `fetch(` call, not its argument: the URL and the
-        // `{ method: 'POST' }` that follows it are both read from the call's own
-        // text, which may run over several lines.
-        fetch_open: Regex::new(r"(?i)\bfetch\s*\(").unwrap(),
-        fetch_method: Regex::new(r#"(?i)\bmethod\s*:\s*(?:(['"`])(\w+)['"`])?"#).unwrap(),
-        // `apiClient.get(`, `this.http.post<T>(`, `client.delete(`: a wrapper
-        // over fetch/axios named like an HTTP client. Named, not any receiver:
-        // `router.get('/x', handler)` *declares* a route and `cache.get(key)` is
-        // no request, and both would be read as consumers.
-        wrapper_open: Regex::new(
-            r"(?i)\b([\w$]*(?:client|api|http|fetcher|requester|request|ky|got|superagent)[\w$]*)\s*\.\s*(get|post|put|patch|delete)\s*(?:<[^()]*>)?\s*\(",
-        )
-        .unwrap(),
-        // One pattern for axios/requests/httpx rather than three that differ
-        // only in the library name.
-        verbed: Regex::new(
-            r#"(?i)\b(?:axios(?:\.default)?|requests|httpx)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]"#,
-        )
-        .unwrap(),
-        resp_var: Regex::new(
-            r"(?i)(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(?:fetch|axios|requests|httpx)",
-        )
-        .unwrap(),
-        json_var: Regex::new(r"(?i)(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\.json\s*\(")
-            .unwrap(),
-        destructure: Regex::new(r"(?i)const\s*\{\s*([^}]+)\s*\}\s*=\s*(?:await\s+)?").unwrap(),
         ts_return: Regex::new(r"(?s)return\s*\{([^}]+)\}").unwrap(),
         ts_key: Regex::new(r#"['"]?(\w+)['"]?\s*:"#).unwrap(),
     })
 }
-
-/// Lines of context read after a call site when looking for the response keys.
-const SCAN_WINDOW: usize = 40;
 
 #[derive(Debug, Clone)]
 struct Site {
@@ -362,7 +326,6 @@ fn scan_sites_for_files(
     budget: &ScanBudget,
     retain_sources: Option<&BTreeSet<&str>>,
 ) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
-    let pat = patterns();
     let mut report = ScanReport {
         files_eligible: files.len(),
         ..Default::default()
@@ -406,63 +369,30 @@ fn scan_sites_for_files(
         };
         report.files_read += 1;
         report.source_bytes_read += text.len() as u64;
-        let lines: Vec<&str> = text.lines().collect();
-
-        for (index, line) in lines.iter().enumerate() {
-            // Every client call pattern (`fetch(`, `axios.get(`, `client.get(`)
-            // requires an opening parenthesis on the call line.
-            if !line.contains('(') {
-                continue;
-            }
-            let mut found: Vec<(String, String)> = Vec::new();
-            let mut unreadable = 0usize;
-            for open in pat.fetch_open.find_iter(line) {
-                let call = call_text(&lines, index, open.end());
-                match first_string_argument(&call) {
-                    Some((url, rest)) => {
-                        found.push((url, fetch_verb(&rest)));
-                    }
-                    None => unreadable += 1,
-                }
-            }
-            for caps in pat.verbed.captures_iter(line) {
-                found.push((caps[2].to_string(), caps[1].to_ascii_uppercase()));
-            }
-            for caps in pat.wrapper_open.captures_iter(line) {
-                let whole = caps.get(0).expect("group 0");
-                if pat.verbed.is_match(&line[whole.start()..]) {
-                    // Already read as axios / requests / httpx above.
-                    continue;
-                }
-                let call = call_text(&lines, index, whole.end());
-                match first_string_argument(&call) {
-                    // Only a URL-shaped literal is a request: `config.get('timeout')`
-                    // on a receiver that merely contains `api` is not one.
-                    Some((url, _))
-                        if url.starts_with('/') || url.contains("://") || url.starts_with("${") =>
-                    {
-                        found.push((url, caps[2].to_ascii_uppercase()));
-                    }
-                    Some(_) => {}
-                    None => unreadable += 1,
-                }
-            }
-            if unreadable > 0 {
-                report.sites_unreadable_shape += unreadable;
+        let scanned = devmap_extract::route_sites::scan_source(&text);
+        for row in scanned.rows {
+            if row.unreadable_count > 0 && row.url.is_empty() {
+                report.sites_unreadable_shape += row.unreadable_count;
                 if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
                     report
                         .unreadable_shape_examples
-                        .push(format!("{rel}:{}", index + 1));
+                        .push(format!("{rel}:{}", row.line));
                 }
+                continue;
             }
-            for (url, verb) in found {
-                report.sites_found += 1;
-                if sites.len() >= budget.max_sites.min(2_000) {
-                    report.sites_dropped_budget += 1;
-                    continue;
-                }
-                sites.push(build_site(rel, index + 1, &url, &verb, &lines));
+            report.sites_found += 1;
+            if sites.len() >= budget.max_sites.min(2_000) {
+                report.sites_dropped_budget += 1;
+                continue;
             }
+            sites.push(Site {
+                path: rel.clone(),
+                line: row.line,
+                url: row.url,
+                verb: row.verb,
+                response_var: row.response_var,
+                accessed_keys: row.accessed_keys,
+            });
         }
         if retain_sources.is_none_or(|keep| keep.contains(rel.as_str())) {
             sources.insert(rel.clone(), text);
@@ -471,172 +401,31 @@ fn scan_sites_for_files(
     (sites, report, sources)
 }
 
-/// Longest a call's text is followed: lines and bytes. A request's arguments
-/// are a few lines; a runaway paren is a minified bundle or a string with an
-/// unbalanced bracket in it.
-const CALL_TEXT_LINES: usize = 12;
-const CALL_TEXT_BYTES: usize = 2_048;
-
-/// The text of a call from just after its open paren to the matching close,
-/// read across lines. Brackets inside string literals do not count; an
-/// unterminated call is cut at the bounds above, and what was read is returned.
-fn call_text(lines: &[&str], line_index: usize, column: usize) -> String {
-    let mut text = String::new();
-    let mut depth = 1usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (offset, line) in lines
-        .iter()
-        .enumerate()
-        .skip(line_index)
-        .take(CALL_TEXT_LINES)
-    {
-        let from = if offset == line_index { column } else { 0 };
-        for character in line.get(from..).unwrap_or("").chars() {
-            if text.len() >= CALL_TEXT_BYTES {
-                return text;
-            }
-            match quote {
-                Some(open) => {
-                    if escaped {
-                        escaped = false;
-                    } else if character == '\\' {
-                        escaped = true;
-                    } else if character == open {
-                        quote = None;
-                    }
-                }
-                None => match character {
-                    '\'' | '"' | '`' => quote = Some(character),
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return text;
-                        }
-                    }
-                    _ => {}
-                },
-            }
-            text.push(character);
-        }
-        text.push('\n');
-    }
-    text
-}
-
-/// The leading string literal of a call's arguments and the text after it:
-/// `('/api/papers?q=1', { method: 'POST' })` -> (`/api/papers?q=1`,
-/// `, { method: 'POST' }`). `None` when the first argument is not a literal —
-/// a variable, a call, a concatenation — which is a URL this scan cannot read.
-///
-/// A literal that is only the start of an expression (`'/api/' + id`) is read
-/// as the literal alone: its leading path is what route matching uses, and the
-/// parameter normalisation treats the rest as a wildcard segment.
-fn first_string_argument(call: &str) -> Option<(String, String)> {
-    let trimmed = call.trim_start();
-    let quote = trimmed
-        .chars()
-        .next()
-        .filter(|c| matches!(c, '\'' | '"' | '`'))?;
-    let body = &trimmed[1..];
-    let mut end = None;
-    let mut escaped = false;
-    for (index, character) in body.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if character == quote {
-            end = Some(index);
+fn read_handler_sources(
+    root: &Path,
+    handler_paths: &BTreeSet<&str>,
+    budget: &ScanBudget,
+    report: &mut ScanReport,
+) -> BTreeMap<String, String> {
+    let mut sources = BTreeMap::new();
+    let mut remaining = HANDLER_BYTES_LIMIT;
+    let file_limit = budget.max_file_bytes.min(devmap_extract::MAX_SOURCE_BYTES);
+    for path in handler_paths {
+        if budget.cancel.check().is_err() {
+            report.cancelled = true;
             break;
         }
-    }
-    let end = end?;
-    let url = body[..end].trim().to_string();
-    (!url.is_empty()).then(|| (url, body[end + 1..].to_string()))
-}
-
-/// The verb a `fetch` options object states: `{ method: 'POST' }` is `POST`,
-/// no `method` key is the default `GET`, and a `method` that is not a literal
-/// (`method: verb`) is `ANY` — it was written and cannot be read, which is not
-/// the same claim as "GET".
-fn fetch_verb(after_url: &str) -> String {
-    match patterns().fetch_method.captures(after_url) {
-        None => "GET".to_string(),
-        Some(caps) => match caps.get(2) {
-            Some(verb) => verb.as_str().to_ascii_uppercase(),
-            None => "ANY".to_string(),
-        },
-    }
-}
-
-fn build_site(path: &str, line: usize, url: &str, verb: &str, lines: &[&str]) -> Site {
-    let pat = patterns();
-    let end = (line - 1 + SCAN_WINDOW).min(lines.len());
-    let window = &lines[line - 1..end];
-
-    let mut response_var = String::new();
-    for text in window {
-        if let Some(caps) = pat.resp_var.captures(text) {
-            response_var = caps[1].to_string();
+        if remaining == 0 {
             break;
         }
-    }
-    let mut data_var = response_var.clone();
-    for text in window {
-        if let Some(caps) = pat.json_var.captures(text) {
-            if response_var.is_empty() || caps[2] == response_var {
-                data_var = caps[1].to_string();
-                break;
-            }
+        if let Ok(text) =
+            devmap_extract::safe_fs::read_repo_source(Some(root), path, file_limit.min(remaining))
+        {
+            remaining = remaining.saturating_sub(text.len() as u64);
+            sources.insert((*path).to_string(), text);
         }
     }
-    let var = if data_var.is_empty() {
-        response_var.clone()
-    } else {
-        data_var
-    };
-    Site {
-        path: path.to_string(),
-        line,
-        url: url.trim().to_string(),
-        verb: verb.to_string(),
-        accessed_keys: consumer_keys(window, &var),
-        response_var: var,
-    }
-}
-
-/// Keys a consumer reads off the response, by any of the three spellings.
-fn consumer_keys(window: &[&str], response_var: &str) -> Vec<String> {
-    let pat = patterns();
-    let text = window.join("\n");
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-
-    if !response_var.is_empty() {
-        let quoted = regex::escape(response_var);
-        // Built per call because the variable name is data. Anchored on a word
-        // boundary so `data` does not match `metadata`.
-        if let Ok(dot) = Regex::new(&format!(r"\b{quoted}\.(\w+)")) {
-            for caps in dot.captures_iter(&text) {
-                keys.insert(caps[1].to_string());
-            }
-        }
-        if let Ok(bracket) = Regex::new(&format!(r#"\b{quoted}\s*\[\s*['"](\w+)['"]\s*\]"#)) {
-            for caps in bracket.captures_iter(&text) {
-                keys.insert(caps[1].to_string());
-            }
-        }
-    }
-    for caps in pat.destructure.captures_iter(&text) {
-        for part in caps[1].split(',') {
-            let name = part.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                keys.insert(name.to_string());
-            }
-        }
-    }
-    keys.into_iter().collect()
+    sources
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,9 +1585,66 @@ pub fn route_map_from_store(
         .filter(|p| !p.is_empty())
         .collect();
 
-    let indexed_files = store.latest_indexed_file_paths()?;
-    let (sites, mut report, sources) =
-        scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths));
+    // The indexed sites are what a scan of every eligible file found at build
+    // time. A caller who narrowed the file budget below the default and below
+    // the eligible count (`--max-files`) asked for a cut-short scan, so it gets
+    // the live, budgeted one and an answer that reports itself as incomplete
+    // rather than borrowing the build's complete one. At the default budget the
+    // indexed sites stand, including on a repository past the default cap.
+    let caller_narrowed_scan = |files_eligible: usize| {
+        budget.max_files < ScanBudget::default().max_files && budget.max_files < files_eligible
+    };
+    let indexed = store
+        .latest_route_sites_until(&mut || budget.cancel.check().is_err())?
+        .filter(|indexed| !caller_narrowed_scan(indexed.files_eligible));
+    let (sites, mut report, sources) = match indexed {
+        Some(indexed) => {
+            let mut report = ScanReport {
+                files_eligible: indexed.files_eligible,
+                files_attempted: indexed.files_eligible,
+                files_read: indexed.files_eligible,
+                source_bytes_read: indexed.source_bytes_read,
+                ..Default::default()
+            };
+            let mut sites = Vec::new();
+            for row in indexed.rows {
+                if row.unreadable_count > 0 && row.url.is_empty() {
+                    report.sites_unreadable_shape += row.unreadable_count;
+                    if report.unreadable_shape_examples.len() < UNREADABLE_EXAMPLES {
+                        report
+                            .unreadable_shape_examples
+                            .push(format!("{}:{}", row.path, row.line));
+                    }
+                    continue;
+                }
+                report.sites_found += 1;
+                if sites.len() >= budget.max_sites.min(2_000) {
+                    report.sites_dropped_budget += 1;
+                    continue;
+                }
+                let accessed_keys: Vec<String> =
+                    serde_json::from_str(&row.keys_json).unwrap_or_default();
+                sites.push(Site {
+                    path: row.path,
+                    line: row.line,
+                    url: row.url,
+                    verb: row.verb,
+                    response_var: row.response_var,
+                    accessed_keys,
+                });
+            }
+            let sources = read_handler_sources(root, &handler_paths, budget, &mut report);
+            (sites, report, sources)
+        }
+        None if budget.cancel.check().is_err() => {
+            budget.cancel.check()?;
+            unreachable!("cancel.check() just returned Err");
+        }
+        None => {
+            let indexed_files = store.latest_indexed_file_paths()?;
+            scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths))
+        }
+    };
 
     let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
     let mut handler_cache = BTreeMap::new();

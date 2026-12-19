@@ -517,7 +517,7 @@ fn probe_ptyd(_config: &DaemonConfig) -> PtydAvailability {
 }
 
 fn sample_pressure_summary(default_repo: Option<&Path>) -> HostPressureSummary {
-    if let Some(cfg_dir) = crate::tool_config::default_config_dir() {
+    if let Some(cfg_dir) = crate::path_layout::state_dir() {
         let snap_path = cfg_dir.join(sysload::SNAPSHOT_FILE_NAME);
         if let Ok(snap) = sysload::read(&snap_path) {
             return HostPressureSummary {

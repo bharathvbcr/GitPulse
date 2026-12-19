@@ -640,7 +640,20 @@ pub(super) fn js_factory_returned_object<'tree>(
                         .named_child(0)
                         .map(js_unwrap_value)
                         .is_some_and(|expr| {
-                            expr.kind() == "identifier" && get_node_text(expr, source) == local_name
+                            (expr.kind() == "identifier"
+                                && get_node_text(expr, source) == local_name)
+                                || (expr.kind() == "object"
+                                    && expr.named_children(&mut expr.walk()).any(|member| {
+                                        member.kind() == "spread_element"
+                                            && member
+                                                .named_child(0)
+                                                .map(js_unwrap_value)
+                                                .is_some_and(|spread| {
+                                                    spread.kind() == "identifier"
+                                                        && get_node_text(spread, source)
+                                                            == local_name
+                                                })
+                                    }))
                         })
             });
             returned.then_some(factory)
@@ -891,6 +904,23 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     if parent.kind() == "prefix_expression" && swift_leading_dot_member(node, source) {
         return swift_leading_dot_context(node, source);
     }
+    // Java's `method_reference` (`Type::m`, `pkg.Type::m`, `obj::m`, `Type::<T>m`)
+    // has no fields: the target is its first named child and the method name is
+    // its last named child (when not ending in anonymous `new`). Recording the
+    // receiver on the member keeps the target itself receiver-less so
+    // `java_static_receiver_resolution` can bind cross-file static receivers.
+    if parent.kind() == "method_reference" {
+        let mut cursor = parent.walk();
+        let named: Vec<Node> = parent.named_children(&mut cursor).collect();
+        if named.len() >= 2 {
+            let member = named[named.len() - 1];
+            if member.id() == node.id() && member.kind() == "identifier" {
+                let text = receiver_identity(named[0], source, 0);
+                return (!text.is_empty()).then_some(text);
+            }
+        }
+        return None;
+    }
     // Kotlin's `callable_reference` has no fields either: `Type::m` names the
     // receiver type in its first named child and the member in its last.
     // Without the receiver the member arrived as a bare name, which never
@@ -980,13 +1010,17 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
         return (!joined.is_empty()).then_some(joined);
     }
     // The grammars spell the same shape several ways: `attribute` in Python,
-    // `member_expression` in JS/TS, `selector_expression` in Go, Rust's
-    // `field_expression` (`self.field`) and `scoped_identifier` (`Self::f`).
+    // `member_expression` in JS/TS, `selector_expression` in Go, `field_access`
+    // in Java, `field_expression` in Rust/Scala (`value`/`field`) and C/C++
+    // (`argument`/`field`), `member_access_expression` in C# (`expression`/`name`),
+    // and `scoped_identifier` (`Self::f`) in Rust.
     let (object_field, member_field) = match parent.kind() {
         "attribute" => ("object", "attribute"),
         "member_expression" => ("object", "property"),
         "selector_expression" => ("operand", "field"),
+        "field_access" => ("object", "field"),
         "field_expression" => ("value", "field"),
+        "member_access_expression" => ("expression", "name"),
         "scoped_identifier" | "scoped_type_identifier" => ("path", "name"),
         _ => return None,
     };
@@ -996,7 +1030,11 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     if member.id() != node.id() {
         return None;
     }
-    let object = parent.child_by_field_name(object_field)?;
+    let object = parent.child_by_field_name(object_field).or_else(|| {
+        (parent.kind() == "field_expression")
+            .then(|| parent.child_by_field_name("argument"))
+            .flatten()
+    })?;
     // X44. The object's *identity*, not its source text: `runner.invoke(app,
     // ["init"]).output` names the call it reads from, and a receiver that is a
     // block copied into a column groups with nothing.

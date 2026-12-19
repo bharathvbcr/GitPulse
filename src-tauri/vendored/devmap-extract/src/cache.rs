@@ -1071,7 +1071,181 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+///
+/// v124 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
+/// template facts and no RAII/brace constructor edges. (Its branch stamped
+/// 119; the merge takes 124.)
+///
+/// v125 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+/// (Its branch stamped 119; the merge takes 125.)
+///
+/// v126 extracts Java 8+ `method_reference` expressions (`Type::m`,
+/// `obj::m`, `this::m`, `super::m`, non-array `Type::new`) as calls and
+/// constructor references and keeps `super.m()` / `Interface.super.m()` calls
+/// with a `super` receiver. A v125 Java row has none of those calls. (Its
+/// branch did not bump; the merge takes 126.)
+///
+/// v127 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v126 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+/// (Its branch stamped 124; the merge takes 127.)
+///
+/// v128 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+/// (Its branch stamped 124; the merge takes 128.)
+///
+/// v129 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+/// (Its branch stamped 124; the merge takes 129.)
+///
+/// v130 normalizes a Rust postfix `try_expression` receiver in
+/// `receiver_identity` to its inner expression plus a `?` marker
+/// (`open_for_read(cli)?.require_plain()` has receiver `open_for_read?`,
+/// multi-step chains `a?.b?`), leaving Swift prefix `try` alone. A v129 Rust
+/// row carries the raw `try_expression` text as the receiver, which the
+/// resolver's call-result and `?` peeling rungs cannot read. (Pull request
+/// #571 did not bump; the wave 7 merge takes 130.)
+///
+/// v131 records the intermediate lowercase module segments of a Rust
+/// `scoped_identifier` / `scoped_type_identifier` path (`handlers` and
+/// `alpha` of `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+/// `std::sync::mpsc::Receiver`) as `TypeQualifier` with `assigned_to: None`
+/// instead of `Name`, keeping bare path heads and `UpperCamelCase` type
+/// segments as `Name`. A v130 Rust row still emits those segments as `Name`
+/// rows that land in `module_path` / `external`. (Pull request #572 stamped
+/// 127 on its branch; the wave 7 merge takes 131.)
+///
+/// v132 stops a Rust pattern constructor on a binding wrapper's `type` field
+/// (`Some(x)`, `Ok(v)`, `Err(e)`, `Reverse(n)`, user tuple-struct and
+/// struct patterns) from being a defining name, so it is no longer recorded in
+/// `local_bindings` / `scope_locals`; the pattern's inner bindings still are.
+/// A v131 Rust row records those constructors as locals, which block later
+/// constructor calls in the same function. (Pull request #575 did not bump; the
+/// wave 7 merge takes 132.)
+///
+/// v133 adds `GoFacts::member_sites` (`Vec<GoMemberSite>`) recording non-call
+/// Go `selector_expression` sites (field accesses and method values) with their
+/// structured receiver expression and `field` identifier byte span, capped by
+/// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
+/// references would bypass `GoModel` and fall back to bare-name receiver
+/// matching.
+///
+/// v134 adds `Extraction::svelte_store_payloads` (`SvelteStorePayload` rows):
+/// the unwrapped nominal payload type of a Svelte store binding
+/// (`Readable<T>` / `Writable<T>` annotations, `writable<T>` / `readable<T>` /
+/// typed `derived` initializers), of an interface or alias extending
+/// `Readable<T>` / `Writable<T>`, and of a custom store factory returning
+/// `subscribe`, merged from `<script>` blocks into the parent `.svelte` row.
+/// A v133 JS/TS or Svelte row lacks those payloads (the field defaults to
+/// empty), so `$store.member` reads would stay unresolved. (Pull request #586
+/// did not bump; the wave 11 merge takes 134.)
+///
+/// v135 extends JavaScript and TypeScript extraction to emit `assigned_to`
+/// bindings for `array_type` (`T[]`, `readonly T[]` as `Array`), container
+/// generics (`Array<T>`, `ReadonlyArray<T>`, `Map<K, V>`, `ReadonlyMap<K, V>`,
+/// `Set<T>`, `ReadonlySet<T>`, `Record<K, V>`, `WeakMap<K, V>`, `WeakSet<T>`),
+/// `predefined_type` primitives (`string`, `number`, `boolean`, `bigint`,
+/// `symbol`), class field type annotations and initializers (`this.<field>`),
+/// and JS/TS literal initializers (`[]` as `Array`, string literals as
+/// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
+/// bindings, leaving builtin value receivers in `uninferred_receiver`.
+/// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
+///
+/// v136 is wave 15's extraction payload, taken once for pull requests #604, #607 and #608:
+/// pull request #604 guards `name_is_shadowed_by_local` in `maybe_push_name_reference_inner`
+/// on `receiver_expr.is_none()` so qualified member reads and writes (such as
+/// `val state by vm.state.collectAsState()` or `self.count = count`) are no
+/// longer dropped when an enclosing-scope local or parameter shares the member
+/// name. A v135 payload omits those qualified `Name` references.
+/// Pull request #608 extends JavaScript, TypeScript, and Svelte extraction to emit
+/// `JS_ELEMENT_SLOT` (`".<js_element>"`) bindings for explicit collection
+/// element types (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`,
+/// `Set<T>`, `ReadonlySet<T>`, nullable single-type forms, and `new Set<T>()` /
+/// `new Array<T>()`) and populates `LocalBinding.element_of` for `for..of`
+/// loops, standard array/set iteration callbacks (`.map`, `.filter`,
+/// `.forEach`, `.find`, `.some`, `.every`, `.flatMap`, `.sort`), and simple
+/// indexed bindings (`coll[i]`, `coll.at(i)`). A v135 payload omits those
+/// element facts, leaving iterated and indexed receivers in
+/// `uninferred_receiver`.
+/// Pull request #607 makes `name_is_shadowed_by_local` receiver-aware so qualified member
+/// accesses (`obj.field`, `this.count`, `this->count`, `self.count`, `vm.state`)
+/// are not dropped when a same-named local or parameter is in scope, extends
+/// `member_access_receiver` and write classification (`lift_member_access_expr`)
+/// to Java `field_access`, C/C++ `field_expression` (`argument`/`field`), and
+/// C# `member_access_expression` (gated on a non-empty receiver so bare member
+/// `Name` references are never emitted), and tracks Python `typed_parameter`
+/// bindings in `is_defining_name` / `scope_locals`. A v135 payload drops
+/// shadowed member references, omits receiver expressions on Java/C/C++/C#
+/// field accesses, and emits stray bare `Name` refs for Python typed parameters.
+/// v137 extends Rust binder typing to primitives (`str`, `bool`, `char`,
+/// `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`), slices/arrays
+/// (`[T]`), direct `vec!`/`format!` (when not shadowed) and string literal
+/// initializers, and preserves explicit `std::`/`core::`/`alloc::` prefixes on
+/// Rust associated-call initializer hints (while keeping Rust struct fields on
+/// primitive/slice types untyped). A v136 Rust payload omits those local and
+/// parameter types and stdlib constructor prefixes.
+/// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
+/// v138 skips bare in-scope Rust generic type parameters (`function_item`,
+/// `function_signature_item`, `impl_item`, `struct_item`, `enum_item`,
+/// `union_item`, `trait_item`, `type_item`) in `maybe_push_name_reference_inner`
+/// and `function_item` `param_type_bindings`, and stops inserting Rust type
+/// parameter names into value-level `scope_locals`. A v137 Rust payload still
+/// carries those generic `ReferenceKind::Type` entries and type-parameter
+/// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
+/// noise without a bump.
+/// v139 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v138 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+/// v140 extracts Svelte 5 rune generic type arguments (`$state<T>`,
+/// `$state.raw<T>`, `$derived<T>`) when no explicit `: Type` annotation is
+/// present, unwraps transparent Svelte 5 rune calls (`$state(...)`,
+/// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) so `assigned_to` and
+/// `binding_initializers` record the inner initializer call, extracts general
+/// property types from typed `$props()` object destructuring (`Props` and
+/// inline object types), and populates `LocalBinding.element_of` for Svelte
+/// template `{#each}` item bindings (leaving index and destructured bindings
+/// with `element_of: None`). A v139 Svelte payload omits those rune types,
+/// unwrapped initializers, general `$props()` types, and `{#each}` element
+/// links.
+/// v141 records TypeScript `property_signature` members of an `object_type`
+/// directly inside a `type_alias_declaration` (`type Foo = { svc: Service }`)
+/// like interface members: `Field` symbols owned by the alias, `FieldType`
+/// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
+/// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
+/// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
+/// v142 populates `LocalBinding.element_of` for Rust loops and iterator
+/// closures over struct fields or chains when `declared_type` is absent, and
+/// extends Rust iterator/closure extraction to Rayon `par_iter`,
+/// `par_iter_mut`, and `into_par_iter`. A v141 Rust payload omits `element_of`
+/// and Rayon closure element types, leaving iterated field receivers in
+/// `uninferred_receiver`.
+/// (Pull request #672 stamped 138 on its branch; main took 138-141, so the
+/// merged payload takes 142.)
+/// v143 adds `Extraction::structural_shapes` (JS/TS/TSX/Svelte factory return shapes,
+/// local initializers, TypeScript structural object type aliases, `createContext<T>`,
+/// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
+/// for JS/TS destructured call locals (`makeStore().store`).
+pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

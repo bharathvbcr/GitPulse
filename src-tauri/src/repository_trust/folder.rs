@@ -61,26 +61,30 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SUFFIX: &str = ".trusted-folder";
-const KIND: &str = "trusted_folder";
-const SCHEMA: u32 = 1;
+pub(super) const SUFFIX: &str = ".trusted-folder";
+pub(super) const KIND: &str = "trusted_folder";
+pub(super) const SCHEMA: u32 = 1;
 /// How many trusted folders the store holds. A person has a handful.
 pub(crate) const MAX_FOLDERS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Record {
-    kind: String,
-    schema: u32,
-    folder: DirectoryIdentity,
+pub(super) struct Record {
+    pub(super) kind: String,
+    pub(super) schema: u32,
+    pub(super) folder: DirectoryIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    granted_by: Option<GrantSource>,
+    pub(super) granted_by: Option<GrantSource>,
     /// When the folder was trusted, in Unix seconds. Optional: a record without
     /// it parses and admits exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    granted_at: Option<u64>,
+    pub(super) granted_at: Option<u64>,
+    /// Optional signed portable folder token so a VM rebuild at the same mount
+    /// path still honors the folder approval once ownership is verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) portable: Option<super::PortableFolderToken>,
 }
 
-fn record_path(root: &Path, folder: &Path) -> PathBuf {
+pub(super) fn record_path(root: &Path, folder: &Path) -> PathBuf {
     root.join(format!(
         "{:016x}{SUFFIX}",
         fnv1a64(folder.as_os_str().as_encoded_bytes())
@@ -290,14 +294,14 @@ pub(crate) fn ownership_refusal(
 }
 
 #[cfg(unix)]
-fn ownership_refusal_here(folder: &Path) -> Option<String> {
+pub(super) fn ownership_refusal_here(folder: &Path) -> Option<String> {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
     ownership_refusal(folder, euid, &crate::fs_entry::user_private_group)
 }
 
 #[cfg(not(unix))]
-fn ownership_refusal_here(_folder: &Path) -> Option<String> {
+pub(super) fn ownership_refusal_here(_folder: &Path) -> Option<String> {
     None
 }
 
@@ -476,12 +480,14 @@ pub(crate) fn grant_confirmed_in(
             "Folder changed while trust was being requested. Inspect and approve it again.".into(),
         );
     }
+    let portable = super::sign_portable_folder_token(root, &identity.path).ok();
     let record = Record {
         kind: KIND.into(),
         schema: SCHEMA,
         folder: identity.clone(),
         granted_by: Some(source),
         granted_at: Some(super::now_secs()),
+        portable,
     };
     // A folder record is the first write that can create `root`. Once `root`
     // exists the pre-rename store is no longer read, so what it holds has to be
@@ -578,11 +584,35 @@ pub(super) fn covering(
         if record.kind != KIND || record.schema != SCHEMA {
             continue;
         }
-        // Bound to the directory at that path *now*: path, inode and birth time.
+        // Bound to the directory at that path *now*: path, inode and birth time,
+        // or a verified portable folder token when inodes changed after a VM rebuild.
         let Ok(now) = directory(ancestor) else {
             continue;
         };
-        if record.folder.same_persisted_object(&now) && admits(&now.path, current) {
+        let host_match = record.folder.same_persisted_object(&now);
+        let portable_match = !host_match
+            && record.folder.path == now.path
+            && record
+                .portable
+                .as_ref()
+                .is_some_and(|tok| super::verify_portable_folder_token(root, tok, &now.path));
+        if host_match && admits(&now.path, current) {
+            return Ok(if member(current) {
+                Cover::Folder
+            } else {
+                Cover::NotMember
+            });
+        }
+        if portable_match {
+            if !admits(&now.path, current) {
+                return Err(format!(
+                    "{}: refusing portable folder trust for {} because directory ownership or \
+                     permissions are shared with other accounts.",
+                    super::SHARED_DIRECTORY,
+                    now.path.display()
+                )
+                .into());
+            }
             return Ok(if member(current) {
                 Cover::Folder
             } else {
@@ -725,6 +755,9 @@ pub(crate) fn revoke_in(root: &Path, path: &str) -> Result<(), CommandError> {
             }
         }
         if removed {
+            let folder_target = resolved.as_deref().unwrap_or(raw.as_path());
+            crate::engine::gix_pool::evict_under_folder(folder_target);
+            crate::engine::worktree::evict_diff_stamps_under_folder(folder_target);
             log::info!(target: "trust", "trusted folder revoked: folder={path}");
             Ok(())
         } else {

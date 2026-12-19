@@ -75,6 +75,7 @@
         "path.protected_write",
         "task.absent",
         "task.forbidden_change",
+        "org.forbidden_change",
         "scope.unplanned",
         "scope.read_only",
         "scope.operation",
@@ -84,6 +85,7 @@
         "command.bypass_flag",
         "command.git_read_argument",
         "command.force_push",
+        "command.remote_push",
         "command.protected_reset",
         "command.protected_branch_push",
         "command.substitution",
@@ -94,9 +96,14 @@
         "path.secret_read",
         "command.secret_read",
         "command.harness_only",
+        "command.remote_pr_mutation",
         "command.operand.unverifiable",
         "path.engine_unavailable",
-        "command.engine_unavailable"
+        "command.engine_unavailable",
+        "capability.malformed",
+        "capability.no_lease",
+        "capability.not_allowed",
+        "capability.engine_unavailable"
       ]
     },
     "severityByRule": {
@@ -110,6 +117,7 @@
         "path.protected_write": { "const": "warn" },
         "task.absent": { "const": "soft" },
         "task.forbidden_change": { "const": "soft" },
+        "org.forbidden_change": { "const": "hard" },
         "scope.unplanned": { "const": "soft" },
         "scope.read_only": { "const": "soft" },
         "scope.operation": { "const": "soft" },
@@ -119,6 +127,7 @@
         "command.bypass_flag": { "const": "hard" },
         "command.git_read_argument": { "const": "hard" },
         "command.force_push": { "const": "hard" },
+        "command.remote_push": { "const": "soft" },
         "command.protected_reset": { "const": "hard" },
         "command.protected_branch_push": { "const": "warn" },
         "command.substitution": { "const": "hard" },
@@ -129,9 +138,14 @@
         "path.secret_read": { "const": "hard" },
         "command.secret_read": { "const": "hard" },
         "command.harness_only": { "const": "hard" },
+        "command.remote_pr_mutation": { "const": "hard" },
         "command.operand.unverifiable": { "const": "hard" },
         "path.engine_unavailable": { "const": "hard" },
-        "command.engine_unavailable": { "const": "hard" }
+        "command.engine_unavailable": { "const": "hard" },
+        "capability.malformed": { "const": "hard" },
+        "capability.no_lease": { "const": "soft" },
+        "capability.not_allowed": { "const": "soft" },
+        "capability.engine_unavailable": { "const": "hard" }
       }
     },
     "classification": {

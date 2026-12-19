@@ -8,6 +8,8 @@ pub(super) fn unparsed_extraction(
     engine: ExtractionEngine,
     parse_outcome: ParseOutcome,
 ) -> Extraction {
+    let wiring = extract_wiring_annotations(path, source);
+    let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
     Extraction {
         file_path: path.to_string(),
         language: lang.to_string(),
@@ -32,6 +34,7 @@ pub(super) fn unparsed_extraction(
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: is_test_file,
         }],
         imports: Vec::new(),
         calls: Vec::new(),
@@ -39,13 +42,16 @@ pub(super) fn unparsed_extraction(
         references: Vec::new(),
         diagnostics: Vec::new(),
         routes: Vec::new(),
-        wiring: extract_wiring_annotations(path, source),
+        wiring,
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),
         kotlin_lambda_spans: Vec::new(),
         kotlin_fn_facts: Vec::new(),
         kotlin_call_type_args: Vec::new(),
+        cpp_template_fn_facts: Vec::new(),
+        cpp_call_type_args: Vec::new(),
+        svelte_store_payloads: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: false,
         go_interface_methods: Vec::new(),
@@ -63,6 +69,7 @@ pub(super) fn unparsed_extraction(
         source_code: Some(source.to_string()),
         literals: Vec::new(),
         js_objects: Vec::new(),
+        structural_shapes: Vec::new(),
         jvm_decls: Vec::new(),
         package_scopes: Vec::new(),
         local_extents: Vec::new(),
@@ -89,7 +96,12 @@ pub(super) fn unparsed_extraction(
     }
 }
 
-pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Extraction {
+pub(super) fn unavailable_extraction(
+    path: &str,
+    lang: &str,
+    source: &str,
+    deadline: std::time::Instant,
+) -> Extraction {
     // Whether a grammar was ever expected for this format. A `.proto` or `.ps1`
     // with no linked grammar is a gap in coverage; a `.md` is not, and K5 is
     // the record of what conflating them cost — 294 of 1,310 files reported as
@@ -148,6 +160,8 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // dead-symbol sweep) and are skipped as `Contains` sources in the resolver,
     // so this widens what the graph can address without adding a single
     // dead-symbol candidate.
+    let wiring = extract_wiring_annotations(path, source);
+    let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
     let mut symbols = Vec::with_capacity(scan.symbols.len() + 1);
     symbols.push(ExtractedSymbol {
         name: path.rsplit('/').next().unwrap_or(path).to_string(),
@@ -167,8 +181,14 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         declaration_hash: None,
         return_type: None,
         php_namespace: None,
+        is_test_scoped: is_test_file,
     });
     symbols.extend(scan.symbols);
+    if is_test_file {
+        for sym in &mut symbols {
+            sym.is_test_scoped = true;
+        }
+    }
     let mut diagnostics: Vec<String> = Vec::new();
     if scan.truncated > 0 {
         // Reported, not silently dropped: the symbol list is a prefix, and a
@@ -180,7 +200,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             scan.truncated
         ));
     }
-    Extraction {
+    let mut extraction = Extraction {
         file_path: path.to_string(),
         language: lang.to_string(),
         content_hash: source_identity(source),
@@ -316,13 +336,16 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         },
         diagnostics,
         routes: Vec::new(),
-        wiring: extract_wiring_annotations(path, source),
+        wiring,
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),
         kotlin_lambda_spans: Vec::new(),
         kotlin_fn_facts: Vec::new(),
         kotlin_call_type_args: Vec::new(),
+        cpp_template_fn_facts: Vec::new(),
+        cpp_call_type_args: Vec::new(),
+        svelte_store_payloads: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: false,
         go_interface_methods: Vec::new(),
@@ -340,6 +363,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         source_code: Some(source.to_string()),
         literals: Vec::new(),
         js_objects: Vec::new(),
+        structural_shapes: Vec::new(),
         jvm_decls: Vec::new(),
         package_scopes: Vec::new(),
         local_extents: Vec::new(),
@@ -363,7 +387,12 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         go_binary_hints: Vec::new(),
         embedded_assets: Vec::new(),
         http_client_calls: Vec::new(),
+    };
+    if lang == "html" {
+        crate::embedded::merge_embedded_scripts_from_text(&mut extraction, source, lang, deadline);
+        super::lang_helpers::drop_duplicate_callee_names(&mut extraction.references);
     }
+    extraction
 }
 
 // Iterative `TreeCursor` traversal avoids stack overflow on adversarially deep

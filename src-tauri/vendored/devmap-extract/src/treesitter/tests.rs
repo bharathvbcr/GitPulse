@@ -395,6 +395,10 @@ fn rust_type_names_reduce_to_the_bare_identifier() {
         Some("Store"),
         "a scoped path reduces to its last segment"
     );
+    assert_eq!(probe("fn f(value: &str) {}").as_deref(), Some("str"));
+    assert_eq!(probe("fn f(value: usize) {}").as_deref(), Some("usize"));
+    assert_eq!(probe("fn f(value: &[u8]) {}").as_deref(), Some("[T]"));
+    assert_eq!(probe("fn f(value: [u8; 4]) {}").as_deref(), Some("[T]"));
 }
 
 /// A non-callee identifier is still recorded as a name use.
@@ -4441,4 +4445,243 @@ fn the_walk_deadline_is_armed_again_after_a_kotlin_recovery() {
         Some(&true),
         "the deadline must be armed when the outer file finishes"
     );
+}
+
+#[test]
+fn rust_pattern_constructors_are_not_recorded_as_local_bindings() {
+    let source = r#"
+use std::cmp::Reverse;
+
+enum Event {
+    UserEvent(u32),
+    Other,
+}
+
+struct Wrap(u32);
+struct Pair {
+    first: u32,
+    second: u32,
+}
+
+fn handle(opt: Option<Result<Wrap, u32>>, rev: Reverse<u32>, ev: Event, p: Pair) {
+    if let Some(Ok(Wrap(inner))) = opt {
+        let _ = Some(Ok::<_, u32>(Wrap(inner)));
+    }
+    match opt {
+        Some(Err(err_val)) => {
+            let _ = Err::<u32, _>(err_val);
+        }
+        _ => {}
+    }
+    let Reverse(rev_val) = rev;
+    let _ = Reverse(rev_val);
+    if let Event::UserEvent(code) = ev {
+        let _ = code;
+    }
+    use Event::UserEvent;
+    if let UserEvent(bare_code) = ev {
+        let _ = UserEvent(bare_code);
+    }
+    let Pair { first, second: renamed } = p;
+    let _ = (first, renamed);
+}
+"#;
+    let ext = crate::extract_file("patterns.rs", source);
+    let local_names: Vec<&str> = ext.local_bindings.iter().map(|b| b.name.as_str()).collect();
+    let scope_local_names: Vec<&str> = ext
+        .scope_locals
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+
+    for forbidden in ["Some", "Ok", "Err", "Reverse", "UserEvent", "Wrap", "Pair"] {
+        assert!(
+            !local_names.contains(&forbidden),
+            "pattern constructor {forbidden:?} must not be emitted in local_bindings: {local_names:?}"
+        );
+        assert!(
+            !scope_local_names.contains(&forbidden),
+            "pattern constructor {forbidden:?} must not be emitted in scope_locals: {scope_local_names:?}"
+        );
+    }
+    for expected in [
+        "inner",
+        "err_val",
+        "rev_val",
+        "code",
+        "bare_code",
+        "renamed",
+    ] {
+        assert!(
+            scope_local_names.contains(&expected),
+            "bound pattern variable {expected:?} must still be recorded in scope_locals: {scope_local_names:?}"
+        );
+    }
+
+    // A genuinely bound variable in a tuple_struct_pattern that is called
+    // must still be recorded in `local_bindings`, while `Some` must not.
+    let called_src =
+        "fn run(opt: Option<fn()>) { if let Some(cb) = opt { cb(); let _ = Some(cb); } }\n";
+    let called_ext = crate::extract_file("called_pat.rs", called_src);
+    let called_locals: Vec<&str> = called_ext
+        .local_bindings
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert!(
+        called_locals.contains(&"cb"),
+        "called pattern variable `cb` must be in local_bindings: {called_locals:?}"
+    );
+    assert!(
+        !called_locals.contains(&"Some"),
+        "constructor `Some` must not be in local_bindings: {called_locals:?}"
+    );
+}
+
+#[test]
+fn rust_in_scope_generic_type_parameters_are_skipped() {
+    let source = r#"
+mod mod_a {
+    pub struct T;
+}
+
+pub trait DeserializeOwned {}
+pub trait MyTrait {}
+pub struct Error;
+pub struct DefaultItem;
+
+pub fn parse<T: DeserializeOwned>(input: T, qualified: mod_a::T) -> Result<T, Error>
+where
+    T: Send,
+{
+    let _local: T = input;
+    let _q: mod_a::T = qualified;
+    Ok(_local)
+}
+
+pub fn multi_char<FBirth, FStep>(birth: FBirth, step: FStep) -> (FBirth, FStep) {
+    (birth, step)
+}
+
+pub struct Boxed<S = DefaultItem> {
+    pub value: S,
+}
+
+impl<S> Boxed<S> {
+    pub fn get(&self, fallback: S) -> S {
+        fallback
+    }
+}
+
+pub enum Choice<E> {
+    One(E),
+}
+
+pub union Raw<U: Copy> {
+    pub val: U,
+}
+
+pub trait Mapper<M> {
+    fn map_item(&self, item: M) -> M;
+    fn map_iter<I: Iterator>(&self, iter: I::Item) -> M {
+        let _ = iter;
+        unimplemented!()
+    }
+}
+
+pub type PairAlias<A> = (A, Error);
+
+pub struct T;
+
+pub fn sibling_concrete(x: T) -> T {
+    x
+}
+"#;
+    let ext = crate::extract_file("generics.rs", source);
+
+    // No bare generic type parameter may be emitted as ReferenceKind::Type inside its declaring scope.
+    for param in ["FBirth", "FStep", "S", "E", "U", "M", "I", "A"] {
+        let leaked: Vec<_> = ext
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Type && r.name == param)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "generic type parameter {param:?} must not emit ReferenceKind::Type: {leaked:?}"
+        );
+    }
+
+    // `T` inside `parse` is a generic parameter, EXCEPT `mod_a::T` (qualified) and
+    // `sibling_concrete` (sibling scope where `T` is a concrete struct).
+    let t_refs_in_parse: Vec<_> = ext
+        .references
+        .iter()
+        .filter(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "T"
+                && r.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("::parse"))
+        })
+        .collect();
+    // Only the qualified `mod_a::T` references (parameter binding + `_q: mod_a::T` + `qualified: mod_a::T`) may remain.
+    assert!(
+        !t_refs_in_parse.is_empty(),
+        "qualified `mod_a::T` inside `parse` must still emit ReferenceKind::Type"
+    );
+    // Ensure bare `input: T` did not emit a `param_type_bindings` reference assigned_to `input`.
+    assert!(
+        !t_refs_in_parse
+            .iter()
+            .any(|r| r.assigned_to.as_deref() == Some("input")),
+        "bare generic parameter `input: T` must not emit a Type reference: {t_refs_in_parse:?}"
+    );
+    // Ensure `qualified: mod_a::T` DID emit its parameter binding.
+    assert!(
+        t_refs_in_parse
+            .iter()
+            .any(|r| r.assigned_to.as_deref() == Some("qualified")),
+        "qualified parameter `qualified: mod_a::T` must still emit a Type reference: {t_refs_in_parse:?}"
+    );
+
+    // Sibling-scope concrete `T` must still emit ReferenceKind::Type.
+    assert!(
+        ext.references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.name == "T"
+                && r.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("::sibling_concrete"))
+        }),
+        "sibling concrete `T` must still emit ReferenceKind::Type"
+    );
+
+    // Trait bounds, default types, and associated type names must still emit ReferenceKind::Type.
+    for expected_type in [
+        "DeserializeOwned",
+        "Result",
+        "Error",
+        "Send",
+        "DefaultItem",
+        "Copy",
+        "Iterator",
+        "Item",
+    ] {
+        assert!(
+            ext.references
+                .iter()
+                .any(|r| r.kind == ReferenceKind::Type && r.name == expected_type),
+            "non-parameter type {expected_type:?} must still emit ReferenceKind::Type"
+        );
+    }
+
+    // Rust generic type parameters must not pollute `scope_locals`.
+    for param in ["T", "FBirth", "FStep", "S", "I"] {
+        assert!(
+            !ext.scope_locals.iter().any(|(_, name)| name == param),
+            "Rust generic type parameter {param:?} must not be added to scope_locals: {:?}",
+            ext.scope_locals
+        );
+    }
 }

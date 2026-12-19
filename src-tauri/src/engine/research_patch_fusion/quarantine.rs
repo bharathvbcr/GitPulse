@@ -5,17 +5,15 @@
 //! and blobs are computed with zero bytes written to the main repository's
 //! object database, index, refs, or working tree.
 
-use crate::engine::git_cli::resolve_git_common_dir;
+use crate::engine::git_cli::{git_captured, git_captured_quarantined, resolve_git_common_dir};
 use crate::engine::object_quarantine::{MergeOutcome, ObjectQuarantine};
+use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::engine::research_patch_fusion::atoms::{apply_atoms_to_content, EditAtom};
 use crate::engine::research_patch_fusion::{require_runtime_flag, FusionError};
-use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Result of folding candidate commits/trees via `ObjectQuarantine::open_stream`
@@ -245,18 +243,19 @@ pub(crate) fn materialize_fused_atoms_quarantined_unchecked(
 /// Resolves the tree OID for a commit or tree object read-only.
 pub fn resolve_tree_oid(repo: &Path, rev: &str) -> Result<String, FusionError> {
     let spec = format!("{rev}^{{tree}}");
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args(["rev-parse", "--verify", &spec])
-        .output_locked()
-        .map_err(|e| FusionError::Quarantine(format!("failed to spawn git rev-parse: {e}")))?;
-    if !output.status.success() {
+    let run = git_captured(repo, &["rev-parse", "--verify", &spec]).map_err(|e| {
+        FusionError::Quarantine(format!("git rev-parse {spec}: {}", e.into_message()))
+    })?;
+    if !run.success {
         return Err(FusionError::Quarantine(format!(
             "git rev-parse {spec} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&run.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let run = run
+        .require_complete("git rev-parse")
+        .map_err(|e| FusionError::Quarantine(e.into_message()))?;
+    Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
 }
 
 fn read_blob_at_revision(
@@ -265,32 +264,29 @@ fn read_blob_at_revision(
     path: &str,
 ) -> Result<Option<String>, FusionError> {
     let spec = format!("{rev}:{path}");
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args(["cat-file", "-p", &spec])
-        .output_locked()
-        .map_err(|e| FusionError::Quarantine(format!("failed to spawn git cat-file: {e}")))?;
-    if !output.status.success() {
+    let run = git_captured(repo, &["cat-file", "-p", &spec]).map_err(|e| {
+        FusionError::Quarantine(format!("git cat-file {spec}: {}", e.into_message()))
+    })?;
+    if !run.success {
         return Ok(None);
     }
-    let text =
-        String::from_utf8(output.stdout).map_err(|_| FusionError::AtomApplicationConflict {
-            path: path.to_string(),
-            detail: "base file is not valid UTF-8".to_string(),
-        })?;
+    let run = run
+        .require_complete("git cat-file")
+        .map_err(|e| FusionError::Quarantine(e.into_message()))?;
+    let text = String::from_utf8(run.stdout).map_err(|_| FusionError::AtomApplicationConflict {
+        path: path.to_string(),
+        detail: "base file is not valid UTF-8".to_string(),
+    })?;
     Ok(Some(text))
 }
 
 fn read_file_mode_at_revision(repo: &Path, rev: &str, path: &str) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args(["ls-tree", rev, "--", path])
-        .output_locked()
-        .ok()?;
-    if !output.status.success() {
+    let run = git_captured(repo, &["ls-tree", rev, "--", path]).ok()?;
+    if !run.success {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let run = run.require_complete("git ls-tree").ok()?;
+    let stdout = String::from_utf8_lossy(&run.stdout);
     stdout
         .lines()
         .next()
@@ -298,6 +294,10 @@ fn read_file_mode_at_revision(repo: &Path, rev: &str, path: &str) -> Option<Stri
         .map(ToString::to_string)
 }
 
+/// Runs git with its object writes redirected into `quarantine_dir` (and,
+/// when given, its index at `index_file`) through the git seam
+/// ([`git_captured_quarantined`]): the same trust check, spawn gate, pinned
+/// config, deadline and output caps as every other git child.
 pub(crate) fn run_quarantined_git(
     repo: &Path,
     args: &[&str],
@@ -306,46 +306,32 @@ pub(crate) fn run_quarantined_git(
     index_file: Option<&Path>,
     stdin_bytes: Option<&[u8]>,
 ) -> Result<String, FusionError> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo)
-        .args(args)
-        .env("GIT_OBJECT_DIRECTORY", quarantine_dir)
-        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if let Some(index) = index_file {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    let mut child = cmd
-        .spawn_locked()
-        .map_err(|e| FusionError::Quarantine(format!("failed to spawn git {:?}: {e}", args)))?;
-
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).map_err(|e| {
-                FusionError::Quarantine(format!("failed writing stdin to git {:?}: {e}", args))
-            })?;
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| FusionError::Quarantine(format!("failed waiting for git {:?}: {e}", args)))?;
-    if !output.status.success() {
-        return Err(FusionError::Quarantine(format!(
-            "git {:?} failed (status {:?}): {}",
+    let run = git_captured_quarantined(
+        repo,
+        args,
+        quarantine_dir,
+        alternates,
+        index_file,
+        stdin_bytes,
+        DEFAULT_TIMEOUT,
+    )
+    .map_err(|e| {
+        FusionError::Quarantine(format!(
+            "failed to run git {:?}: {}",
             args,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            e.into_message()
+        ))
+    })?;
+    if !run.success {
+        return Err(FusionError::Quarantine(format!(
+            "git {:?} failed (status {}): {}",
+            args,
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
         )));
     }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let run = run
+        .require_complete("git (quarantined)")
+        .map_err(|e| FusionError::Quarantine(e.into_message()))?;
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
 }

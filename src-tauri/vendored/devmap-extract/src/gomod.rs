@@ -247,7 +247,7 @@ pub struct GradleSettings {
 /// One `Cargo.toml` package: the directory it governs, the crate names its
 /// library answers to — `[package] name` with `-` read as `_`, and `[lib]
 /// name` when set — and the target root files its manifest places by hand.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RustCrateManifest {
     /// Repo-relative directory holding the `Cargo.toml`; empty at the root.
     pub dir: String,
@@ -275,7 +275,7 @@ pub struct RustCrateManifest {
 ///
 /// `log = { package = "dep", path = "../dep" }` is spelled `log` and is the
 /// package `dep`. Names are as Rust spells them (`-` read as `_`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RustDependency {
     /// The name the code writes (`log`).
     pub name: String,
@@ -300,7 +300,7 @@ pub struct RustDependency {
 }
 
 /// A dependency's `path = ".."` and the directory it is relative to.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RustDependencyPath {
     /// Repo-relative directory of the `Cargo.toml` that wrote `path`; empty at
     /// the root.
@@ -638,7 +638,7 @@ impl ProjectManifests {
 
 /// What the parallel manifest walk gathers, under one lock.
 #[derive(Default)]
-struct Found {
+pub(crate) struct Found {
     modules: Vec<GoModule>,
     rust_crates: Vec<RustCrateManifest>,
     /// `(directory, [workspace.dependencies])` of each manifest that has any.
@@ -680,7 +680,11 @@ pub fn is_resolution_input_name(file_name: &str) -> bool {
 
 /// One walked entry: a manifest is collected, read or refused; anything else
 /// is passed over.
-fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync::Mutex<Found>) {
+pub(crate) fn visit_manifest_entry(
+    root: &Path,
+    entry: &ignore::DirEntry,
+    found: &std::sync::Mutex<Found>,
+) {
     let path = entry.path();
     // The name first: it costs nothing, and it rules out all but a handful of
     // the entries. Asking `path.is_file()` first was a `stat` of every file in
@@ -1146,6 +1150,18 @@ fn collect_project_manifests_with(
     if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err(crate::BuildCancelled.into());
     }
+    let found = found
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let marker_errors = std::mem::take(&mut *crate::recover_lock(&marker_errors));
+    finalize_project_manifests(root, found, marker_errors)
+}
+
+pub(crate) fn finalize_project_manifests(
+    root: &Path,
+    found: Found,
+    marker_errors: std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<ProjectManifests> {
     let Found {
         mut modules,
         mut rust_crates,
@@ -1163,14 +1179,12 @@ fn collect_project_manifests_with(
         mut examined,
         mut refusals,
         fatal,
-    } = found
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    } = found;
     if let Some(error) = fatal {
         return Err(error.into());
     }
     refusals.extend(
-        std::mem::take(&mut *crate::recover_lock(&marker_errors))
+        marker_errors
             .into_iter()
             .map(|(path, reason)| (path, DiscoverySkipReason::Unreadable { reason })),
     );

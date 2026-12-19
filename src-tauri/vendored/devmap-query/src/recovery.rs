@@ -5,8 +5,10 @@
 //! [`MAX_RECOVERY_SUGGESTIONS`] items, respects [`Cancel`], and emits metadata
 //! names/paths/routes only (never file body text).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use devmap_resolve::model::ResolvedEdge;
 use devmap_store::GenerationEdges;
 use serde_json::Value;
 
@@ -16,6 +18,9 @@ use crate::model::{RecoveryHint, RecoveryKind};
 /// Maximum number of candidate suggestions returned in any recovery hint.
 pub const MAX_RECOVERY_SUGGESTIONS: usize = 5;
 
+/// Cap on matched files scanned in the qualified-query file-only fallback.
+const MAX_QUALIFIED_FALLBACK_FILES: usize = 16;
+
 /// Valid example Cypher query included in syntax refusal recovery hints.
 pub const CYPHER_EXAMPLE_QUERY: &str =
     "MATCH (a)-[r:calls]->(b) WHERE contains(a.name, 'handler') RETURN a, b LIMIT 20";
@@ -23,7 +28,12 @@ pub const CYPHER_EXAMPLE_QUERY: &str =
 /// Format a `(file, symbol)` pair consistently as `file::symbol` without
 /// duplicating the file prefix when `symbol` is already qualified.
 fn format_node_id(file: &str, symbol: &str) -> String {
-    if file.is_empty() || symbol.starts_with(&format!("{file}::")) {
+    if file.is_empty()
+        || symbol == file
+        || symbol
+            .strip_prefix(file)
+            .is_some_and(|rest| rest.starts_with("::"))
+    {
         symbol.to_string()
     } else {
         format!("{file}::{symbol}")
@@ -35,6 +45,18 @@ fn format_node_id(file: &str, symbol: &str) -> String {
 fn bare_symbol(name: &str) -> &str {
     let after_colons = name.rsplit("::").next().unwrap_or(name);
     after_colons.rsplit('.').next().unwrap_or(after_colons)
+}
+
+/// Reusable scratch buffers to keep per-candidate similarity scoring and
+/// bounded edit distance allocation-free after initial capacity growth.
+#[derive(Default)]
+struct ScoreScratch {
+    cand_lower: String,
+    a_chars: Vec<char>,
+    b_chars: Vec<char>,
+    prev_row: Vec<usize>,
+    curr_row: Vec<usize>,
+    cand_tokens: Vec<(usize, usize)>,
 }
 
 /// Split an identifier or path into lowercase alphanumeric tokens, splitting
@@ -64,12 +86,48 @@ fn tokenize(input: &str) -> Vec<String> {
     tokens
 }
 
-/// Bounded Levenshtein distance. Returns `None` if distance exceeds `max_dist`.
-fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
+/// Record `(start, end)` byte ranges of alphanumeric / camelCase tokens in
+/// `original` into `out` without allocating per-token `String`s. Because ASCII
+/// lowercasing preserves byte offsets, each range indexes directly into the
+/// lowercased copy of `original`.
+fn tokenize_ranges(original: &str, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut token_start: Option<usize> = None;
+    let mut prev_lower = false;
+
+    for (idx, ch) in original.char_indices() {
+        if !ch.is_ascii_alphanumeric() {
+            if let Some(start) = token_start.take() {
+                out.push((start, idx));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower {
+            if let Some(start) = token_start.replace(idx) {
+                out.push((start, idx));
+            }
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    if let Some(start) = token_start {
+        out.push((start, original.len()));
+    }
+}
+
+/// Banded Levenshtein distance over slices, reusing `prev_row` and `curr_row`.
+/// Returns `None` if the true edit distance exceeds `max_dist`.
+fn bounded_edit_distance_slice<T: PartialEq>(
+    a: &[T],
+    b: &[T],
+    max_dist: usize,
+    prev_row: &mut Vec<usize>,
+    curr_row: &mut Vec<usize>,
+) -> Option<usize> {
+    let m = a.len();
+    let n = b.len();
     if m.abs_diff(n) > max_dist {
         return None;
     }
@@ -80,16 +138,38 @@ fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
         return (m <= max_dist).then_some(m);
     }
 
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr: Vec<usize> = vec![0; n + 1];
+    let inf = max_dist + 1;
+    prev_row.clear();
+    prev_row.resize(n + 1, inf);
+    for (j, slot) in prev_row
+        .iter_mut()
+        .enumerate()
+        .take((max_dist + 1).min(n + 1))
+    {
+        *slot = j;
+    }
+    curr_row.clear();
+    curr_row.resize(n + 1, inf);
 
-    for i in 1..=m {
-        curr[0] = i;
-        let mut row_min = curr[0];
-        for j in 1..=n {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            let val = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
-            curr[j] = val;
+    for (i_idx, ai) in a.iter().enumerate() {
+        let i = i_idx + 1;
+        let j_start = i.saturating_sub(max_dist).max(1);
+        let j_end = (i + max_dist).min(n);
+        if j_start == 1 {
+            curr_row[0] = i;
+        } else {
+            curr_row[j_start - 1] = inf;
+        }
+        if j_end < n {
+            curr_row[j_end + 1] = inf;
+        }
+        let mut row_min = inf;
+        for j in j_start..=j_end {
+            let cost = usize::from(*ai != b[j - 1]);
+            let val = (prev_row[j] + 1)
+                .min(curr_row[j - 1] + 1)
+                .min(prev_row[j - 1] + cost);
+            curr_row[j] = val;
             if val < row_min {
                 row_min = val;
             }
@@ -97,64 +177,322 @@ fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
         if row_min > max_dist {
             return None;
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(prev_row, curr_row);
     }
-    let dist = prev[n];
+    let dist = prev_row[n];
     (dist <= max_dist).then_some(dist)
 }
 
+/// Bounded Levenshtein distance. Returns `None` if distance exceeds `max_dist`.
+fn bounded_edit_distance(
+    a: &str,
+    b: &str,
+    max_dist: usize,
+    scratch: &mut ScoreScratch,
+) -> Option<usize> {
+    if a.is_ascii() && b.is_ascii() {
+        return bounded_edit_distance_slice(
+            a.as_bytes(),
+            b.as_bytes(),
+            max_dist,
+            &mut scratch.prev_row,
+            &mut scratch.curr_row,
+        );
+    }
+    scratch.a_chars.clear();
+    scratch.a_chars.extend(a.chars());
+    scratch.b_chars.clear();
+    scratch.b_chars.extend(b.chars());
+    bounded_edit_distance_slice(
+        &scratch.a_chars,
+        &scratch.b_chars,
+        max_dist,
+        &mut scratch.prev_row,
+        &mut scratch.curr_row,
+    )
+}
+
 /// Compute a similarity score (0 = no match; higher is closer) between a
-/// query string and a candidate string.
-fn similarity_score(query_lower: &str, query_tokens: &[String], candidate: &str) -> u32 {
+/// pre-lowercased query string and a candidate string without per-call heap
+/// allocations.
+fn similarity_score(
+    query_lower: &str,
+    query_tokens: &[String],
+    candidate: &str,
+    scratch: &mut ScoreScratch,
+) -> u32 {
     if query_lower.is_empty() || candidate.is_empty() {
         return 0;
     }
-    let cand_lower = candidate.to_ascii_lowercase();
-    if cand_lower == query_lower {
+    if candidate.len() == query_lower.len() && candidate.eq_ignore_ascii_case(query_lower) {
         return 1000;
     }
-    let mut score = 0u32;
 
-    if cand_lower.starts_with(query_lower) {
-        score = score.max(800);
-    } else if cand_lower.ends_with(query_lower) {
-        score = score.max(760);
-    } else if cand_lower.contains(query_lower) {
-        score = score.max(700);
-    } else if query_lower.len() >= 3 && query_lower.contains(&cand_lower) && cand_lower.len() >= 3 {
-        score = score.max(600);
+    scratch.cand_lower.clear();
+    scratch.cand_lower.push_str(candidate);
+    scratch.cand_lower.make_ascii_lowercase();
+
+    if scratch.cand_lower == query_lower {
+        return 1000;
     }
 
-    // Bounded edit distance for typos and casing mismatches.
-    let max_len = query_lower.len().max(cand_lower.len());
-    let max_dist = (max_len / 3).clamp(1, 4);
-    if let Some(dist) = bounded_edit_distance(query_lower, &cand_lower, max_dist) {
-        let edit_score = 750u32.saturating_sub((dist as u32) * 120);
-        score = score.max(edit_score);
+    let mut score = 0u32;
+
+    if scratch.cand_lower.starts_with(query_lower) {
+        score = 800;
+    } else if scratch.cand_lower.ends_with(query_lower) {
+        score = 760;
+    } else if scratch.cand_lower.contains(query_lower) {
+        score = 700;
+    } else if query_lower.len() >= 3
+        && scratch.cand_lower.len() >= 3
+        && query_lower.contains(scratch.cand_lower.as_str())
+    {
+        score = 600;
+    }
+
+    // Bounded edit distance for typos and casing mismatches. Since exact match
+    // already returned 1000, dist >= 1 yields at most 750 - 120 = 630.
+    if score < 630 {
+        let max_len = query_lower.len().max(scratch.cand_lower.len());
+        let max_dist = (max_len / 3).clamp(1, 4);
+        // Fast length-difference rejection for ASCII before entering DP.
+        let can_fit = !(query_lower.is_ascii()
+            && scratch.cand_lower.is_ascii()
+            && query_lower.len().abs_diff(scratch.cand_lower.len()) > max_dist);
+        if can_fit {
+            let cand_lower = std::mem::take(&mut scratch.cand_lower);
+            if let Some(dist) = bounded_edit_distance(query_lower, &cand_lower, max_dist, scratch) {
+                let edit_score = 750u32.saturating_sub((dist as u32) * 120);
+                score = score.max(edit_score);
+            }
+            scratch.cand_lower = cand_lower;
+        }
     }
 
     // Token overlap for multi-part names, snake_case/camelCase, and paths.
-    if !query_tokens.is_empty() {
-        let cand_tokens = tokenize(&cand_lower);
-        if !cand_tokens.is_empty() {
+    // Token overlap yields at most 500, so skip when already >= 500.
+    if score < 500 && !query_tokens.is_empty() {
+        tokenize_ranges(candidate, &mut scratch.cand_tokens);
+        if !scratch.cand_tokens.is_empty() {
+            let cand_lower = scratch.cand_lower.as_str();
             let mut matched = 0u32;
             for qt in query_tokens {
-                if cand_tokens.iter().any(|ct| {
+                if scratch.cand_tokens.iter().any(|&(start, end)| {
+                    let ct = &cand_lower[start..end];
                     ct == qt
                         || (qt.len() >= 3 && ct.contains(qt.as_str()))
-                        || (ct.len() >= 3 && qt.contains(ct.as_str()))
+                        || (ct.len() >= 3 && qt.contains(ct))
                 }) {
                     matched += 1;
                 }
             }
             if matched > 0 {
-                let ratio = (matched * 500) / (query_tokens.len().max(cand_tokens.len()) as u32);
+                let ratio =
+                    (matched * 500) / (query_tokens.len().max(scratch.cand_tokens.len()) as u32);
                 score = score.max(ratio.max(100));
             }
         }
     }
 
     score
+}
+
+#[derive(Eq, PartialEq)]
+struct RankedCandidate {
+    score: u32,
+    id: String,
+}
+
+impl Ord for RankedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by score (lowest score at root so it is evicted first);
+        // on equal score, lexicographically largest id sits at root so
+        // lexicographically smallest id wins.
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for RankedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Bounded top-K min-heap keeping only the highest-scoring `cap` candidates
+/// (with deterministic lexicographical tie-breaking).
+struct TopKCandidates {
+    cap: usize,
+    heap: BinaryHeap<RankedCandidate>,
+}
+
+impl TopKCandidates {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            heap: BinaryHeap::with_capacity(cap + 1),
+        }
+    }
+
+    fn can_accept(&self, score: u32) -> bool {
+        score > 0
+            && self.cap > 0
+            && (self.heap.len() < self.cap || self.heap.peek().is_none_or(|w| score >= w.score))
+    }
+
+    fn insert(&mut self, score: u32, id: String) {
+        if score == 0 || self.cap == 0 {
+            return;
+        }
+        if self.heap.len() == self.cap {
+            if let Some(worst) = self.heap.peek() {
+                if score < worst.score || (score == worst.score && id >= worst.id) {
+                    return;
+                }
+            }
+        }
+        // `cap` is tiny (5), so scanning for an existing identical id avoids
+        // maintaining a separate HashSet/BTreeMap.
+        if self.heap.iter().any(|entry| entry.id == id) {
+            let mut items = std::mem::take(&mut self.heap).into_vec();
+            for entry in &mut items {
+                if entry.id == id {
+                    entry.score = entry.score.max(score);
+                    break;
+                }
+            }
+            self.heap = BinaryHeap::from(items);
+            return;
+        }
+        self.heap.push(RankedCandidate { score, id });
+        if self.heap.len() > self.cap {
+            self.heap.pop();
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<String> {
+        let mut ranked = self.heap.into_vec();
+        ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        ranked.into_iter().map(|entry| entry.id).collect()
+    }
+}
+
+struct SymbolQueryPlan<'a> {
+    has_qualifier: bool,
+    sym_query_lower: String,
+    sym_query_tokens: Vec<String>,
+    bare_query_lower: String,
+    bare_tokens: Vec<String>,
+    score_full_symbol: bool,
+    file_query_lower: String,
+    file_query_tokens: Vec<String>,
+    file_query_dir: Option<&'a str>,
+    file_query_base_lower: String,
+    file_query_base_tokens: Vec<String>,
+}
+
+impl<'a> SymbolQueryPlan<'a> {
+    fn new(trimmed: &'a str) -> Self {
+        let has_qualifier =
+            trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
+        let split_colon = trimmed
+            .rsplit_once("::")
+            .filter(|(prefix, sym)| !prefix.is_empty() && !sym.is_empty());
+        let file_qualified =
+            split_colon.is_some_and(|(prefix, _)| prefix.contains('/') || prefix.contains('.'));
+
+        let sym_query = if file_qualified {
+            split_colon.map(|(_, sym)| sym).unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        let sym_query_lower = sym_query.to_ascii_lowercase();
+        let sym_query_tokens = tokenize(sym_query);
+        let bare_query = bare_symbol(sym_query);
+        let bare_query_lower = bare_query.to_ascii_lowercase();
+        let bare_tokens = tokenize(bare_query);
+        let score_full_symbol = sym_query_lower != bare_query_lower;
+
+        let (
+            file_query_lower,
+            file_query_tokens,
+            file_query_dir,
+            file_query_base_lower,
+            file_query_base_tokens,
+        ) = if has_qualifier {
+            let file_query = split_colon.map(|(prefix, _)| prefix).unwrap_or(trimmed);
+            let file_query_base = file_query.rsplit('/').next().unwrap_or(file_query);
+            (
+                file_query.to_ascii_lowercase(),
+                tokenize(file_query),
+                file_query.rsplit_once('/').map(|(dir, _)| dir),
+                file_query_base.to_ascii_lowercase(),
+                tokenize(file_query_base),
+            )
+        } else {
+            (String::new(), Vec::new(), None, String::new(), Vec::new())
+        };
+
+        Self {
+            has_qualifier,
+            sym_query_lower,
+            sym_query_tokens,
+            bare_query_lower,
+            bare_tokens,
+            score_full_symbol,
+            file_query_lower,
+            file_query_tokens,
+            file_query_dir,
+            file_query_base_lower,
+            file_query_base_tokens,
+        }
+    }
+
+    fn score_file(&self, file: &str, scratch: &mut ScoreScratch) -> u32 {
+        let file_base = file.rsplit('/').next().unwrap_or(file);
+        let full_score = similarity_score(
+            &self.file_query_lower,
+            &self.file_query_tokens,
+            file,
+            scratch,
+        );
+        let base_score = similarity_score(
+            &self.file_query_base_lower,
+            &self.file_query_base_tokens,
+            file_base,
+            scratch,
+        );
+        let mut fscore = full_score.max(base_score);
+        if fscore > 0 {
+            if let Some(qdir) = self.file_query_dir {
+                if file
+                    .rsplit_once('/')
+                    .is_some_and(|(fdir, _)| fdir.eq_ignore_ascii_case(qdir))
+                {
+                    fscore = fscore.saturating_add(300);
+                }
+            }
+        }
+        fscore
+    }
+
+    fn score_symbol(&self, symbol: &str, scratch: &mut ScoreScratch) -> u32 {
+        let sym_bare = bare_symbol(symbol);
+        let mut base_sym_score =
+            similarity_score(&self.bare_query_lower, &self.bare_tokens, sym_bare, scratch);
+        if self.score_full_symbol {
+            base_sym_score = base_sym_score.max(similarity_score(
+                &self.sym_query_lower,
+                &self.sym_query_tokens,
+                symbol,
+                scratch,
+            ));
+        }
+        base_sym_score
+    }
 }
 
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close `file::symbol` candidates
@@ -168,59 +506,227 @@ pub fn suggest_symbols_from_edges(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let query_lower = trimmed.to_ascii_lowercase();
-    let bare_query_lower = bare_symbol(trimmed).to_ascii_lowercase();
-    let query_tokens = tokenize(trimmed);
-    let bare_tokens = tokenize(&bare_query_lower);
 
-    // Collect distinct candidate node_ids with their best score.
-    let mut scored: BTreeMap<String, u32> = BTreeMap::new();
+    let plan = SymbolQueryPlan::new(trimmed);
+    let mut scratch = ScoreScratch::default();
+    let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
     let mut step = 0usize;
 
-    for reverse in [false, true] {
-        for (symbol, ids) in index.symbols(reverse) {
-            step += 1;
-            cancel.check_every(step)?;
-
-            let sym_bare = bare_symbol(symbol);
-            // Quick check against the symbol name first before expanding per-file ids.
-            let base_sym_score = similarity_score(&bare_query_lower, &bare_tokens, sym_bare)
-                .max(similarity_score(&query_lower, &query_tokens, symbol));
-
-            // If query has a path/qualifier, also score full `file::symbol`.
-            let has_qualifier =
-                trimmed.contains("::") || trimmed.contains('/') || trimmed.contains('.');
-            if base_sym_score == 0 && !has_qualifier {
-                continue;
-            }
-
-            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
-            for &id in ids {
-                let file = if reverse {
-                    index.target_file(id)
-                } else {
-                    index.source_file(id)
-                };
+    // For qualified queries (`::`, `/`, or `.`), prefilter distinct file paths
+    // once across both directions before expanding any symbol edges.
+    let mut matched_files: HashMap<&str, u32> = HashMap::new();
+    let mut max_file_score = 0u32;
+    if plan.has_qualifier {
+        let mut seen_files: HashSet<&str> = HashSet::new();
+        for reverse in [false, true] {
+            for (file, _) in index.files(reverse) {
                 if !seen_files.insert(file) {
                     continue;
                 }
-                let node_id = format_node_id(file, symbol);
-                let full_score = if has_qualifier {
-                    base_sym_score.max(similarity_score(&query_lower, &query_tokens, &node_id))
-                } else {
-                    base_sym_score
-                };
-                if full_score > 0 {
-                    scored
-                        .entry(node_id)
-                        .and_modify(|s| *s = (*s).max(full_score))
-                        .or_insert(full_score);
+                step += 1;
+                cancel.check_every(step)?;
+
+                let fscore = plan.score_file(file, &mut scratch);
+                if fscore > 0 {
+                    max_file_score = max_file_score.max(fscore);
+                    matched_files.insert(file, fscore);
+                }
+            }
+        }
+    }
+    let max_file_bonus = max_file_score / 4;
+
+    // Scan each distinct symbol in `GenerationEdges` once by dense rank.
+    let mut symbol_files: HashSet<&str> = HashSet::new();
+    for rank in 0..index.symbol_count() as u32 {
+        step += 1;
+        cancel.check_every(step)?;
+
+        let Some(symbol) = index.symbol_at_rank(rank) else {
+            continue;
+        };
+        let base_sym_score = plan.score_symbol(symbol, &mut scratch);
+
+        // Never expand edge endpoints for zero-similarity symbols during the
+        // symbol pass, and skip symbols that cannot beat the bounded heap even
+        // with the maximum possible file bonus.
+        if base_sym_score == 0 || !top_k.can_accept(base_sym_score + max_file_bonus) {
+            continue;
+        }
+
+        symbol_files.clear();
+        for &id in index.from_source_symbol(symbol) {
+            let file = index.source_file(id);
+            if !symbol_files.insert(file) {
+                continue;
+            }
+            let file_bonus = if plan.has_qualifier {
+                matched_files.get(file).copied().unwrap_or(0) / 4
+            } else {
+                0
+            };
+            let total_score = base_sym_score + file_bonus;
+            if top_k.can_accept(total_score) {
+                top_k.insert(total_score, format_node_id(file, symbol));
+            }
+        }
+        for &id in index.into_target_symbol(symbol) {
+            let file = index.target_file(id);
+            if !symbol_files.insert(file) {
+                continue;
+            }
+            let file_bonus = if plan.has_qualifier {
+                matched_files.get(file).copied().unwrap_or(0) / 4
+            } else {
+                0
+            };
+            let total_score = base_sym_score + file_bonus;
+            if top_k.can_accept(total_score) {
+                top_k.insert(total_score, format_node_id(file, symbol));
+            }
+        }
+    }
+
+    // Qualified fallback: if the bounded heap is not yet saturated above the
+    // best file match score (e.g., path-only miss or nonexistent symbol in a
+    // close file), inspect only the top matched files.
+    if plan.has_qualifier && top_k.can_accept(max_file_score) {
+        let mut ranked_files: Vec<(u32, &str)> = matched_files
+            .iter()
+            .filter(|(_, &score)| top_k.can_accept(score))
+            .map(|(&file, &score)| (score, file))
+            .collect();
+        ranked_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked_files.truncate(MAX_QUALIFIED_FALLBACK_FILES);
+
+        let top_file_scores: HashMap<&str, u32> = ranked_files
+            .into_iter()
+            .map(|(score, file)| (file, score))
+            .collect();
+
+        if !top_file_scores.is_empty() {
+            let mut seen_syms: HashSet<&str> = HashSet::new();
+            for reverse in [false, true] {
+                for (file, ids) in index.files(reverse) {
+                    let Some(&fscore) = top_file_scores.get(file) else {
+                        continue;
+                    };
+                    if !top_k.can_accept(fscore) {
+                        continue;
+                    }
+                    seen_syms.clear();
+                    for &id in ids {
+                        step += 1;
+                        cancel.check_every(step)?;
+
+                        let symbol = if reverse {
+                            index.target_symbol(id)
+                        } else {
+                            index.source_symbol(id)
+                        };
+                        if !seen_syms.insert(symbol) {
+                            continue;
+                        }
+                        if top_k.can_accept(fscore) {
+                            top_k.insert(fscore, format_node_id(file, symbol));
+                        }
+                    }
                 }
             }
         }
     }
 
-    Ok(top_k_candidates(scored, MAX_RECOVERY_SUGGESTIONS))
+    Ok(top_k.into_sorted_vec())
+}
+
+/// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close `file::symbol` candidates
+/// from an in-memory slice of [`ResolvedEdge`]s using the exact same scoring
+/// and tie-breaking as [`suggest_symbols_from_edges`].
+pub fn suggest_symbols_from_resolved_edges(edges: &[ResolvedEdge], query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let plan = SymbolQueryPlan::new(trimmed);
+    let mut scratch = ScoreScratch::default();
+    let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
+
+    let mut matched_files: HashMap<&str, u32> = HashMap::new();
+    let mut max_file_score = 0u32;
+    if plan.has_qualifier {
+        let mut seen_files: HashSet<&str> = HashSet::new();
+        for edge in edges {
+            for file in [edge.source_file.as_str(), edge.target_file.as_str()] {
+                if !seen_files.insert(file) {
+                    continue;
+                }
+                let fscore = plan.score_file(file, &mut scratch);
+                if fscore > 0 {
+                    max_file_score = max_file_score.max(fscore);
+                    matched_files.insert(file, fscore);
+                }
+            }
+        }
+    }
+    let max_file_bonus = max_file_score / 4;
+
+    let mut symbol_scores: HashMap<&str, u32> = HashMap::new();
+    for edge in edges {
+        for (symbol, file) in [
+            (edge.source_symbol.as_str(), edge.source_file.as_str()),
+            (edge.target_symbol.as_str(), edge.target_file.as_str()),
+        ] {
+            let base_sym_score = *symbol_scores
+                .entry(symbol)
+                .or_insert_with(|| plan.score_symbol(symbol, &mut scratch));
+            if base_sym_score == 0 || !top_k.can_accept(base_sym_score + max_file_bonus) {
+                continue;
+            }
+            let file_bonus = if plan.has_qualifier {
+                matched_files.get(file).copied().unwrap_or(0) / 4
+            } else {
+                0
+            };
+            let total_score = base_sym_score + file_bonus;
+            if top_k.can_accept(total_score) {
+                top_k.insert(total_score, format_node_id(file, symbol));
+            }
+        }
+    }
+
+    if plan.has_qualifier && top_k.can_accept(max_file_score) {
+        let mut ranked_files: Vec<(u32, &str)> = matched_files
+            .iter()
+            .filter(|(_, &score)| top_k.can_accept(score))
+            .map(|(&file, &score)| (score, file))
+            .collect();
+        ranked_files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked_files.truncate(MAX_QUALIFIED_FALLBACK_FILES);
+
+        let top_file_scores: HashMap<&str, u32> = ranked_files
+            .into_iter()
+            .map(|(score, file)| (file, score))
+            .collect();
+
+        if !top_file_scores.is_empty() {
+            for edge in edges {
+                for (file, symbol) in [
+                    (edge.source_file.as_str(), edge.source_symbol.as_str()),
+                    (edge.target_file.as_str(), edge.target_symbol.as_str()),
+                ] {
+                    let Some(&fscore) = top_file_scores.get(file) else {
+                        continue;
+                    };
+                    if top_k.can_accept(fscore) {
+                        top_k.insert(fscore, format_node_id(file, symbol));
+                    }
+                }
+            }
+        }
+    }
+
+    top_k.into_sorted_vec()
 }
 
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close indexed file paths.
@@ -242,22 +748,20 @@ pub fn suggest_paths(
     let query_tokens = tokenize(trimmed);
     let base_tokens = tokenize(&query_base);
 
-    let mut scored: BTreeMap<String, u32> = BTreeMap::new();
+    let mut scratch = ScoreScratch::default();
+    let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
     for (idx, path) in paths.iter().enumerate() {
         cancel.check_every(idx)?;
         let path_base = path.rsplit('/').next().unwrap_or(path);
-        let full_score = similarity_score(&query_lower, &query_tokens, path);
-        let base_score = similarity_score(&query_base, &base_tokens, path_base);
+        let full_score = similarity_score(&query_lower, &query_tokens, path, &mut scratch);
+        let base_score = similarity_score(&query_base, &base_tokens, path_base, &mut scratch);
         let combined = full_score.max(base_score);
-        if combined > 0 {
-            scored
-                .entry(path.clone())
-                .and_modify(|s| *s = (*s).max(combined))
-                .or_insert(combined);
+        if top_k.can_accept(combined) {
+            top_k.insert(combined, path.clone());
         }
     }
 
-    Ok(top_k_candidates(scored, MAX_RECOVERY_SUGGESTIONS))
+    Ok(top_k.into_sorted_vec())
 }
 
 /// Rank up to [`MAX_RECOVERY_SUGGESTIONS`] close route candidates from an
@@ -277,7 +781,8 @@ pub fn suggest_routes(routes: &[Value], target: &str) -> Vec<String> {
         .to_ascii_lowercase();
     let path_tokens = tokenize(&target_path);
 
-    let mut scored: BTreeMap<String, u32> = BTreeMap::new();
+    let mut scratch = ScoreScratch::default();
+    let mut top_k = TopKCandidates::new(MAX_RECOVERY_SUGGESTIONS);
     for route in routes {
         let id = route["id"].as_str().unwrap_or("");
         let path = route["path"].as_str().unwrap_or("");
@@ -285,24 +790,15 @@ pub fn suggest_routes(routes: &[Value], target: &str) -> Vec<String> {
         if label.is_empty() {
             continue;
         }
-        let id_score = similarity_score(&query_lower, &query_tokens, id);
-        let path_score = similarity_score(&target_path, &path_tokens, path);
+        let id_score = similarity_score(&query_lower, &query_tokens, id, &mut scratch);
+        let path_score = similarity_score(&target_path, &path_tokens, path, &mut scratch);
         let combined = id_score.max(path_score);
-        if combined > 0 {
-            scored
-                .entry(label.to_string())
-                .and_modify(|s| *s = (*s).max(combined))
-                .or_insert(combined);
+        if top_k.can_accept(combined) {
+            top_k.insert(combined, label.to_string());
         }
     }
 
-    top_k_candidates(scored, MAX_RECOVERY_SUGGESTIONS)
-}
-
-fn top_k_candidates(scored: BTreeMap<String, u32>, cap: usize) -> Vec<String> {
-    let mut ranked: Vec<(u32, String)> = scored.into_iter().map(|(k, v)| (v, k)).collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().take(cap).map(|(_, k)| k).collect()
+    top_k.into_sorted_vec()
 }
 
 /// Plain-language miss message and recovery hint for `symbol_dependencies`,
@@ -379,12 +875,12 @@ pub fn path_exhausted_hint(
     let reason = format!(
         "search from {from:?} to {to:?} stopped at {limits} after visiting \
          {visited} nodes without reaching the target; whether a path exists \
-         is unknown — retry with a larger max_depth"
+         is unknown — retry with a larger depth"
     );
     let hint = RecoveryHint {
         kind: RecoveryKind::PathExhausted,
         message: format!(
-            "Traversal stopped at {limits} after visiting {visited} nodes. Increase max_depth to search deeper."
+            "Traversal stopped at {limits} after visiting {visited} nodes. Increase depth to search deeper."
         ),
         suggestions: Vec::new(),
         next_tool: Some("devmap_trace".to_string()),
@@ -546,5 +1042,97 @@ mod tests {
         assert_eq!(value["kind"], json!("no_literal_matches"));
         assert!(value.get("suggestions").is_none());
         assert_eq!(value["next_tool"], json!("devmap_search"));
+    }
+
+    fn reference_levenshtein(a: &str, b: &str) -> usize {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        let m = a_chars.len();
+        let n = b_chars.len();
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut curr = vec![0; n + 1];
+        for i in 1..=m {
+            curr[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
+                curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[n]
+    }
+
+    #[test]
+    fn bounded_edit_distance_matches_reference_across_ascii_and_unicode() {
+        let pairs = [
+            ("", ""),
+            ("", "abc"),
+            ("abc", ""),
+            ("kitten", "sitting"),
+            ("handle_requst", "handle_request"),
+            ("commanderror", "command_error"),
+            ("ipc_error", "error"),
+            ("abcdef", "azced"),
+            ("café", "cafe"),
+            ("naïve", "naive"),
+            ("αβγδ", "αβδγ"),
+            ("short", "much_longer_string"),
+        ];
+        let mut scratch = ScoreScratch::default();
+        for (a, b) in pairs {
+            let exact = reference_levenshtein(a, b);
+            for max_dist in 0..=4 {
+                let expected = (exact <= max_dist).then_some(exact);
+                let actual = bounded_edit_distance(a, b, max_dist, &mut scratch);
+                assert_eq!(
+                    actual, expected,
+                    "pair=({a:?}, {b:?}) max_dist={max_dist} exact={exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn similarity_score_matches_camel_case_and_typos_without_allocating_results() {
+        let mut scratch = ScoreScratch::default();
+        let tokens = tokenize("commandError");
+        let exact = similarity_score("commanderror", &tokens, "CommandError", &mut scratch);
+        let camel_overlap =
+            similarity_score("commanderror", &tokens, "parseCommandPayload", &mut scratch);
+        let typo_tokens = tokenize("handle_requst");
+        let typo = similarity_score(
+            "handle_requst",
+            &typo_tokens,
+            "handle_request",
+            &mut scratch,
+        );
+        let unrelated = similarity_score("handle_requst", &typo_tokens, "zzzz_other", &mut scratch);
+
+        assert_eq!(exact, 1000);
+        assert!(camel_overlap > 0, "expected camelCase token match");
+        assert!(typo >= 600, "expected high typo score, got {typo}");
+        assert_eq!(unrelated, 0);
+    }
+
+    #[test]
+    fn top_k_candidates_keeps_best_scores_dedups_and_breaks_ties_lexicographically() {
+        let mut top = TopKCandidates::new(3);
+        top.insert(500, "b.rs::sym".to_string());
+        top.insert(500, "a.rs::sym".to_string());
+        top.insert(500, "c.rs::sym".to_string());
+        top.insert(500, "d.rs::sym".to_string());
+        // Duplicate with higher score should upgrade the existing entry.
+        top.insert(900, "c.rs::sym".to_string());
+        top.insert(700, "z.rs::sym".to_string());
+
+        let ranked = top.into_sorted_vec();
+        assert_eq!(
+            ranked,
+            vec![
+                "c.rs::sym".to_string(),
+                "z.rs::sym".to_string(),
+                "a.rs::sym".to_string(),
+            ]
+        );
     }
 }

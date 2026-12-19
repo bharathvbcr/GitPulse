@@ -46,6 +46,10 @@ devmap-extract = { path = "../devmap-extract", default-features = false }
 # The one is_test_path; a path dependency inside this workspace, already
 # linked through devmap-extract.
 dc-glob = { path = "../dc-glob" }
+# Runtime lexical ranked search (`lexical.bin`) for calibrated hybrid `ask`
+# fusion. Already a workspace member in `rust/Cargo.lock`; optional at runtime
+# when `lexical.bin` is absent.
+dc-grep = { path = "../dc-grep" }
 devmap-resolve = { path = "../devmap-resolve", default-features = false }
 devmap-analyze = { path = "../devmap-analyze", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }

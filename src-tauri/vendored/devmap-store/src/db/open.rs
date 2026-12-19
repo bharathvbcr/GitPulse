@@ -368,6 +368,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            summary_snapshot: Mutex::new(None),
+            scoped_attribution_cache: Mutex::new(None),
             docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -588,6 +590,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            summary_snapshot: Mutex::new(None),
+            scoped_attribution_cache: Mutex::new(None),
             docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1496,6 +1500,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            summary_snapshot: Mutex::new(None),
+            scoped_attribution_cache: Mutex::new(None),
             docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
@@ -1523,6 +1529,8 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            summary_snapshot: Mutex::new(None),
+            scoped_attribution_cache: Mutex::new(None),
             docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),

@@ -909,7 +909,11 @@ pub const NON_REGISTRY_CAPABILITIES: &[(&str, Capabilities, LivenessUnit)] = &[
     // to `Module` would re-create the historical bug in which every `.md`,
     // `.json` and `.yaml` in every repository was a delete-this candidate, for
     // the file type most likely to be referenced from outside the graph.
-    ("html", Capabilities::new(REFERENCES), LivenessUnit::Data),
+    (
+        "html",
+        Capabilities::new(CALLS | IMPORTS | REFERENCES),
+        LivenessUnit::Data,
+    ),
     ("css", Capabilities::new(REFERENCES), LivenessUnit::Data),
     ("config", Capabilities::NONE, LivenessUnit::Data),
     ("generic", Capabilities::NONE, LivenessUnit::Data),
@@ -1237,6 +1241,42 @@ impl GitTracked {
     }
 }
 
+/// Architectural tier classification for a repository file or area path.
+///
+/// Separates production architecture from supporting non-production directories
+/// (benchmarks, probes, vendored trees, hidden configs, fuzzers, and tests)
+/// without changing `dc_glob::is_test_path` conformance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AreaClass {
+    Production,
+    Benchmark,
+    Probe,
+    Vendored,
+    HiddenConfig,
+    Fuzz,
+    Test,
+}
+
+impl AreaClass {
+    /// Whether this class belongs in primary production `subsystems`.
+    pub const fn is_production(self) -> bool {
+        matches!(self, Self::Production)
+    }
+
+    /// Stable lowercase category label emitted in `auxiliary_areas[].category`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Benchmark => "benchmark",
+            Self::Probe => "probe",
+            Self::Vendored => "vendored",
+            Self::HiddenConfig => "hidden_config",
+            Self::Fuzz => "fuzz",
+            Self::Test => "test",
+        }
+    }
+}
+
 /// Single owner for path indexability, policy exclusions, and the active
 /// rule-set stamp.
 ///
@@ -1392,6 +1432,76 @@ impl PathPolicy {
         self.default_or_env_rule(lower, segments, true)
     }
 
+    /// Classify a repo-relative file or area path into its architectural tier.
+    pub fn classify_area(&self, rel_path: &str) -> AreaClass {
+        Self::classify_area_path(rel_path)
+    }
+
+    /// Classify a repo-relative file or area path into its architectural tier
+    /// without requiring repository tracking context.
+    pub fn classify_area_path(rel_path: &str) -> AreaClass {
+        let Some(norm) = normalize_rel_for_policy(rel_path) else {
+            return AreaClass::Production;
+        };
+        let lower = norm.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return AreaClass::Production;
+        }
+        if segments.windows(2).any(|w| w == ["vendor", "grammars"])
+            || segments
+                .iter()
+                .any(|seg| matches!(*seg, "vendor" | "vendored" | "third_party" | "third-party"))
+        {
+            return AreaClass::Vendored;
+        }
+        if segments
+            .iter()
+            .any(|seg| seg.starts_with('.') && *seg != "." && *seg != "..")
+        {
+            return AreaClass::HiddenConfig;
+        }
+        if segments
+            .iter()
+            .any(|seg| matches!(*seg, "fuzz" | "fuzz_targets" | "fuzzers" | "fuzzing"))
+        {
+            return AreaClass::Fuzz;
+        }
+        if segments
+            .iter()
+            .any(|seg| matches!(*seg, "probe" | "probes" | "probe-tasks" | "probe_tasks"))
+        {
+            return AreaClass::Probe;
+        }
+        if segments.iter().any(|seg| {
+            matches!(
+                *seg,
+                "bench" | "benches" | "benchmark" | "benchmarks" | "synthetic_benchmarks"
+            )
+        }) {
+            return AreaClass::Benchmark;
+        }
+        if is_test_path(&norm)
+            || segments.iter().any(|seg| {
+                matches!(
+                    *seg,
+                    "test"
+                        | "tests"
+                        | "spec"
+                        | "specs"
+                        | "__tests__"
+                        | "testing"
+                        | "e2e"
+                        | "testdata"
+                        | "androidtest"
+                )
+            })
+        {
+            return AreaClass::Test;
+        }
+        AreaClass::Production
+    }
+
     fn default_or_env_rule(&self, lower: &str, segments: &[&str], is_dir: bool) -> Option<String> {
         let dir_segments = if is_dir {
             segments
@@ -1402,7 +1512,7 @@ impl PathPolicy {
             return Some("dir:testdata".to_string());
         }
         for prefix in DEFAULT_INDEX_EXCLUDE_PREFIXES {
-            if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            if matches_nested_prefix(lower, segments, prefix) {
                 return Some(format!("default_prefix:{prefix}"));
             }
         }
@@ -1413,6 +1523,17 @@ impl PathPolicy {
         }
         None
     }
+}
+
+fn matches_nested_prefix(lower: &str, segments: &[&str], prefix: &str) -> bool {
+    if lower == prefix || lower.starts_with(&format!("{prefix}/")) {
+        return true;
+    }
+    let prefix_segments: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
+    !prefix_segments.is_empty()
+        && segments
+            .windows(prefix_segments.len())
+            .any(|window| window == prefix_segments.as_slice())
 }
 
 fn is_state_or_vcs_dir(segment_lower: &str) -> bool {
@@ -1645,6 +1766,7 @@ pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("erlang", "tree-sitter-erlang@0.20.0:erlang:abi14"),
     ("go", "tree-sitter-go@0.23.4:go:abi14"),
     ("hcl", "tree-sitter-hcl@1.1.0:hcl:abi15"),
+    ("html", "unavailable:html+embedded[tree-sitter-javascript@0.23.1:javascript:abi14,tree-sitter-typescript@0.23.2:typescript:abi14,tree-sitter-typescript@0.23.2:tsx:abi14]"),
     ("java", "tree-sitter-java@0.23.5:java:abi14"),
     ("javascript", "tree-sitter-javascript@0.23.1:javascript:abi14"),
     ("kotlin", "tree-sitter-kotlin-ng@1.1.0:kotlin:abi14"),
@@ -2030,5 +2152,116 @@ mod tests {
         ] {
             assert!(is_ignored_path(ignored), "{ignored} must stay ignored");
         }
+    }
+
+    #[test]
+    fn nested_vendor_grammars_paths_are_excluded_by_default_policy() {
+        let policy = PathPolicy::with_env_excludes(Vec::new());
+        for excluded in [
+            "vendor/grammars/cobol/parser.c",
+            "rust/vendor/grammars/cobol/parser.c",
+            "rust/vendor/grammars/vue/scanner.c",
+            "a/b/vendor/grammars/liquid/parser.c",
+            "rust\\vendor\\grammars\\cobol\\parser.c",
+        ] {
+            assert!(
+                policy.matches_default_or_env_exclude(excluded),
+                "{excluded} must match nested vendor/grammars exclusion"
+            );
+            assert!(
+                matches!(
+                    policy.evaluate(excluded),
+                    PathVerdict::ExcludedByPolicy { ref rule }
+                        if rule == "default_prefix:vendor/grammars"
+                ),
+                "{excluded} must be excluded by default_prefix:vendor/grammars"
+            );
+        }
+        for excluded_dir in [
+            "vendor/grammars",
+            "rust/vendor/grammars",
+            "rust/vendor/grammars/cobol",
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate_dir(excluded_dir),
+                    Some(crate::model::DiscoverySkipReason::ExcludedByPolicy { ref rule })
+                        if rule == "default_prefix:vendor/grammars"
+                ),
+                "{excluded_dir} directory must be pruned"
+            );
+        }
+        for admitted in [
+            "rust/devmap-extract/src/languages.rs",
+            "rust/vendor_grammars/cobol/parser.c",
+            "src/grammars/cobol.rs",
+        ] {
+            assert!(
+                !policy.matches_default_or_env_exclude(admitted),
+                "{admitted} must not match vendor/grammars exclusion"
+            );
+        }
+    }
+
+    #[test]
+    fn area_class_separates_production_from_supporting_directories() {
+        let policy = PathPolicy::with_env_excludes(Vec::new());
+        for (path, expected) in [
+            ("antigravity/config/default.json", AreaClass::Production),
+            ("antigravity/config", AreaClass::Production),
+            (
+                "backend/contracts/tools/tools.v1.json",
+                AreaClass::Production,
+            ),
+            ("protocols/test-paths/v1.json", AreaClass::Production),
+            ("protocols/mcp/v1.json", AreaClass::Production),
+            ("rust/devmap-query/src/manifest.rs", AreaClass::Production),
+            ("benchmarks/agenttokens/run.py", AreaClass::Benchmark),
+            ("benchmarks/agenttokens", AreaClass::Benchmark),
+            (
+                "rust/dc-sparse-encode/benches/encode.rs",
+                AreaClass::Benchmark,
+            ),
+            ("tests/synthetic_benchmarks/run.py", AreaClass::Benchmark),
+            (
+                "docs/devmap/design/probes/rust-type-paths/src/lib.rs",
+                AreaClass::Probe,
+            ),
+            (
+                "docs/devmap/design/probes/cstyle-import-using",
+                AreaClass::Probe,
+            ),
+            (
+                "benchmarks/agenttokens/probe-tasks/task.md",
+                AreaClass::Probe,
+            ),
+            ("rust/vendor/grammars/cobol/parser.c", AreaClass::Vendored),
+            ("vendor/grammars/vue", AreaClass::Vendored),
+            ("third_party/sqlite/sqlite3.c", AreaClass::Vendored),
+            (
+                ".github/actions/setup-gusset/action.yml",
+                AreaClass::HiddenConfig,
+            ),
+            (".github/workflows/ci.yml", AreaClass::HiddenConfig),
+            (".cargo/config.toml", AreaClass::HiddenConfig),
+            (".claude/agents/reviewer.md", AreaClass::HiddenConfig),
+            (".codex/agents", AreaClass::HiddenConfig),
+            ("rust/fuzz/fuzz_targets/parse.rs", AreaClass::Fuzz),
+            ("rust/fuzz", AreaClass::Fuzz),
+            ("rust/devmap-query/tests/it.rs", AreaClass::Test),
+            ("rust/devmap-query/tests", AreaClass::Test),
+            ("tests/unit/test_cli.py", AreaClass::Test),
+            ("src/core_test.go", AreaClass::Test),
+        ] {
+            assert_eq!(
+                policy.classify_area(path),
+                expected,
+                "unexpected AreaClass for {path}"
+            );
+        }
+        assert!(AreaClass::Production.is_production());
+        assert!(!AreaClass::Benchmark.is_production());
+        assert_eq!(AreaClass::HiddenConfig.as_str(), "hidden_config");
+        assert_eq!(AreaClass::Vendored.as_str(), "vendored");
     }
 }

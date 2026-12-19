@@ -19,6 +19,7 @@ impl Resolver {
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
+        self.rust_local_bindings.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
         self.reexport_glob_cutoff.set(None);
@@ -69,12 +70,18 @@ impl Resolver {
         self.module_value_types.clear();
         self.module_value_members.clear();
         self.js_objects.clear();
+        self.svelte_store_bindings.clear();
+        self.svelte_store_types.clear();
+        self.svelte_store_types_by_name.clear();
+        self.svelte_store_factories.clear();
         self.return_types.clear();
         self.module_value_factories.clear();
         self.declared_types.clear();
         self.external_imports.clear();
         self.unindexed_local_imports.clear();
         self.external_module_roots.clear();
+        self.rust_cargo_external_roots.clear();
+        self.rust_declared_method_names.clear();
         self.local_module_roots.clear();
         self.qualified_names.clear();
         self.shared_identities.clear();
@@ -93,6 +100,8 @@ impl Resolver {
         self.swift_type_aliases.clear();
         self.kotlin_fn_facts.clear();
         self.kotlin_binding_type_args.clear();
+        self.cpp_template_fn_facts.clear();
+        self.cpp_binding_type_args.clear();
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
@@ -123,6 +132,8 @@ impl Resolver {
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
+        self.structural_types.clear();
+        self.structural_aliases_by_name.clear();
         self.rust_crate_of_file.replace(
             extractions
                 .iter()
@@ -145,6 +156,7 @@ impl Resolver {
                 .max()
                 .unwrap_or(0),
         );
+        let mut rust_slice_impl_types = BTreeSet::new();
         self.unique_basename.clear();
         for ext in extractions {
             let basename = ext
@@ -311,6 +323,12 @@ impl Resolver {
                         } else {
                             &mut self.type_methods
                         };
+                        if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
+                            self.rust_declared_method_names.insert(sym.name.clone());
+                            if Self::is_rust_slice_impl_key(type_name) {
+                                rust_slice_impl_types.insert(type_name.to_string());
+                            }
+                        }
                         target_map
                             .entry((family, type_name.to_string(), sym.name.clone()))
                             .or_default()
@@ -588,6 +606,10 @@ impl Resolver {
             }
             for fact in &ext.kotlin_fn_facts {
                 self.kotlin_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
+            for fact in &ext.cpp_template_fn_facts {
+                self.cpp_template_fn_facts
                     .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
             }
             if family == LangFamily::Swift {
@@ -1200,6 +1222,8 @@ impl Resolver {
                             self.swift_file_declaring(&imp.module_specifier, name)
                         } else {
                             self.resolve_import_path(&ext.file_path, &ext.language, &spec)
+                                .filter(ResolvedImportTarget::is_exact)
+                                .map(ResolvedImportTarget::into_path)
                                 .or_else(|| {
                                     self.resolve_via_search_dirs(ext, imp.span.start_byte, &spec)
                                 })
@@ -1286,13 +1310,19 @@ impl Resolver {
                         // or every lookup through it asks for a name that file
                         // does not have.
                         let mut declared_as = name.clone();
+                        let is_namespace_reexport = via_reexport
+                            .as_ref()
+                            .is_some_and(|(_, symbol)| symbol == "*");
                         // Both branches that answer with a file *declaring* the
-                        // name bind a value; the submodule fallback below binds
-                        // a module. `via_reexport` keeps the terminal's own
-                        // name, because `export { svc as questions }` publishes
-                        // a name the declaring file never wrote.
+                        // name bind a value; a namespace re-export (`export * as
+                        // ns from ...`) and the submodule fallback below bind a
+                        // module. `via_reexport` keeps the terminal's own name,
+                        // because `export { svc as questions }` publishes a name
+                        // the declaring file never wrote.
                         let declared_value = if declares_name {
                             direct.clone().map(|file| (file, name.clone()))
+                        } else if is_namespace_reexport {
+                            None
                         } else {
                             via_reexport.clone()
                         };
@@ -1322,6 +1352,7 @@ impl Resolver {
                                     let dotted =
                                         Self::python_submodule_spec(&imp.module_specifier, name);
                                     self.resolve_import_path(&ext.file_path, &ext.language, &dotted)
+                                        .map(ResolvedImportTarget::into_path)
                                         .or_else(|| {
                                             self.resolve_via_search_dirs(
                                                 ext,
@@ -1345,6 +1376,7 @@ impl Resolver {
                                         &ext.language,
                                         &format!("{}::{}", imp.module_specifier, name),
                                     )
+                                    .map(ResolvedImportTarget::into_path)
                                     .filter(|file| {
                                         file.ends_with(&format!("/{name}.rs"))
                                             || file.ends_with(&format!("/{name}/mod.rs"))
@@ -1385,8 +1417,8 @@ impl Resolver {
                     if alias == Some("_") {
                         continue;
                     }
-                    let targets = self.resolve_import_targets_or_search_dirs(ext, imp);
-                    let Some(target_f) = targets.first().cloned() else {
+                    let all_targets = self.resolve_import_targets_or_search_dirs(ext, imp);
+                    if all_targets.is_empty() {
                         // A whole-module import that named no indexed file:
                         // `import "strings"`, `import react from "react"`. The
                         // local name is the package handle, so a later
@@ -1418,6 +1450,20 @@ impl Resolver {
                             }
                         }
                         unresolved_import(local, &imp.module_specifier);
+                        continue;
+                    }
+                    // Basename-fallback targets (C-family headers and Erlang
+                    // includes matched only by unique filename) emit an Imports
+                    // edge at UniqueGlobal (HIGH), but must not populate
+                    // deterministic `file_bindings` or `cstyle_included_files`
+                    // where downstream call resolution would elevate them to
+                    // Confidence::DETERMINISTIC.
+                    let targets: Vec<String> = all_targets
+                        .into_iter()
+                        .filter(ResolvedImportTarget::is_exact)
+                        .map(ResolvedImportTarget::into_path)
+                        .collect();
+                    let Some(target_f) = targets.first().cloned() else {
                         continue;
                     };
                     // `from m import *`, marked by the alias `*` as a Go
@@ -1581,6 +1627,15 @@ impl Resolver {
                             }
                         }
                     }
+                    // C# `using` directives (namespaces, `using static`, and
+                    // aliases) are resolved semantically via `CSharpIndex` in
+                    // `csharp_using.rs`; populating the generic flat
+                    // `import_bindings` table with a namespace name or alias
+                    // pointing at `targets[0]` would intercept C# type/call
+                    // resolution before `csharp_using.rs` runs.
+                    if ext.language == "csharp" {
+                        continue;
+                    }
                     let local = alias.map(str::to_string).unwrap_or_else(|| {
                         Self::import_local_name(&ext.language, &imp.module_specifier)
                     });
@@ -1617,7 +1672,7 @@ impl Resolver {
                         if alias.is_none() && root != local {
                             let package = self
                                 .resolve_import_path(&ext.file_path, &ext.language, root)
-                                .map(|file| (file, root.to_string()));
+                                .map(|target| (target.into_path(), root.to_string()));
                             note_scoped(scope, root, package);
                         } else {
                             note_scoped(scope, &local, Some(binding.clone()));
@@ -1659,6 +1714,45 @@ impl Resolver {
                 self.rust_import_targets
                     .insert((ext.file_path.clone(), at, local), target);
             }
+            let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
+            if ext.language == "rust" {
+                if let Some(manifest) = devmap_extract::gomod::owning_rust_crate(
+                    &self.rust_manifest_crates,
+                    &ext.file_path,
+                ) {
+                    if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                        let excluded_deps: BTreeSet<&str> = manifest
+                            .dependencies
+                            .iter()
+                            .filter(|dep| {
+                                dep.unresolved_inherited
+                                    || dep.path.as_ref().is_some_and(|dep_path| {
+                                        Self::normalize_rel(&dep_path.base, &dep_path.path)
+                                            .is_some()
+                                    })
+                            })
+                            .map(|dep| dep.name.as_str())
+                            .collect();
+                        for dep in &manifest.dependencies {
+                            let name = dep.name.as_str();
+                            if name.is_empty()
+                                || excluded_deps.contains(name)
+                                || manifest.names.iter().any(|own| own == name)
+                                || file_local_roots.contains(name)
+                            {
+                                continue;
+                            }
+                            if matches!(deps_map.get(name), Some(None)) {
+                                file_external_roots.insert(name.to_string());
+                                if !crate::builtins::is_reserved_module_root(LangFamily::Rust, name)
+                                {
+                                    file_cargo_external_roots.insert(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !file_external.is_empty() {
                 self.external_imports
                     .insert(ext.file_path.clone(), file_external);
@@ -1666,6 +1760,10 @@ impl Resolver {
             if !file_external_roots.is_empty() {
                 self.external_module_roots
                     .insert(ext.file_path.clone(), file_external_roots);
+            }
+            if !file_cargo_external_roots.is_empty() {
+                self.rust_cargo_external_roots
+                    .insert(ext.file_path.clone(), file_cargo_external_roots);
             }
             if !file_local_roots.is_empty() {
                 self.local_module_roots
@@ -1862,6 +1960,9 @@ impl Resolver {
                 {
                     continue;
                 }
+                if family == LangFamily::Rust && Self::is_rust_slice_impl_key(subtype) {
+                    rust_slice_impl_types.insert(subtype.to_string());
+                }
                 self.supertypes
                     .entry((family, subtype.to_string()))
                     .or_default()
@@ -1885,10 +1986,80 @@ impl Resolver {
             // symbol: 44% of the profiler samples under `index_extractions` in a
             // build of this repository.
             let declared_types = DeclaredTypes::of(ext);
+            let mut explicit_jsts_annotations: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
             for reference in &ext.references {
-                let Some(receiver) = &reference.assigned_to else {
+                let Some(raw_receiver) = &reference.assigned_to else {
                     continue;
                 };
+                if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                    if let Some(stripped) =
+                        raw_receiver.strip_suffix(devmap_extract::model::JS_ELEMENT_SLOT)
+                    {
+                        if !reference.name.is_empty() {
+                            if stripped.starts_with("this.") {
+                                let scope = reference.enclosing_symbol.as_deref();
+                                let owner_scope = scope
+                                    .and_then(|s| {
+                                        self.jsts_enclosing_or_self_class(&ext.file_path, s)
+                                    })
+                                    .map(|owner| format!("{}::{}", ext.file_path, owner));
+                                if let Some(target_scope) = owner_scope.as_deref().or(scope) {
+                                    let key = format!(
+                                        "{}:{}:{}@elem",
+                                        ext.file_path, target_scope, stripped
+                                    );
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            } else {
+                                let scope = reference.enclosing_symbol.as_deref();
+                                if let Some(scope) = scope {
+                                    let key =
+                                        format!("{}:{}:{}@elem", ext.file_path, scope, stripped);
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                                if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                                    let key = format!("{}:{}@elem", ext.file_path, stripped);
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let (receiver_str, is_js_builtin_slot, is_js_literal_slot) =
+                    if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                        if let Some(stripped) =
+                            raw_receiver.strip_suffix(devmap_extract::model::JS_BUILTIN_SLOT)
+                        {
+                            (stripped, true, false)
+                        } else if let Some(stripped) =
+                            raw_receiver.strip_suffix(devmap_extract::model::JS_LITERAL_SLOT)
+                        {
+                            (stripped, false, true)
+                        } else {
+                            (raw_receiver.as_str(), false, false)
+                        }
+                    } else {
+                        (raw_receiver.as_str(), false, false)
+                    };
+                let receiver = receiver_str;
                 // `self.engine = Engine()`: the extractor spells a Python field
                 // target `self.<name>`, which is no local's name, so it never
                 // reaches the receiver maps below. It is the owning class's
@@ -1902,7 +2073,55 @@ impl Resolver {
                 if family == LangFamily::JsTs {
                     if let Some(field) = receiver.strip_prefix("this.") {
                         self.record_jsts_field_initializer(ext, reference, field);
+                        let scope = reference.enclosing_symbol.as_deref();
+                        let owner_scope = scope
+                            .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
+                            .map(|owner| format!("{}::{}", ext.file_path, owner));
+                        let target_scope = owner_scope.as_deref().or(scope);
+                        if reference.kind == ReferenceKind::Call {
+                            if let Some(target_scope) = target_scope {
+                                jsts_call_assigned_keys.push(format!(
+                                    "{}:{}:{}@type",
+                                    ext.file_path, target_scope, receiver
+                                ));
+                            }
+                        } else if (reference.kind == ReferenceKind::Type
+                            || (reference.kind == ReferenceKind::Constructor
+                                && reference.receiver_expr.is_none()))
+                            && !reference.name.is_empty()
+                        {
+                            if let Some(target_scope) = target_scope {
+                                let key =
+                                    format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
+                                if reference.kind == ReferenceKind::Type && !is_js_literal_slot {
+                                    explicit_jsts_annotations.insert(key.clone());
+                                }
+                                let compatible =
+                                    self.declared_types.get(&key).is_some_and(|prev| {
+                                        Self::jsts_compatible_declared_type(prev, &reference.name)
+                                    });
+                                if !compatible {
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            }
+                        }
                         continue;
+                    }
+                    if reference.kind == ReferenceKind::Call {
+                        let scope = reference.enclosing_symbol.as_deref();
+                        if let Some(scope) = scope {
+                            jsts_call_assigned_keys
+                                .push(format!("{}:{}:{}@type", ext.file_path, scope, receiver));
+                        }
+                        if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                            jsts_call_assigned_keys
+                                .push(format!("{}:{}@type", ext.file_path, receiver));
+                        }
                     }
                 }
                 // `@engine = Engine.new` in a Ruby class method: record the
@@ -1965,8 +2184,41 @@ impl Resolver {
                                 })
                         }) {
                             self.kotlin_binding_type_args
-                                .entry((ext.file_path.clone(), scope.to_string(), receiver.clone()))
+                                .entry((
+                                    ext.file_path.clone(),
+                                    scope.to_string(),
+                                    receiver.to_string(),
+                                ))
                                 .or_insert_with(|| cta.clone());
+                        }
+                    }
+                }
+                if family == LangFamily::CStyle && reference.kind == ReferenceKind::Call {
+                    let scope = reference
+                        .enclosing_symbol
+                        .as_deref()
+                        .unwrap_or(ext.file_path.as_str());
+                    if let Some(cta) = ext.cpp_call_type_args.iter().find(|cta| {
+                        cta.start_byte == reference.span.start_byte
+                            || ext.calls.iter().any(|call| {
+                                call.span.start_byte == cta.start_byte
+                                    && call.span.start_byte <= reference.span.start_byte
+                                    && reference.span.end_byte <= call.span.end_byte
+                            })
+                    }) {
+                        let key = (
+                            ext.file_path.clone(),
+                            scope.to_string(),
+                            receiver.to_string(),
+                        );
+                        match self.cpp_binding_type_args.get(&key) {
+                            None => {
+                                self.cpp_binding_type_args.insert(key, Some(cta.clone()));
+                            }
+                            Some(Some(existing)) if existing.type_args != cta.type_args => {
+                                self.cpp_binding_type_args.insert(key, None);
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
@@ -1985,14 +2237,16 @@ impl Resolver {
                 // corpus will never contain, which is exactly what makes it
                 // recognisable as external — the dispatch map below drops it
                 // for the same reason it is useful here.
-                if matches!(
+                if (matches!(
                     reference.kind,
                     ReferenceKind::Type | ReferenceKind::TypeQualifier
-                ) && !reference.name.is_empty()
+                ) || (reference.kind == ReferenceKind::Constructor
+                    && (family != LangFamily::JsTs || reference.receiver_expr.is_none())))
+                    && !reference.name.is_empty()
                 {
                     if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
                         self.uppercase_local_names
-                            .insert((ext.file_path.clone(), receiver.clone()));
+                            .insert((ext.file_path.clone(), receiver.to_string()));
                     }
                     // Qualifiers are namespaced apart from bare type names so a
                     // package called `Foo` and a type called `Foo` cannot
@@ -2002,23 +2256,55 @@ impl Resolver {
                     } else {
                         "@type"
                     };
+                    let is_explicit_jsts = family == LangFamily::JsTs
+                        && reference.kind == ReferenceKind::Type
+                        && !is_js_literal_slot;
                     let scope = reference.enclosing_symbol.as_deref();
                     if let Some(scope) = scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot),
-                            &reference.name,
-                        );
+                        let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
+                        if is_explicit_jsts {
+                            explicit_jsts_annotations.insert(key.clone());
+                        }
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
-                    if !is_type_scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}{}", ext.file_path, receiver, slot),
-                            &reference.name,
-                        );
+                    let write_file_fallback = !is_type_scope
+                        && (family != LangFamily::JsTs
+                            || scope.is_none()
+                            || scope == Some(ext.file_path.as_str()));
+                    if write_file_fallback {
+                        let key = format!("{}:{}{}", ext.file_path, receiver, slot);
+                        if is_explicit_jsts {
+                            explicit_jsts_annotations.insert(key.clone());
+                        }
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
+                }
+                if is_js_builtin_slot || is_js_literal_slot {
+                    continue;
                 }
                 let Some(candidates) = self.symbol_index.get(&reference.name) else {
                     continue;
@@ -2124,9 +2410,16 @@ impl Resolver {
                     }
                 }
             }
+            for key in jsts_call_assigned_keys {
+                if !explicit_jsts_annotations.contains(&key) {
+                    self.declared_types.remove(&key);
+                    self.poisoned_receiver_keys.insert(key);
+                }
+            }
             self.index_module_value_types(ext, family);
             self.index_inert_values(ext, family);
             self.index_js_objects(ext);
+            self.index_svelte_store_payloads(ext);
             self.index_swift_environment_properties(ext);
             // A `let x = self.field` (including through `if` / `&`) takes the
             // field's type, so `x.run()` can dispatch. Field `Type` references
@@ -2261,6 +2554,64 @@ impl Resolver {
                 }
             }
         }
+        for ext in extractions {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+                continue;
+            }
+            let callables: Vec<(usize, usize, &str)> = ext
+                .symbols
+                .iter()
+                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+                .map(|s| {
+                    (
+                        s.span.start_byte,
+                        s.span.end_byte,
+                        s.qualified_name.as_str(),
+                    )
+                })
+                .collect();
+            let mut per_key: BTreeMap<(String, String), Vec<(usize, RustLocalSummary)>> =
+                BTreeMap::new();
+            for binding in &ext.local_bindings {
+                let scope = binding.scope.as_deref().or_else(|| {
+                    callables
+                        .iter()
+                        .filter(|(start, end, _)| {
+                            *start <= binding.start_byte && binding.start_byte <= *end
+                        })
+                        .min_by_key(|(start, end, _)| end.saturating_sub(*start))
+                        .map(|(_, _, qname)| *qname)
+                });
+                let Some(scope) = scope else {
+                    continue;
+                };
+                let summary = (
+                    binding.declared_type.clone(),
+                    binding.initializer.clone(),
+                    binding.element_of.clone(),
+                );
+                per_key
+                    .entry((scope.to_string(), binding.name.clone()))
+                    .or_default()
+                    .push((binding.start_byte, summary));
+            }
+            for ((scope, name), mut entries) in per_key {
+                entries.sort_by_key(|(start_byte, _)| *start_byte);
+                let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
+                for (start_byte, summary) in entries {
+                    if let Some((_, last)) = compressed.last() {
+                        if *last == summary {
+                            continue;
+                        }
+                    }
+                    compressed.push((start_byte, summary));
+                }
+                self.rust_local_bindings
+                    .insert((ext.file_path.clone(), scope, name), compressed);
+            }
+        }
+        self.rust_slice_impl_types.set(rust_slice_impl_types);
+        self.build_structural_types(extractions);
         self.refresh_bucket_fingerprints();
     }
 
@@ -2593,7 +2944,9 @@ impl Resolver {
                     .filter(|local| !local.is_empty())
                     .unwrap_or(name);
                 let spec = Self::import_spec_for_name(&imp.module_specifier, name);
-                let Some(target) = self.resolve_import_path(&ext.file_path, &ext.language, &spec)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &spec)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     continue;
                 };
@@ -2641,6 +2994,13 @@ impl Resolver {
     /// and is what this answered before default exports were recorded.
     pub(super) fn default_binding(&self, target: &str, local: &str) -> (String, String) {
         if let Some(declared) = self.default_exports.get(target) {
+            if let Some((file, terminal_name)) = self
+                .reexport_chains
+                .get(&format!("{target}::{declared}"))
+                .and_then(|terminal| terminal.rsplit_once("::"))
+            {
+                return (file.to_string(), terminal_name.to_string());
+            }
             return (target.to_string(), declared.clone());
         }
         if let Some((file, declared)) = self
@@ -2706,11 +3066,12 @@ impl Resolver {
                         .find(|(_, bound)| bound.as_str() == local)
                         .map(|(name, _)| name.clone())
                 };
-                let Some(imported) = imported.filter(|name| name != "*") else {
+                let Some(imported) = imported else {
                     continue;
                 };
-                if let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
                 {
                     hops.entry(format!("{}::{}", ext.file_path, export.exported_name))
                         .or_insert((target, imported));
@@ -3021,11 +3382,10 @@ impl Resolver {
                 {
                     continue;
                 }
-                if let Some(target) = self.resolve_import_path(
-                    &ext.file_path,
-                    &ext.language,
-                    &import.module_specifier,
-                ) {
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &import.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
+                {
                     if target != ext.file_path {
                         globs.entry(ext.file_path.clone()).or_default().push(target);
                     }
@@ -3057,11 +3417,10 @@ impl Resolver {
                 {
                     continue;
                 }
-                let Some(target) = self.resolve_import_path(
-                    &ext.file_path,
-                    &ext.language,
-                    &import.module_specifier,
-                ) else {
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &import.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
+                else {
                     continue;
                 };
                 if target == ext.file_path {
@@ -3398,8 +3757,9 @@ impl Resolver {
                 {
                     continue;
                 }
-                let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, &imp.module_specifier)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     continue;
                 };
@@ -3553,8 +3913,9 @@ impl Resolver {
                 let Some(specifier) = export.module_specifier.as_deref() else {
                     continue;
                 };
-                if let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                if let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, specifier)
+                    .map(ResolvedImportTarget::into_path)
                 {
                     globs.entry(ext.file_path.clone()).or_default().push(target);
                 }
@@ -3590,8 +3951,9 @@ impl Resolver {
                 if export.exported_name.is_empty() {
                     continue;
                 }
-                let Some(target) =
-                    self.resolve_import_path(&ext.file_path, &ext.language, specifier)
+                let Some(target) = self
+                    .resolve_import_path(&ext.file_path, &ext.language, specifier)
+                    .map(ResolvedImportTarget::into_path)
                 else {
                     // The specifier named no indexed file. Recorded nowhere:
                     // this is the same index gap `UnresolvedKind::Import`
@@ -3683,6 +4045,15 @@ impl Resolver {
                     name
                 };
                 let next = format!("{file}::{name}");
+                // A namespace re-export (`export * as ns from './m'` or
+                // `import * as ns from './m'; export { ns }`) names the target
+                // module itself rather than a symbol called `*`.
+                if name == "*" {
+                    if self.file_symbols.contains_key(file) {
+                        terminal = Some(next);
+                    }
+                    break;
+                }
                 // The file this hop names declares the symbol itself, so the
                 // walk is over and this is the answer.
                 if self
@@ -3702,6 +4073,22 @@ impl Resolver {
             }
         }
         (chains, cutoff, collisions)
+    }
+
+    pub(super) fn rust_corpus_declares_type(&self, name: &str) -> bool {
+        self.symbol_index.get(name).is_some_and(|hits| {
+            hits.iter().any(|(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Trait
+                            | SymbolKind::Interface
+                            | SymbolKind::Class
+                    )
+            })
+        })
     }
 }
 

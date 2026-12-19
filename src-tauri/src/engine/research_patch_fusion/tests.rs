@@ -17,11 +17,10 @@ use std::process::Command;
 use std::time::Duration;
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args(args)
-        .output_locked()
-        .expect("spawn git in test");
+    let mut command = Command::new("git");
+    command.current_dir(repo).args(args);
+    crate::test_support::pin_git(&mut command);
+    let output = command.output_locked().expect("spawn git in test");
     assert!(
         output.status.success(),
         "git {:?} failed: {}",

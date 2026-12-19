@@ -695,28 +695,17 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     Value::Object(result)
 }
 
-/// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
-/// `payload_routes`, `file_rows`, `paths`) and `Store::generation_edges`
-/// without decoding `file_payloads`, reading source files from disk, or
-/// materializing a `serde_json::Value` graph DOM.
-pub fn run_from_store(
-    store: &devmap_store::Store,
-    query: &str,
-    default_limit: usize,
-    cancel: &crate::cancel::Cancel,
-) -> anyhow::Result<Value> {
-    cancel.check()?;
-    store
-        .latest_generation_id()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+struct CypherNode {
+    id: String,
+    name: String,
+    path: String,
+    kind: &'static str,
+}
 
-    let pattern = match parse_query(query, default_limit) {
-        Ok(pattern) => pattern,
-        Err(error) => return Ok(error),
-    };
-
+fn parse_validated_pattern(query: &str, default_limit: usize) -> Result<Pattern, Value> {
+    let pattern = parse_query(query, default_limit)?;
     if !pattern.where_clause.unparsed.is_empty() {
-        return Ok(json!({
+        return Err(json!({
             "ok": false,
             "code": "unsupported_where",
             "error": format!(
@@ -731,7 +720,18 @@ pub fn run_from_store(
             )),
         }));
     }
+    Ok(pattern)
+}
 
+fn execute_cypher_over_nodes<F>(
+    pattern: Pattern,
+    nodes: Vec<CypherNode>,
+    load_edges: F,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value>
+where
+    F: FnOnce() -> anyhow::Result<Option<std::sync::Arc<devmap_store::GenerationEdges>>>,
+{
     let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
     let name_filter = pattern
         .where_clause
@@ -739,81 +739,6 @@ pub fn run_from_store(
         .as_deref()
         .map(str::to_lowercase);
     let path_prefix = pattern.where_clause.path_prefix.as_deref();
-
-    let raw_nodes = store
-        .latest_graph_nodes_until(&mut || cancel.check().is_err())?
-        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
-    let raw_routes = store
-        .latest_routes_until(&mut || cancel.check().is_err())?
-        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
-    cancel.check()?;
-
-    struct CypherNode {
-        id: String,
-        name: String,
-        path: String,
-        kind: &'static str,
-    }
-
-    // Merge symbol nodes and route nodes per file in exact `code_graph.rs`
-    // order (files sorted by path; within each file, symbols sorted by
-    // (qualified_name, span_start, span_end) followed by routes in ord_in_file
-    // order), keeping the first node for any duplicate id.
-    let mut nodes: Vec<CypherNode> = Vec::with_capacity(raw_nodes.len() + raw_routes.len());
-    let mut seen_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(raw_nodes.len() + raw_routes.len());
-    let mut ni = 0usize;
-    let mut ri = 0usize;
-    let mut merged = 0usize;
-    while ni < raw_nodes.len() || ri < raw_routes.len() {
-        merged += 1;
-        cancel.check_every(merged)?;
-        let current_path: String = match (raw_nodes.get(ni), raw_routes.get(ri)) {
-            (Some(n), Some(r)) => {
-                if n.path <= r.path {
-                    n.path.clone()
-                } else {
-                    r.path.clone()
-                }
-            }
-            (Some(n), None) => n.path.clone(),
-            (None, Some(r)) => r.path.clone(),
-            (None, None) => break,
-        };
-        while let Some(n) = raw_nodes.get(ni) {
-            if n.path != current_path {
-                break;
-            }
-            ni += 1;
-            if seen_ids.insert(n.id.clone()) {
-                nodes.push(CypherNode {
-                    id: n.id.clone(),
-                    name: n.name.clone(),
-                    path: n.path.clone(),
-                    kind: crate::code_graph::node_kind_label_from_str(&n.kind),
-                });
-            }
-        }
-        while let Some(r) = raw_routes.get(ri) {
-            if r.path != current_path {
-                break;
-            }
-            ri += 1;
-            if seen_ids.insert(r.node_id.clone()) {
-                nodes.push(CypherNode {
-                    id: r.node_id.clone(),
-                    name: format!("{} {}", r.http_method, r.path_pattern),
-                    path: r.path.clone(),
-                    kind: crate::code_graph::node_kind_label(
-                        devmap_extract::model::SymbolKind::Route,
-                    ),
-                });
-            }
-        }
-    }
-    drop(seen_ids);
-    drop(raw_nodes);
-    drop(raw_routes);
 
     let mut rows: Vec<Value> = Vec::new();
     let mut total = 0usize;
@@ -839,7 +764,7 @@ pub fn run_from_store(
     } else {
         let by_id: std::collections::HashMap<&str, &CypherNode> =
             nodes.iter().map(|node| (node.id.as_str(), node)).collect();
-        let edge_index = store.generation_edges()?;
+        let edge_index = load_edges()?;
         if let Some(edge_index) = edge_index {
             // Collect, sort, and deduplicate matching edges identically to
             // `code_graph::graph_core` so row order and multiplicity match 1:1.
@@ -916,6 +841,428 @@ pub fn run_from_store(
     result.insert("relationships".into(), json!(pattern.relationships));
     result.insert("rows".into(), json!(rows));
     Ok(Value::Object(result))
+}
+
+fn relationship_label_to_persisted_edge_kind(label: &str) -> Option<&'static str> {
+    match label {
+        "imports" => Some("Imports"),
+        "calls" => Some("Calls"),
+        "contains" => Some("Contains"),
+        "defines" => Some("Defines"),
+        "instantiates" => Some("Instantiates"),
+        "inherits" => Some("Extends"),
+        "implements" => Some("Implements"),
+        "subscribes" => Some("SubscribesTo"),
+        "routes_to" => Some("HandlesRoute"),
+        "registers" => Some("Registers"),
+        "wired_to" => Some("WiredTo"),
+        "member_of" => Some("MemberOf"),
+        "depends_on" => Some("DependsOn"),
+        "taint_flow" => Some("TaintFlow"),
+        "references" => Some("References"),
+        _ => None,
+    }
+}
+
+fn persisted_edge_kind_to_label(stored: &str) -> &'static str {
+    match stored {
+        "Imports" => "imports",
+        "Calls" => "calls",
+        "Contains" => "contains",
+        "Defines" => "defines",
+        "Instantiates" => "instantiates",
+        "Extends" => "inherits",
+        "Implements" => "implements",
+        "SubscribesTo" => "subscribes",
+        "HandlesRoute" => "routes_to",
+        "Registers" => "registers",
+        "WiredTo" => "wired_to",
+        "MemberOf" => "member_of",
+        "DependsOn" => "depends_on",
+        "TaintFlow" => "taint_flow",
+        "References" => "references",
+        _ => "references",
+    }
+}
+
+fn format_cypher_result(pattern: &Pattern, limit: usize, rows: Vec<Value>, total: usize) -> Value {
+    let mut result = Map::new();
+    result.insert("ok".into(), json!(true));
+    result.insert("shown".into(), json!(rows.len()));
+    result.insert("total".into(), json!(total));
+    result.insert("truncated".into(), json!(rows.len() < total));
+    result.insert("limit_requested".into(), json!(pattern.limit_requested));
+    result.insert("limit_applied".into(), json!(limit));
+    result.insert(
+        "limit_capped".into(),
+        json!(limit != pattern.limit_requested),
+    );
+    result.insert("relationships".into(), json!(pattern.relationships));
+    result.insert("rows".into(), json!(rows));
+    Value::Object(result)
+}
+
+/// Run a Cypher query directly against indexed SQLite tables (`payload_nodes`,
+/// `payload_routes`, `edge_rows`, `file_rows`, `paths`) without decoding
+/// `file_payloads`, reading source files from disk, or materializing a full
+/// node/edge graph in Rust memory.
+pub fn run_from_store(
+    store: &devmap_store::Store,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value> {
+    cancel.check()?;
+    store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+
+    let pattern = match parse_validated_pattern(query, default_limit) {
+        Ok(pattern) => pattern,
+        Err(error) => return Ok(error),
+    };
+
+    let can_pushdown_ascii = pattern
+        .where_clause
+        .name_filter
+        .as_deref()
+        .is_none_or(str::is_ascii);
+    if can_pushdown_ascii {
+        let limit = pattern.limit_requested.clamp(1, MAX_ROW_LIMIT);
+        let name_filter = pattern
+            .where_clause
+            .name_filter
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        if pattern.relationships.is_empty() {
+            let (raw_rows, total) = store
+                .cypher_query_nodes(name_filter.as_deref(), limit, &mut || {
+                    cancel.check().is_err()
+                })?
+                .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+            cancel.check()?;
+            let rows = raw_rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "a_id": row.id,
+                        "a_name": row.name,
+                        "a_path": row.path,
+                        "a_kind": crate::code_graph::node_kind_label_from_str(&row.kind),
+                    })
+                })
+                .collect();
+            return Ok(format_cypher_result(&pattern, limit, rows, total));
+        }
+
+        let mut edge_kinds: Vec<&'static str> = Vec::with_capacity(pattern.relationships.len());
+        for rel in &pattern.relationships {
+            if let Some(kind) = relationship_label_to_persisted_edge_kind(rel) {
+                if !edge_kinds.contains(&kind) {
+                    edge_kinds.push(kind);
+                }
+            }
+        }
+        let (raw_rows, total) = store
+            .cypher_query_edges(
+                &edge_kinds,
+                persisted_edge_kind_to_label,
+                name_filter.as_deref(),
+                pattern.where_clause.path_prefix.as_deref(),
+                limit,
+                &mut || cancel.check().is_err(),
+            )?
+            .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+        cancel.check()?;
+        let rows = raw_rows
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "a_id": row.a.id,
+                    "a_name": row.a.name,
+                    "a_path": row.a.path,
+                    "a_kind": crate::code_graph::node_kind_label_from_str(&row.a.kind),
+                    "rel": persisted_edge_kind_to_label(&row.rel_edge_kind),
+                    "b_id": row.b.id,
+                    "b_name": row.b.name,
+                    "b_path": row.b.path,
+                    "b_kind": crate::code_graph::node_kind_label_from_str(&row.b.kind),
+                })
+            })
+            .collect();
+        return Ok(format_cypher_result(&pattern, limit, rows, total));
+    }
+
+    let raw_nodes = store
+        .latest_graph_nodes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    let raw_routes = store
+        .latest_routes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    cancel.check()?;
+
+    // Merge symbol nodes and route nodes per file in exact `code_graph.rs`
+    // order (files sorted by path; within each file, symbols sorted by
+    // (qualified_name, span_start, span_end) followed by routes in ord_in_file
+    // order), keeping the first node for any duplicate id.
+    let mut nodes: Vec<CypherNode> = Vec::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut seen_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut ni = 0usize;
+    let mut ri = 0usize;
+    let mut merged = 0usize;
+    while ni < raw_nodes.len() || ri < raw_routes.len() {
+        merged += 1;
+        cancel.check_every(merged)?;
+        let current_path: String = match (raw_nodes.get(ni), raw_routes.get(ri)) {
+            (Some(n), Some(r)) => {
+                if n.path <= r.path {
+                    n.path.clone()
+                } else {
+                    r.path.clone()
+                }
+            }
+            (Some(n), None) => n.path.clone(),
+            (None, Some(r)) => r.path.clone(),
+            (None, None) => break,
+        };
+        while let Some(n) = raw_nodes.get(ni) {
+            if n.path != current_path {
+                break;
+            }
+            ni += 1;
+            if seen_ids.insert(n.id.clone()) {
+                nodes.push(CypherNode {
+                    id: n.id.clone(),
+                    name: n.name.clone(),
+                    path: n.path.clone(),
+                    kind: crate::code_graph::node_kind_label_from_str(&n.kind),
+                });
+            }
+        }
+        while let Some(r) = raw_routes.get(ri) {
+            if r.path != current_path {
+                break;
+            }
+            ri += 1;
+            if seen_ids.insert(r.node_id.clone()) {
+                nodes.push(CypherNode {
+                    id: r.node_id.clone(),
+                    name: format!("{} {}", r.http_method, r.path_pattern),
+                    path: r.path.clone(),
+                    kind: crate::code_graph::node_kind_label(
+                        devmap_extract::model::SymbolKind::Route,
+                    ),
+                });
+            }
+        }
+    }
+    drop(seen_ids);
+    drop(raw_nodes);
+    drop(raw_routes);
+
+    execute_cypher_over_nodes(pattern, nodes, || Ok(store.generation_edges()?), cancel)
+}
+
+/// Run a Cypher query against a stacked zero-copy worktree, merging the
+/// immutable base store's nodes, routes, and edges with the worktree's
+/// [`crate::overlay::WorktreeOverlay`] in exact `code_graph.rs` order.
+///
+/// Strictly read-only: never writes to the base SQLite store or delta store.
+pub fn run_from_stacked(
+    stacked: &crate::StackedStore,
+    query: &str,
+    default_limit: usize,
+    cancel: &crate::cancel::Cancel,
+) -> anyhow::Result<Value> {
+    if !stacked.has_delta_changes() {
+        return run_from_store(stacked.base_store(), query, default_limit, cancel);
+    }
+
+    cancel.check()?;
+    let base = stacked.base_store();
+    base.latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+
+    let pattern = match parse_validated_pattern(query, default_limit) {
+        Ok(pattern) => pattern,
+        Err(error) => return Ok(error),
+    };
+
+    let raw_nodes = base
+        .latest_graph_nodes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    let raw_routes = base
+        .latest_routes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    cancel.check()?;
+
+    let overlay = stacked.overlay();
+    let is_shadowed_base_path = |path_str: &str| -> bool {
+        let p = std::path::Path::new(path_str);
+        overlay.is_file_tombstoned(p)
+            || overlay.modified_files.contains_key(p)
+            || overlay.added_extractions.contains_key(path_str)
+    };
+
+    // Collect non-tombstoned delta extractions sorted by file_path to match
+    // `code_graph.rs` file ordering.
+    let mut delta_extractions: Vec<&devmap_extract::model::Extraction> = overlay
+        .added_extractions
+        .iter()
+        .filter(|(path, _)| !overlay.is_file_tombstoned(std::path::Path::new(path)))
+        .map(|(_, ext)| ext)
+        .collect();
+    delta_extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+
+    let delta_node_cap: usize = delta_extractions
+        .iter()
+        .map(|ext| ext.symbols.len() + ext.routes.len())
+        .sum();
+    let mut nodes: Vec<CypherNode> =
+        Vec::with_capacity(raw_nodes.len() + raw_routes.len() + delta_node_cap);
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(
+        raw_nodes.len() + raw_routes.len() + delta_node_cap,
+    );
+
+    let mut ni = 0usize;
+    let mut ri = 0usize;
+    let mut di = 0usize;
+    let mut merged = 0usize;
+
+    loop {
+        while let Some(n) = raw_nodes.get(ni) {
+            if !is_shadowed_base_path(&n.path) {
+                break;
+            }
+            ni += 1;
+            merged += 1;
+            cancel.check_every(merged)?;
+        }
+        while let Some(r) = raw_routes.get(ri) {
+            if !is_shadowed_base_path(&r.path) {
+                break;
+            }
+            ri += 1;
+            merged += 1;
+            cancel.check_every(merged)?;
+        }
+
+        let next_base_node_path = raw_nodes.get(ni).map(|n| n.path.as_str());
+        let next_base_route_path = raw_routes.get(ri).map(|r| r.path.as_str());
+        let next_delta_path = delta_extractions.get(di).map(|ext| ext.file_path.as_str());
+
+        let Some(current_path) = [next_base_node_path, next_base_route_path, next_delta_path]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            break;
+        };
+        let current_path = current_path.to_string();
+
+        merged += 1;
+        cancel.check_every(merged)?;
+
+        if delta_extractions
+            .get(di)
+            .is_some_and(|ext| ext.file_path == current_path)
+        {
+            while let Some(&ext) = delta_extractions.get(di) {
+                if ext.file_path != current_path {
+                    break;
+                }
+                di += 1;
+                let mut symbols: Vec<&devmap_extract::model::ExtractedSymbol> =
+                    ext.symbols.iter().collect();
+                symbols.sort_by(|left, right| {
+                    left.qualified_name
+                        .cmp(&right.qualified_name)
+                        .then_with(|| left.span.start_byte.cmp(&right.span.start_byte))
+                        .then_with(|| left.span.end_byte.cmp(&right.span.end_byte))
+                });
+                for symbol in symbols {
+                    merged += 1;
+                    cancel.check_every(merged)?;
+                    if seen_ids.insert(symbol.qualified_name.clone()) {
+                        nodes.push(CypherNode {
+                            id: symbol.qualified_name.clone(),
+                            name: symbol.name.clone(),
+                            path: ext.file_path.clone(),
+                            kind: crate::code_graph::node_kind_label(symbol.kind),
+                        });
+                    }
+                }
+                for route in &ext.routes {
+                    merged += 1;
+                    cancel.check_every(merged)?;
+                    let id = route.node_id(&ext.file_path);
+                    if seen_ids.insert(id.clone()) {
+                        nodes.push(CypherNode {
+                            id,
+                            name: format!("{} {}", route.http_method, route.path_pattern),
+                            path: ext.file_path.clone(),
+                            kind: crate::code_graph::node_kind_label(
+                                devmap_extract::model::SymbolKind::Route,
+                            ),
+                        });
+                    }
+                }
+            }
+        } else {
+            while let Some(n) = raw_nodes.get(ni) {
+                if n.path != current_path {
+                    break;
+                }
+                ni += 1;
+                merged += 1;
+                cancel.check_every(merged)?;
+                if overlay.tombstoned_symbols.contains(&n.id) {
+                    continue;
+                }
+                if seen_ids.insert(n.id.clone()) {
+                    nodes.push(CypherNode {
+                        id: n.id.clone(),
+                        name: n.name.clone(),
+                        path: n.path.clone(),
+                        kind: crate::code_graph::node_kind_label_from_str(&n.kind),
+                    });
+                }
+            }
+            while let Some(r) = raw_routes.get(ri) {
+                if r.path != current_path {
+                    break;
+                }
+                ri += 1;
+                merged += 1;
+                cancel.check_every(merged)?;
+                if seen_ids.insert(r.node_id.clone()) {
+                    nodes.push(CypherNode {
+                        id: r.node_id.clone(),
+                        name: format!("{} {}", r.http_method, r.path_pattern),
+                        path: r.path.clone(),
+                        kind: crate::code_graph::node_kind_label(
+                            devmap_extract::model::SymbolKind::Route,
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    drop(seen_ids);
+    drop(raw_nodes);
+    drop(raw_routes);
+
+    execute_cypher_over_nodes(
+        pattern,
+        nodes,
+        || {
+            Ok(stacked
+                .generation_edges_with_id(cancel)?
+                .map(|(_, idx)| idx))
+        },
+        cancel,
+    )
 }
 
 #[cfg(test)]

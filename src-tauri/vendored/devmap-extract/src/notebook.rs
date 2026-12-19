@@ -660,6 +660,9 @@ fn extract_notebook_with_parser(
         extraction.literals.extend(parsed.literals);
         extraction.js_objects.extend(parsed.js_objects);
         extraction
+            .structural_shapes
+            .extend(parsed.structural_shapes);
+        extraction
             .rust_implicit_calls
             .extend(parsed.rust_implicit_calls);
         extraction
@@ -800,6 +803,15 @@ fn relocate_cell(
         };
         relocate(&mut point);
         fact.start_byte = point.start_byte;
+    }
+    for fact in &mut parsed.structural_shapes {
+        let sb = fact.start_byte();
+        let mut point = Span {
+            start_byte: sb,
+            end_byte: sb,
+        };
+        relocate(&mut point);
+        *fact.start_byte_mut() = point.start_byte;
     }
     for call in &mut parsed.rust_implicit_calls {
         relocate(&mut call.span);

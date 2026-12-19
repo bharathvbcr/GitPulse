@@ -276,3 +276,7 @@ required-features = ["parse"]
 [[test]]
 name = "field_and_private_global_liveness"
 required-features = ["parse"]
+
+[[test]]
+name = "dual_graph_test_reachability"
+required-features = ["parse"]
