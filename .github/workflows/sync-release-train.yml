@@ -1,0 +1,119 @@
+name: Sync Stack Release Train
+
+# Fail closed: top-level permissions are read-only. Only the sync job requests
+# write access to open a reviewable pull request (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream repository that published a release (e.g. Manvi)"
+        required: true
+        type: string
+      upstream_tag:
+        description: "Verified published release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      manifest_ref:
+        description: "DevCouncil git ref to sync protocols/release-train/v1.json from"
+        required: false
+        type: string
+        default: main
+  repository_dispatch:
+    types:
+      - stack-release-train
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-release-train:
+    name: Sync vendored stack manifest and regenerate docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "22"
+
+      - name: Verify upstream release assets and sync vendored stack manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || github.event.client_payload.upstream_repo }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag || github.event.client_payload.upstream_tag }}
+          MANIFEST_REF: ${{ inputs.manifest_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          case "$UPSTREAM_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*)
+              case "$UPSTREAM_TAG" in
+                *[!A-Za-z0-9._-]*) echo "ERROR: invalid upstream tag: $UPSTREAM_TAG" >&2; exit 1 ;;
+              esac
+              ;;
+            *) echo "ERROR: invalid upstream tag: $UPSTREAM_TAG" >&2; exit 1 ;;
+          esac
+          gh api "repos/bharathvbcr/DevCouncil/contents/protocols/release-train/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/release-train/v1.json
+          gh api "repos/bharathvbcr/DevCouncil/contents/protocols/schema-versions/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/schema-versions/v1.json
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { spawnSync } from "node:child_process";
+            const train = JSON.parse(fs.readFileSync("protocols/release-train/v1.json", "utf8"));
+            const repoName = process.env.UPSTREAM_REPO;
+            const tag = process.env.UPSTREAM_TAG;
+            const entry = train.repositories?.[repoName];
+            if (!entry) throw new Error(`Unknown upstream repo: ${repoName}`);
+            const res = spawnSync("gh", ["api", `repos/${entry.repo}/releases/tags/${tag}`], { encoding: "utf8" });
+            if (res.status !== 0) throw new Error(`Failed to fetch release ${entry.repo}@${tag}: ${res.stderr}`);
+            const rel = JSON.parse(res.stdout);
+            if (rel.draft) throw new Error(`Refusing draft release ${entry.repo}@${tag}`);
+            const assets = new Set((rel.assets || []).map((a) => a.name));
+            const ver = tag.replace(/^v/, "");
+            const missing = (entry.required_assets || [])
+              .map((p) => p.replaceAll("{tag}", tag).replaceAll("{version}", ver))
+              .filter((name) => !assets.has(name));
+            if (missing.length > 0) {
+              throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
+            }
+          '
+          node scripts/gen-docs.mjs
+          node scripts/gen-docs.mjs --check
+
+      - name: Open or update release-train sync PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || github.event.client_payload.upstream_repo }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag || github.event.client_payload.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "Vendored stack manifest and docs already up to date for ${UPSTREAM_REPO}@${UPSTREAM_TAG}."
+            exit 0
+          fi
+          branch="chore/release-train-${UPSTREAM_REPO,,}-${UPSTREAM_TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add protocols/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs
+          git commit -s -m "chore(release-train): sync stack docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body="Automated stack release-train sync after verifying **${UPSTREAM_REPO}@${UPSTREAM_TAG}** release assets."
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(release-train): sync stack docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(release-train): sync stack docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}" --body "$body"
+          fi

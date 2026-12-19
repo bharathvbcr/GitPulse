@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "tool": "devmap",
+  "version": "v0.3.0",
+  "devmap_store_schema": 45,
+  "dc_store_schema": 11,
+  "workbench_schema": 19,
+  "signature": "82ddubkFggCk/QSGR3K9uOjMGV/50o5rT0ljKJMU7U0pec6NFhuWr7ng2/EXsTiqareFQ+hiZ8MeAxRUij5fDQ==",
+  "assets": [
+    {
+      "target": "aarch64-apple-darwin",
+      "asset_name": "devmap-cli-aarch64-apple-darwin.tar.xz",
+      "asset_url": "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-apple-darwin.tar.xz",
+      "sha256": "79791c29bd19c43c3cf592467b2f8f7b5dfa29c6660036b6b457838d56547d25",
+      "format": "tar.xz"
+    },
+    {
+      "target": "x86_64-apple-darwin",
+      "asset_name": "devmap-cli-x86_64-apple-darwin.tar.xz",
+      "asset_url": "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-apple-darwin.tar.xz",
+      "sha256": "0d8c6164faf1a5c01e9d9659622f0c7787bd77bc2cef9fca462909ca6ad18b7e",
+      "format": "tar.xz"
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "asset_name": "devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+      "asset_url": "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "309970aa3434e6ca451fbd656695d8029ef3c25c7f5e8f6d50ad2adacfca26a2",
+      "format": "tar.xz"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "asset_name": "devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
+      "asset_url": "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
+      "sha256": "355f455d1676d8550de9378da4c05115a88a85636f891d88e2bd45d65ea30daa",
+      "format": "tar.xz"
+    },
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "asset_name": "devmap-cli-x86_64-pc-windows-msvc.zip",
+      "asset_url": "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-pc-windows-msvc.zip",
+      "sha256": "3a67400e5995188d739367d7050b1235da245d7639f9822b05812dea00473409",
+      "format": "zip"
+    }
+  ]
+}

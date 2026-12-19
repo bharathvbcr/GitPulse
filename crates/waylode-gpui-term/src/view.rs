@@ -8,9 +8,13 @@
 //!   (preedit marking, range replacement, commit forwarding to PTY).
 //! - Wheel/trackpad scrollback navigation with bottom-pin guard and in-pane Find Bar.
 
+use std::future::Future;
 use std::ops::Range;
 use std::panic::Location;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
@@ -220,6 +224,77 @@ pub fn encode_key_to_pty(
     }
 }
 
+/// Coalesced cross-thread wake signal used by the `waylode-ptyd` reader thread
+/// to notify the GPUI foreground view loop whenever new PTY output or session
+/// status arrives.
+#[derive(Debug, Default)]
+pub struct RepaintSignal {
+    dirty: AtomicBool,
+    closed: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl RepaintSignal {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Marks the terminal state dirty and wakes the GPUI foreground task if waiting.
+    /// Repeated calls before the next repaint coalesce into a single wakeup.
+    pub fn notify(&self) {
+        self.dirty.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            waker.wake();
+        }
+    }
+
+    /// Signals that the PTY reader has exited so the foreground task can terminate.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            waker.wake();
+        }
+    }
+
+    /// Returns a future resolving to `true` when a repaint was requested or `false`
+    /// once the signal is closed with no pending repaint.
+    pub fn wait(self: &Arc<Self>) -> RepaintWaitFuture {
+        RepaintWaitFuture {
+            signal: Arc::clone(self),
+        }
+    }
+}
+
+/// Future returned by [`RepaintSignal::wait`].
+pub struct RepaintWaitFuture {
+    signal: Arc<RepaintSignal>,
+}
+
+impl Future for RepaintWaitFuture {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if self.signal.dirty.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(true);
+        }
+        if self.signal.closed.load(Ordering::Acquire) {
+            return Poll::Ready(false);
+        }
+        {
+            let mut slot = self.signal.waker.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = Some(cx.waker().clone());
+        }
+        // Re-check after storing the waker to prevent lost wakeups.
+        if self.signal.dirty.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(true);
+        }
+        if self.signal.closed.load(Ordering::Acquire) {
+            return Poll::Ready(false);
+        }
+        Poll::Pending
+    }
+}
+
 /// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
@@ -230,7 +305,6 @@ pub struct TerminalPaneView {
     pending_resize_flush: Option<Task<()>>,
     drag_anchor: Option<GridPoint>,
     last_bounds: Bounds<Pixels>,
-    last_paint_at: Option<Instant>,
 }
 
 impl TerminalPaneView {
@@ -239,19 +313,81 @@ impl TerminalPaneView {
         pty_write: PtyWriteCallback,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_resize(state, pty_write, Arc::new(|_rows: u16, _cols: u16| {}), cx)
+        Self::with_resize_and_repaint_signal(
+            state,
+            pty_write,
+            Arc::new(|_rows: u16, _cols: u16| {}),
+            None,
+            false,
+            cx,
+        )
     }
 
+    /// Creates a `TerminalPaneView` wired to a live PTY resize callback.
     pub fn with_resize(
         state: Arc<Mutex<TerminalPaneState>>,
         pty_write: PtyWriteCallback,
         pty_resize: PtyResizeCallback,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_resize_and_repaint_signal(state, pty_write, pty_resize, None, false, cx)
+    }
+
+    /// Creates a `TerminalPaneView` wired to an optional cross-thread [`RepaintSignal`]
+    /// so incoming `waylode-ptyd` frames trigger live Metal/Vulkan window repaints.
+    pub fn new_with_repaint_signal(
+        state: Arc<Mutex<TerminalPaneState>>,
+        pty_write: PtyWriteCallback,
+        repaint_signal: Option<Arc<RepaintSignal>>,
+        exit_on_session_end: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_resize_and_repaint_signal(
+            state,
+            pty_write,
+            Arc::new(|_rows: u16, _cols: u16| {}),
+            repaint_signal,
+            exit_on_session_end,
+            cx,
+        )
+    }
+
+    /// Creates a `TerminalPaneView` wired to both a live PTY resize callback and an
+    /// optional cross-thread [`RepaintSignal`] for live `waylode-ptyd` repaints.
+    pub fn with_resize_and_repaint_signal(
+        state: Arc<Mutex<TerminalPaneState>>,
+        pty_write: PtyWriteCallback,
+        pty_resize: PtyResizeCallback,
+        repaint_signal: Option<Arc<RepaintSignal>>,
+        exit_on_session_end: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (initial_rows, initial_cols) = {
             let st = state.lock().unwrap_or_else(|p| p.into_inner());
             (st.rows(), st.cols())
         };
+        if let Some(signal) = repaint_signal {
+            let state_for_task = Arc::clone(&state);
+            cx.spawn(async move |this, cx| {
+                while signal.wait().await {
+                    let ended = state_for_task
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .session_ended;
+                    if this.update(cx, |_view, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                    if exit_on_session_end && ended {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+                if exit_on_session_end {
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        }
         Self {
             state,
             focus_handle: cx.focus_handle(),
@@ -265,7 +401,6 @@ impl TerminalPaneView {
             pending_resize_flush: None,
             drag_anchor: None,
             last_bounds: Bounds::default(),
-            last_paint_at: None,
         }
     }
 
@@ -915,15 +1050,17 @@ impl Element for TerminalGridElement {
         }
 
         // 8. Record live paint-to-paint frame interval into OSC 7700 FrameProbe AFTER
-        //    all styled spans, backgrounds, highlights, cursor, and IME preedit paint.
+        //    all styled spans, backgrounds, highlights, cursor, and IME preedit paint,
+        //    and request the next vsync animation frame while probing so both idle
+        //    calibration and active redraws populate real GPU paint intervals.
         let now = Instant::now();
-        let prev_paint = self
-            .view
-            .update(cx, |view, _cx| view.last_paint_at.replace(now));
-        if let Some(prev) = prev_paint {
-            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+        let probe_running = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.frame_probe.record_frame_ms(interval_ms);
+            state.frame_probe.record_paint_at(now);
+            state.frame_probe.is_running()
+        };
+        if probe_running {
+            window.request_animation_frame();
         }
 
         // Keep prepaint.snapshot.a11y live for accessibility inspection.
@@ -1055,5 +1192,46 @@ mod tests {
         );
         // Subsequent flush has nothing pending.
         assert_eq!(ctrl.flush_pending(t0 + Duration::from_millis(120)), None);
+    }
+
+    #[test]
+    fn repaint_signal_coalesces_and_wakes_across_threads() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{RawWaker, RawWakerVTable};
+
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn clone_waker(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn wake(_: *const ()) {
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+        fn drop_waker(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_waker, wake, wake, drop_waker);
+
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = TaskContext::from_waker(&waker);
+
+        let signal = RepaintSignal::new();
+        // Multiple notifications coalesce into a single Ready(true).
+        signal.notify();
+        signal.notify();
+        let mut fut = signal.wait();
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(true));
+
+        // Next poll is Pending until another thread notifies.
+        let mut fut2 = signal.wait();
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending);
+
+        let wakes_before = WAKES.load(Ordering::SeqCst);
+        let bg = Arc::clone(&signal);
+        std::thread::spawn(move || bg.notify()).join().unwrap();
+        assert!(WAKES.load(Ordering::SeqCst) > wakes_before);
+        assert_eq!(Pin::new(&mut fut2).poll(&mut cx), Poll::Ready(true));
+
+        // Closing resolves wait() to false.
+        signal.close();
+        let mut fut3 = signal.wait();
+        assert_eq!(Pin::new(&mut fut3).poll(&mut cx), Poll::Ready(false));
     }
 }
