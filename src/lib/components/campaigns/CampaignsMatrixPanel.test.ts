@@ -18,11 +18,18 @@ describe("CampaignsMatrixPanel", () => {
     expect(body).toContain("Best-of-N Matrix");
   });
 
-  it("wires replay bundle export and Best-of-N winner promotion", () => {
+  it("wires replay bundle export and Best-of-N verification, comparison, and promotion", () => {
     expect(source).toContain("exportCampaignReplayBundle");
     expect(source).toContain("redacted_secrets_count");
     expect(source).toContain("promoteBestOfNWinner");
     expect(source).toContain("Promote Winner");
+    expect(source).toContain("verifyBestOfNCandidate");
+    expect(source).toContain("compareBestOfNRace");
+    expect(source).toContain("Verify CI");
+    expect(source).toContain('data-testid="verify-candidate-btn"');
+    expect(source).toContain('data-testid="compare-race-btn"');
+    expect(source).toContain('data-testid="recommended-winner-badge"');
+    expect(source).toContain('data-testid="candidate-ci-summary"');
     expect(source).toContain("computeCampaignDagLayers");
   });
 });
