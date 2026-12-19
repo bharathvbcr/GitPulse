@@ -3890,6 +3890,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-negotiation"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7065,6 +7073,7 @@ dependencies = [
  "markdev-highlight",
  "markdev-html",
  "markdev-vault",
+ "mcp-negotiation",
  "notify",
  "objc2",
  "objc2-foundation",
