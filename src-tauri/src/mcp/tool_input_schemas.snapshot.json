@@ -96,6 +96,39 @@
     ],
     "type": "object"
   },
+  "devmap_blast": {
+    "additionalProperties": false,
+    "properties": {
+      "at": {
+        "description": "An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "depth": {
+        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
+        "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_clones": {
     "additionalProperties": false,
     "properties": {

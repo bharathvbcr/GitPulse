@@ -1,6 +1,7 @@
 import { derived, get, writable, type Readable } from "svelte/store";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import { isGpuiShell, listenBridgeEvent } from "../ipc/gpuiEvents";
 import { isTauri } from "../platform";
 import { refusalNotice } from "../health/hostLoad";
 import { toastStore } from "./toastStore";
@@ -868,7 +869,7 @@ let noticeShown = false;
  * notice exists to prevent, so the flip is the person's.
  */
 function announceRefusal(pulse: HostLoadPulse): void {
-  if (!pulse.governor.notice) {
+  if (!pulse.governor?.notice) {
     noticeShown = false;
     return;
   }
@@ -898,14 +899,18 @@ function announceRefusal(pulse: HostLoadPulse): void {
  * the rest of the run while looking attached.
  */
 export function startHostLoad(): void {
-  if (listening || !isTauri()) return;
-  const attempt: Promise<UnlistenFn | null> = listen<HostLoadPulse>(HOST_LOAD_PULSE_EVENT, (event) => {
-    const pulse = sanitizePulse(event.payload);
-    pulseStore.set(pulse);
-    appendHistory(pulse);
-    announceRefusal(pulse);
-    rereadProfileIfUnsettled();
-  }).catch((error) => {
+  if (listening || (!isTauri() && !isGpuiShell())) return;
+  const attempt: Promise<UnlistenFn | null> = listenBridgeEvent<HostLoadPulse>(
+    HOST_LOAD_PULSE_EVENT,
+    (event) => {
+      const pulse = sanitizePulse(event.payload);
+      pulseStore.set(pulse);
+      appendHistory(pulse);
+      announceRefusal(pulse);
+      rereadProfileIfUnsettled();
+    },
+    listen,
+  ).catch((error) => {
     if (listening === attempt) listening = null;
     diagnostics.warn("hostLoad", `couldn't listen for the host-load pulse; will retry: ${String(error)}`);
     return null;

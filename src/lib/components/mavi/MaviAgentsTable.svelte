@@ -111,7 +111,7 @@
             </div>
           </th>
           {#if columnVisible("checkout")}
-            <td class="px-3 {cellPad} align-top text-textSecondary">{row.where}</td>
+            <td class="px-3 {cellPad} align-top text-textMuted">{row.where}</td>
           {/if}
           {#if columnVisible("presence")}
             <td class="px-3 {cellPad} align-top">
@@ -121,7 +121,7 @@
                   <span>{row.presence}</span>
                 </span>
               {:else}
-                <span class="text-textSecondary">{row.presence}</span>
+                <span class="text-textMuted">{row.presence}</span>
               {/if}
             </td>
           {/if}
@@ -148,7 +148,7 @@
             <td class="px-3 {cellPad} align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
           {/if}
           {#if columnVisible("changes")}
-            <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
+            <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textMuted'}" title="Files the agent edited with its own tools">
               {row.edited === null ? "Not read" : `${row.edited} edited`}
             </td>
           {/if}
