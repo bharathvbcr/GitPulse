@@ -611,10 +611,10 @@ where
     Ok(SessionAlertSettings::from_stored(raw))
 }
 
-/// GitPulse's two Lappi switches (`docs/caller-contract.md` in Lappi-decision).
+/// GitPulse's Lappi switches (`docs/caller-contract.md` in Lappi-decision).
 ///
-/// Both default to off and are independent: recording is not asking, and
-/// nothing recorded is ever sent anywhere. `LAPPI_COLLECT=0` in the
+/// All switches default to off and are independent: recording is not asking,
+/// and nothing recorded is ever sent anywhere. `LAPPI_COLLECT=0` in the
 /// environment forces recording off whatever this says (`crate::lappi`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -622,6 +622,9 @@ pub struct LappiSettings {
     /// "Ask Lappi on ambiguous commit types".
     #[serde(default)]
     pub ask_on_ambiguous_commit_type: bool,
+    /// "Ask Lappi on PR triage".
+    #[serde(default)]
+    pub ask_on_pr_triage: bool,
     /// "Record Lappi caller data (local only)".
     #[serde(default)]
     pub record_caller_data: bool,
@@ -4862,6 +4865,7 @@ mod tests {
             assert!(set_review_gate(None, Some(false)).is_err());
             set_lappi_settings(LappiSettings {
                 ask_on_ambiguous_commit_type: true,
+                ask_on_pr_triage: false,
                 record_caller_data: false,
             })
             .unwrap();
@@ -4965,6 +4969,7 @@ mod tests {
             assert!(set_features(vec!["bg:ci-watch".into()]).is_err());
             set_lappi_settings(LappiSettings {
                 ask_on_ambiguous_commit_type: true,
+                ask_on_pr_triage: false,
                 record_caller_data: false,
             })
             .unwrap();
