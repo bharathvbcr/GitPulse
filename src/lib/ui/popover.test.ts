@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { popover, restoreFocusTo, type PopoverOptions } from "./popover";
+import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
 
 /**
  * A window that remembers exactly which listeners are attached, on which
@@ -811,5 +811,67 @@ describe("popover menuKeyboard mode", () => {
     expect(down.preventDefault).not.toHaveBeenCalled();
     expect(a.focus).not.toHaveBeenCalled();
     plain.destroy();
+  });
+
+  it("stops intercepting keys as soon as popoverExit or outrostart begins, before destroy() runs", () => {
+    const win = fakeWindow();
+    const a = makeMenuItem("menuitem");
+    const b = makeMenuItem("menuitem");
+    const items = [a, b];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const nodeListeners = new Map<string, EventListener[]>();
+    (menu.node as unknown as { addEventListener: (t: string, h: EventListener) => void }).addEventListener = (
+      type,
+      handler,
+    ) => {
+      nodeListeners.set(type, [...(nodeListeners.get(type) ?? []), handler]);
+    };
+    (menu.node as unknown as { removeEventListener: (t: string, h: EventListener) => void }).removeEventListener = (
+      type,
+      handler,
+    ) => {
+      nodeListeners.set(
+        type,
+        (nodeListeners.get(type) ?? []).filter((h) => h !== handler),
+      );
+    };
+
+    const onDismiss = vi.fn();
+    const handle = popover(menu.node, { menuKeyboard: true, onDismiss });
+    a.focus.mockClear();
+    b.focus.mockClear();
+
+    // Starting the exit transition deactivates listeners immediately while the node is still mounted.
+    popoverExit(menu.node);
+
+    const downWhileExiting = keyEvent("ArrowDown");
+    win.dispatch("keydown", downWhileExiting.event, true);
+    expect(downWhileExiting.preventDefault).not.toHaveBeenCalled();
+    expect(downWhileExiting.stopPropagation).not.toHaveBeenCalled();
+    expect(b.focus).not.toHaveBeenCalled();
+
+    const escWhileExiting = keyEvent("Escape");
+    win.dispatch("keydown", escWhileExiting.event, true);
+    expect(escWhileExiting.preventDefault).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // If Svelte aborts the outro and re-opens the same node, introstart re-enables keyboard handling.
+    for (const h of nodeListeners.get("introstart") ?? []) h({} as Event);
+    const downAfterReopen = keyEvent("ArrowDown");
+    win.dispatch("keydown", downAfterReopen.event, true);
+    expect(downAfterReopen.preventDefault).toHaveBeenCalledTimes(1);
+    expect(b.focus).toHaveBeenCalledTimes(1);
+
+    // Custom outro transitions also deactivate via the standard Svelte outrostart event.
+    for (const h of nodeListeners.get("outrostart") ?? []) h({} as Event);
+    a.focus.mockClear();
+    const downAfterOutroEvent = keyEvent("ArrowDown");
+    win.dispatch("keydown", downAfterOutroEvent.event, true);
+    expect(downAfterOutroEvent.preventDefault).not.toHaveBeenCalled();
+    expect(a.focus).not.toHaveBeenCalled();
+
+    handle.destroy();
   });
 });

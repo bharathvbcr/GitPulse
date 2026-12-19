@@ -62,8 +62,19 @@ import { headerTransition } from "./headerMotion";
  * takes none of them, so the signature is the optional-argument form the
  * header's transitions use.
  */
-export const popoverExit = (_node?: Element, _params?: unknown, _options?: unknown): TransitionConfig =>
-  headerTransition("popup", false);
+/**
+ * Active popovers keyed by their DOM node so `popoverExit(node)` can mark them
+ * exiting the instant Svelte starts the outro, before `destroy()` runs 70 ms
+ * later. Without this, a closing menu's window-level capture `keydown` listener
+ * stays alive during the exit animation and steals `ArrowDown`/`Escape` from
+ * whatever surface opened next.
+ */
+const outroHooks = new WeakMap<Element, () => void>();
+
+export const popoverExit = (node?: Element, _params?: unknown, _options?: unknown): TransitionConfig => {
+  if (node) outroHooks.get(node)?.();
+  return headerTransition("popup", false);
+};
 
 /** Why the popover was asked to close. Call sites that treat every reason
  *  alike can ignore it; those that restore focus only for Escape cannot. */
@@ -246,9 +257,28 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
 
   let config = options;
   let destroyed = false;
+  let exiting = false;
   let focusTimer: number | null = null;
   let didFocusInitial = false;
   const active = new Map<ListenerKind, () => void>();
+
+  const cancelFocusTimer = () => {
+    if (focusTimer !== null) {
+      if (typeof window.clearTimeout === "function") window.clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+  };
+
+  const onOutroStart = () => {
+    exiting = true;
+    cancelFocusTimer();
+  };
+
+  const onIntroStart = () => {
+    exiting = false;
+  };
+
+  const isInactive = () => destroyed || exiting || node.isConnected === false;
 
   const fire = (reason: DismissReason) => config.onDismiss?.(reason);
 
@@ -273,7 +303,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     didFocusInitial = true;
     focusTimer = window.setTimeout(() => {
       focusTimer = null;
-      if (destroyed) return;
+      if (isInactive()) return;
       const items = enabledMenuItems();
       if (items.length > 0) {
         items[0].focus();
@@ -315,10 +345,12 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onPointer = (event: Event) => {
+    if (isInactive()) return;
     if (!isInside(event.target)) fire("pointer");
   };
 
   const onContext = (event: Event) => {
+    if (isInactive()) return;
     if (!isInside(event.target)) fire("contextmenu");
   };
 
@@ -329,12 +361,14 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
    * the page-behind as inside and never dismiss.
    */
   const onScroll = (event: Event) => {
+    if (isInactive()) return;
     if (isNodeLike(event.target) && node.contains(event.target)) return;
     if (isTyping()) return;
     fire("scroll");
   };
 
   const onResize = () => {
+    if (isInactive()) return;
     if (isTyping()) return;
     fire("resize");
   };
@@ -346,6 +380,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   };
 
   const onKey = (event: KeyboardEvent) => {
+    if (isInactive()) return;
     const mk = menuKeyboardOptions();
     const capture = keyPhase() === "capture";
 
@@ -496,6 +531,11 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     }
   };
 
+  outroHooks.set(node, onOutroStart);
+  if (typeof node.addEventListener === "function") {
+    node.addEventListener("outrostart", onOutroStart);
+    node.addEventListener("introstart", onIntroStart);
+  }
   syncListeners();
   place();
   scheduleInitialFocus();
@@ -537,10 +577,12 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     },
     destroy() {
       destroyed = true;
-      if (focusTimer !== null) {
-        if (typeof window.clearTimeout === "function") window.clearTimeout(focusTimer);
-        focusTimer = null;
+      outroHooks.delete(node);
+      if (typeof node.removeEventListener === "function") {
+        node.removeEventListener("outrostart", onOutroStart);
+        node.removeEventListener("introstart", onIntroStart);
       }
+      cancelFocusTimer();
       if (rafId && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
