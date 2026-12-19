@@ -244,8 +244,18 @@ fn a_non_test_step_is_never_judged_by_a_summary() {
 #[test]
 fn hyphenated_integration_target_keeps_its_hyphen() {
     let scope = rust_scope(&["tests/my-test.rs".to_string()]).unwrap();
-    let args = rust_test_args("Cargo.toml", &scope);
-    assert!(args.contains(&"my-test".to_string()), "{args:?}");
+    let steps = rust_test_steps("Cargo.toml", &scope, 1, false);
+    assert_eq!(steps.len(), 1);
+    assert!(
+        steps[0].args.contains(&"my-test".to_string()),
+        "{:?}",
+        steps[0].args
+    );
+    let nextest_steps = rust_test_steps("Cargo.toml", &scope, 1, true);
+    assert_eq!(
+        nextest_steps[0].args.last().map(String::as_str),
+        Some("kind(test) & binary(my-test)")
+    );
 }
 
 /// `tests/sub/x.rs` is not a cargo target; it becomes the
@@ -274,17 +284,31 @@ fn dot_rs_has_no_module_name() {
 /// A unit-test file pulled in with `#[path = "x_tests.rs"]` yields a filter that
 /// matches no test (the module is named by its `mod` line, not the file). That
 /// is not narrowed away silently: the zero-executed rule reports it as
-/// could-not-run.
+/// could-not-run for both `cargo test` and `cargo nextest run`.
 #[test]
 fn a_path_attribute_test_file_filter_that_matches_nothing_is_could_not_run() {
     assert_eq!(
         rust_scope(&["src/ci_local_adv_tests.rs".to_string()]),
-        Ok(RustScope::UnitFilter("ci_local_adv_tests".into()))
+        Ok(RustScope {
+            unit_filters: vec!["ci_local_adv_tests".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
     );
     let nothing = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
     let r = judge("Rust tests (1 affected)", "cargo", nothing, "");
     assert_eq!(r.status, "failed", "{}", r.detail);
     assert!(r.detail.starts_with(COULD_NOT_RUN), "{}", r.detail);
+
+    let nextest_nothing = "     Summary [   0.01s] 0 tests run: 0 passed, 0 skipped\n";
+    let nr = judge(
+        "Rust tests (nextest — 1 affected)",
+        "cargo",
+        nextest_nothing,
+        "",
+    );
+    assert_eq!(nr.status, "failed", "{}", nr.detail);
+    assert!(nr.detail.starts_with(COULD_NOT_RUN), "{}", nr.detail);
 }
 
 #[test]
@@ -294,15 +318,254 @@ fn rust_scope_normalisation_that_holds() {
             "./tests/a.rs".to_string(),
             "src-tauri/tests/a.rs".to_string()
         ]),
-        Ok(RustScope::Integration(vec!["a".into()]))
+        Ok(RustScope {
+            unit_filters: Vec::new(),
+            full_lib: false,
+            integration_targets: vec!["a".into()],
+        })
     );
     assert_eq!(
         rust_scope(&["src/a-b.rs".to_string()]),
-        Ok(RustScope::UnitFilter("a_b".into()))
+        Ok(RustScope {
+            unit_filters: vec!["a_b".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
     );
-    assert!(rust_scope(&["tests/a.rs".to_string(), "src/b.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/b.rs".to_string(), "src/c.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/x/mod.rs".to_string()]).is_err());
+    assert_eq!(
+        rust_scope(&["tests/a.rs".to_string(), "src/b.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["b".into()],
+            full_lib: false,
+            integration_targets: vec!["a".into()],
+        })
+    );
+    assert_eq!(
+        rust_scope(&["src/b.rs".to_string(), "src/c.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["b".into(), "c".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
+    );
+    assert_eq!(
+        rust_scope(&[
+            "src/x/mod.rs".to_string(),
+            "src-tauri/src/engine/sub/mod.rs".to_string()
+        ]),
+        Ok(RustScope {
+            unit_filters: vec!["engine::sub::".into(), "x::".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
+    );
+    assert_eq!(
+        rust_scope(&[
+            "src/lib.rs".to_string(),
+            "src/b.rs".to_string(),
+            "tests/smoke.rs".to_string()
+        ]),
+        Ok(RustScope {
+            unit_filters: Vec::new(),
+            full_lib: true,
+            integration_targets: vec!["smoke".into()],
+        })
+    );
+
+    // Fail-closed cases: main.rs, root mod.rs, build.rs, and DSL-injection attempts.
+    for bad in [
+        "src/main.rs",
+        "src-tauri/src/main.rs",
+        "src/mod.rs",
+        "build.rs",
+        "tests/foo) | all().rs",
+        "src/a)b/mod.rs",
+        "src/1bad/mod.rs",
+    ] {
+        assert!(
+            rust_scope(&[bad.to_string()]).is_err(),
+            "{bad} must fail closed"
+        );
+    }
+    // Mixing a valid lib.rs with main.rs must still fail closed.
+    assert!(rust_scope(&["src/lib.rs".to_string(), "src/main.rs".to_string()]).is_err());
+}
+
+#[test]
+fn nextest_filter_expression_and_split_cargo_fallback_cover_all_targets() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"1.2.3\"\n",
+    )
+    .unwrap();
+    let affected = affected_of(&["src/engine/mod.rs", "src/ci_local.rs", "tests/smoke.rs"]);
+
+    // use_nextest = true -> single `cargo nextest run --manifest-path ... -E ...` step.
+    let nextest_plan =
+        plan_ci_from_affected(dir.path(), &["src/ci_local.rs".into()], &affected, true);
+    assert!(nextest_plan.test_scope.is_narrowed());
+    let nextest_rust: Vec<&CiStep> = nextest_plan
+        .steps
+        .iter()
+        .filter(|s| s.name.starts_with("Rust tests"))
+        .collect();
+    assert_eq!(nextest_rust.len(), 1);
+    assert_eq!(nextest_rust[0].program, "cargo");
+    assert_eq!(nextest_rust[0].args[0], "nextest");
+    assert_eq!(nextest_rust[0].args[1], "run");
+    assert_eq!(nextest_rust[0].args[4], "-E");
+    assert_eq!(
+        nextest_rust[0].args[5],
+        "(kind(lib) & test(ci_local)) | (kind(lib) & test(engine::)) | (kind(test) & binary(smoke))"
+    );
+    assert_eq!(
+        executed_test_count(
+            &nextest_rust[0].name,
+            "     Summary [   0.42s] 12 tests run: 12 passed, 0 skipped\n"
+        ),
+        Some(12)
+    );
+
+    // use_nextest = false -> split cargo test steps, and run_plan stops on first failure.
+    let cargo_plan =
+        plan_ci_from_affected(dir.path(), &["src/ci_local.rs".into()], &affected, false);
+    assert!(cargo_plan.test_scope.is_narrowed());
+    let cargo_rust: Vec<CiStep> = cargo_plan
+        .steps
+        .iter()
+        .filter(|s| s.name.starts_with("Rust tests"))
+        .cloned()
+        .collect();
+    assert_eq!(cargo_rust.len(), 3);
+    assert_eq!(
+        cargo_rust[0].args.last().map(String::as_str),
+        Some("ci_local")
+    );
+    assert!(cargo_rust[0].args.contains(&"--lib".to_string()));
+    assert_eq!(
+        cargo_rust[1].args.last().map(String::as_str),
+        Some("engine::")
+    );
+    assert!(cargo_rust[1].args.contains(&"--lib".to_string()));
+    assert!(cargo_rust[2]
+        .args
+        .windows(2)
+        .any(|w| w[0] == "--test" && w[1] == "smoke"));
+
+    let mut executed = Vec::new();
+    let results = run_plan(cargo_rust, |step| {
+        executed.push(step.name.clone());
+        let outcome = if executed.len() == 1 {
+            Ok(CapturedOutput {
+                stdout: Vec::new(),
+                stderr: b"test failed".to_vec(),
+                success: false,
+                status_code: 101,
+            })
+        } else {
+            Ok(out(
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                "",
+            ))
+        };
+        (outcome, 1)
+    });
+    assert_eq!(
+        executed.len(),
+        1,
+        "run_plan must stop on the first failing split step"
+    );
+    assert_eq!(results[0].status, "failed");
+    assert_eq!(results[1].status, "skipped");
+    assert_eq!(results[2].status, "skipped");
+}
+
+#[test]
+fn non_nextest_split_fallback_caps_unit_substeps_by_widening_to_lib() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"1.2.3\"\n",
+    )
+    .unwrap();
+    let many_units: Vec<String> = (0..=MAX_SPLIT_CARGO_UNIT_STEPS)
+        .map(|i| format!("src/mod_{i}.rs"))
+        .collect();
+    let mut paths: Vec<&str> = many_units.iter().map(String::as_str).collect();
+    paths.push("tests/smoke.rs");
+    let affected = affected_of(&paths);
+
+    let plan = plan_ci_from_affected(dir.path(), &["src/mod_0.rs".into()], &affected, false);
+    assert!(plan.test_scope.is_narrowed());
+    let rust_steps: Vec<&CiStep> = plan
+        .steps
+        .iter()
+        .filter(|s| s.name.starts_with("Rust tests"))
+        .collect();
+    // Widened to one `--lib` step + one `--test smoke` step rather than 9+ unit invocations.
+    assert_eq!(rust_steps.len(), 2);
+    assert_eq!(rust_steps[0].args.last().map(String::as_str), Some("--lib"));
+    assert!(rust_steps[1]
+        .args
+        .windows(2)
+        .any(|w| w[0] == "--test" && w[1] == "smoke"));
+}
+
+#[test]
+fn go_submodule_steps_narrow_omit_unaffected_and_fail_closed_on_orphan() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+    std::fs::create_dir_all(dir.path().join("services/worker")).unwrap();
+    std::fs::write(
+        dir.path().join("services/api/go.mod"),
+        "module example.com/api\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("services/worker/go.mod"),
+        "module example.com/worker\n",
+    )
+    .unwrap();
+
+    // Only services/api has affected tests -> narrows api and omits worker.
+    let plan = plan_ci_from_affected(
+        dir.path(),
+        &["services/api/internal/auth/token.go".into()],
+        &affected_of(&[
+            "services/api/internal/auth/token_test.go",
+            "services/api/root_test.go",
+        ]),
+        false,
+    );
+    assert!(plan.test_scope.is_narrowed());
+    let go_steps: Vec<&CiStep> = plan
+        .steps
+        .iter()
+        .filter(|s| base_test_step_name(&s.name) == "Go tests")
+        .collect();
+    assert_eq!(go_steps.len(), 1);
+    assert_eq!(
+        go_steps[0].args,
+        vec!["test", "-C", "services/api", ".", "./internal/auth"]
+    );
+
+    // An affected Go file outside all planned Go modules must fail closed.
+    let orphan_plan = plan_ci_from_affected(
+        dir.path(),
+        &["other/pkg/foo.go".into()],
+        &affected_of(&["other/pkg/foo_test.go"]),
+        false,
+    );
+    assert!(orphan_plan.test_scope.fail_closed);
+    assert!(
+        orphan_plan
+            .test_scope
+            .reason
+            .contains("no planned Go module"),
+        "{}",
+        orphan_plan.test_scope.reason
+    );
 }
 
 #[test]
@@ -317,6 +580,7 @@ fn backslash_paths_normalise_through_the_planner() {
         dir.path(),
         &["src\\bar.rs".into()],
         &affected_of(&["src\\bar.rs"]),
+        false,
     );
     let rust = plan
         .steps
@@ -344,7 +608,7 @@ fn a_report_with_no_steps_is_not_a_pass() {
 fn an_empty_affected_list_never_yields_a_narrowed_scope() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-    let plan = plan_ci_from_affected(dir.path(), &["a.ts".into()], &affected_of(&[]));
+    let plan = plan_ci_from_affected(dir.path(), &["a.ts".into()], &affected_of(&[]), false);
     assert!(plan.test_scope.fail_closed);
     assert!(!plan.test_scope.is_narrowed());
 }
@@ -362,6 +626,7 @@ fn a_frontend_only_narrowing_drops_the_rust_suite_and_is_still_narrowed() {
         dir.path(),
         &["src/a.ts".into()],
         &affected_of(&["src/a.test.ts"]),
+        false,
     );
     assert!(plan.test_scope.is_narrowed());
     assert!(!plan.steps.iter().any(|s| s.name.starts_with("Rust tests")));
