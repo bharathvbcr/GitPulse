@@ -8,6 +8,7 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
+use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
@@ -1073,6 +1074,81 @@ pub struct RebaseStep {
     pub action: RebaseActionKind,
 }
 
+/// Verified session context for an agent-initiated commit.
+///
+/// Passed to [`GitWriter::commit_with_session`],
+/// [`GitWriter::quick_commit_with_session`], or
+/// [`GitWriter::commit_files_with_session`] so Waylode records a deterministic
+/// [`SessionEpisodeNote`] under `refs/notes/gitpulse/sessions` immediately
+/// after the commit lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSessionContext {
+    pub session_id: String,
+    pub actor_kind: String,
+    pub transcript_path: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl CommitSessionContext {
+    /// Creates a verified session context for an agent commit.
+    pub fn new(session_id: impl Into<String>, actor_kind: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            actor_kind: actor_kind.into(),
+            transcript_path: None,
+            summary: None,
+        }
+    }
+
+    /// Converts this context into a recorded [`SessionEpisodeNote`], returning
+    /// `None` if `session_id` is empty or whitespace-only.
+    fn to_note(&self) -> Option<SessionEpisodeNote> {
+        let session_id = self.session_id.trim();
+        if session_id.is_empty() {
+            return None;
+        }
+        let actor_kind = self.actor_kind.trim();
+        let actor_kind = if actor_kind.is_empty() {
+            "agent"
+        } else {
+            actor_kind
+        };
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or_default();
+        Some(SessionEpisodeNote {
+            session_id: session_id.to_string(),
+            actor_kind: actor_kind.to_string(),
+            transcript_path: self.transcript_path.clone(),
+            created_at,
+            summary: self.summary.clone(),
+            attribution: Some("recorded".to_string()),
+            window_ms: None,
+        })
+    }
+}
+
+/// Records a deterministic session note for `commit_sha` under the shared
+/// repository mutation lock so parallel worktrees do not contend on
+/// `refs/notes/gitpulse/sessions.lock`.
+fn record_commit_session_note(
+    repo: &Path,
+    commit_sha: &str,
+    session: Option<&CommitSessionContext>,
+) -> Result<(), CommandError> {
+    let Some(note) = session.and_then(CommitSessionContext::to_note) else {
+        return Ok(());
+    };
+    let repo_str = repo.to_string_lossy();
+    let _repo_lock = repo_mutation_lock(repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_session_note(&repo_str, commit_sha, &note)
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
@@ -1915,7 +1991,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
+        Self::commit_with_session(repo_path, message, amend, SecretPolicy::Enforce, None)
     }
 
     /// [`Self::commit`] with the secret gate's policy named. The staged
@@ -1927,17 +2003,44 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_session(repo_path, message, amend, secrets, None)
+    }
+
+    /// [`Self::commit_with_policy`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn commit_with_session(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
         Self::require_identity(&repo)?;
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard_staged_secrets(&repo, &[], secrets)?;
+            let output = Self::commit_inner(&repo, message, amend)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
+        }
+        Ok(output)
     }
 
     fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
@@ -1969,7 +2072,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_policy(repo_path, message, SecretPolicy::Enforce)
+        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, None)
     }
 
     /// [`Self::quick_commit`] with the secret gate's policy named. The scan
@@ -1980,15 +2083,41 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_session(repo_path, message, secrets, None)
+    }
+
+    /// [`Self::quick_commit_with_policy`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn quick_commit_with_session(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let output = Self::quick_commit_inner(&repo, message, secrets)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
+        }
+        Ok(output)
     }
 
     fn quick_commit_inner(
@@ -2020,45 +2149,71 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         files: &[String],
     ) -> Result<String, CommandError> {
+        Self::commit_files_with_session(repo_path, message, files, None)
+    }
+
+    /// [`Self::commit_files`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn commit_files_with_session(
+        repo_path: &str,
+        message: &str,
+        files: &[String],
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
         let paths = literal_paths(&repo, files)?;
         Self::require_commit_identity(&repo)?;
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::refuse_if_parked(&repo, "commit selected files")?;
-        let mut input = Vec::new();
-        for path in &paths {
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refuse_if_parked(&repo, "commit selected files")?;
+            let mut input = Vec::new();
+            for path in &paths {
+                input.extend_from_slice(path.as_bytes());
+                input.push(0);
+            }
+            git_with_stdin(
+                &repo,
+                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                &input,
+            )?;
+            // `--only` commits these paths and nothing else staged, so the scan
+            // reads exactly these paths: the same `:(literal)` strings the commit
+            // is handed, so the two cannot match different files. Programmatic
+            // callers have no person to override a refusal.
+            guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
+            let output = git_with_stdin(
+                &repo,
+                &[
+                    "commit",
+                    "--only",
+                    "-m",
+                    message,
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                &input,
+            )
+            .map(crate::engine::process::text_from_bytes)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
         }
-        git_with_stdin(
-            &repo,
-            &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            &input,
-        )?;
-        // `--only` commits these paths and nothing else staged, so the scan
-        // reads exactly these paths: the same `:(literal)` strings the commit
-        // is handed, so the two cannot match different files. Programmatic
-        // callers have no person to override a refusal.
-        guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
-        git_with_stdin(
-            &repo,
-            &[
-                "commit",
-                "--only",
-                "-m",
-                message,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &input,
-        )
-        .map(crate::engine::process::text_from_bytes)
+        Ok(output)
     }
 
     /// The one argv [`Self::checkout_branch`] runs for `branch_name`, with the

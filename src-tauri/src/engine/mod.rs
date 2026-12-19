@@ -75,10 +75,12 @@ pub use git_reader::{
     PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
+    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
 };
-pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
+pub use provenance::{
+    write_session_note, ProvenanceFreshness, SessionEpisodeNote, VerificationNote,
+};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
 pub use repo_op::{OperationAction, OperationKind, RepoOperation};
 pub use stash::{StashAction, StashEntry};
