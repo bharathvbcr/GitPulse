@@ -6,6 +6,7 @@ pub mod bench_seam;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod multiplexer;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -372,6 +373,7 @@ fn insert_watch_session(
             registration: None,
         },
     );
+    crate::engine::gix_pool::set_active_worktrees(sessions.len());
     Ok(Some(stop))
 }
 
@@ -1941,6 +1943,7 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
             retired.push(session);
         }
     }
+    crate::engine::gix_pool::set_active_worktrees(guard.len());
     drop(guard);
     retire_sessions(retired)
 }
@@ -1998,6 +2001,7 @@ pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
         .drain()
         .map(|(_, session)| session)
         .collect();
+    crate::engine::gix_pool::set_active_worktrees(0);
     retire_sessions(retired)
 }
 

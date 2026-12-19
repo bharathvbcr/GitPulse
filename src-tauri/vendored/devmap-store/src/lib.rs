@@ -39,8 +39,9 @@ pub use coverage::{
     GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
-    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord,
-    FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
+    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHashEntry,
+    CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
+    IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
@@ -53,8 +54,8 @@ pub use db::{
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
     UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS,
+    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

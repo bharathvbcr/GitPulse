@@ -485,21 +485,317 @@ fn metadata_target(base: &Path, raw: &str) -> Result<PathBuf, CommandError> {
     })
 }
 
+const MAX_RELOCATION_CLIMB_DEPTH: usize = 4;
+
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let from_norm = lexical_normalize(from)?;
+    let to_norm = lexical_normalize(to)?;
+    let from_comps: Vec<Component<'_>> = from_norm.components().collect();
+    let to_comps: Vec<Component<'_>> = to_norm.components().collect();
+    if from_comps.first() != to_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            rel.push("..");
+        } else {
+            return None;
+        }
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
+fn rel_climb_depth(rel: &Path) -> usize {
+    rel.components()
+        .filter(|c| matches!(c, std::path::Component::ParentDir))
+        .count()
+}
+
+/// Splits a stale absolute `gitdir:` target `<old_common>/worktrees/<name>` into
+/// `(old_common, name)`. Fails closed on relative paths, control chars, or
+/// unsafe worktree entry names.
+fn extract_stale_worktree_admin(raw: &str) -> Option<(PathBuf, String)> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    if !raw_path.is_absolute() {
+        return None;
+    }
+    let normalized = lexical_normalize(raw_path)?;
+    let wt_name = normalized.file_name()?.to_str()?;
+    if wt_name.is_empty()
+        || wt_name == "."
+        || wt_name == ".."
+        || wt_name.contains('/')
+        || wt_name.contains('\\')
+    {
+        return None;
+    }
+    let wt_parent = normalized.parent()?;
+    if wt_parent.file_name()? != std::ffi::OsStr::new("worktrees") {
+        return None;
+    }
+    let old_common = wt_parent.parent()?;
+    if old_common.as_os_str().is_empty() {
+        return None;
+    }
+    Some((old_common.to_path_buf(), wt_name.to_owned()))
+}
+
+fn verify_relocation_boundary(
+    checkout: &Path,
+    old_common: &Path,
+    wt_name: &str,
+    candidate_common: &Path,
+) -> Option<PathBuf> {
+    let common_canon = candidate_common.canonicalize().ok()?;
+    if !common_canon.join("objects").is_dir() {
+        return None;
+    }
+    let admin_dir = common_canon.join("worktrees").join(wt_name);
+    let admin_meta = fs::symlink_metadata(&admin_dir).ok()?;
+    if admin_meta.file_type().is_symlink() || !admin_meta.is_dir() {
+        return None;
+    }
+    let head_meta = fs::symlink_metadata(admin_dir.join("HEAD")).ok()?;
+    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+        return None;
+    }
+    let common_ptr_raw = bounded_text(&admin_dir.join("commondir"), MAX_METADATA).ok()?;
+    let resolved_common = metadata_target(&admin_dir, &common_ptr_raw)
+        .ok()?
+        .canonicalize()
+        .ok()?;
+    if resolved_common != common_canon {
+        return None;
+    }
+
+    let back_raw = bounded_text(&admin_dir.join("gitdir"), MAX_METADATA).ok()?;
+    let back_trimmed = back_raw.trim_end_matches(['\r', '\n']);
+    if back_trimmed.is_empty() || back_trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let back_path = Path::new(back_trimmed);
+    if back_path.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+    if !back_path.is_absolute() {
+        let holder = admin_dir.join(back_path).parent()?.canonicalize().ok()?;
+        return (holder == checkout).then_some(common_canon);
+    }
+    // Stale absolute back-pointer must not point at an existing live checkout elsewhere.
+    if fs::symlink_metadata(back_path).is_ok() {
+        return None;
+    }
+    let old_checkout = lexical_normalize(back_path.parent()?)?;
+    let old_rel = relative_path_between(old_common, &old_checkout)?;
+    let new_rel = relative_path_between(&common_canon, checkout)?;
+    if old_rel != new_rel || rel_climb_depth(&new_rel) > MAX_RELOCATION_CLIMB_DEPTH {
+        return None;
+    }
+    Some(common_canon)
+}
+
+fn discover_candidate_common_dirs(
+    checkout: &Path,
+    old_common: &Path,
+    wt_name: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |cand: PathBuf| {
+        if !seen.insert(cand.clone()) {
+            return;
+        }
+        let admin = cand.join("worktrees").join(wt_name);
+        if let Ok(meta) = fs::symlink_metadata(&admin) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                candidates.push(cand);
+            }
+        }
+    };
+
+    let old_is_dot_git = old_common.file_name() == Some(std::ffi::OsStr::new(".git"));
+    let old_primary_name = if old_is_dot_git {
+        old_common.parent().and_then(Path::file_name)
+    } else {
+        old_common.file_name()
+    };
+
+    let mut cur = checkout.to_path_buf();
+    for _ in 0..MAX_RELOCATION_CLIMB_DEPTH {
+        let Some(parent) = cur.parent().map(Path::to_path_buf) else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        add(parent.join(".git"));
+        if let Some(name) = old_primary_name {
+            if old_is_dot_git {
+                add(parent.join(name).join(".git"));
+            } else {
+                add(parent.join(name));
+            }
+        }
+        cur = parent;
+    }
+    candidates
+}
+
+fn run_bounded_worktree_repair(common_canon: &Path, checkout: &Path) -> bool {
+    let primary = if common_canon.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        common_canon.parent().unwrap_or(common_canon)
+    } else {
+        common_canon
+    };
+    let Some(primary_str) = primary.to_str() else {
+        return false;
+    };
+    let Some(checkout_str) = checkout.to_str() else {
+        return false;
+    };
+    let mut argv: Vec<&str> = vec![
+        "-C",
+        primary_str,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "worktree",
+        "repair",
+    ];
+    if crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS) {
+        argv.push("--relative-paths");
+    }
+    argv.push(checkout_str);
+    let empty_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let env = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", empty_cfg),
+    ];
+    crate::engine::git_cli::git_global_observed_with_env(
+        &argv,
+        crate::engine::process::DEFAULT_TIMEOUT,
+        &mut (),
+        &env,
+    )
+    .is_ok_and(|run| run.success && !run.cancelled)
+}
+
+fn try_repair_relocated_worktree_inner(worktree: &Path, known_common: Option<&Path>) -> bool {
+    let Ok(checkout) = worktree.canonicalize() else {
+        return false;
+    };
+    if !checkout.is_dir() {
+        return false;
+    }
+    let dotgit = checkout.join(".git");
+    let Ok(dot_meta) = fs::symlink_metadata(&dotgit) else {
+        return false;
+    };
+    if dot_meta.file_type().is_symlink() || !dot_meta.is_file() {
+        return false;
+    }
+    let Ok(contents) = bounded_text(&dotgit, MAX_METADATA) else {
+        return false;
+    };
+    let Some(raw_target) = contents.strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let Some((old_common, wt_name)) = extract_stale_worktree_admin(raw_target) else {
+        return false;
+    };
+    let stale_target = Path::new(raw_target.trim_end_matches(['\r', '\n']));
+    // Only repair when the existing absolute pointer target is actually missing.
+    if fs::symlink_metadata(stale_target).is_ok() {
+        return false;
+    }
+
+    let candidates: Vec<PathBuf> = match known_common {
+        Some(common) => vec![common.to_path_buf()],
+        None => discover_candidate_common_dirs(&checkout, &old_common, &wt_name),
+    };
+    let Some(matched_common) = candidates
+        .iter()
+        .find_map(|cand| verify_relocation_boundary(&checkout, &old_common, &wt_name, cand))
+    else {
+        return false;
+    };
+    run_bounded_worktree_repair(&matched_common, &checkout)
+}
+
+/// Bounded relocation repair preflight for a linked worktree when the caller
+/// already holds an admitted primary repository's common Git directory.
+pub(crate) fn try_repair_relocated_worktree_for_repo(
+    worktree: &Path,
+    primary_common: &Path,
+) -> bool {
+    try_repair_relocated_worktree_inner(worktree, Some(primary_common))
+}
+
 fn identity(repo_path: &str) -> Result<Identity, CommandError> {
     let checkout = directory(&crate::engine::git_cli::validate_repo_path(repo_path)?)?;
     let dotgit = checkout.path.join(".git");
-    let git_path = if dotgit.is_dir() {
-        dotgit
-    } else if dotgit.is_file() {
-        let contents = bounded_text(&dotgit, MAX_METADATA)?;
-        let raw = contents
-            .strip_prefix("gitdir: ")
-            .ok_or("Invalid .git file: expected gitdir pointer")?;
-        metadata_target(&checkout.path, raw)?
-    } else {
-        checkout.path.clone()
+    let read_git_path = |dotgit: &Path| -> Result<PathBuf, CommandError> {
+        if dotgit.is_dir() {
+            Ok(dotgit.to_path_buf())
+        } else if dotgit.is_file() {
+            let contents = bounded_text(dotgit, MAX_METADATA)?;
+            let raw = contents
+                .strip_prefix("gitdir: ")
+                .ok_or("Invalid .git file: expected gitdir pointer")?;
+            metadata_target(&checkout.path, raw)
+        } else {
+            Ok(checkout.path.clone())
+        }
     };
-    let git_dir = directory(&git_path)?;
+    let git_path = read_git_path(&dotgit)?;
+    let git_dir = match directory(&git_path) {
+        Ok(dir) => dir,
+        Err(first_err) => {
+            if try_repair_relocated_worktree_inner(&checkout.path, None) {
+                let repaired_git_path = read_git_path(&dotgit)?;
+                directory(&repaired_git_path)?
+            } else {
+                return Err(first_err);
+            }
+        }
+    };
     let common_pointer = git_dir.path.join("commondir");
     let common_dir = match fs::symlink_metadata(&common_pointer) {
         Ok(_) => directory(&metadata_target(
@@ -3027,9 +3323,12 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)
     })?;
-    let evict_target = repository.as_deref().unwrap_or(&repo);
-    crate::engine::gix_pool::evict_repository_family(evict_target);
-    crate::engine::worktree::evict_diff_stamps_for_repository(evict_target);
+    crate::engine::gix_pool::evict_repository_family(&repo);
+    crate::engine::worktree::evict_diff_stamps_for_repository(&repo);
+    if let Some(common) = repository.as_deref() {
+        crate::engine::gix_pool::evict_repository_family(common);
+        crate::engine::worktree::evict_diff_stamps_for_repository(common);
+    }
     log::info!(
         target: "trust",
         "repository trust revoked (now always asks): repository={}",

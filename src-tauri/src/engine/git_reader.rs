@@ -951,13 +951,15 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        if let crate::engine::gix_refs::GixRead::Value(oid) =
-            crate::engine::gix_refs::head_oid(&repo)?
-        {
-            return Ok(oid);
-        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
-            ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
+            ref_cache::head_with(&repo, &["rev-parse", "HEAD"], || {
+                if let crate::engine::gix_refs::GixRead::Value(oid) =
+                    crate::engine::gix_refs::head_oid(&repo)?
+                {
+                    return Ok(oid);
+                }
+                git_cli::git_text_shared(&repo, &["rev-parse", "HEAD"])
+            })
         })?
         .trim()
         .to_string())
@@ -1104,6 +1106,59 @@ impl GitReader {
             }
             commits
         };
+        mark_shallow_boundary(&repo, &mut commits)?;
+        Ok(commits)
+    }
+
+    /// Reads up to `max_count` commits in topological order reachable from
+    /// `new_tips` and not reachable from `old_tips` (`old_tips..new_tips`).
+    ///
+    /// Used by `cmd_get_commit_graph` to incrementally splice a small prefix
+    /// onto a cached window instead of walking the entire repository history
+    /// on every ref move.
+    pub fn read_commit_history_range(
+        repo_path: &str,
+        new_tips: &[String],
+        old_tips: &[String],
+        max_count: usize,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        if new_tips.is_empty() || max_count == 0 {
+            return Ok(Vec::new());
+        }
+        if new_tips.len() > Self::MAX_PASS_TIPS || old_tips.len() > Self::MAX_PASS_TIPS {
+            return Err("too many tips for incremental history range walk".into());
+        }
+        for tip in new_tips.iter().chain(old_tips.iter()) {
+            validate_oid(tip)?;
+        }
+        let count = max_count.clamp(1, Self::MAX_HISTORY_COMMITS.saturating_add(1));
+        let count_arg = format!("-n{count}");
+        let mut args: Vec<&str> = Vec::with_capacity(6 + new_tips.len() + old_tips.len());
+        args.push("log");
+        args.push(&count_arg);
+        args.push("--topo-order");
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00");
+        for tip in new_tips {
+            args.push(tip.as_str());
+        }
+        if !old_tips.is_empty() {
+            args.push("--not");
+            for tip in old_tips {
+                args.push(tip.as_str());
+            }
+        }
+        let stdout = git_cli::git_text_shared(&repo, &args)?;
+        let mut commits = Vec::new();
+        for record in stdout.split('\x00') {
+            let record = record.trim_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            if let Some(node) = parse_history_record(record) {
+                commits.push(node);
+            }
+        }
         mark_shallow_boundary(&repo, &mut commits)?;
         Ok(commits)
     }
@@ -4249,6 +4304,11 @@ fn config_snapshot_with(
     repo: &Path,
     reads: Reads,
 ) -> Result<HashMap<String, String>, CommandError> {
+    if reads == Reads::Cached {
+        if let Some(map) = crate::engine::gix_pool::config_snapshot(repo)? {
+            return Ok(map);
+        }
+    }
     let args = ["config", "--list", "-z"];
     let text = match reads {
         Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
@@ -5549,11 +5609,18 @@ fn compute_branch_churn(
     let churn = DiffChurn::parse_shortstat(&shortstat);
     let (ahead, behind) = match counts {
         Some(known) => known,
-        None => {
-            let walked = git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
-            let (behind, ahead) = git_cli::parse_left_right_count(&walked);
-            (ahead, behind)
-        }
+        None => match crate::engine::gix_pool::ahead_behind_revs(repo, branch, base)
+            .ok()
+            .flatten()
+        {
+            Some(pair) => pair,
+            None => {
+                let walked =
+                    git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
+                let (behind, ahead) = git_cli::parse_left_right_count(&walked);
+                (ahead, behind)
+            }
+        },
     };
     Some(Churn {
         additions: churn.additions,
@@ -10017,10 +10084,6 @@ mod tests {
         assert_eq!(resolve_default_remote(empty.path()), "origin");
     }
 
-    /// The one process every default-base computation starts and no cache can
-    /// answer: the primary remote's HEAD symref. The config reads before it go
-    /// through the ref cache, so counting them would count cache misses, not
-    /// computations.
     const DEFAULT_BASE_MARKER: &str = "refs/remotes/origin/HEAD";
 
     /// One `hydrate` asks `list_branches`, `list_tags` and `branch_stats` in
@@ -15975,6 +16038,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         };
         let short = |count: usize| rows((0..count).map(|n| format!("f{n:04}")).collect());
         assert_eq!(MAX_NUMSTAT_PATHSPECS, 50);
+        assert_eq!(limited(&short(50)), Some(50));
+        assert_eq!(limited(&short(51)), None);
         assert_eq!(
             limited(&short(MAX_NUMSTAT_PATHSPECS)),
             Some(MAX_NUMSTAT_PATHSPECS)
@@ -16802,8 +16867,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         assert_eq!(resolve_default_remote(&repo), "upstream");
         assert_eq!(
             config_reads() - before,
-            1,
-            "one config listing, no `git remote`"
+            0,
+            "in-process config snapshot, no `git config` or `git remote`"
         );
 
         git_in(&repo, &["config", "branch.Feature.remote", "fork.example"]);

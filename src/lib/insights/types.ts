@@ -512,11 +512,13 @@ export interface MergeConflicts {
   worktrees: number;
   pairs_total: number;
   pairs_checked: number;
+  /** Distinct-HEAD pairs proven path-disjoint from a verified common base and skipped before ODB merge-tree. */
+  disjoint_skipped: number;
   same_head_pairs: number;
   clean: number;
   conflict: number;
   unknown: number;
-  /** True when `pairs_checked < pairs_total`: the counts are a floor. */
+  /** True when `pairs_checked + disjoint_skipped < pairs_total`: the counts are a floor. */
   truncated: boolean;
   items: PairVerdict[];
 }

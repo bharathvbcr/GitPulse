@@ -56,7 +56,7 @@ pub const MAX_PINNED_UNREAD_PER_RECIPIENT: usize = 8;
 pub const MAX_PINNED_UNREAD_DIRECT: usize = 64;
 pub const MAX_READ_BY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_HOPS: u32 = 6;
-pub const MAX_ODB_RADAR_PAIRS: usize = 128;
+pub const MAX_ODB_RADAR_PAIRS: usize = 512;
 pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
@@ -7395,6 +7395,253 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
     })
 }
 
+/// Study 008 opt-in deterministic watchdog telemetry & read-only bus status.
+///
+/// Compiled only behind `--features research-drift-watchdog` and refused at
+/// runtime unless `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1` is set. All state lives
+/// under `<git-common-dir>/gitpulse/lanes/watchdog.json` with zero working-tree
+/// or Git-ref mutations and zero proactive collision push.
+#[cfg(feature = "research-drift-watchdog")]
+pub mod watchdog {
+    use super::*;
+    use crate::engine::research_drift_watchdog::{
+        evaluate_lanes_sweep, oscillation::append_bounded_sample, require_runtime_flag,
+        FileHashSample, LaneWatchdogInput, WatchdogConfig, WatchdogError, WatchdogSweepReport,
+        DEFAULT_HASH_WINDOW_SIZE,
+    };
+
+    const WATCHDOG_FILE: &str = "watchdog.json";
+    const MAX_WATCHDOG_LANES: usize = 256;
+    const MAX_TOUCHED_FILES_PER_LANE: usize = 128;
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WatchdogLaneRecord {
+        pub agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
+        pub last_heartbeat_ms: u64,
+        #[serde(default)]
+        pub consecutive_retries: u32,
+        #[serde(default)]
+        pub file_hash_history: Vec<FileHashSample>,
+        #[serde(default)]
+        pub touched_files: Vec<String>,
+        #[serde(default)]
+        pub lease_scopes: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct WatchdogState {
+        #[serde(default = "default_bus_schema_version")]
+        version: u32,
+        lanes: Vec<WatchdogLaneRecord>,
+    }
+
+    impl Default for WatchdogState {
+        fn default() -> Self {
+            Self {
+                version: AGENT_BUS_SCHEMA_VERSION,
+                lanes: Vec::new(),
+            }
+        }
+    }
+
+    /// Incremental telemetry observation recorded for a lane in `watchdog.json`.
+    #[derive(Debug, Clone, Default)]
+    pub struct WatchdogObservation {
+        pub agent_id: String,
+        pub branch: Option<String>,
+        pub heartbeat_ms: Option<u64>,
+        pub consecutive_retries: Option<u32>,
+        pub file_hash_samples: Vec<FileHashSample>,
+        pub touched_files: Vec<String>,
+        pub lease_scopes: Option<Vec<String>>,
+    }
+
+    /// Records bounded watchdog telemetry for a lane under
+    /// `<git-common-dir>/gitpulse/lanes/watchdog.json`.
+    pub fn record_watchdog_observation(
+        repo_path: &str,
+        obs: WatchdogObservation,
+    ) -> Result<WatchdogLaneRecord, WatchdogError> {
+        require_runtime_flag()?;
+        let agent = sanitize_token("agent_id", &obs.agent_id, 128)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        fs::create_dir_all(&lanes_dir)
+            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
+
+        with_bus_lock(&lanes_dir, true, || {
+            let path = lanes_dir.join(WATCHDOG_FILE);
+            let mut state: WatchdogState = read_json_bounded(&path, 4 * 1024 * 1024)?;
+            let now = obs.heartbeat_ms.unwrap_or_else(now_epoch_ms);
+
+            let record =
+                if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
+                    if let Some(branch) = obs.branch {
+                        existing.branch = Some(branch);
+                    }
+                    if let Some(hb) = obs.heartbeat_ms {
+                        existing.last_heartbeat_ms = hb;
+                    }
+                    if let Some(retries) = obs.consecutive_retries {
+                        existing.consecutive_retries = retries;
+                    }
+                    for sample in obs.file_hash_samples {
+                        append_bounded_sample(
+                            &mut existing.file_hash_history,
+                            sample,
+                            DEFAULT_HASH_WINDOW_SIZE,
+                        );
+                    }
+                    if !obs.touched_files.is_empty() {
+                        let mut merged: BTreeSet<String> =
+                            existing.touched_files.iter().cloned().collect();
+                        for f in obs.touched_files {
+                            merged.insert(f);
+                        }
+                        existing.touched_files = merged
+                            .into_iter()
+                            .take(MAX_TOUCHED_FILES_PER_LANE)
+                            .collect();
+                    }
+                    if let Some(leases) = obs.lease_scopes {
+                        existing.lease_scopes = leases;
+                    }
+                    existing.clone()
+                } else {
+                    let mut history = Vec::new();
+                    for sample in obs.file_hash_samples {
+                        append_bounded_sample(&mut history, sample, DEFAULT_HASH_WINDOW_SIZE);
+                    }
+                    let mut touched: Vec<String> = obs
+                        .touched_files
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .take(MAX_TOUCHED_FILES_PER_LANE)
+                        .collect();
+                    touched.sort();
+                    let rec = WatchdogLaneRecord {
+                        agent_id: agent.clone(),
+                        branch: obs.branch,
+                        last_heartbeat_ms: now,
+                        consecutive_retries: obs.consecutive_retries.unwrap_or(0),
+                        file_hash_history: history,
+                        touched_files: touched,
+                        lease_scopes: obs.lease_scopes.unwrap_or_default(),
+                    };
+                    if state.lanes.len() >= MAX_WATCHDOG_LANES {
+                        state.lanes.sort_by_key(|l| l.last_heartbeat_ms);
+                        let overflow = state.lanes.len() + 1 - MAX_WATCHDOG_LANES;
+                        state.lanes.drain(0..overflow);
+                    }
+                    state.lanes.push(rec.clone());
+                    rec
+                };
+
+            state.lanes.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+            let bytes = serde_json::to_vec_pretty(&state)
+                .map_err(|e| CommandError::from(format!("serialize watchdog state: {e}")))?;
+            write_durable_atomic_0600(&path, &bytes)
+                .map_err(|e| CommandError::from(format!("write {}: {e}", path.display())))?;
+            Ok(record)
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))
+    }
+
+    /// Strictly read-only bus status sweep over `claims.json`, `peers.json`, and
+    /// `watchdog.json` under `<git-common-dir>/gitpulse/lanes/`.
+    ///
+    /// Performs zero working-tree mutations, zero Git-ref mutations, and zero
+    /// proactive collision radar pushes.
+    pub fn read_watchdog_bus_status(
+        repo_path: &str,
+        now_ms: u64,
+        config: &WatchdogConfig,
+    ) -> Result<WatchdogSweepReport, WatchdogError> {
+        require_runtime_flag()?;
+        config.validate()?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+
+        let (claims, peers, telemetry) = with_bus_lock(&lanes_dir, false, || {
+            let claims: ClaimsState =
+                read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
+            let peers: PeersState =
+                read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
+            let watchdog: WatchdogState =
+                read_json_bounded(&lanes_dir.join(WATCHDOG_FILE), 4 * 1024 * 1024)?;
+            Ok((claims.lanes, peers.peers, watchdog.lanes))
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+
+        let mut peer_heartbeat_by_id: HashMap<&str, u64> = HashMap::new();
+        for p in &peers {
+            peer_heartbeat_by_id.insert(p.peer_id.as_str(), p.updated_at_ms);
+        }
+
+        let mut telemetry_by_id: HashMap<&str, &WatchdogLaneRecord> = HashMap::new();
+        for rec in &telemetry {
+            telemetry_by_id.insert(rec.agent_id.as_str(), rec);
+        }
+
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut inputs: Vec<LaneWatchdogInput> = Vec::with_capacity(claims.len() + telemetry.len());
+
+        for lane in &claims {
+            seen_ids.insert(lane.agent_id.clone());
+            let tel = telemetry_by_id.get(lane.agent_id.as_str()).copied();
+            let peer_hb = peer_heartbeat_by_id
+                .get(lane.agent_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let tel_hb = tel.map_or(0, |t| t.last_heartbeat_ms);
+            // If explicit watchdog telemetry recorded a heartbeat, prefer it (so tests and
+            // heartbeats reflect actual progress); otherwise fall back to max(claim, peer).
+            let last_heartbeat_ms = if tel.is_some() {
+                tel_hb
+            } else {
+                lane.updated_at_ms.max(peer_hb)
+            };
+            let sparse_cone = if !lane.sparse_cone.is_empty() {
+                lane.sparse_cone.clone()
+            } else {
+                lane.claimed_files.clone()
+            };
+            inputs.push(LaneWatchdogInput {
+                subject_id: lane.agent_id.clone(),
+                branch: Some(lane.branch.clone()),
+                last_heartbeat_ms,
+                consecutive_retries: tel.map_or(0, |t| t.consecutive_retries),
+                file_hash_history: tel.map_or_else(Vec::new, |t| t.file_hash_history.clone()),
+                touched_files: tel.map_or_else(Vec::new, |t| t.touched_files.clone()),
+                sparse_cone,
+                lease_scopes: tel.map_or_else(Vec::new, |t| t.lease_scopes.clone()),
+            });
+        }
+
+        for rec in &telemetry {
+            if seen_ids.contains(&rec.agent_id) {
+                continue;
+            }
+            inputs.push(LaneWatchdogInput {
+                subject_id: rec.agent_id.clone(),
+                branch: rec.branch.clone(),
+                last_heartbeat_ms: rec.last_heartbeat_ms,
+                consecutive_retries: rec.consecutive_retries,
+                file_hash_history: rec.file_hash_history.clone(),
+                touched_files: rec.touched_files.clone(),
+                sparse_cone: Vec::new(),
+                lease_scopes: rec.lease_scopes.clone(),
+            });
+        }
+
+        evaluate_lanes_sweep(&inputs, now_ms, config)
+    }
+}
+
 /// Runs the 3-layer parallel agent collision radar across all worktrees and registered
 /// lanes of `repo_path`:
 /// 1. Pre-edit file & symbol claim overlaps (`claims.json` + `file-claims.jsonl`)
@@ -13624,18 +13871,147 @@ mod tests {
     }
 
     #[test]
-    fn registers_100_active_lanes_without_hitting_old_64_lane_cap() {
+    fn register_lane_accepts_100_active_lanes_up_to_128_cap() {
+        assert_eq!(MAX_ACTIVE_LANES, 128);
+        assert_eq!(MAX_ODB_RADAR_PAIRS, 512);
         let repo_dir = crate::test_support::git_repo();
         let repo = repo_dir.path().to_str().unwrap();
         for i in 0..100 {
             let agent = format!("agent-{i:03}");
-            let branch = format!("feat/lane-{i:03}");
-            register_or_update_lane(repo, &agent, &branch, None, &[], &[], &[])
-                .unwrap_or_else(|e| panic!("failed to register lane {i}: {e:?}"));
+            let branch = format!("lane-{i:03}");
+            let rec = register_or_update_lane(
+                repo,
+                &agent,
+                &branch,
+                None,
+                &[],
+                &[format!("src/file_{i:03}.rs")],
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("lane {i} should register under 128 cap: {e:?}"));
+            assert_eq!(rec.agent_id, agent);
         }
-        let lanes = list_live_lanes(repo).expect("list_live_lanes");
-        assert_eq!(lanes.len(), 100);
-        assert_eq!(MAX_ACTIVE_LANES, 128);
-        assert_eq!(MAX_ODB_RADAR_PAIRS, 128);
+        let live = list_live_lanes(repo).unwrap();
+        assert_eq!(
+            live.len(),
+            100,
+            "all 100 lanes must be tracked without drops"
+        );
+    }
+
+    #[test]
+    fn radar_odb_conflicts_checks_all_overlapping_pairs_at_50_and_100_branches() {
+        let repo_dir = crate::test_support::git_repo();
+        let root = repo_dir.path().canonicalize().unwrap();
+        crate::test_support::write(&root, "hot_a.txt", "base\n");
+        crate::test_support::write(&root, "hot_b.txt", "base\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let make_commit = |file: &str, content: &str, msg: &str| -> String {
+            let blob = crate::engine::git_cli::git_captured_with_stdin_timeout(
+                &root,
+                &["hash-object", "-w", "--stdin"],
+                content.as_bytes(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let blob_oid = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+            let ls = crate::engine::git_cli::git_text(&root, &["ls-tree", &base_oid]).unwrap();
+            let mut tree_input = String::new();
+            let mut replaced = false;
+            for line in ls.lines() {
+                if line.ends_with(&format!("\t{file}")) {
+                    tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+                    replaced = true;
+                } else {
+                    tree_input.push_str(line);
+                    tree_input.push('\n');
+                }
+            }
+            if !replaced {
+                tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+            }
+            let tree = crate::engine::git_cli::git_captured_with_stdin_timeout(
+                &root,
+                &["mktree"],
+                tree_input.as_bytes(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let tree_oid = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+            crate::engine::git_cli::git_text(
+                &root,
+                &["commit-tree", &tree_oid, "-p", &base_oid, "-m", msg],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+
+        let make_wt = |name: String, head: String, is_main: bool| WorktreeInfo {
+            path: root
+                .join(format!(".lanes/{name}"))
+                .to_string_lossy()
+                .into_owned(),
+            name: name.clone(),
+            head,
+            branch: Some(name),
+            is_bare: false,
+            is_detached: false,
+            is_main,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: crate::engine::worktree::StatusRead::NotRead,
+        };
+
+        for total_branches in [50usize, 100usize] {
+            let mut storage = vec![make_wt("main".to_string(), base_oid.clone(), true)];
+            // 3 lanes conflict on hot_a.txt (C(3,2)=3 pairs), 3 lanes conflict on hot_b.txt
+            // (C(3,2)=3 pairs) => 6 overlapping conflicting pairs; remaining lanes are disjoint.
+            for i in 0..(total_branches - 1) {
+                let (file, content) = if i < 3 {
+                    (
+                        "hot_a.txt".to_string(),
+                        format!("hot_a edit from lane {i}\n"),
+                    )
+                } else if i < 6 {
+                    (
+                        "hot_b.txt".to_string(),
+                        format!("hot_b edit from lane {i}\n"),
+                    )
+                } else {
+                    (
+                        format!("disjoint_{i:03}.txt"),
+                        format!("disjoint content {i}\n"),
+                    )
+                };
+                let tip = make_commit(&file, &content, &format!("lane-{i:03}"));
+                storage.push(make_wt(format!("lane-{i:03}"), tip, false));
+            }
+            let refs: Vec<&WorktreeInfo> = storage.iter().collect();
+            let active = HashSet::new();
+            let (conflicts, truncated, errors) =
+                radar_odb_conflicts(&root, &refs, &active, MAX_ODB_RADAR_PAIRS, RADAR_ODB_BUDGET);
+            assert!(
+                !truncated,
+                "{total_branches} branches must not truncate with pre-filter: errors={errors:?}"
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            let conflict_count = conflicts.iter().filter(|c| c.state == "conflict").count();
+            assert_eq!(
+                conflict_count, 6,
+                "expected all 6 conflicting pairs at {total_branches} branches, got {conflicts:?}"
+            );
+        }
     }
 }
