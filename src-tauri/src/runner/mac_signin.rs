@@ -163,7 +163,7 @@ impl TokenSource for KeychainTokens {
 
 /// The index file in Waylode's settings folder, when that folder resolves.
 fn default_index() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir().map(|dir| dir.join(INDEX_FILE))
+    crate::path_layout::state_dir().map(|dir| dir.join(INDEX_FILE))
 }
 
 /// The production source.

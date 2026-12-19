@@ -1,0 +1,119 @@
+# Minimal headless OCI runtime for Waylode remote/container runners.
+#
+# Targets linux/amd64 and linux/arm64 without WebKitGTK, GTK 3, Xvfb, Weston,
+# or tmux. Packages the 10 headless binaries on PATH:
+#   git, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
+#   devmap, dcstore, dcverify, dcgrep, manvi
+#
+# Build (multi-arch):
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     -f Containerfile.headless -t ghcr.io/bharathvbcr/waylode-headless:latest .
+
+FROM --platform=$BUILDPLATFORM rust:1.85-bookworm AS waylode-builder
+ARG TARGETARCH
+WORKDIR /src
+
+COPY src-tauri/Cargo.toml src-tauri/Cargo.lock ./src-tauri/
+COPY src-tauri/src ./src-tauri/src
+COPY src-tauri/build.rs ./src-tauri/build.rs
+COPY src-tauri/tauri.conf.json ./src-tauri/tauri.conf.json
+COPY src-tauri/capabilities ./src-tauri/capabilities
+COPY src-tauri/icons ./src-tauri/icons
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    if [ "${TARGETARCH}" = "arm64" ] && [ "$(uname -m)" != "aarch64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "${RUST_TARGET}"; \
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc; \
+    elif [ "${TARGETARCH}" = "amd64" ] && [ "$(uname -m)" != "x86_64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
+      rm -rf /var/lib/apt/lists/*; \
+      rustup target add "${RUST_TARGET}"; \
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc; \
+    fi; \
+    cargo build \
+      --manifest-path src-tauri/Cargo.toml \
+      --locked \
+      --release \
+      --no-default-features \
+      --target "${RUST_TARGET}" \
+      --bin wayloded \
+      --bin waylode-mcp \
+      --bin waylode-hook \
+      --bin waylode-ptyd; \
+    mkdir -p /out; \
+    for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do \
+      install -m 0755 "src-tauri/target/${RUST_TARGET}/release/${bin}" "/out/${bin}"; \
+    done
+
+FROM debian:bookworm-slim AS companion-fetcher
+ARG TARGETARCH
+ARG DEVMAP_VERSION=v0.3.2
+ARG MANVI_VERSION=v0.2.0
+ARG DEVMAP_RELEASE_BASE=https://github.com/bharathvbcr/DevCouncil/releases/download
+ARG MANVI_RELEASE_BASE=https://github.com/bharathvbcr/Manvi/releases/download
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl tar xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_TRIPLE="x86_64-unknown-linux-gnu"; MANVI_ARCH="amd64" ;; \
+      arm64) RUST_TRIPLE="aarch64-unknown-linux-gnu"; MANVI_ARCH="arm64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/fetch /out; \
+    cd /tmp/fetch; \
+    # DevCouncil release archive (devmap, dcstore, dcverify, dcgrep) verified via SHA-256
+    DEVMAP_ARCHIVE="devmap-${RUST_TRIPLE}.tar.xz"; \
+    curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}" -o "${DEVMAP_ARCHIVE}"; \
+    curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}.sha256" -o "${DEVMAP_ARCHIVE}.sha256"; \
+    sha256sum -c "${DEVMAP_ARCHIVE}.sha256"; \
+    mkdir -p devmap-extract; \
+    tar -xJf "${DEVMAP_ARCHIVE}" -C devmap-extract --strip-components=1; \
+    for bin in devmap dcstore dcverify dcgrep; do \
+      install -m 0755 "devmap-extract/${bin}" "/out/${bin}"; \
+    done; \
+    # Manvi static binary verified via SHA-256
+    MANVI_ASSET="manvi-linux-${MANVI_ARCH}"; \
+    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_ASSET}" -o "${MANVI_ASSET}"; \
+    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS.txt" -o MANVI_SHA256SUMS.txt; \
+    grep " ${MANVI_ASSET}\$" MANVI_SHA256SUMS.txt > manvi.sha256; \
+    test -s manvi.sha256; \
+    sha256sum -c manvi.sha256; \
+    install -m 0755 "${MANVI_ASSET}" "/out/manvi"; \
+    rm -rf /tmp/fetch
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        git \
+        openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/sh waylode
+
+COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
+COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
+COPY --from=waylode-builder /out/waylode-hook /usr/local/bin/waylode-hook
+COPY --from=waylode-builder /out/waylode-ptyd /usr/local/bin/waylode-ptyd
+COPY --from=companion-fetcher /out/devmap /usr/local/bin/devmap
+COPY --from=companion-fetcher /out/dcstore /usr/local/bin/dcstore
+COPY --from=companion-fetcher /out/dcverify /usr/local/bin/dcverify
+COPY --from=companion-fetcher /out/dcgrep /usr/local/bin/dcgrep
+COPY --from=companion-fetcher /out/manvi /usr/local/bin/manvi
+
+USER waylode
+WORKDIR /home/waylode
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
+
+ENTRYPOINT ["waylode-ptyd"]
+CMD ["--help"]

@@ -28,6 +28,7 @@ const KINDS: RemoteChange[] = [
   { kind: "seturl", name: "origin", url: "https://example.test/b.git", push: false },
   { kind: "seturl", name: "origin", url: "https://example.test/b.git", push: true },
   { kind: "prune", name: "origin" },
+  { kind: "clearpushurl", name: "origin" },
 ];
 
 describe("remotes stress", () => {

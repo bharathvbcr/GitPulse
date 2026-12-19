@@ -103,7 +103,8 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
     obj.keybindings && typeof obj.keybindings === "object" && !Array.isArray(obj.keybindings)
       ? (obj.keybindings as Record<string, unknown>)
       : {};
-  const preset: KeymapPresetId = kbRaw.preset === "vim-triage" ? "vim-triage" : "default";
+  const preset: KeymapPresetId =
+    kbRaw.preset === "vim-triage" || kbRaw.preset === "git-keyboard" ? kbRaw.preset : "default";
   const leaderKey =
     typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
   const keys = kbRaw.keys ? sanitizeUserKeysConfig(kbRaw.keys) : keymapStore.getState().keys;
@@ -157,6 +158,16 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   const parsed = parseWaylodeConfig(rawObj);
 
   const hasKeybindings = Boolean(rawObj && typeof rawObj === "object" && "keybindings" in rawObj);
+  const legacyOverrides =
+    !hasKeybindings &&
+    rawObj &&
+    typeof rawObj === "object" &&
+    "keymapOverrides" in rawObj &&
+    rawObj.keymapOverrides &&
+    typeof rawObj.keymapOverrides === "object" &&
+    !Array.isArray(rawObj.keymapOverrides)
+      ? (rawObj.keymapOverrides as Record<string, string>)
+      : null;
   const hasEditor = Boolean(rawObj && typeof rawObj === "object" && "editor" in rawObj);
   const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
@@ -165,6 +176,8 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     keymapStore.applyPreset(parsed.keybindings.preset);
     keymapStore.setLeaderKey(parsed.keybindings.leaderKey);
     keymapStore.applyKeys(parsed.keybindings.keys);
+  } else if (legacyOverrides) {
+    keymapStore.migrateLegacyOverrides(legacyOverrides);
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);
@@ -183,7 +196,7 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   }
 
   return {
-    appliedKeybindings: hasKeybindings,
+    appliedKeybindings: hasKeybindings || Boolean(legacyOverrides),
     appliedEditor: hasEditor,
     appliedNotifications: hasNotifications,
     appliedRecipesCount,

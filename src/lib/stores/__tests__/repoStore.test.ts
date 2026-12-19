@@ -3013,24 +3013,165 @@ describe("repoStore ignore-whitespace preference", () => {
     expect(get(store).selectedFilePath).toBe("next.txt");
   });
 
-  it("records the preference for commit-kind selections without fetching any diff", async () => {
-    const { invoke, calls } = diffRecordingInvoke();
+  it("refetches commit, commit-file, range, and compare diffs when ignoreWhitespace toggles", async () => {
+    const recorded: Array<[string, Record<string, unknown>]> = [];
+    const invoke = makeInvoke({
+      cmd_get_commit_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "commit diff", truncated: false, truncation_reason: null } as never;
+      },
+      cmd_get_commit_file_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "commit file diff", truncated: false, truncation_reason: null } as never;
+      },
+      cmd_get_range_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "range diff", truncated: false, truncation_reason: null } as never;
+      },
+      cmd_get_compare_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "compare diff", truncated: false, truncation_reason: null } as never;
+      },
+    });
     const { store } = makeStore(invoke);
-    await store.openRepo("/r/ws-commit");
+    await store.openRepo("/r/ws-all-kinds");
+
+    // 1. Whole commit diff
     await store.selectCommitDiff("c1");
-    calls.length = 0;
-
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_diff",
+      { repoPath: "/r/ws-all-kinds", commitId: "c1", ignoreWhitespace: false },
+    ]);
     await store.setIgnoreWhitespace(true);
-    expect(get(store).selectedIgnoreWhitespace).toBe(true);
-    expect(calls).toHaveLength(0);
-    // The commit selection itself stays untouched.
-    expect(get(store).selectedCommitId).toBe("c1");
-
-    // ...and the next worktree click inherits it.
-    await store.selectFileDiff("later.txt");
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ filePath: "later.txt", ignoreWhitespace: true });
     await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_diff",
+      { repoPath: "/r/ws-all-kinds", commitId: "c1", ignoreWhitespace: true },
+    ]);
+
+    // 2. Single-file commit diff
+    await store.selectCommitFileDiff("c1", "src/a.ts");
+    await store.setIgnoreWhitespace(false);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_file_diff",
+      { repoPath: "/r/ws-all-kinds", commitId: "c1", filePath: "src/a.ts", ignoreWhitespace: false },
+    ]);
+
+    // 3. Range diff
+    await store.selectRangeDiff("main", "feat/ws");
+    await store.setIgnoreWhitespace(true);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_range_diff",
+      { repoPath: "/r/ws-all-kinds", from: "main", to: "feat/ws", ignoreWhitespace: true },
+    ]);
+
+    // 4. Compare diff (whole and single-file)
+    await store.selectCompareDiff("base1", "head2");
+    await store.setIgnoreWhitespace(false);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_compare_diff",
+      { repoPath: "/r/ws-all-kinds", from: "base1", to: "head2", filePath: null, ignoreWhitespace: false },
+    ]);
+
+    await store.selectCompareFileDiff("base1", "head2", "src/b.ts");
+    await store.setIgnoreWhitespace(true);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_compare_diff",
+      { repoPath: "/r/ws-all-kinds", from: "base1", to: "head2", filePath: "src/b.ts", ignoreWhitespace: true },
+    ]);
+  });
+
+  it("switches merge commit parent index, reloads details, preserves parent on file click/whitespace toggle, and resets on commit change", async () => {
+    const recorded: Array<[string, Record<string, unknown>]> = [];
+    const detailReloads: Array<[string, number | null, string | undefined]> = [];
+    const invoke = makeInvoke({
+      cmd_get_commit_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "merge diff", truncated: false, truncation_reason: null } as never;
+      },
+      cmd_get_commit_file_diff: async (cmd, args) => {
+        recorded.push([cmd, { ...(args as Record<string, unknown>) }]);
+        return { text: "merge file diff", truncated: false, truncation_reason: null } as never;
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage: null,
+      graph: {
+        showRepo: () => {},
+        loadGraph: async () => {},
+        evict: () => {},
+        reloadDetailsForParent: async (commitId, parentIndex, repoPath) => {
+          detailReloads.push([commitId, parentIndex, repoPath]);
+        },
+      },
+    });
+    await store.openRepo("/r/merge-parent");
+    await store.selectCommitDiff("m1");
+    expect(get(store).selectedCommitParentIndex).toBeNull();
+
+    // Switch to Parent 2
+    store.setCommitParentIndex(2);
+    await flushMicro();
+    expect(get(store).selectedCommitParentIndex).toBe(2);
+    expect(detailReloads).toEqual([["m1", 2, "/r/merge-parent"]]);
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_diff",
+      { repoPath: "/r/merge-parent", commitId: "m1", ignoreWhitespace: false, parentIndex: 2 },
+    ]);
+
+    // Selecting a file within the same merge commit preserves parentIndex: 2
+    await store.selectCommitFileDiff("m1", "main_only.txt");
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_file_diff",
+      {
+        repoPath: "/r/merge-parent",
+        commitId: "m1",
+        filePath: "main_only.txt",
+        ignoreWhitespace: false,
+        parentIndex: 2,
+      },
+    ]);
+
+    // Toggling ignoreWhitespace preserves parentIndex: 2
+    store.setIgnoreWhitespace(true);
+    await flushMicro();
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_file_diff",
+      {
+        repoPath: "/r/merge-parent",
+        commitId: "m1",
+        filePath: "main_only.txt",
+        ignoreWhitespace: true,
+        parentIndex: 2,
+      },
+    ]);
+
+    // Switching back to Parent 1 normalizes to null and omits parentIndex
+    store.setCommitParentIndex(1);
+    await flushMicro();
+    expect(get(store).selectedCommitParentIndex).toBeNull();
+    expect(detailReloads.at(-1)).toEqual(["m1", null, "/r/merge-parent"]);
+    expect(recorded.at(-1)).toEqual([
+      "cmd_get_commit_file_diff",
+      {
+        repoPath: "/r/merge-parent",
+        commitId: "m1",
+        filePath: "main_only.txt",
+        ignoreWhitespace: true,
+      },
+    ]);
+
+    // Selecting a different commit resets parentIndex to null
+    store.setCommitParentIndex(2);
+    await flushMicro();
+    expect(get(store).selectedCommitParentIndex).toBe(2);
+    await store.selectCommitDiff("c2");
+    expect(get(store).selectedCommitParentIndex).toBeNull();
   });
 
   it("persists selectedIgnoreWhitespace through selectFileDiff without a third argument", async () => {
@@ -4854,6 +4995,7 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_restore_file_from_commit: track("cmd_restore_file_from_commit"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
@@ -4925,6 +5067,11 @@ describe("repoStore mutation targets", () => {
   type Mutating = ReturnType<typeof makeStore>["store"];
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
+    [
+      "restoreFileFromCommit",
+      (s: Mutating, t: never) => s.restoreFileFromCommit("a".repeat(40), "f", false, t),
+      "cmd_restore_file_from_commit",
+    ],
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],
