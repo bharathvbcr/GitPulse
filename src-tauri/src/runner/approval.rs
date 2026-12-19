@@ -321,7 +321,7 @@ impl Store {
     pub fn beside(state_path: Option<&Path>) -> Result<Self, ApprovalError> {
         let base = match state_path.and_then(Path::parent) {
             Some(parent) => parent.to_path_buf(),
-            None => crate::tool_config::default_config_dir()
+            None => crate::path_layout::state_dir()
                 .ok_or_else(|| fail("Cannot resolve Waylode's profile folder for approvals"))?,
         };
         Ok(Self::at(base.join(STORE_DIR)))

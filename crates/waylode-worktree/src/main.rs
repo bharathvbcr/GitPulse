@@ -124,6 +124,7 @@ SUBCOMMANDS:
       --sparse <d1,d2>   Sparse cone directories
       --files <f1,f2>    Claimed repo-relative files or directories
       --symbols <s1,s2>  Claimed symbol names
+      --fail-on-conflict Exit 10 with ok:false when claim_conflicts is non-empty
 
     release              Release a finished agent lane's claim record
       --repo <path>      Repository checkout path (required)
@@ -144,6 +145,9 @@ SUBCOMMANDS:
 
     radar                Run 3-layer collision radar (claims + 1-hop CSR semantic + ODB merge-tree)
       --repo <path>      Repository checkout path (required)
+      --branch <name>    Filter reported conflicts to a specific branch (strips refs/heads/ if present)
+      --fail-on <layers> Comma-separated layers to fail on with exit 10: claim, semantic, odb, all
+      --fail-on-incomplete Exit 3 when the radar scan is truncated or has scan_errors
 
     verify               Run the 6-point branch integration verification algorithm
       --repo <path>      Repository checkout path (required)
@@ -241,6 +245,59 @@ impl CliDevmapMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RadarFailLayer {
+    Claim,
+    Semantic,
+    Odb,
+}
+
+impl RadarFailLayer {
+    fn parse_csv_into(raw: &str, out: &mut Vec<Self>) -> Result<(), String> {
+        let mut added = 0usize;
+        for part in raw.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.as_str() {
+                "claim" | "claims" => {
+                    if !out.contains(&Self::Claim) {
+                        out.push(Self::Claim);
+                    }
+                }
+                "semantic" => {
+                    if !out.contains(&Self::Semantic) {
+                        out.push(Self::Semantic);
+                    }
+                }
+                "odb" => {
+                    if !out.contains(&Self::Odb) {
+                        out.push(Self::Odb);
+                    }
+                }
+                "all" => {
+                    for layer in [Self::Claim, Self::Semantic, Self::Odb] {
+                        if !out.contains(&layer) {
+                            out.push(layer);
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "invalid --fail-on layer {other:?} (expected claim, semantic, odb, or all)"
+                    ));
+                }
+            }
+            added += 1;
+        }
+        if added == 0 {
+            return Err("value for --fail-on must not be empty".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Help,
@@ -295,6 +352,7 @@ enum Subcommand {
         sparse: Vec<String>,
         files: Vec<String>,
         symbols: Vec<String>,
+        fail_on_conflict: bool,
     },
     Release {
         repo: String,
@@ -315,6 +373,9 @@ enum Subcommand {
     },
     Radar {
         repo: String,
+        branch: Option<String>,
+        fail_on: Vec<RadarFailLayer>,
+        fail_on_incomplete: bool,
     },
     Verify {
         repo: String,
@@ -648,6 +709,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut sparse = Vec::new();
             let mut files = Vec::new();
             let mut symbols = Vec::new();
+            let mut fail_on_conflict = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -671,6 +733,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         let v = take_val(rest, &mut i, "--symbols").map_err(map_err)?;
                         split_csv_into(&v, &mut symbols).map_err(map_err)?;
                     }
+                    "--fail-on-conflict" => fail_on_conflict = true,
                     other => return Err((json_mode, format!("unknown flag for claim: {other}"))),
                 }
                 i += 1;
@@ -683,6 +746,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 sparse,
                 files,
                 symbols,
+                fail_on_conflict,
             }
         }
         "release" => {
@@ -764,16 +828,30 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         }
         "radar" => {
             let mut repo = None;
+            let mut branch = None;
+            let mut fail_on = Vec::new();
+            let mut fail_on_incomplete = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--branch" => {
+                        branch = Some(take_val(rest, &mut i, "--branch").map_err(map_err)?)
+                    }
+                    "--fail-on" => {
+                        let raw = take_val(rest, &mut i, "--fail-on").map_err(map_err)?;
+                        RadarFailLayer::parse_csv_into(&raw, &mut fail_on).map_err(map_err)?;
+                    }
+                    "--fail-on-incomplete" => fail_on_incomplete = true,
                     other => return Err((json_mode, format!("unknown flag for radar: {other}"))),
                 }
                 i += 1;
             }
             Subcommand::Radar {
                 repo: require_flag(repo, "--repo", "radar").map_err(map_err)?,
+                branch,
+                fail_on,
+                fail_on_incomplete,
             }
         }
         "verify" => {
@@ -1682,6 +1760,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             sparse,
             files,
             symbols,
+            fail_on_conflict,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
@@ -1695,6 +1774,16 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 &symbols,
             )
             .map_err(CommandError::into_message)?;
+            if fail_on_conflict && !claim_conflicts.is_empty() {
+                let summary = format_claim_conflicts_error(&claim_conflicts);
+                return Ok(json!({
+                    "ok": false,
+                    "collision": true,
+                    "error": summary,
+                    "claim": claim,
+                    "claim_conflicts": claim_conflicts,
+                }));
+            }
             Ok(json!({
                 "ok": true,
                 "claim": claim,
@@ -1750,14 +1839,19 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inbox": inbox,
             }))
         }
-        Subcommand::Radar { repo } => {
+        Subcommand::Radar {
+            repo,
+            branch,
+            fail_on,
+            fail_on_incomplete,
+        } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
-            let radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
-            Ok(json!({
-                "ok": true,
-                "radar": radar,
-            }))
+            let mut radar = scan_parallel_agent_radar(&repo).map_err(CommandError::into_message)?;
+            if let Some(branch_filter) = branch.as_deref() {
+                filter_radar_for_branch(&mut radar, branch_filter);
+            }
+            Ok(evaluate_radar_gate(&radar, &fail_on, fail_on_incomplete))
         }
         Subcommand::Verify {
             repo,
@@ -2598,8 +2692,201 @@ fn emit_error(json_mode: bool, error: &str) {
 }
 
 /// Exit status of a create that made the worktree but left its DevMap index not
-/// current; the same number waylode-mcp gives an answer that says it is incomplete.
+/// current, or a radar run with `--fail-on-incomplete` whose scan was truncated
+/// or had scan errors; the same number waylode-mcp gives an incomplete answer.
 const EXIT_INCOMPLETE: i32 = 3;
+
+/// Exit status when `radar --fail-on ...` or `claim --fail-on-conflict` detects
+/// an active collision in the requested layer(s).
+const EXIT_COLLISION: i32 = 10;
+
+fn normalize_branch_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed)
+}
+
+fn filter_radar_for_branch(
+    radar: &mut waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    branch_filter: &str,
+) {
+    let target = normalize_branch_name(branch_filter);
+    radar.claim_conflicts.retain(|c| {
+        normalize_branch_name(&c.branch_a) == target || normalize_branch_name(&c.branch_b) == target
+    });
+    radar.semantic_conflicts.retain(|c| {
+        c.branch_a
+            .as_deref()
+            .is_some_and(|b| normalize_branch_name(b) == target)
+            || c.branch_b
+                .as_deref()
+                .is_some_and(|b| normalize_branch_name(b) == target)
+    });
+    radar.odb_merge_conflicts.retain(|c| {
+        c.branch_a
+            .as_deref()
+            .is_some_and(|b| normalize_branch_name(b) == target)
+            || c.branch_b
+                .as_deref()
+                .is_some_and(|b| normalize_branch_name(b) == target)
+    });
+}
+
+fn format_claim_conflicts_error(
+    conflicts: &[waylode_lib::engine::agent_bus::ClaimConflict],
+) -> String {
+    let mut parts = Vec::new();
+    for conflict in conflicts.iter().take(5) {
+        let mut items = Vec::new();
+        if !conflict.overlapping_files.is_empty() {
+            items.push(format!("files: {}", conflict.overlapping_files.join(", ")));
+        }
+        if !conflict.overlapping_symbols.is_empty() {
+            items.push(format!(
+                "symbols: {}",
+                conflict.overlapping_symbols.join(", ")
+            ));
+        }
+        parts.push(format!(
+            "{} ({}) <-> {} ({}) [{}]",
+            conflict.agent_a,
+            conflict.branch_a,
+            conflict.agent_b,
+            conflict.branch_b,
+            items.join("; ")
+        ));
+    }
+    if conflicts.len() > 5 {
+        parts.push(format!("... and {} more", conflicts.len() - 5));
+    }
+    format!(
+        "claim collision detected ({} conflict{}): {}",
+        conflicts.len(),
+        if conflicts.len() == 1 { "" } else { "s" },
+        parts.join(" | ")
+    )
+}
+
+fn evaluate_radar_gate(
+    radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    fail_on: &[RadarFailLayer],
+    fail_on_incomplete: bool,
+) -> Value {
+    let mut failed_layers = Vec::new();
+    let mut details = Vec::new();
+
+    if fail_on.contains(&RadarFailLayer::Claim) && !radar.claim_conflicts.is_empty() {
+        failed_layers.push("claim");
+        details.push(format_claim_conflicts_error(&radar.claim_conflicts));
+    }
+    if fail_on.contains(&RadarFailLayer::Semantic) && !radar.semantic_conflicts.is_empty() {
+        failed_layers.push("semantic");
+        let sem_summary: Vec<String> = radar
+            .semantic_conflicts
+            .iter()
+            .take(5)
+            .map(|c| {
+                format!(
+                    "{} <-> {} ({}, {} direct / {} 1-hop)",
+                    c.branch_a.as_deref().unwrap_or(&c.worktree_a),
+                    c.branch_b.as_deref().unwrap_or(&c.worktree_b),
+                    c.relation,
+                    c.direct_dirty_node_overlap,
+                    c.caller_callee_linked_nodes
+                )
+            })
+            .collect();
+        details.push(format!(
+            "semantic collision ({}): {}",
+            radar.semantic_conflicts.len(),
+            sem_summary.join(" | ")
+        ));
+    }
+    if fail_on.contains(&RadarFailLayer::Odb) {
+        let odb_confirmed: Vec<_> = radar
+            .odb_merge_conflicts
+            .iter()
+            .filter(|c| c.state == "conflict")
+            .collect();
+        if !odb_confirmed.is_empty() {
+            failed_layers.push("odb");
+            let odb_summary: Vec<String> = odb_confirmed
+                .iter()
+                .take(5)
+                .map(|c| {
+                    format!(
+                        "{} <-> {} [{}]",
+                        c.branch_a.as_deref().unwrap_or(&c.worktree_a),
+                        c.branch_b.as_deref().unwrap_or(&c.worktree_b),
+                        c.paths.join(", ")
+                    )
+                })
+                .collect();
+            details.push(format!(
+                "ODB merge collision ({}): {}",
+                odb_confirmed.len(),
+                odb_summary.join(" | ")
+            ));
+        }
+    }
+
+    if !failed_layers.is_empty() {
+        return json!({
+            "ok": false,
+            "collision": true,
+            "failed_layers": failed_layers,
+            "error": details.join("; "),
+            "radar": radar,
+        });
+    }
+
+    let has_unknown_odb = radar
+        .odb_merge_conflicts
+        .iter()
+        .any(|c| c.state != "conflict");
+    if fail_on_incomplete && (radar.truncated || !radar.scan_errors.is_empty() || has_unknown_odb) {
+        let mut reasons = Vec::new();
+        if radar.truncated {
+            reasons.push("report truncated".to_string());
+        }
+        if !radar.scan_errors.is_empty() {
+            reasons.push(format!("{} scan error(s)", radar.scan_errors.len()));
+        }
+        if has_unknown_odb {
+            reasons.push("unknown ODB merge verdict(s)".to_string());
+        }
+        return json!({
+            "ok": false,
+            "incomplete": true,
+            "error": format!("radar scan incomplete: {}", reasons.join(", ")),
+            "radar": radar,
+        });
+    }
+
+    json!({
+        "ok": true,
+        "radar": radar,
+    })
+}
+
+fn exit_code_for_value(emitted: bool, val: &Value) -> i32 {
+    if !emitted {
+        return 1;
+    }
+    let succeeded = val["ok"] != json!(false);
+    if succeeded {
+        return 0;
+    }
+    if val["collision"] == json!(true) {
+        return EXIT_COLLISION;
+    }
+    let incomplete =
+        val["incomplete"] == json!(true) || val["devmap_refresh"]["index_current"] == json!(false);
+    if incomplete {
+        EXIT_INCOMPLETE
+    } else {
+        1
+    }
+}
 
 fn main() {
     waylode_lib::engine::process::run_process_as_background();
@@ -2654,7 +2941,6 @@ fn main() {
             // is "done but incomplete" (exit 3, as in gitpulse-mcp); any other
             // `ok: false` is a failure (exit 1).
             let succeeded = val["ok"] != json!(false);
-            let incomplete = !succeeded && val["devmap_refresh"]["index_current"] == json!(false);
             if !succeeded {
                 if let Some(error) = val["error"].as_str() {
                     let mut err = io::stderr().lock();
@@ -2662,15 +2948,7 @@ fn main() {
                     let _ = err.flush();
                 }
             }
-            if !emitted {
-                1
-            } else if succeeded {
-                0
-            } else if incomplete {
-                EXIT_INCOMPLETE
-            } else {
-                1
-            }
+            exit_code_for_value(emitted, &val)
         }
         Err(reason) => {
             emit_error(json_mode, &reason);
@@ -3332,5 +3610,325 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_handles_radar_and_claim_enforcement_flags() {
+        let radar = parse_cli(&vec_str(&[
+            "--json",
+            "radar",
+            "--repo",
+            "/tmp/repo",
+            "--branch",
+            "refs/heads/feat/a",
+            "--fail-on",
+            "odb,claim",
+            "--fail-on-incomplete",
+        ]))
+        .expect("radar parse");
+        assert_eq!(
+            radar,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/repo".to_string(),
+                    branch: Some("refs/heads/feat/a".to_string()),
+                    fail_on: vec![RadarFailLayer::Odb, RadarFailLayer::Claim],
+                    fail_on_incomplete: true,
+                },
+            }
+        );
+
+        let radar_all = parse_cli(&vec_str(&[
+            "radar",
+            "--repo",
+            "/tmp/repo",
+            "--fail-on",
+            "all",
+        ]))
+        .expect("radar all parse");
+        assert_eq!(
+            radar_all,
+            Invocation::Command {
+                json: false,
+                cmd: Subcommand::Radar {
+                    repo: "/tmp/repo".to_string(),
+                    branch: None,
+                    fail_on: vec![
+                        RadarFailLayer::Claim,
+                        RadarFailLayer::Semantic,
+                        RadarFailLayer::Odb,
+                    ],
+                    fail_on_incomplete: false,
+                },
+            }
+        );
+
+        let bad_layer = parse_cli(&vec_str(&[
+            "radar",
+            "--repo",
+            "/tmp/repo",
+            "--fail-on",
+            "bogus",
+        ]));
+        assert!(bad_layer.is_err());
+
+        let claim = parse_cli(&vec_str(&[
+            "--json",
+            "claim",
+            "--repo",
+            "/tmp/repo",
+            "--agent",
+            "a1",
+            "--branch",
+            "feat/a",
+            "--files",
+            "src/lib.rs",
+            "--fail-on-conflict",
+        ]))
+        .expect("claim parse");
+        assert_eq!(
+            claim,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::Claim {
+                    repo: "/tmp/repo".to_string(),
+                    agent: "a1".to_string(),
+                    branch: "feat/a".to_string(),
+                    worktree: None,
+                    sparse: Vec::new(),
+                    files: vec!["src/lib.rs".to_string()],
+                    symbols: Vec::new(),
+                    fail_on_conflict: true,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn radar_gate_exit_codes_handle_clean_collision_and_incomplete() {
+        use waylode_lib::engine::agent_bus::{
+            ParallelAgentRadarReport, RadarScanError, SemanticLaneConflict,
+        };
+
+        let mut report = ParallelAgentRadarReport {
+            worktrees_scanned: 2,
+            worktrees_unscanned: 0,
+            lanes_registered: 1,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+
+        // Clean report exits 0 even with --fail-on all --fail-on-incomplete.
+        let clean = evaluate_radar_gate(
+            &report,
+            &[
+                RadarFailLayer::Claim,
+                RadarFailLayer::Semantic,
+                RadarFailLayer::Odb,
+            ],
+            true,
+        );
+        assert_eq!(clean["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &clean), 0);
+
+        // Truncated / scan_errors fails with EXIT_INCOMPLETE (3) only when --fail-on-incomplete is set.
+        report.truncated = true;
+        report.scan_errors.push(RadarScanError {
+            worktree: "/tmp/wt".to_string(),
+            error: "scan budget exhausted".to_string(),
+        });
+        let inc_advisory = evaluate_radar_gate(&report, &[RadarFailLayer::Odb], false);
+        assert_eq!(inc_advisory["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &inc_advisory), 0);
+
+        let inc_enforced = evaluate_radar_gate(&report, &[RadarFailLayer::Odb], true);
+        assert_eq!(inc_enforced["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &inc_enforced), EXIT_INCOMPLETE);
+
+        // Semantic collision triggers EXIT_COLLISION (10) when semantic is in --fail-on.
+        report.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/tmp/a".to_string(),
+            branch_a: Some("feat/a".to_string()),
+            worktree_b: "/tmp/b".to_string(),
+            branch_b: Some("feat/b".to_string()),
+            relation: "caller_callee_1hop".to_string(),
+            direct_dirty_node_overlap: 0,
+            caller_callee_linked_nodes: 2,
+        });
+        let sem_enforced = evaluate_radar_gate(&report, &[RadarFailLayer::Semantic], true);
+        assert_eq!(sem_enforced["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &sem_enforced), EXIT_COLLISION);
+    }
+
+    #[test]
+    fn radar_and_claim_fail_on_collision_end_to_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Waylode Test"]);
+        run_git(&repo, &["config", "user.email", "test@waylode.local"]);
+        std::fs::write(repo.join("shared.txt"), "line1\nbase\nline3\n").unwrap();
+        run_git(&repo, &["add", "shared.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let wt_a = dir.path().join("wt-a");
+        let wt_b = dir.path().join("wt-b");
+        let wt_clean = dir.path().join("wt-clean");
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
+        );
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
+        );
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/clean",
+                wt_clean.to_str().unwrap(),
+            ],
+        );
+
+        std::fs::write(wt_a.join("shared.txt"), "line1\nchange-from-a\nline3\n").unwrap();
+        run_git(&wt_a, &["add", "shared.txt"]);
+        run_git(&wt_a, &["commit", "-q", "-m", "feat a"]);
+
+        std::fs::write(wt_b.join("shared.txt"), "line1\nchange-from-b\nline3\n").unwrap();
+        run_git(&wt_b, &["add", "shared.txt"]);
+        run_git(&wt_b, &["commit", "-q", "-m", "feat b"]);
+
+        std::fs::write(wt_clean.join("independent.txt"), "clean\n").unwrap();
+        run_git(&wt_clean, &["add", "independent.txt"]);
+        run_git(&wt_clean, &["commit", "-q", "-m", "feat clean"]);
+
+        let _trust = SessionTrustGuard::grant(&repo_str);
+
+        // 1. Default radar (no --fail-on) stays backward-compatible: ok: true, exit 0.
+        let advisory = execute_subcommand(Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: None,
+            fail_on: Vec::new(),
+            fail_on_incomplete: false,
+        })
+        .expect("advisory radar");
+        assert_eq!(advisory["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &advisory), 0);
+        assert!(
+            !advisory["radar"]["odb_merge_conflicts"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "expected ODB conflict in radar output: {advisory:#}"
+        );
+
+        // 2. radar --fail-on odb returns ok: false and EXIT_COLLISION (10).
+        let gated = execute_subcommand(Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: None,
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+        })
+        .expect("gated radar");
+        assert_eq!(gated["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &gated), EXIT_COLLISION);
+        assert_eq!(gated["failed_layers"], json!(["odb"]));
+
+        // 3. radar --fail-on odb --branch refs/heads/feat/a fails with exit 10.
+        let branch_hit = execute_subcommand(Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: Some("refs/heads/feat/a".to_string()),
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+        })
+        .expect("branch hit radar");
+        assert_eq!(branch_hit["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &branch_hit), EXIT_COLLISION);
+
+        // 4. radar --fail-on odb --branch feat/clean succeeds with exit 0.
+        let branch_clean = execute_subcommand(Subcommand::Radar {
+            repo: repo_str.clone(),
+            branch: Some("feat/clean".to_string()),
+            fail_on: vec![RadarFailLayer::Odb],
+            fail_on_incomplete: false,
+        })
+        .expect("branch clean radar");
+        assert_eq!(branch_clean["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &branch_clean), 0);
+
+        // 5. Claim conflict: default exits 0; --fail-on-conflict exits 10 and preserves claim_conflicts.
+        let first_claim = execute_subcommand(Subcommand::Claim {
+            repo: repo_str.clone(),
+            agent: "agent-a".to_string(),
+            branch: "feat/a".to_string(),
+            worktree: Some(wt_a.to_string_lossy().into_owned()),
+            sparse: Vec::new(),
+            files: vec!["shared.txt".to_string()],
+            symbols: Vec::new(),
+            fail_on_conflict: true,
+        })
+        .expect("first claim");
+        assert_eq!(first_claim["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &first_claim), 0);
+
+        let second_advisory = execute_subcommand(Subcommand::Claim {
+            repo: repo_str.clone(),
+            agent: "agent-b".to_string(),
+            branch: "feat/b".to_string(),
+            worktree: Some(wt_b.to_string_lossy().into_owned()),
+            sparse: Vec::new(),
+            files: vec!["shared.txt".to_string()],
+            symbols: Vec::new(),
+            fail_on_conflict: false,
+        })
+        .expect("second advisory claim");
+        assert_eq!(second_advisory["ok"], json!(true));
+        assert_eq!(exit_code_for_value(true, &second_advisory), 0);
+        assert!(!second_advisory["claim_conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let second_gated = execute_subcommand(Subcommand::Claim {
+            repo: repo_str.clone(),
+            agent: "agent-b".to_string(),
+            branch: "feat/b".to_string(),
+            worktree: Some(wt_b.to_string_lossy().into_owned()),
+            sparse: Vec::new(),
+            files: vec!["shared.txt".to_string()],
+            symbols: Vec::new(),
+            fail_on_conflict: true,
+        })
+        .expect("second gated claim");
+        assert_eq!(second_gated["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &second_gated), EXIT_COLLISION);
+        assert!(!second_gated["claim_conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // 6. radar --fail-on claim also detects the active lane claim overlap.
+        let claim_radar = execute_subcommand(Subcommand::Radar {
+            repo: repo_str,
+            branch: Some("feat/b".to_string()),
+            fail_on: vec![RadarFailLayer::Claim],
+            fail_on_incomplete: false,
+        })
+        .expect("claim radar");
+        assert_eq!(claim_radar["ok"], json!(false));
+        assert_eq!(exit_code_for_value(true, &claim_radar), EXIT_COLLISION);
+        assert_eq!(claim_radar["failed_layers"], json!(["claim"]));
     }
 }

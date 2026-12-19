@@ -366,7 +366,7 @@ pub fn now_ms() -> u64 {
 
 /// The directory both files live in, the one `host-load.v1` lives in.
 pub fn default_dir() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir()
+    crate::path_layout::state_dir()
 }
 
 /// Writes `bytes` to `path` atomically and privately: a new file of mode 0600
