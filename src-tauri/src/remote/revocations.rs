@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Keychain service identifier for Waylode remote-control trust anchors.
-pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
+pub const TRUST_ANCHOR_SERVICE: &str = "com.waylode.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.

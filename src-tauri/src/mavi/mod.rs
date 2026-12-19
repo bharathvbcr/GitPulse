@@ -559,8 +559,7 @@ fn start(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
-            let mut cfg =
-                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+            let mut cfg = crate::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;

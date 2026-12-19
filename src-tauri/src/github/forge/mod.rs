@@ -667,7 +667,7 @@ pub(crate) fn forge_http_request(
 /// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
 /// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
 fn forge_http_client() -> Result<reqwest::Client, CommandError> {
-    let tls = crate::remote::tunnel::relay_tls_client_config()
+    let tls = crate::tls::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))

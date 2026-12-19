@@ -12,7 +12,7 @@ use super::codex_app_server::{
 use super::config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, relay_running,
     KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
-    Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
+    Tier, EXIT_CODE_FREE_OR_DISABLED,
 };
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
@@ -171,7 +171,8 @@ fn run_relay_mode_refuses_with_exit_4_and_trust_anchor_unavailable_without_platf
     let cfg = RemoteControlConfig {
         tier: Tier::Pro,
         remote_control_enabled: true,
-        keychain_access_group: "com.gitpulse.test.unprovisioned-trust-anchor".into(),
+        relay_url: Some("wss://relay.example.test".into()),
+        keychain_access_group: "com.waylode.test.unprovisioned-trust-anchor".into(),
         ..Default::default()
     };
     std::fs::write(
@@ -217,23 +218,34 @@ fn run_relay_mode_refuses_with_exit_4_and_trust_anchor_unavailable_without_platf
 fn pro_team_and_enterprise_byoc_bundle_validation() {
     let now = now_secs();
 
-    let pro_cfg = RemoteControlConfig {
+    let pro_missing_url = RemoteControlConfig {
         tier: Tier::Pro,
         remote_control_enabled: true,
-        ..Default::default()
-    };
-    let eff = evaluate_relay_gate(&pro_cfg, None, now).expect("pro allowed");
-    assert_eq!(eff.relay_url, DEFAULT_CLOUD_RELAY_URL);
-    assert!(!eff.pty_input_entitled);
-
-    let pro_custom = RemoteControlConfig {
-        tier: Tier::Pro,
-        remote_control_enabled: true,
-        relay_url: Some("wss://attacker.example".into()),
         ..Default::default()
     };
     assert!(matches!(
-        evaluate_relay_gate(&pro_custom, None, now),
+        evaluate_relay_gate(&pro_missing_url, None, now),
+        Err(RelayGateError::InvalidRelayUrl(_))
+    ));
+
+    let pro_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some("wss://relay.example.test".into()),
+        ..Default::default()
+    };
+    let eff = evaluate_relay_gate(&pro_cfg, None, now).expect("pro allowed with explicit wss://");
+    assert_eq!(eff.relay_url, "wss://relay.example.test");
+    assert!(!eff.pty_input_entitled);
+
+    let pro_insecure = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some("ws://attacker.example".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        evaluate_relay_gate(&pro_insecure, None, now),
         Err(RelayGateError::InvalidRelayUrl(_))
     ));
 
@@ -855,10 +867,10 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     srv.await.unwrap();
     assert!(matches!(end2, TunnelSessionEnd::GoingAway(_)));
 
-    let (full, uri) = build_host_tunnel_url("wss://relay.gitpulse.dev/", 9, 42).unwrap();
+    let (full, uri) = build_host_tunnel_url("wss://relay.example.test/", 9, 42).unwrap();
     assert_eq!(
         full,
-        "wss://relay.gitpulse.dev/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42"
+        "wss://relay.example.test/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42"
     );
     assert_eq!(uri, "/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42");
     let hdrs =
@@ -1785,41 +1797,6 @@ fn relay_tls_stack_is_rustls() {
         lock.contains("name = \"rustls\"\n"),
         "Cargo.lock does not resolve rustls"
     );
-}
-
-/// The config the relay builds from the OS roots is ring's. A host with no CA bundle (a bare
-/// Linux image without `ca-certificates`) fails here, loudly, rather than passing without
-/// having checked the provider: macOS, Windows and CI images always have roots.
-#[test]
-fn relay_tls_client_config_uses_ring_and_the_os_roots() {
-    let config = super::tunnel::relay_tls_client_config()
-        .unwrap_or_else(|e| panic!("this host has no OS root certificates to test with: {e}"));
-    let ring = rustls::crypto::ring::default_provider();
-    assert_eq!(
-        config.crypto_provider().cipher_suites,
-        ring.cipher_suites,
-        "relay client must use the ring crypto provider"
-    );
-    assert_eq!(
-        config.crypto_provider().kx_groups.len(),
-        ring.kx_groups.len(),
-        "relay client must use ring's key exchange groups"
-    );
-}
-
-/// An empty or unparsable root set is a refusal, never an empty trust store that would fail
-/// every handshake later. Host-independent: the roots are supplied.
-#[test]
-fn relay_tls_refuses_when_there_are_no_usable_roots() {
-    let none = super::tunnel::relay_tls_config_from_roots(Vec::new(), "[]")
-        .expect_err("no roots must be refused");
-    assert!(none.contains("OS trust store"), "{none}");
-    let garbage = vec![rustls::pki_types::CertificateDer::from(vec![
-        0x30, 0x03, 0x01, 0x02, 0x03,
-    ])];
-    let bad = super::tunnel::relay_tls_config_from_roots(garbage, "[]")
-        .expect_err("an unparsable root must be refused");
-    assert!(bad.contains("OS trust store"), "{bad}");
 }
 
 /// The relay connects through the verified config and nothing weakens it. Reverting the

@@ -455,6 +455,33 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
     }
 }
 
+#[cfg(feature = "remote-relay")]
+fn run_relay_command(relay_cfg: RelayCliConfig) -> i32 {
+    let config_dir = match relay_cfg
+        .config_dir
+        .or_else(waylode_lib::path_layout::state_dir)
+    {
+        Some(dir) => dir,
+        None => {
+            log::error!(
+                target: "wayloded",
+                "application config directory unavailable; cannot start --relay"
+            );
+            return 1;
+        }
+    };
+    waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None)
+}
+
+#[cfg(not(feature = "remote-relay"))]
+fn run_relay_command(_relay_cfg: RelayCliConfig) -> i32 {
+    log::error!(
+        target: "wayloded",
+        "--relay is not enabled in this open-source build; rebuild with --features remote-relay to enable hosted or self-hosted relay mode"
+    );
+    4
+}
+
 fn main() {
     waylode_lib::cred_broker::declare_broker_reader();
     // Agent and scheduled work: shed before the app the user is looking at is
@@ -492,20 +519,7 @@ fn main() {
             waylode_lib::procguard::exit(2);
         }
         Parsed::Relay(relay_cfg) => {
-            let config_dir = match relay_cfg
-                .config_dir
-                .or_else(waylode_lib::path_layout::state_dir)
-            {
-                Some(dir) => dir,
-                None => {
-                    log::error!(
-                        target: "wayloded",
-                        "application config directory unavailable; cannot start --relay"
-                    );
-                    waylode_lib::procguard::exit(1);
-                }
-            };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let code = run_relay_command(relay_cfg);
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
@@ -1014,6 +1028,7 @@ mod tests {
         assert!(USAGE.contains("4  --relay refused"));
     }
 
+    #[cfg(feature = "remote-relay")]
     #[test]
     fn relay_mode_refuses_free_tier_and_opt_out_with_exit_4_before_any_socket() {
         let free_dir = tempfile::tempdir().expect("free config dir");
@@ -1060,7 +1075,8 @@ mod tests {
         let pro = waylode_lib::remote::config::RemoteControlConfig {
             tier: waylode_lib::remote::config::Tier::Pro,
             remote_control_enabled: true,
-            keychain_access_group: "com.gitpulse.test.unprovisioned-group".into(),
+            relay_url: Some("wss://relay.example.test".into()),
+            keychain_access_group: "com.waylode.test.unprovisioned-group".into(),
             ..Default::default()
         };
         std::fs::write(
@@ -1083,6 +1099,24 @@ mod tests {
             state_json.contains("trust_anchor_unavailable")
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
+        );
+    }
+
+    #[cfg(not(feature = "remote-relay"))]
+    #[test]
+    fn relay_mode_stub_exits_4_without_opening_lock_or_socket_in_oss_build() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let code = run_relay_command(RelayCliConfig {
+            once: true,
+            config_dir: Some(dir.path().to_path_buf()),
+        });
+        assert_eq!(
+            code, 4,
+            "OSS build without remote-relay feature must exit 4"
+        );
+        assert!(
+            !dir.path().join("wayloded/wayloded-relay.lock").exists(),
+            "stub must not create a lock or open any socket"
         );
     }
 }

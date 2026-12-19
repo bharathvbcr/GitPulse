@@ -8,6 +8,7 @@ import {
 import {
   ControlPlaneClient,
   type ControlPlaneState,
+  type ControlPlaneTransport,
 } from "../client/ControlPlaneClient";
 import {
   assertSecureRelayUrl,
@@ -34,6 +35,8 @@ export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
   readonly client: ControlPlaneClient;
+  readonly relayWsBaseUrl: string | null;
+  readonly setRelayWsBaseUrl: (url: string | null) => void;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -59,8 +62,37 @@ export interface ControlPlaneContextValue {
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
+function createIdleRelayTransport(): ControlPlaneTransport {
+  return {
+    protocol: "noise_ik_gptf_v1",
+    connectEncrypted() {
+      throw new Error("Relay transport is idle until a wss:// relay URL is configured.");
+    },
+  };
+}
+
+export function resolveConfiguredRelayUrl(
+  propRelayWsBaseUrl: string | undefined,
+  userRelayWsBaseUrl: string | null,
+  pairedHostRelayUrl: string | undefined,
+): string | null {
+  if (propRelayWsBaseUrl !== undefined) {
+    assertSecureRelayUrl(propRelayWsBaseUrl);
+    return propRelayWsBaseUrl.trim();
+  }
+  if (userRelayWsBaseUrl !== null) {
+    assertSecureRelayUrl(userRelayWsBaseUrl);
+    return userRelayWsBaseUrl.trim();
+  }
+  if (pairedHostRelayUrl !== undefined) {
+    assertSecureRelayUrl(pairedHostRelayUrl);
+    return pairedHostRelayUrl.trim();
+  }
+  return null;
+}
+
 export function ControlPlaneProvider({
-  relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
+  relayWsBaseUrl,
   pairedHost = null,
   children,
 }: {
@@ -68,7 +100,12 @@ export function ControlPlaneProvider({
   pairedHost?: PairedRelayHost | null;
   children: ReactNode;
 }) {
-  assertSecureRelayUrl(relayWsBaseUrl);
+  const [userRelayWsBaseUrl, setUserRelayWsBaseUrlState] = useState<string | null>(null);
+  const effectiveRelayUrl = resolveConfiguredRelayUrl(
+    relayWsBaseUrl,
+    userRelayWsBaseUrl,
+    pairedHost?.relayUrl,
+  );
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
   const deviceIdRef = useRef("mobile-pending");
@@ -79,23 +116,25 @@ export function ControlPlaneProvider({
 
   const relayTransport = useMemo(
     () =>
-      createNoiseRelayTransport({
-        relayBaseUrl: relayWsBaseUrl,
-        getDeviceId: () => deviceIdRef.current,
-        getPairedHost: () => pairedHostRef.current,
-        getHostEpoch: () => hostEpochRef.current,
-      }),
-    [relayWsBaseUrl],
+      effectiveRelayUrl
+        ? createNoiseRelayTransport({
+            relayBaseUrl: effectiveRelayUrl,
+            getDeviceId: () => deviceIdRef.current,
+            getPairedHost: () => pairedHostRef.current,
+            getHostEpoch: () => hostEpochRef.current,
+          })
+        : createIdleRelayTransport(),
+    [effectiveRelayUrl],
   );
 
   const client = useMemo(
     () =>
       new ControlPlaneClient({
-        relayWsBaseUrl,
+        relayWsBaseUrl: effectiveRelayUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [effectiveRelayUrl, deviceKeys?.device_id, relayTransport],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
@@ -191,6 +230,15 @@ export function ControlPlaneProvider({
       state,
       deviceKeys,
       client,
+      relayWsBaseUrl: effectiveRelayUrl,
+      setRelayWsBaseUrl(url: string | null) {
+        if (url === null) {
+          setUserRelayWsBaseUrlState(null);
+          return;
+        }
+        assertSecureRelayUrl(url);
+        setUserRelayWsBaseUrlState(url.trim());
+      },
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +296,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, client, effectiveRelayUrl],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

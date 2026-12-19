@@ -69,7 +69,7 @@ export interface ControlPlaneTransport {
 }
 
 export interface ControlPlaneClientOptions {
-  readonly relayWsBaseUrl: string;
+  readonly relayWsBaseUrl?: string | null;
   readonly deviceId: string;
   readonly transport: ControlPlaneTransport;
   readonly now?: () => number;
@@ -154,7 +154,9 @@ export class ControlPlaneClient {
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
-    assertSecureRelayUrl(options.relayWsBaseUrl);
+    if (options.relayWsBaseUrl !== undefined && options.relayWsBaseUrl !== null) {
+      assertSecureRelayUrl(options.relayWsBaseUrl);
+    }
     if (
       !options.transport ||
       options.transport.protocol !== "noise_ik_gptf_v1" ||
@@ -192,11 +194,13 @@ export class ControlPlaneClient {
     if (this.state.connectionState === "revoked") {
       return;
     }
-    assertSecureRelayUrl(this.options.relayWsBaseUrl);
+    if (this.options.relayWsBaseUrl === undefined || this.options.relayWsBaseUrl === null) {
+      return;
+    }
+    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     this.closedByUser = false;
     this.clearReconnectTimer();
 
-    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
     const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
     const existingQuery = parsed.search ? parsed.search.slice(1) : "";
     const queryPrefix = existingQuery ? `${existingQuery}&` : "";

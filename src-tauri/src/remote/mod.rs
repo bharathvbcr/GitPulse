@@ -5,15 +5,20 @@
 //! steering verification, and canonical JSON hashing delegate strictly to the
 //! single audited `waylode-protocol` crate (Opus R1/M4/#31).
 
-pub mod codex_app_server;
+pub use crate::codex_app_server;
+#[cfg(feature = "remote-relay")]
 pub mod config;
+#[cfg(feature = "remote-relay")]
 pub mod manvi_tickets;
+#[cfg(feature = "remote-relay")]
 pub mod pty_gate;
-pub mod ptyd_handoff;
+pub use crate::ptyd_handoff;
+#[cfg(feature = "remote-relay")]
 pub mod revocations;
+#[cfg(feature = "remote-relay")]
 pub mod tunnel;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote-relay"))]
 mod tests;
 
 use config::{

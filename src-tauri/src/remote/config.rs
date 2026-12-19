@@ -25,12 +25,9 @@ pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
 /// `wayloded.lock` so attribution catch-up and relay hosting never collide.
 pub const RELAY_LOCK_FILE: &str = "wayloded-relay.lock";
 
-/// Default cloud relay WebSocket URL for `pro` and `team` tiers.
-pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
-
 /// Default macOS Data Protection Keychain Access Group shared between
 /// Waylode Desktop and `wayloded --relay` in notarized builds.
-pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "com.gitpulse.desktop.shared";
+pub const DEFAULT_KEYCHAIN_ACCESS_GROUP: &str = "com.waylode.desktop.shared";
 
 /// Persisted config file name inside the Waylode config directory.
 pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";
@@ -397,9 +394,10 @@ pub fn evaluate_relay_gate(
     let mut org_id = None;
     let mut relay_url = cfg
         .relay_url
-        .clone()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CLOUD_RELAY_URL.to_string());
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(ToOwned::to_owned);
 
     if cfg.tier == Tier::Enterprise {
         if let Some(bundle) = &cfg.org_policy_bundle {
@@ -417,32 +415,28 @@ pub fn evaluate_relay_gate(
             // without explicit local entitlement too.
             pty_input_entitled = cfg.pty_input_entitled && bundle.allow_pty_input;
             org_id = Some(bundle.org_id.clone());
-            if let Some(bundle_url) = &bundle.relay_url {
-                if !bundle_url.trim().is_empty() {
-                    relay_url = bundle_url.clone();
-                }
+            if let Some(bundle_url) = bundle
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                relay_url = Some(bundle_url.to_string());
             }
-        } else if cfg
-            .relay_url
-            .as_deref()
-            .is_some_and(|u| u.trim() != DEFAULT_CLOUD_RELAY_URL)
-        {
+        } else if relay_url.is_some() {
             return Err(RelayGateError::InvalidEnterpriseBundle(
                 "enterprise BYOC relay_url requires a valid offline org-signed policy bundle"
                     .into(),
             ));
         }
-    } else if cfg
-        .relay_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
-        && !cfg.allow_insecure_loopback
-    {
-        return Err(RelayGateError::InvalidRelayUrl(format!(
-            "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
-            cfg.tier.as_str()
-        )));
     }
+
+    let relay_url = relay_url.ok_or_else(|| {
+        RelayGateError::InvalidRelayUrl(
+            "relay_url is required; specify an explicit wss:// relay_url in remote-control.json"
+                .into(),
+        )
+    })?;
 
     validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
 
