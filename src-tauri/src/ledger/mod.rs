@@ -1035,6 +1035,249 @@ pub struct LedgerAppended {
     pub cursor: i64,
 }
 
+/// Combined status and newest events returned by `cmd_ledger_sync`.
+///
+/// Pairing both in one IPC call validates the repository and resolves its
+/// worktree family once instead of twice per sync cycle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerSync {
+    pub status: LedgerStatus,
+    pub events: Vec<LedgerEvent>,
+}
+
+/// Per-repository coalescing window for `ledger-appended` IPC announcements.
+///
+/// 200 ms keeps the active journal responsive while collapsing 10-agent bursts
+/// into at most 5–6 announcements per repository per second instead of one per
+/// appended row.
+#[cfg(feature = "gui")]
+pub const ANNOUNCE_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(feature = "gui")]
+type AnnounceObserver = std::sync::Arc<dyn Fn(&LedgerAppended) + Send + Sync>;
+
+#[cfg(feature = "gui")]
+static ANNOUNCE_OBSERVERS: OnceLock<Mutex<Vec<(u64, AnnounceObserver)>>> = OnceLock::new();
+
+#[cfg(feature = "gui")]
+static NEXT_ANNOUNCE_OBSERVER_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Guard that unregisters an [`observe_ledger_appended`] callback on drop.
+#[cfg(feature = "gui")]
+pub struct AnnounceObserverGuard {
+    id: u64,
+}
+
+#[cfg(feature = "gui")]
+impl Drop for AnnounceObserverGuard {
+    fn drop(&mut self) {
+        if let Some(observers) = ANNOUNCE_OBSERVERS.get() {
+            let mut guard = match observers.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+/// Registers an observer invoked whenever a coalesced `ledger-appended`
+/// notification is emitted. Used by tests and benchmarks to measure emitted
+/// notifications without a live Tauri window.
+#[cfg(feature = "gui")]
+pub fn observe_ledger_appended(
+    observer: impl Fn(&LedgerAppended) + Send + Sync + 'static,
+) -> AnnounceObserverGuard {
+    let id = NEXT_ANNOUNCE_OBSERVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let observers = ANNOUNCE_OBSERVERS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = match observers.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.push((id, std::sync::Arc::new(observer)));
+    AnnounceObserverGuard { id }
+}
+
+#[cfg(feature = "gui")]
+fn has_announce_observers() -> bool {
+    ANNOUNCE_OBSERVERS.get().is_some_and(|observers| {
+        let guard = match observers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        !guard.is_empty()
+    })
+}
+
+#[cfg(feature = "gui")]
+struct PendingAnnounce {
+    cursor: i64,
+    due: std::time::Instant,
+}
+
+#[cfg(feature = "gui")]
+struct CoalescerState {
+    pending: HashMap<String, PendingAnnounce>,
+    stopped: bool,
+}
+
+/// Coalesces `ledger-appended` notifications per repository over a fixed window
+/// so rapid bursts emit one notification carrying the highest durable cursor
+/// per window instead of one per appended row.
+#[cfg(feature = "gui")]
+pub struct AnnounceCoalescer {
+    window: std::time::Duration,
+    state: std::sync::Arc<(Mutex<CoalescerState>, std::sync::Condvar)>,
+}
+
+#[cfg(feature = "gui")]
+impl AnnounceCoalescer {
+    /// Creates a coalescer backed by a single background flusher thread that
+    /// emits due `(repo_path, highest_cursor)` payloads through `emit`.
+    pub fn new(
+        window: std::time::Duration,
+        emit: impl Fn(LedgerAppended) + Send + Sync + 'static,
+    ) -> Self {
+        let state = std::sync::Arc::new((
+            Mutex::new(CoalescerState {
+                pending: HashMap::new(),
+                stopped: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = std::sync::Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("ledger-announce-coalescer".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let due_batch: Vec<LedgerAppended> = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.pending.is_empty() && !guard.stopped {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if guard.stopped && guard.pending.is_empty() {
+                            break;
+                        }
+                        let now = std::time::Instant::now();
+                        let earliest = guard
+                            .pending
+                            .values()
+                            .map(|entry| entry.due)
+                            .min()
+                            .unwrap_or(now);
+                        if earliest > now && !guard.stopped {
+                            let wait_for = earliest.saturating_duration_since(now);
+                            drop(match cvar.wait_timeout(guard, wait_for) {
+                                Ok((g, _)) => g,
+                                Err(poisoned) => poisoned.into_inner().0,
+                            });
+                            continue;
+                        }
+                        let flush_now = std::time::Instant::now();
+                        let drain_all = guard.stopped;
+                        let mut ready = Vec::new();
+                        guard.pending.retain(|repo_path, entry| {
+                            if drain_all || entry.due <= flush_now {
+                                ready.push(LedgerAppended {
+                                    repo_path: repo_path.clone(),
+                                    cursor: entry.cursor,
+                                });
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        ready
+                    };
+                    for payload in due_batch {
+                        emit(payload);
+                    }
+                }
+            });
+        Self { window, state }
+    }
+
+    /// Buffers a `(repo_path, cursor)` update for the current coalescing window.
+    /// Keeps the original window deadline so continuous streams flush once per
+    /// window without starving, while always advancing to the highest cursor.
+    pub fn record(&self, repo_path: &str, cursor: i64) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = std::time::Instant::now();
+        match guard.pending.get_mut(repo_path) {
+            Some(entry) => {
+                if cursor > entry.cursor {
+                    entry.cursor = cursor;
+                }
+            }
+            None => {
+                guard.pending.insert(
+                    repo_path.to_string(),
+                    PendingAnnounce {
+                        cursor,
+                        due: now + self.window,
+                    },
+                );
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+impl Drop for AnnounceCoalescer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.stopped = true;
+        cvar.notify_all();
+    }
+}
+
+#[cfg(feature = "gui")]
+static ANNOUNCE_COALESCER: OnceLock<AnnounceCoalescer> = OnceLock::new();
+
+#[cfg(feature = "gui")]
+fn emit_ledger_appended(payload: LedgerAppended) {
+    if let Some(observers) = ANNOUNCE_OBSERVERS.get() {
+        let snapshot: Vec<AnnounceObserver> = {
+            let guard = match observers.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .iter()
+                .map(|(_, cb)| std::sync::Arc::clone(cb))
+                .collect()
+        };
+        for cb in snapshot {
+            cb(&payload);
+        }
+    }
+    use tauri::Emitter;
+    if let Some(app) = APP.get() {
+        if let Err(e) = app.emit("ledger-appended", payload) {
+            // A failed announcement is a stale UI, not a lost event: the row is
+            // already durable, and the next tail picks it up.
+            log::warn!("ledger-appended emit failed: {e}");
+        }
+    }
+}
+
 /// Installs the handle used to announce appends. Called once, from setup.
 #[cfg(feature = "gui")]
 pub fn set_app_handle(handle: tauri::AppHandle) {
@@ -1043,20 +1286,12 @@ pub fn set_app_handle(handle: tauri::AppHandle) {
 
 #[cfg(feature = "gui")]
 fn announce(repo_path: &str, cursor: i64) {
-    use tauri::Emitter;
-    if let Some(app) = APP.get() {
-        if let Err(e) = app.emit(
-            "ledger-appended",
-            LedgerAppended {
-                repo_path: repo_path.to_string(),
-                cursor,
-            },
-        ) {
-            // A failed announcement is a stale UI, not a lost event: the row is
-            // already durable, and the next tail picks it up.
-            log::warn!("ledger-appended emit failed: {e}");
-        }
+    if APP.get().is_none() && !has_announce_observers() {
+        return;
     }
+    let coalescer = ANNOUNCE_COALESCER
+        .get_or_init(|| AnnounceCoalescer::new(ANNOUNCE_COALESCE_WINDOW, emit_ledger_appended));
+    coalescer.record(repo_path, cursor);
 }
 
 #[cfg(not(feature = "gui"))]
@@ -8663,6 +8898,75 @@ mod identity_tests {
         assert!(
             !raw.contains("opaque-repo-secret"),
             "secret-shaped repository path reached the snapshot row"
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn burst_appends_coalesce_ledger_appended_notifications_to_final_cursor() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo_path = dir
+            .path()
+            .canonicalize()
+            .expect("canonical repo")
+            .to_string_lossy()
+            .into_owned();
+        let target_repo = repo_path.clone();
+
+        let captured = std::sync::Arc::new((
+            Mutex::new(Vec::<LedgerAppended>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let observer_state = std::sync::Arc::clone(&captured);
+        let _guard = observe_ledger_appended(move |event| {
+            if event.repo_path == target_repo {
+                let (lock, cvar) = &*observer_state;
+                let mut list = lock.lock().expect("lock captured");
+                list.push(event.clone());
+                cvar.notify_all();
+            }
+        });
+
+        let mut final_cursor = 0i64;
+        for i in 0..200 {
+            final_cursor = append(Draft {
+                repo_path: repo_path.clone(),
+                action: "agent.tool".to_string(),
+                object: Some(format!("burst-{i}")),
+                actor_kind: Some(ActorKind::Agent),
+                outcome: Some(Outcome::Ok),
+                ..Default::default()
+            })
+            .expect("append burst row");
+        }
+
+        let (lock, cvar) = &*captured;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut guard = lock.lock().expect("lock captured");
+        while guard.last().map(|e| e.cursor) != Some(final_cursor) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = cvar
+                .wait_timeout(guard, remaining)
+                .expect("wait for coalesced notification");
+            guard = next;
+        }
+
+        assert!(
+            !guard.is_empty(),
+            "expected at least one coalesced ledger-appended notification"
+        );
+        assert!(
+            guard.len() <= 2,
+            "expected at most 2 coalesced ledger-appended notifications for 200 rapid appends, got {}",
+            guard.len()
+        );
+        assert_eq!(
+            guard.last().map(|e| e.cursor),
+            Some(final_cursor),
+            "final coalesced notification must carry the highest durable cursor"
         );
     }
 }

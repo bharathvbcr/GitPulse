@@ -1442,7 +1442,7 @@
     // from where it left off, so a missed notification costs nothing.
     const ledgerListenReady = listen<LedgerAppended>("ledger-appended", (event) => {
       const path = event.payload?.repo_path;
-      if (path) void harnessStore.syncLedger(path);
+      if (path) void harnessStore.handleLedgerAppended(path);
     }).then(
       // `track` takes the unlisten, not the promise of one. Routing it through
       // the tracker is what makes a listener that resolves *after* teardown

@@ -546,6 +546,12 @@ name = "notify_stdin_bench"
 harness = false
 test = false
 
+[[bench]]
+name = "ledger_burst"
+required-features = ["gui"]
+harness = false
+test = false
+
 [profile.dev]
 # File:line debug info only: backtraces and lldb breakpoints keep working, but
 # lldb cannot print locals or types. Measured on an 18-core Apple silicon Mac

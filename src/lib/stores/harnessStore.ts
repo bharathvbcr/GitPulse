@@ -12,8 +12,8 @@ import {
 import type { ModelSelection } from "../workbench/taskModel";
 import {
   ledgerStatus,
-  type LedgerEvent,
   type LedgerStatus,
+  type LedgerSync,
 } from "../ledger/types";
 import type { CatchUp } from "../ingest/types";
 import {
@@ -348,6 +348,10 @@ interface LedgerBucket extends RepositoryProjectionState {
   generation: number;
   /** Independent because catch-up writes trigger their own tail notifications. */
   catchUpGeneration: number;
+  /** True when a `ledger-appended` event arrived while this repository was inactive. */
+  dirty: boolean;
+  /** True once at least one ledger sync has completed for this repository. */
+  synced: boolean;
 }
 
 interface LedgerRun {
@@ -358,6 +362,7 @@ interface LedgerRun {
 
 const UNSCOPED_REPOSITORY = "unscoped";
 const LEDGER_PATH_SUFFIX = "/.devcouncil/ledger.sqlite";
+const LEDGER_SYNC_DEBOUNCE_MS = 200;
 
 function emptyLedgerBucket(repoPath: string): LedgerBucket {
   return {
@@ -365,6 +370,8 @@ function emptyLedgerBucket(repoPath: string): LedgerBucket {
     verdictGeneration: 0,
     generation: 0,
     catchUpGeneration: 0,
+    dirty: false,
+    synced: false,
     lastVerdict: null,
     actions: [],
     ledgerCursor: 0,
@@ -660,6 +667,8 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         source.catchUpGeneration,
         target.catchUpGeneration,
       ),
+      dirty: source.dirty || target.dirty,
+      synced: source.synced || target.synced,
       actions: mergeActionEntries(
         target.actions,
         source.actions,
@@ -754,7 +763,10 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     return true;
   }
 
-  function activateRepository(repoPath: string | null): void {
+  function setActiveRepository(
+    repoPath: string | null,
+    triggerLazySync: boolean,
+  ): void {
     if (!repoPath) {
       if (activeRepositoryKey === UNSCOPED_REPOSITORY) return;
       activeRepositoryKey = UNSCOPED_REPOSITORY;
@@ -771,9 +783,21 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     // repository. A no-op when the key is unchanged is the same contract as
     // repoStore.setError: publishing identity is how a forwarding effect
     // becomes effect_update_depth_exceeded.
-    if (key === activeRepositoryKey) return;
+    if (key === activeRepositoryKey) {
+      if (triggerLazySync && bucket.dirty) {
+        void syncLedger(bucket.repoPath);
+      }
+      return;
+    }
     activeRepositoryKey = key;
     publishBucket(key, bucket);
+    if (triggerLazySync && (bucket.dirty || !bucket.synced)) {
+      void syncLedger(bucket.repoPath);
+    }
+  }
+
+  function activateRepository(repoPath: string | null): void {
+    setActiveRepository(repoPath, true);
   }
 
   function currentPreferred(): AiSelection | null {
@@ -922,27 +946,31 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   async function syncLedgerRun(run: LedgerRun): Promise<void> {
     let currentRun = run;
     try {
-      const status = await invokeFn<LedgerStatus>("cmd_ledger_status", {
+      const cursor = ledgerBuckets.get(currentRun.key)?.ledgerCursor ?? 0;
+      // The journal keeps only the newest MAX_AGENT_ACTIONS rows, so one
+      // combined `cmd_ledger_sync` request validates the repository once and
+      // returns both status and the newest window after the cursor.
+      const { status, events } = await invokeFn<LedgerSync>("cmd_ledger_sync", {
         repoPath: currentRun.repoPath,
+        cursor,
+        limit: MAX_AGENT_ACTIONS,
       });
       const canonicalRun = adoptCanonicalRun(currentRun, status);
       if (!canonicalRun) return;
       currentRun = canonicalRun;
-      const cursor = ledgerBuckets.get(currentRun.key)!.ledgerCursor;
-      // The journal keeps only the newest MAX_AGENT_ACTIONS rows, so one
-      // request for the newest window after the cursor is the whole answer.
-      // Paging forward from 0 to reach it read the entire history, one
-      // request per page, and each request runs `git worktree list` to
-      // authenticate the repository: ~148 git processes at launch on a
-      // 29,573-row ledger, for rows the cap then discarded.
-      const events = await invokeFn<LedgerEvent[]>("cmd_ledger_tail", {
-        repoPath: currentRun.repoPath,
-        cursor,
-        limit: MAX_AGENT_ACTIONS,
-        newest: true,
-      });
       if (!isCurrentLedgerRun(currentRun)) return;
-      if (events.length === 0) return;
+      if (events.length === 0) {
+        mutateBucket(
+          currentRun.key,
+          (bucket) => ({
+            ...bucket,
+            dirty: false,
+            synced: true,
+          }),
+          currentRun.generation,
+        );
+        return;
+      }
       const nextCursor = events.reduce(
         (highest, event) => Math.max(highest, event.id),
         cursor,
@@ -958,6 +986,8 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         currentRun.key,
         (bucket) => ({
           ...bucket,
+          dirty: false,
+          synced: true,
           actions: mergeEvents(bucket.actions, matching, MAX_AGENT_ACTIONS),
           ledgerCursor: Math.max(bucket.ledgerCursor, nextCursor),
           ledger: repositoryMismatch
@@ -994,21 +1024,19 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   }
 
   /**
-   * One sync per repository at a time, plus at most one after it.
+   * One sync per repository at a time, debounced to at most one cycle per
+   * `LEDGER_SYNC_DEBOUNCE_MS` window.
    *
-   * Every in-app append announces itself, and a catch-up appends a row per
-   * replayed event, so a burst of announcements arrived while a sync was
-   * still in flight, and each started another. Each sync runs
-   * `cmd_ledger_status` and `cmd_ledger_tail`, and each of those runs
-   * `git worktree list`, so it cost two git processes per appended row. A
-   * request during a sync now marks it to run once more when it finishes. The
-   * sync reads from the stored cursor, so that one re-run collects every row
-   * the joined requests announced, and every joined caller resolves after it.
+   * Each sync invokes the combined `cmd_ledger_sync` RPC once. Requests
+   * arriving while a sync is in flight mark `running.again = true` and wait
+   * for the debounce window before issuing a single follow-up sync from the
+   * stored cursor, collecting every row announced during the burst.
    */
   const ledgerSyncs = new Map<
     string,
     { again: boolean; done: Promise<void> }
   >();
+  const lastLedgerSyncAt = new Map<string, number>();
 
   function syncLedger(repoPath: string): Promise<void> {
     if (!repoPath) return Promise.resolve();
@@ -1021,9 +1049,24 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     const sync = { again: false, done: Promise.resolve() };
     sync.done = (async () => {
       try {
+        const lastAt = lastLedgerSyncAt.get(key);
+        if (lastAt !== undefined) {
+          const remaining = LEDGER_SYNC_DEBOUNCE_MS - (Date.now() - lastAt);
+          if (remaining > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, remaining));
+          }
+        }
+        let first = true;
         do {
+          if (!first) {
+            await new Promise<void>((resolve) =>
+              setTimeout(resolve, LEDGER_SYNC_DEBOUNCE_MS),
+            );
+          }
+          first = false;
           sync.again = false;
           await syncLedgerRun(beginLedgerRun(repoPath));
+          lastLedgerSyncAt.set(key, Date.now());
         } while (sync.again);
       } finally {
         ledgerSyncs.delete(key);
@@ -1031,6 +1074,23 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     })();
     ledgerSyncs.set(key, sync);
     return sync.done;
+  }
+
+  /**
+   * Routes an incoming `ledger-appended` notification. Only the active
+   * repository invokes `syncLedger`; inactive repositories are marked dirty
+   * in `ledgerBuckets` with zero IPC until `activateRepository` focuses them.
+   */
+  function handleLedgerAppended(repoPath: string): Promise<void> {
+    if (!repoPath) return Promise.resolve();
+    const { key, bucket } = bucketFor(repoPath);
+    if (key !== activeRepositoryKey) {
+      if (!bucket.dirty) {
+        ledgerBuckets.set(key, { ...bucket, dirty: true });
+      }
+      return Promise.resolve();
+    }
+    return syncLedger(bucket.repoPath);
   }
 
   const store = {
@@ -1173,6 +1233,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       const key = repositoryAddress(repoPath).key;
       if (key === UNSCOPED_REPOSITORY || !ledgerBuckets.has(key)) return;
       ledgerBuckets.delete(key);
+      lastLedgerSyncAt.delete(key);
       for (const [alias, destination] of [...repositoryAliases]) {
         if (alias === key || destination === key)
           repositoryAliases.delete(alias);
@@ -1194,6 +1255,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       for (const key of [...ledgerBuckets.keys()]) {
         if (key === UNSCOPED_REPOSITORY || key === activeRepositoryKey) continue;
         ledgerBuckets.delete(key);
+        lastLedgerSyncAt.delete(key);
         for (const [alias, destination] of [...repositoryAliases]) {
           if (alias === key || destination === key) repositoryAliases.delete(alias);
         }
@@ -1227,7 +1289,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       // catchUp is the existing repo-open entry point, so activating here keeps
       // every current consumer compatible while switching the public
       // projection synchronously, before any backend response can arrive.
-      activateRepository(repoPath);
+      setActiveRepository(repoPath, false);
       const run = beginCatchUpRun(repoPath);
       let summary: CatchUp | null = null;
       try {
@@ -1258,11 +1320,18 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     /**
      * Loads durable events for a repository into the journal.
      *
-     * Called on repo open and again whenever `ledger-appended` fires. Paging
-     * from the stored cursor means a missed notification costs nothing: the
-     * next call collects whatever was appended in between.
+     * Called on repo open and again whenever `ledger-appended` fires for the
+     * active repository. Paging from the stored cursor means a missed
+     * notification costs nothing: the next call collects whatever was appended
+     * in between.
      */
     syncLedger,
+
+    /**
+     * Filters incoming `ledger-appended` notifications to the active repository
+     * and marks inactive repositories dirty for lazy catch-up on focus.
+     */
+    handleLedgerAppended,
 
     // Where these go is the backend's call: Manvi's own choice (`manvi use`),
     // through `work.assist.complete`, in either mode. `baseUrl`/`model` here

@@ -979,6 +979,7 @@ pub fn run() {
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
+            cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
             cmd_bind_worktree_task,
