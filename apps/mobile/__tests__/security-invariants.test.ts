@@ -394,6 +394,7 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
     );
     expect(ctxSrc).not.toContain("createBrowserOrRnWebSocket");
     expect(ctxSrc).not.toMatch(/new\s+GlobalWs\s*\(/);
+    expect(ctxSrc).not.toContain("wss://relay.gitpulse.dev");
     expect(ctxSrc).toContain("createNoiseRelayTransport");
     expect(ctxSrc).toContain("assertSecureRelayUrl");
 

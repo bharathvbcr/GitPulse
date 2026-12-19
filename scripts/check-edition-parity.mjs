@@ -375,10 +375,13 @@ export function checkPublicBoundaryDenylist(repoRoot) {
 /**
  * Checks Rust `Tier::as_str` and `RelayCapability` (when present) against
  * `contracts/edition-boundary.schema.json`, including capability-to-tier mappings.
+ * In `primary` mode, verifies that `src-tauri/src/remote/config.rs` exposes ONLY
+ * the local `"free"` tier (zero paid tiers in public open-source `GitPulse`).
  * @param {string} repoRoot
+ * @param {Mode} [mode]
  * @returns {Row}
  */
-export function checkRelayCapabilityParity(repoRoot) {
+export function checkRelayCapabilityParity(repoRoot, mode = detectMode(repoRoot)) {
   const reader = "Rust RelayCapability vs edition-boundary.schema.json";
   const contractPath = path.join(repoRoot, EDITION_CONTRACT_REL);
   const configPath = path.join(repoRoot, "src-tauri", "src", "remote", "config.rs");
@@ -397,6 +400,17 @@ export function checkRelayCapabilityParity(repoRoot) {
     ? `${readFileSync(capabilitiesGenPath, "utf8")}\n${rustConfigSource}`
     : rustConfigSource;
   const tierWireNames = new Set(parseRustTierWireNames(rustSource).values());
+  if (mode === "primary") {
+    const disallowedPaid = [...tierWireNames].filter((t) => t !== "free");
+    if (!tierWireNames.has("free") || disallowedPaid.length > 0) {
+      /** @type {string[]} */
+      const parts = [];
+      if (!tierWireNames.has("free")) parts.push("Tier::Free ('free') missing in remote/config.rs");
+      if (disallowedPaid.length > 0) parts.push(`paid wire tiers must not appear in Primary remote/config.rs: ${disallowedPaid.join(", ")}`);
+      return { reader, verdict: "stale", detail: parts.join("; ") };
+    }
+    return { reader, verdict: "match", detail: "Primary core Tier::as_str is strictly local-only ('free')" };
+  }
   const schemaTierSet = new Set(schema.tiers);
   const missingTiers = [...schemaTierSet].filter((t) => !tierWireNames.has(t));
   const extraTiers = [...tierWireNames].filter((t) => !schemaTierSet.has(t));
@@ -643,7 +657,7 @@ export function collect(opts = {}) {
     const rows = [
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
-      checkRelayCapabilityParity(repoRoot),
+      checkRelayCapabilityParity(repoRoot, "primary"),
     ];
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
@@ -653,7 +667,7 @@ export function collect(opts = {}) {
 
   const rows = [
     checkLocalContractChecksum(repoRoot),
-    checkRelayCapabilityParity(repoRoot),
+    checkRelayCapabilityParity(repoRoot, "labs"),
     checkFeatureSurfaceParity(repoRoot),
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),

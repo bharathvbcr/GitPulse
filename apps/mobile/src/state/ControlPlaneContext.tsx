@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -22,7 +31,10 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import {
+  registerApprovalNotificationPresentation,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -30,10 +42,41 @@ import {
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
 
+const UNCONFIGURED_STATE: ControlPlaneState = {
+  connectionState: "disconnected",
+  hostEpoch: 0,
+  lastSeq: 0,
+  resyncing: false,
+  sessions: [],
+  openTickets: [],
+  probeGaps: [],
+  ptyGrants: {},
+  pairedDevices: [],
+  banners: [],
+};
+
+const UNCONFIGURED_ERROR =
+  "No self-hosted relay endpoint is configured. Supply an explicit wss:// relay URL before connecting.";
+
+function normalizeConfiguredRelayUrl(rawUrl?: string | null): string | null {
+  if (rawUrl == null) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  assertSecureRelayUrl(trimmed);
+  return trimmed;
+}
+
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
-  readonly client: ControlPlaneClient;
+  readonly relayWsBaseUrl: string | null;
+  readonly isConfigured: boolean;
+  readonly configureRelayUrl: (url: string | null) => void;
+  readonly client: ControlPlaneClient | null;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -60,15 +103,25 @@ export interface ControlPlaneContextValue {
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
 export function ControlPlaneProvider({
-  relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
+  relayWsBaseUrl,
   pairedHost = null,
   children,
 }: {
-  relayWsBaseUrl?: string;
+  relayWsBaseUrl?: string | null;
   pairedHost?: PairedRelayHost | null;
   children: ReactNode;
 }) {
-  assertSecureRelayUrl(relayWsBaseUrl);
+  const [configuredRelayUrl, setConfiguredRelayUrl] = useState<string | null>(() =>
+    normalizeConfiguredRelayUrl(relayWsBaseUrl),
+  );
+
+  useEffect(() => {
+    setConfiguredRelayUrl(normalizeConfiguredRelayUrl(relayWsBaseUrl));
+  }, [relayWsBaseUrl]);
+
+  const configureRelayUrl = useCallback((nextUrl: string | null) => {
+    setConfiguredRelayUrl(normalizeConfiguredRelayUrl(nextUrl));
+  }, []);
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
   const deviceIdRef = useRef("mobile-pending");
@@ -77,31 +130,42 @@ export function ControlPlaneProvider({
 
   pairedHostRef.current = pairedHost;
 
-  const relayTransport = useMemo(
-    () =>
-      createNoiseRelayTransport({
-        relayBaseUrl: relayWsBaseUrl,
-        getDeviceId: () => deviceIdRef.current,
-        getPairedHost: () => pairedHostRef.current,
-        getHostEpoch: () => hostEpochRef.current,
-      }),
-    [relayWsBaseUrl],
-  );
+  const relayTransport = useMemo(() => {
+    if (!configuredRelayUrl) {
+      return null;
+    }
+    return createNoiseRelayTransport({
+      relayBaseUrl: configuredRelayUrl,
+      getDeviceId: () => deviceIdRef.current,
+      getPairedHost: () => pairedHostRef.current,
+      getHostEpoch: () => hostEpochRef.current,
+    });
+  }, [configuredRelayUrl]);
 
-  const client = useMemo(
-    () =>
-      new ControlPlaneClient({
-        relayWsBaseUrl,
-        deviceId: deviceKeys?.device_id ?? "mobile-pending",
-        transport: relayTransport,
-      }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
-  );
+  const client = useMemo(() => {
+    if (!configuredRelayUrl || !relayTransport) {
+      return null;
+    }
+    return new ControlPlaneClient({
+      relayWsBaseUrl: configuredRelayUrl,
+      deviceId: deviceKeys?.device_id ?? "mobile-pending",
+      transport: relayTransport,
+    });
+  }, [configuredRelayUrl, deviceKeys?.device_id, relayTransport]);
 
-  const [state, setState] = useState<ControlPlaneState>(() => client.getState());
+  const [state, setState] = useState<ControlPlaneState>(
+    () => client?.getState() ?? UNCONFIGURED_STATE,
+  );
 
   useEffect(() => {
-    hostEpochRef.current = client.getState().hostEpoch;
+    if (!client) {
+      hostEpochRef.current = 0;
+      setState(UNCONFIGURED_STATE);
+      return;
+    }
+    const initial = client.getState();
+    hostEpochRef.current = initial.hostEpoch;
+    setState(initial);
     const unsub = client.subscribe((next) => {
       hostEpochRef.current = next.hostEpoch;
       setState(next);
@@ -163,7 +227,7 @@ export function ControlPlaneProvider({
           typeof data.expires_at === "number"
             ? data.expires_at
             : Math.floor(Date.now() / 1000) + 300;
-        if (!ticketId || !hostId || !inputSha256) return;
+        if (!ticketId || !hostId || !inputSha256 || !client) return;
 
         const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
         void WaylodeCrypto.signDenyWithoutApprove({
@@ -190,6 +254,9 @@ export function ControlPlaneProvider({
     () => ({
       state,
       deviceKeys,
+      relayWsBaseUrl: configuredRelayUrl,
+      isConfigured: configuredRelayUrl !== null,
+      configureRelayUrl,
       client,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
@@ -206,7 +273,7 @@ export function ControlPlaneProvider({
           harness_label: ticket.harness,
           expires_at: ticket.expires_at,
         });
-        if (outcome.status === "signed" && outcome.signed_decision) {
+        if (outcome.status === "signed" && outcome.signed_decision && client) {
           client.submitApprovalDecision(outcome.signed_decision);
         }
         return outcome;
@@ -216,6 +283,9 @@ export function ControlPlaneProvider({
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        if (!client) {
+          throw new Error(UNCONFIGURED_ERROR);
+        }
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
           host_id: session.host_id ?? "local-host",
           session_key: preview.session_key,
@@ -240,15 +310,23 @@ export function ControlPlaneProvider({
         }
         return { sheet };
       },
-      previewSteering: (req) => client.previewSteering(req),
-      confirmSteering: (req) => client.confirmSteering(req),
-      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
-        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
-      revokeDevice: (deviceId) => client.revokeDevice(deviceId),
-      dismissBanner: (bannerId) => client.dismissBanner(bannerId),
-      resyncNow: () => client.requestInboxSnapshot(),
+      previewSteering: (req) =>
+        client ? client.previewSteering(req) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+      confirmSteering: (req) =>
+        client ? client.confirmSteering(req) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) => {
+        client?.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs);
+      },
+      revokeDevice: (deviceId) =>
+        client ? client.revokeDevice(deviceId) : Promise.reject(new Error(UNCONFIGURED_ERROR)),
+      dismissBanner: (bannerId) => {
+        client?.dismissBanner(bannerId);
+      },
+      resyncNow: () => {
+        client?.requestInboxSnapshot();
+      },
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, configuredRelayUrl, configureRelayUrl, client],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

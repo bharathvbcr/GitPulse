@@ -106,7 +106,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(row.detail).toContain("public-boundary-denylist.json");
   });
 
-  it("enforces Tier::as_str parity in Primary core remote/config.rs", () => {
+  it("enforces local-only Tier::Free in Primary and full Tier::as_str parity in Labs", () => {
     const repo = makeTempDir("primary-tier-");
     writeFile(
       repo,
@@ -137,9 +137,31 @@ describe("check-edition-parity (GitPulse Primary)", () => {
       `,
     );
 
-    const row = checkRelayCapabilityParity(repo);
-    expect(row.verdict).toBe("stale");
-    expect(row.detail).toContain("pro");
+    const primaryRow = checkRelayCapabilityParity(repo, "primary");
+    expect(primaryRow.verdict).toBe("match");
+
+    const labsRow = checkRelayCapabilityParity(repo, "labs");
+    expect(labsRow.verdict).toBe("stale");
+    expect(labsRow.detail).toContain("pro");
+
+    writeFile(
+      repo,
+      "src-tauri/src/remote/config.rs",
+      `
+      pub enum Tier { Free, Pro }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Tier::Free => "free",
+            Tier::Pro => "pro",
+          }
+        }
+      }
+      `,
+    );
+    const leakedPrimary = checkRelayCapabilityParity(repo, "primary");
+    expect(leakedPrimary.verdict).toBe("stale");
+    expect(leakedPrimary.detail).toContain("pro");
   });
 
   it("fails closed under --mode labs --require-sibling when sibling checkout is missing", () => {

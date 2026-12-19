@@ -505,7 +505,7 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once);
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
@@ -1015,12 +1015,12 @@ mod tests {
     }
 
     #[test]
-    fn relay_mode_refuses_free_tier_and_opt_out_with_exit_4_before_any_socket() {
+    fn relay_mode_refuses_with_exit_4_before_any_socket_in_local_only_build() {
         let free_dir = tempfile::tempdir().expect("free config dir");
         assert_eq!(
-            waylode_lib::remote::run_relay_mode(free_dir.path(), true, None),
+            waylode_lib::remote::run_relay_mode(free_dir.path(), true),
             4,
-            "default free config must exit 4"
+            "local-only stub must exit 4"
         );
         assert!(
             !free_dir
@@ -1030,59 +1030,30 @@ mod tests {
             "exit 4 refusal must happen before acquiring lock or opening any socket"
         );
 
-        let opt_out_dir = tempfile::tempdir().expect("opt-out config dir");
-        let opt_out = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
-            remote_control_enabled: false,
+        let configured_dir = tempfile::tempdir().expect("configured dir");
+        let cfg = waylode_lib::remote::config::RemoteControlConfig {
+            tier: waylode_lib::remote::config::Tier::Free,
+            remote_control_enabled: true,
             ..Default::default()
         };
         std::fs::write(
-            opt_out_dir
+            configured_dir
                 .path()
                 .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
-            serde_json::to_vec(&opt_out).unwrap(),
+            serde_json::to_vec(&cfg).unwrap(),
         )
         .unwrap();
         assert_eq!(
-            waylode_lib::remote::run_relay_mode(opt_out_dir.path(), true, None),
+            waylode_lib::remote::run_relay_mode(configured_dir.path(), false),
             4,
-            "pro tier with remote_control_enabled=false must exit 4"
+            "local-only build must always exit 4 for --relay"
         );
         assert!(
-            !opt_out_dir
+            !configured_dir
                 .path()
                 .join("wayloded/wayloded-relay.lock")
                 .exists(),
-            "opt-out refusal must happen before acquiring lock or opening any socket"
-        );
-
-        let pro_dir = tempfile::tempdir().expect("pro config dir");
-        let pro = waylode_lib::remote::config::RemoteControlConfig {
-            tier: waylode_lib::remote::config::Tier::Pro,
-            remote_control_enabled: true,
-            keychain_access_group: "com.gitpulse.test.unprovisioned-group".into(),
-            ..Default::default()
-        };
-        std::fs::write(
-            pro_dir
-                .path()
-                .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
-            serde_json::to_vec(&pro).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            waylode_lib::remote::run_relay_mode(pro_dir.path(), true, None),
-            4,
-            "pro tier without provisioned OS Keychain trust anchor must fail closed with exit 4 (never in-memory fallback)"
-        );
-        let state = waylode_lib::remote::tunnel::read_remote_approval_state(pro_dir.path())
-            .expect("state written");
-        assert!(state.is_released(), "expected released state: {state:?}");
-        let state_json = serde_json::to_string(&state).unwrap();
-        assert!(
-            state_json.contains("trust_anchor_unavailable")
-                || state_json.contains("keychain_locked"),
-            "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
+            "refusal must happen before acquiring lock or opening any socket"
         );
     }
 }
