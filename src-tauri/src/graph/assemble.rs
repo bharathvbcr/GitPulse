@@ -4,15 +4,15 @@
 //! and benchmarks (`graph_window`, `real_repo_commit_graph`) can assemble and
 //! serialize commit graphs without linking the `gui` / Tauri shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyzer::CommitFilter;
 use crate::graph::{
     coarsen_history, decode_graph_binary, encode_graph_binary, mainline_chain_ids,
-    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneSolver,
-    MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
+    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneHint,
+    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +68,18 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// Session handle for server-side viewport slicing (`cmd_get_commit_graph_slice`).
+    /// Present when `viewport_rows` was requested and the solved graph was
+    /// retained in the bounded backend LRU cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Total solved rows in the cached session when viewport windowing is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<usize>,
+    /// Highest occupied lane across the full solved graph, so the frontend can
+    /// size the gutter accurately from the initial viewport slice alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lane: Option<u32>,
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -185,7 +197,7 @@ pub fn assemble_commit_graph(
     head_id: Option<String>,
     notes: GraphNotes,
 ) -> CommitGraphPayload {
-    assemble_commit_graph_with_coarsening(
+    assemble_commit_graph_with_options(
         raw_commits,
         max_commits,
         filter,
@@ -193,6 +205,33 @@ pub fn assemble_commit_graph(
         default_branch,
         head_id,
         notes,
+        &HashMap::new(),
+        &CoarsenOptions::default(),
+    )
+}
+
+/// [`assemble_commit_graph`] with prior `(commit_id -> column, color)` hints
+/// forwarded to [`LaneSolver::solve_with_hints`] for cross-reload continuity.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
         &CoarsenOptions::default(),
     )
 }
@@ -202,11 +241,37 @@ pub fn assemble_commit_graph(
 /// When a query filter is active, [`simplify_history_reporting`] runs first
 /// and coarsening runs on the surviving graph only if it still satisfies
 /// `coarsen.should_activate`. Coarsening runs before
-/// [`LaneSolver::solve_with_mainline`] so every lane invariant holds on the
+/// [`LaneSolver::solve_with_hints`] so every lane invariant holds on the
 /// coarsened topology, and any collapsed-span disclosure is recorded in
 /// [`CommitGraphPayload::notices`].
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_with_coarsening(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    coarsen: &CoarsenOptions,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        &HashMap::new(),
+        coarsen,
+    )
+}
+
+/// [`assemble_commit_graph`] with both prior [`LaneHint`] continuity hints and
+/// explicit [`CoarsenOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_options(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -214,6 +279,7 @@ pub fn assemble_commit_graph_with_coarsening(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
     coarsen: &CoarsenOptions,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
@@ -251,7 +317,7 @@ pub fn assemble_commit_graph_with_coarsening(
             coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
         notes.notices.extend(coarsened.notice());
 
-        let mut solved = LaneSolver::new(12).solve_with_mainline(coarsened.commits, &hint);
+        let mut solved = LaneSolver::new(12).solve_with_hints(coarsened.commits, &hint, lane_hints);
         if !coarsened.supernodes.is_empty() {
             for row in &mut solved {
                 if let Some(meta) = coarsened.supernodes.remove(&row.id) {
@@ -261,7 +327,7 @@ pub fn assemble_commit_graph_with_coarsening(
         }
         solved
     } else {
-        LaneSolver::new(12).solve_with_mainline(raw_commits, &hint)
+        LaneSolver::new(12).solve_with_hints(raw_commits, &hint, lane_hints)
     };
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
     let mainline_name = mainline_id.as_deref().and_then(|id| {
@@ -283,6 +349,9 @@ pub fn assemble_commit_graph_with_coarsening(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
     }
 }
 
@@ -299,6 +368,9 @@ pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
         graph_token: payload.graph_token.clone(),
         unchanged: payload.unchanged,
         window_unchanged: payload.window_unchanged,
+        handle: payload.handle.clone(),
+        total_rows: payload.total_rows,
+        max_lane: payload.max_lane,
     };
     encode_graph_binary(&payload.rows, &meta)
 }
@@ -319,5 +391,8 @@ pub fn decode_commit_graph_payload(bytes: &[u8]) -> Result<CommitGraphPayload, B
         graph_token: decoded.meta.graph_token,
         unchanged: decoded.meta.unchanged,
         window_unchanged: decoded.meta.window_unchanged,
+        handle: decoded.meta.handle,
+        total_rows: decoded.meta.total_rows,
+        max_lane: decoded.meta.max_lane,
     })
 }

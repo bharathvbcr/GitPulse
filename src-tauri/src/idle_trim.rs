@@ -60,6 +60,8 @@ pub struct IdleTrimReport {
 /// `WorkbenchState`), and asks the OS allocator to release unused heap pages.
 pub fn run_idle_trim_core(workbench: Option<&crate::workbench::WorkbenchState>) -> IdleTrimReport {
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
+    let _ = crate::engine::gix_pool::trim_idle();
+    let _ = crate::engine::worktree::diff_stamp_trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
     let mut sqlite_trimmed = 0usize;
     if let Some(wb) = workbench {
