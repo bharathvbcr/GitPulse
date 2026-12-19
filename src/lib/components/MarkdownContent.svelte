@@ -7,6 +7,7 @@
    * every link is judged on click (`markdownLinks.ts`) so the webview never
    * follows one. A link GitPulse will not open says why, inline.
    */
+  import "../styles/markdown.css";
   import { get } from "svelte/store";
   import { openExternal } from "../desktop/openExternal";
   import { copyText } from "../desktop/clipboard";

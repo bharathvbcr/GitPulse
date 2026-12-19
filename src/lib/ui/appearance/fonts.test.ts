@@ -10,6 +10,7 @@ import {
 import { densityFromLegacy, isDensity, rowDensity } from "./density";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
+const markdownCss = readFileSync(new URL("../../styles/markdown.css", import.meta.url), "utf8");
 
 describe("normalizeFamily", () => {
   it("accepts one local family name and strips quotes", () => {
@@ -55,7 +56,7 @@ describe("stacks", () => {
 
   it("routes the macOS body and the Markdown code font through the hooks", () => {
     expect(css).toMatch(/html\.macos body \{\s*font-family: var\(--gp-font-ui, /);
-    expect(css.match(/font-family: var\(--gp-font-mono, /g)?.length).toBe(3);
+    expect(markdownCss.match(/font-family: var\(--gp-font-mono, /g)?.length).toBe(3);
   });
 });
 
