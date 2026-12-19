@@ -202,4 +202,44 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
   });
+
+  it("wires check:edition-parity -- --mode primary into GitPulse release.yml tests job", () => {
+    const release = readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
+    const testsStart = release.indexOf("\n  tests:\n");
+    expect(testsStart).toBeGreaterThan(-1);
+    const nextJob = release.indexOf("\n  build-", testsStart);
+    const testsJob = nextJob > testsStart ? release.slice(testsStart, nextJob) : release.slice(testsStart);
+    expect(testsJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("rejects any file placed under labs/ using the repository denylist and omits nonexistent labs.rs", () => {
+    const denylistPath = fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url));
+    const doc = JSON.parse(readFileSync(denylistPath, "utf8"));
+    expect(doc.denied_paths).toContain("labs");
+    expect(doc.denied_paths).not.toContain("src-tauri/src/commands/labs.rs");
+
+    const repo = makeTempDir("primary-labs-prefix-");
+    writeFile(repo, "contracts/public-boundary-denylist.json", JSON.stringify(doc));
+    writeFile(repo, "labs/src/lib/secret.ts", "export const secret = true;\n");
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("labs");
+  });
+
+  it("excludes labs/ from shared Svelte parity and flags Labs-only Svelte files left under src/", () => {
+    const labsRepo = makeTempDir("labs-svelte-");
+    const primaryRepo = makeTempDir("primary-svelte-");
+    writeFile(labsRepo, "contracts/svelte-parity-allowlist.json", JSON.stringify({ allowlist: {} }));
+    writeFile(labsRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(primaryRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(labsRepo, "labs/src/lib/components/LabsOnly.svelte", "<div>labs</div>\n");
+
+    expect(checkSharedSvelteParity(labsRepo, primaryRepo).verdict).toBe("match");
+
+    writeFile(labsRepo, "src/lib/components/LeakedLabs.svelte", "<div>leaked</div>\n");
+    const leaked = checkSharedSvelteParity(labsRepo, primaryRepo);
+    expect(leaked.verdict).toBe("stale");
+    expect(leaked.detail).toContain("Labs-only Svelte files outside labs/");
+    expect(leaked.detail).toContain("src/lib/components/LeakedLabs.svelte");
+  });
 });

@@ -392,7 +392,9 @@ export function checkRelayCapabilityParity(repoRoot) {
     return { reader, verdict: "unverifiable", detail: err instanceof Error ? err.message : String(err) };
   }
   const rustConfigSource = readFileSync(configPath, "utf8");
-  const capabilitiesGenPath = path.join(repoRoot, "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const labsCapabilitiesGenPath = path.join(repoRoot, "labs", "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const legacyCapabilitiesGenPath = path.join(repoRoot, "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const capabilitiesGenPath = existsSync(labsCapabilitiesGenPath) ? labsCapabilitiesGenPath : legacyCapabilitiesGenPath;
   const rustSource = existsSync(capabilitiesGenPath)
     ? `${readFileSync(capabilitiesGenPath, "utf8")}\n${rustConfigSource}`
     : rustConfigSource;
@@ -450,8 +452,12 @@ export function checkRelayCapabilityParity(repoRoot) {
  */
 export function checkFeatureSurfaceParity(repoRoot) {
   const reader = "Rust features/registry.rs vs TS features/client.ts";
-  const rustPath = path.join(repoRoot, "src-tauri", "src", "features", "registry.rs");
-  const tsPath = path.join(repoRoot, "src", "lib", "features", "client.ts");
+  const labsRustPath = path.join(repoRoot, "labs", "src-tauri", "src", "features", "registry.rs");
+  const legacyRustPath = path.join(repoRoot, "src-tauri", "src", "features", "registry.rs");
+  const rustPath = existsSync(labsRustPath) ? labsRustPath : legacyRustPath;
+  const labsTsPath = path.join(repoRoot, "labs", "src", "lib", "features", "client.ts");
+  const legacyTsPath = path.join(repoRoot, "src", "lib", "features", "client.ts");
+  const tsPath = existsSync(labsTsPath) ? labsTsPath : legacyTsPath;
   if (!existsSync(rustPath) || !existsSync(tsPath)) {
     return { reader, verdict: "absent", detail: "features registry or client not present" };
   }
@@ -548,9 +554,13 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
     return { reader, verdict: "unverifiable", detail: "allowlist manifest missing 'allowlist' object" };
   }
   const allowed = new Set(Object.keys(allowlistObj));
-  const ourFiles = new Set(listSvelteFiles(repoRoot));
-  const theirFiles = new Set(listSvelteFiles(siblingRoot));
+  // Shared Svelte parity inspects only non-labs/ components under src/.
+  // Labs-only Svelte components live under the top-level labs/ namespace and
+  // are excluded here; any Labs-only .svelte file left under src/ fails.
+  const ourFiles = new Set(listSvelteFiles(repoRoot).filter((f) => !f.startsWith("labs/")));
+  const theirFiles = new Set(listSvelteFiles(siblingRoot).filter((f) => !f.startsWith("labs/")));
   const shared = [...ourFiles].filter((f) => theirFiles.has(f)).sort();
+  const labsOnlyOutside = [...ourFiles].filter((f) => !theirFiles.has(f)).sort();
 
   /** @type {string[]} */
   const differing = [];
@@ -561,9 +571,12 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
   }
   const unallowlisted = differing.filter((f) => !allowed.has(f));
   const staleAllowlist = [...allowed].filter((f) => !differing.includes(f));
-  if (unallowlisted.length > 0 || staleAllowlist.length > 0) {
+  if (labsOnlyOutside.length > 0 || unallowlisted.length > 0 || staleAllowlist.length > 0) {
     /** @type {string[]} */
     const parts = [];
+    if (labsOnlyOutside.length > 0) {
+      parts.push(`Labs-only Svelte files outside labs/ (${labsOnlyOutside.length}): ${labsOnlyOutside.slice(0, 5).join(", ")}`);
+    }
     if (unallowlisted.length > 0) {
       parts.push(`unallowlisted diffs (${unallowlisted.length}): ${unallowlisted.slice(0, 5).join(", ")}`);
     }
