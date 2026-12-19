@@ -168,7 +168,7 @@
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
       <div class="space-y-1">
-        <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
+        <div class="font-medium text-textPrimary break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">
           <span>{formatRelativeTurnTime(selected.created_at)}</span>
           {#if selected.branch}<span>{selected.branch}</span>{/if}
@@ -210,7 +210,7 @@
 
       {#if totalOmittedFiles(selected.omissions) > 0 || selected.omissions.wholesale}
         <div class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro space-y-0.5">
-          <div class="flex items-center gap-1 font-medium text-text">
+          <div class="flex items-center gap-1 font-medium text-textPrimary">
             <ShieldAlert size={12} class="text-warn shrink-0" />
             <span>Checkpoint omissions</span>
           </div>
@@ -251,7 +251,7 @@
         type="text"
         placeholder="Filter turns…"
         aria-label="Filter turn checkpoints"
-        class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+        class="flex-1 min-w-0 bg-transparent text-micro text-textPrimary outline-none placeholder:text-textMuted"
       />
       <button
         type="button"
@@ -288,7 +288,7 @@
             onclick={() => selectTurn(entry)}
           >
             <div class="flex items-start justify-between gap-1.5">
-              <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
+              <span class="text-micro font-medium text-textPrimary line-clamp-2">{entry.label || entry.id}</span>
               <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
             </div>
             <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">

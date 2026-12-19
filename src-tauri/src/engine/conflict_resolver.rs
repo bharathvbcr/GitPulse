@@ -1,0 +1,1493 @@
+//! Deterministic two-tier conflict resolver for the batched land queue.
+//!
+//! Operates strictly on local Git blobs and the local DevMap SQLite store with
+//! zero network calls, zero AI model invocations, and zero working-tree or
+//! index mutations. Every resolution path fails closed on ambiguity, syntax
+//! errors, missing or stale DevMap spans, overlapping edits, or conflict marker
+//! remnants.
+//!
+//! - **Tier 1 (Mechanical file classes)**:
+//!   - Contiguous additive import blocks (`.rs`, `.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`, `.py`, `.go`).
+//!   - Key-disjoint structured manifests (`.json`, `.toml`).
+//!   - Additive non-overlapping lockfiles (`Cargo.lock`, `package-lock.json`, `yarn.lock`).
+//! - **Tier 2 (DevMap symbol-disjoint source files)**:
+//!   - Queries top-level DevMap [`devmap_extract::model::Span`] ranges for the
+//!     base file and verifies exact `content_hash` parity via
+//!     [`devmap_extract::source_identity`].
+//!   - Confirms `ours` and `theirs` edit strictly disjoint top-level symbols
+//!     (optionally combined with an additive import block or distinct appended
+//!     top-level symbol declarations) with no preamble edits or shared signature
+//!     changes.
+//!   - Synthesizes the merged text and verifies it is marker-free via
+//!     [`crate::diff::conflict::ConflictResolver::validate_marker_free`].
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
+
+use devmap_extract::model::Span;
+
+use crate::diff::conflict::ConflictResolver;
+use crate::engine::land_proposals::{
+    ConflictFileKey, FileResolutionVerdict, ResolutionOrigin, MAX_PROPOSAL_FILE_BYTES,
+};
+
+const DEFAULT_MARKER_SIZE: usize = 7;
+
+/// Which deterministic tier resolved a conflicted file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionTier {
+    Tier1Imports,
+    Tier1ManifestJson,
+    Tier1ManifestToml,
+    Tier1Lockfile,
+    Tier2DevMapSymbolDisjoint,
+}
+
+/// Result of attempting deterministic conflict resolution on a single file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeterministicResolution {
+    pub verdict: FileResolutionVerdict,
+    pub tier: Option<ResolutionTier>,
+}
+
+/// Attempts deterministic Tier 1 then Tier 2 conflict resolution for one file.
+///
+/// Always fails closed by returning `FileResolutionVerdict::unresolved` if the
+/// file is binary, exceeds [`MAX_PROPOSAL_FILE_BYTES`], has incompatible Git
+/// modes or missing stages (delete/modify), fails syntax/parse checks, lacks
+/// fresh DevMap spans, has overlapping edits, or still contains conflict
+/// markers after synthesis.
+pub fn resolve_conflict_file(
+    repo: &Path,
+    key: &ConflictFileKey,
+    base_bytes: Option<&[u8]>,
+    ours_bytes: Option<&[u8]>,
+    theirs_bytes: Option<&[u8]>,
+) -> DeterministicResolution {
+    let unresolved = || DeterministicResolution {
+        verdict: FileResolutionVerdict::unresolved(key.clone(), ResolutionOrigin::Rule),
+        tier: None,
+    };
+
+    // Fail closed on missing 3-way stages (delete/modify or add/add without base)
+    // or non-regular/divergent Git modes (symlinks, submodules, mode conflicts).
+    let (Some(base_raw), Some(ours_raw), Some(theirs_raw)) = (base_bytes, ours_bytes, theirs_bytes)
+    else {
+        return unresolved();
+    };
+    if key.base_oid.is_empty() || key.ours_oid.is_empty() || key.theirs_oid.is_empty() {
+        return unresolved();
+    }
+    if !matches!(key.ours_mode.as_str(), "100644" | "100755")
+        || key.ours_mode != key.theirs_mode
+        || (!key.base_mode.is_empty() && key.base_mode != key.ours_mode)
+    {
+        return unresolved();
+    }
+    if base_raw.len() > MAX_PROPOSAL_FILE_BYTES
+        || ours_raw.len() > MAX_PROPOSAL_FILE_BYTES
+        || theirs_raw.len() > MAX_PROPOSAL_FILE_BYTES
+    {
+        return unresolved();
+    }
+    if base_raw.contains(&0) || ours_raw.contains(&0) || theirs_raw.contains(&0) {
+        return unresolved();
+    }
+    let (Ok(base), Ok(ours), Ok(theirs)) = (
+        std::str::from_utf8(base_raw),
+        std::str::from_utf8(ours_raw),
+        std::str::from_utf8(theirs_raw),
+    ) else {
+        return unresolved();
+    };
+
+    let resolved = try_tier1(key, base, ours, theirs)
+        .or_else(|| try_tier2_devmap(repo, &key.path, base, ours, theirs));
+
+    let Some((merged, tier)) = resolved else {
+        return unresolved();
+    };
+
+    if merged.len() > MAX_PROPOSAL_FILE_BYTES {
+        return unresolved();
+    }
+    if ConflictResolver::validate_marker_free(&merged, DEFAULT_MARKER_SIZE).is_err() {
+        return unresolved();
+    }
+
+    DeterministicResolution {
+        verdict: FileResolutionVerdict::resolved_by_rule(
+            key.clone(),
+            Some(key.ours_mode.clone()),
+            Some(merged.into_bytes()),
+        ),
+        tier: Some(tier),
+    }
+}
+
+fn try_tier1(
+    key: &ConflictFileKey,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Option<(String, ResolutionTier)> {
+    let file_name = Path::new(&key.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    // Tier 1c: Lockfiles first (before generic .json/.toml so package-lock.json
+    // and Cargo.lock get dedicated lockfile handling).
+    if let Some(merged) = try_resolve_lockfile(file_name, base, ours, theirs) {
+        return Some((merged, ResolutionTier::Tier1Lockfile));
+    }
+
+    // Tier 1b: Structured JSON and TOML manifests.
+    let ext = Path::new(&key.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" => {
+            return try_resolve_json_manifest(base, ours, theirs)
+                .map(|m| (m, ResolutionTier::Tier1ManifestJson));
+        }
+        "toml" => {
+            return try_resolve_toml_manifest(base, ours, theirs)
+                .map(|m| (m, ResolutionTier::Tier1ManifestToml));
+        }
+        _ => {}
+    }
+
+    // Tier 1a: Pure additive import block conflicts.
+    if let Some(lang) = ImportLanguage::from_ext(&ext) {
+        if let Some(merged) = try_resolve_pure_import_conflict(lang, base, ours, theirs) {
+            return Some((merged, ResolutionTier::Tier1Imports));
+        }
+    }
+
+    None
+}
+
+// ── Tier 1a: Contiguous Additive Import Blocks ───────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportLanguage {
+    Rust,
+    JsTs,
+    Python,
+    Go,
+}
+
+impl ImportLanguage {
+    fn from_ext(ext: &str) -> Option<Self> {
+        match ext {
+            "rs" => Some(Self::Rust),
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::JsTs),
+            "py" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            _ => None,
+        }
+    }
+}
+
+fn detect_eol(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn split_lines_lossless(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.lines().collect()
+}
+
+fn is_single_line_import(lang: ImportLanguage, trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    match lang {
+        ImportLanguage::Rust => {
+            let is_use = trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("pub(super) use ");
+            if !is_use || !trimmed.ends_with(';') {
+                return false;
+            }
+            // Reject unbalanced braces/parens (multi-line use blocks).
+            balanced_delimiters(trimmed)
+        }
+        ImportLanguage::JsTs => {
+            if !trimmed.starts_with("import ") {
+                return false;
+            }
+            // Reject multi-line `import {` without closing `}` on the same line.
+            if trimmed.contains('{') && !trimmed.contains('}') {
+                return false;
+            }
+            balanced_delimiters(trimmed)
+        }
+        ImportLanguage::Python => {
+            let is_imp = trimmed.starts_with("import ") || trimmed.starts_with("from ");
+            if !is_imp || trimmed.ends_with('\\') || trimmed.ends_with('(') {
+                return false;
+            }
+            balanced_delimiters(trimmed)
+        }
+        ImportLanguage::Go => {
+            trimmed.starts_with("import \"") && trimmed.ends_with('"')
+                || (trimmed.starts_with("import ")
+                    && !trimmed.contains('(')
+                    && trimmed.ends_with('"'))
+        }
+    }
+}
+
+fn balanced_delimiters(s: &str) -> bool {
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if in_single || in_double {
+            continue;
+        }
+        match ch {
+            '{' => brace += 1,
+            '}' => {
+                brace -= 1;
+                if brace < 0 {
+                    return false;
+                }
+            }
+            '(' => paren += 1,
+            ')' => {
+                paren -= 1;
+                if paren < 0 {
+                    return false;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => {
+                bracket -= 1;
+                if bracket < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_single && !in_double && brace == 0 && paren == 0 && bracket == 0
+}
+
+fn is_preamble_line(lang: ImportLanguage, trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    match lang {
+        ImportLanguage::Rust => {
+            trimmed.starts_with("//") || trimmed.starts_with("#![") || trimmed.starts_with("/*")
+        }
+        ImportLanguage::JsTs => {
+            trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed == "'use strict';"
+                || trimmed == "\"use strict\";"
+        }
+        ImportLanguage::Python => trimmed.starts_with('#'),
+        ImportLanguage::Go => trimmed.starts_with("//") || trimmed.starts_with("package "),
+    }
+}
+
+/// Locates the contiguous import section `(start_line, end_line_exclusive)` in `lines`.
+/// For Go `import ( ... )` blocks, returns `go_grouped = true` and the inner range.
+struct ImportSection {
+    start_line: usize,
+    end_line: usize,
+    go_grouped: bool,
+    entries: Vec<String>,
+}
+
+fn find_import_section(lang: ImportLanguage, lines: &[&str]) -> Option<ImportSection> {
+    let mut i = 0;
+    while i < lines.len() && is_preamble_line(lang, lines[i].trim()) {
+        i += 1;
+    }
+    if i >= lines.len() {
+        return None;
+    }
+
+    // Handle Go grouped `import (\n ... \n)`.
+    if lang == ImportLanguage::Go && lines[i].trim() == "import (" {
+        let start_line = i + 1;
+        let mut j = start_line;
+        let mut entries = Vec::new();
+        while j < lines.len() {
+            let t = lines[j].trim();
+            if t == ")" {
+                return Some(ImportSection {
+                    start_line,
+                    end_line: j,
+                    go_grouped: true,
+                    entries,
+                });
+            }
+            if t.is_empty() {
+                j += 1;
+                continue;
+            }
+            if !t.ends_with('"') || t.starts_with("//") {
+                return None;
+            }
+            entries.push(lines[j].to_string());
+            j += 1;
+        }
+        return None;
+    }
+
+    if !is_single_line_import(lang, lines[i].trim()) {
+        return None;
+    }
+    let start_line = i;
+    let mut entries = Vec::new();
+    let mut last_import_end = i;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.is_empty() {
+            // Allow blank lines between import groups only if followed by more imports.
+            let mut lookahead = i + 1;
+            while lookahead < lines.len() && lines[lookahead].trim().is_empty() {
+                lookahead += 1;
+            }
+            if lookahead < lines.len() && is_single_line_import(lang, lines[lookahead].trim()) {
+                i = lookahead;
+                continue;
+            }
+            break;
+        }
+        if !is_single_line_import(lang, t) {
+            // If we hit a malformed/multi-line import right after imports, fail closed.
+            if looks_like_import_start(lang, t) {
+                return None;
+            }
+            break;
+        }
+        entries.push(lines[i].to_string());
+        i += 1;
+        last_import_end = i;
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+    Some(ImportSection {
+        start_line,
+        end_line: last_import_end,
+        go_grouped: false,
+        entries,
+    })
+}
+
+fn looks_like_import_start(lang: ImportLanguage, trimmed: &str) -> bool {
+    match lang {
+        ImportLanguage::Rust => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("pub(super) use ")
+        }
+        ImportLanguage::JsTs => trimmed.starts_with("import "),
+        ImportLanguage::Python => trimmed.starts_with("import ") || trimmed.starts_with("from "),
+        ImportLanguage::Go => trimmed.starts_with("import "),
+    }
+}
+
+/// Merges strictly additive import sections from `base`, `ours`, `theirs`.
+/// Returns `(merged_import_lines, base_end_line, ours_end_line, theirs_end_line)`
+/// iff the preamble before imports is identical across all three versions and
+/// both sides only add imports (preserving every base import).
+fn merge_import_header(
+    lang: ImportLanguage,
+    base_lines: &[&str],
+    ours_lines: &[&str],
+    theirs_lines: &[&str],
+) -> Option<(Vec<String>, usize, usize, usize)> {
+    let b_sec = find_import_section(lang, base_lines)?;
+    let o_sec = find_import_section(lang, ours_lines)?;
+    let t_sec = find_import_section(lang, theirs_lines)?;
+
+    if b_sec.go_grouped != o_sec.go_grouped || b_sec.go_grouped != t_sec.go_grouped {
+        return None;
+    }
+    if b_sec.start_line != o_sec.start_line || b_sec.start_line != t_sec.start_line {
+        return None;
+    }
+    // Preamble before import block must be byte-for-byte identical.
+    if base_lines[..b_sec.start_line] != ours_lines[..o_sec.start_line]
+        || base_lines[..b_sec.start_line] != theirs_lines[..t_sec.start_line]
+    {
+        return None;
+    }
+
+    let base_set: BTreeSet<&str> = b_sec.entries.iter().map(String::as_str).collect();
+    let ours_set: BTreeSet<&str> = o_sec.entries.iter().map(String::as_str).collect();
+    let theirs_set: BTreeSet<&str> = t_sec.entries.iter().map(String::as_str).collect();
+
+    // Strictly additive: neither side may delete or rewrite an existing base import.
+    if !base_set.is_subset(&ours_set) || !base_set.is_subset(&theirs_set) {
+        return None;
+    }
+
+    let mut merged: BTreeSet<String> = BTreeSet::new();
+    for entry in b_sec
+        .entries
+        .iter()
+        .chain(o_sec.entries.iter())
+        .chain(t_sec.entries.iter())
+    {
+        merged.insert(entry.clone());
+    }
+
+    let mut header_lines: Vec<String> = base_lines[..b_sec.start_line]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    header_lines.extend(merged);
+
+    Some((header_lines, b_sec.end_line, o_sec.end_line, t_sec.end_line))
+}
+
+fn try_resolve_pure_import_conflict(
+    lang: ImportLanguage,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Option<String> {
+    let eol = detect_eol(base);
+    let trailing_newline = base.ends_with('\n');
+    let base_lines = split_lines_lossless(base);
+    let ours_lines = split_lines_lossless(ours);
+    let theirs_lines = split_lines_lossless(theirs);
+
+    let (mut out_lines, b_end, o_end, t_end) =
+        merge_import_header(lang, &base_lines, &ours_lines, &theirs_lines)?;
+
+    // For pure Tier 1 import resolution, everything after the import block must be identical.
+    if base_lines[b_end..] != ours_lines[o_end..] || base_lines[b_end..] != theirs_lines[t_end..] {
+        return None;
+    }
+
+    out_lines.extend(base_lines[b_end..].iter().map(|s| (*s).to_string()));
+    let mut joined = out_lines.join(eol);
+    if trailing_newline && !joined.is_empty() {
+        joined.push_str(eol);
+    }
+    Some(joined)
+}
+
+// ── Tier 1b: Structured JSON & TOML Manifests ────────────────────────────────
+
+fn try_resolve_json_manifest(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let base_val: serde_json::Value = serde_json::from_str(base).ok()?;
+    let ours_val: serde_json::Value = serde_json::from_str(ours).ok()?;
+    let theirs_val: serde_json::Value = serde_json::from_str(theirs).ok()?;
+
+    if !base_val.is_object() || !ours_val.is_object() || !theirs_val.is_object() {
+        return None;
+    }
+
+    let merged = merge_json_value(&base_val, &ours_val, &theirs_val)?;
+    let mut out = serde_json::to_string_pretty(&merged).ok()?;
+    if base.ends_with('\n') {
+        out.push_str(detect_eol(base));
+    }
+    Some(out)
+}
+
+fn merge_json_value(
+    base: &serde_json::Value,
+    ours: &serde_json::Value,
+    theirs: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if ours == theirs {
+        return Some(ours.clone());
+    }
+    if ours == base {
+        return Some(theirs.clone());
+    }
+    if theirs == base {
+        return Some(ours.clone());
+    }
+
+    let (
+        serde_json::Value::Object(b_map),
+        serde_json::Value::Object(o_map),
+        serde_json::Value::Object(t_map),
+    ) = (base, ours, theirs)
+    else {
+        return None;
+    };
+
+    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
+    for k in b_map.keys().chain(o_map.keys()).chain(t_map.keys()) {
+        all_keys.insert(k.as_str());
+    }
+
+    let mut merged = serde_json::Map::new();
+    for key in all_keys {
+        let b = b_map.get(key);
+        let o = o_map.get(key);
+        let t = t_map.get(key);
+        match (b, o, t) {
+            // Identical on both sides.
+            (_, Some(ov), Some(tv)) if ov == tv => {
+                merged.insert(key.to_string(), ov.clone());
+            }
+            (_, None, None) => {}
+            // Only ours changed (added, updated, or deleted).
+            (bv, ov, tv) if tv == bv => {
+                if let Some(v) = ov {
+                    merged.insert(key.to_string(), v.clone());
+                }
+            }
+            // Only theirs changed (added, updated, or deleted).
+            (bv, ov, tv) if ov == bv => {
+                if let Some(v) = tv {
+                    merged.insert(key.to_string(), v.clone());
+                }
+            }
+            // Both modified an existing nested object -> recurse.
+            (Some(bv), Some(ov), Some(tv))
+                if bv.is_object() && ov.is_object() && tv.is_object() =>
+            {
+                let sub = merge_json_value(bv, ov, tv)?;
+                merged.insert(key.to_string(), sub);
+            }
+            // Conflicting edits on the same key -> fail closed.
+            _ => return None,
+        }
+    }
+
+    Some(serde_json::Value::Object(merged))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTomlDoc {
+    section_order: Vec<String>,
+    sections: BTreeMap<String, ParsedTomlSection>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedTomlSection {
+    key_order: Vec<String>,
+    entries: BTreeMap<String, String>,
+}
+
+fn parse_simple_toml(text: &str) -> Option<ParsedTomlDoc> {
+    let mut section_order = vec![String::new()];
+    let mut sections: BTreeMap<String, ParsedTomlSection> = BTreeMap::new();
+    sections.insert(String::new(), ParsedTomlSection::default());
+    let mut current_section = String::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Fail closed on multi-line strings or array-of-tables headers.
+        if trimmed.contains("\"\"\"") || trimmed.contains("'''") || trimmed.starts_with("[[") {
+            return None;
+        }
+        if trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') || trimmed.len() <= 2 {
+                return None;
+            }
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            if header.is_empty() || header.contains('[') || header.contains(']') {
+                return None;
+            }
+            current_section = header.to_string();
+            if !sections.contains_key(&current_section) {
+                section_order.push(current_section.clone());
+                sections.insert(current_section.clone(), ParsedTomlSection::default());
+            }
+            continue;
+        }
+
+        let eq = trimmed.find('=')?;
+        let key = trimmed[..eq].trim();
+        let val = trimmed[eq + 1..].trim();
+        if key.is_empty() || val.is_empty() || !balanced_delimiters(val) {
+            return None;
+        }
+        let sec = sections.get_mut(&current_section)?;
+        if sec.entries.contains_key(key) {
+            // Duplicate key in the same section -> fail closed.
+            return None;
+        }
+        sec.key_order.push(key.to_string());
+        sec.entries.insert(key.to_string(), val.to_string());
+    }
+
+    Some(ParsedTomlDoc {
+        section_order,
+        sections,
+    })
+}
+
+fn try_resolve_toml_manifest(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let b_doc = parse_simple_toml(base)?;
+    let o_doc = parse_simple_toml(ours)?;
+    let t_doc = parse_simple_toml(theirs)?;
+
+    let mut all_sections: Vec<String> = Vec::new();
+    let mut seen_sec: HashSet<String> = HashSet::new();
+    for sec in b_doc
+        .section_order
+        .iter()
+        .chain(o_doc.section_order.iter())
+        .chain(t_doc.section_order.iter())
+    {
+        if seen_sec.insert(sec.clone()) {
+            all_sections.push(sec.clone());
+        }
+    }
+
+    let empty_sec = ParsedTomlSection::default();
+    let mut merged_sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+
+    for sec_name in all_sections {
+        let b_sec = b_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
+        let o_sec = o_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
+        let t_sec = t_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
+
+        let mut key_order: Vec<String> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for k in b_sec
+            .key_order
+            .iter()
+            .chain(o_sec.key_order.iter())
+            .chain(t_sec.key_order.iter())
+        {
+            if seen_keys.insert(k.clone()) {
+                key_order.push(k.clone());
+            }
+        }
+
+        let mut merged_entries: Vec<(String, String)> = Vec::new();
+        for k in key_order {
+            let bv = b_sec.entries.get(&k);
+            let ov = o_sec.entries.get(&k);
+            let tv = t_sec.entries.get(&k);
+            match (bv, ov, tv) {
+                (_, Some(o), Some(t)) if o == t => merged_entries.push((k, o.clone())),
+                (_, None, None) => {}
+                (b, o, t) if t == b => {
+                    if let Some(v) = o {
+                        merged_entries.push((k, v.clone()));
+                    }
+                }
+                (b, o, t) if o == b => {
+                    if let Some(v) = t {
+                        merged_entries.push((k, v.clone()));
+                    }
+                }
+                // Both modified or added the same key with different values -> fail closed.
+                _ => return None,
+            }
+        }
+
+        if !merged_entries.is_empty() {
+            merged_sections.push((sec_name, merged_entries));
+        }
+    }
+
+    let eol = detect_eol(base);
+    let mut blocks: Vec<String> = Vec::new();
+    for (sec_name, entries) in merged_sections {
+        let mut lines = Vec::new();
+        if !sec_name.is_empty() {
+            lines.push(format!("[{sec_name}]"));
+        }
+        for (k, v) in entries {
+            lines.push(format!("{k} = {v}"));
+        }
+        blocks.push(lines.join(eol));
+    }
+    let mut rendered = blocks.join(&format!("{eol}{eol}"));
+    if base.ends_with('\n') && !rendered.is_empty() {
+        rendered.push_str(eol);
+    }
+    // Verify the rendered output re-parses cleanly.
+    parse_simple_toml(&rendered)?;
+    Some(rendered)
+}
+
+// ── Tier 1c: Lockfiles ───────────────────────────────────────────────────────
+
+fn try_resolve_lockfile(file_name: &str, base: &str, ours: &str, theirs: &str) -> Option<String> {
+    match file_name {
+        "Cargo.lock" => try_resolve_cargo_lock(base, ours, theirs),
+        "package-lock.json" => try_resolve_json_manifest(base, ours, theirs),
+        "yarn.lock" => try_resolve_stanza_lockfile(base, ours, theirs),
+        _ => None,
+    }
+}
+
+type CargoLockPackages = BTreeMap<(String, String), String>;
+
+fn parse_cargo_lock(text: &str) -> Option<(String, CargoLockPackages)> {
+    let marker = "[[package]]";
+    let first_idx = text.find(marker)?;
+    let header = text[..first_idx].trim_end().to_string();
+    let rest = &text[first_idx..];
+
+    let mut packages: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if line.trim() == marker {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.is_empty() {
+        return None;
+    }
+
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(rest.len());
+        let stanza = rest[start..end].trim().to_string();
+        let mut name = None;
+        let mut version = None;
+        for line in stanza.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("name = ") {
+                name = Some(v.trim_matches('"').to_string());
+            } else if let Some(v) = trimmed.strip_prefix("version = ") {
+                version = Some(v.trim_matches('"').to_string());
+            }
+        }
+        let key = (name?, version?);
+        if packages.contains_key(&key) {
+            return None;
+        }
+        packages.insert(key, stanza);
+    }
+
+    Some((header, packages))
+}
+
+fn try_resolve_cargo_lock(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let (b_hdr, b_pkgs) = parse_cargo_lock(base)?;
+    let (o_hdr, o_pkgs) = parse_cargo_lock(ours)?;
+    let (t_hdr, t_pkgs) = parse_cargo_lock(theirs)?;
+
+    let header = if o_hdr == t_hdr || t_hdr == b_hdr {
+        o_hdr
+    } else if o_hdr == b_hdr {
+        t_hdr
+    } else {
+        return None;
+    };
+
+    let mut all_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for k in b_pkgs.keys().chain(o_pkgs.keys()).chain(t_pkgs.keys()) {
+        all_keys.insert(k.clone());
+    }
+
+    let mut merged: Vec<String> = Vec::new();
+    for k in all_keys {
+        let b = b_pkgs.get(&k);
+        let o = o_pkgs.get(&k);
+        let t = t_pkgs.get(&k);
+        match (b, o, t) {
+            (_, Some(ov), Some(tv)) if ov == tv => merged.push(ov.clone()),
+            (_, None, None) => {}
+            (bv, ov, tv) if tv == bv => {
+                if let Some(v) = ov {
+                    merged.push(v.clone());
+                }
+            }
+            (bv, ov, tv) if ov == bv => {
+                if let Some(v) = tv {
+                    merged.push(v.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let eol = detect_eol(base);
+    let sep = format!("{eol}{eol}");
+    let mut out = String::new();
+    if !header.is_empty() {
+        out.push_str(&header);
+        out.push_str(&sep);
+    }
+    out.push_str(&merged.join(&sep));
+    if base.ends_with('\n') && !out.is_empty() {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+fn parse_stanza_lockfile(text: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let normalized = text.replace("\r\n", "\n");
+    let mut chunks = normalized.split("\n\n");
+    let mut header_parts: Vec<String> = Vec::new();
+    let mut stanzas: BTreeMap<String, String> = BTreeMap::new();
+
+    for chunk in chunks.by_ref() {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.lines().all(|l| l.trim_start().starts_with('#')) && stanzas.is_empty() {
+            header_parts.push(trimmed.to_string());
+            continue;
+        }
+        let first_line = trimmed.lines().next()?.trim();
+        if !first_line.ends_with(':') {
+            return None;
+        }
+        if stanzas.contains_key(first_line) {
+            return None;
+        }
+        stanzas.insert(first_line.to_string(), trimmed.to_string());
+    }
+
+    if stanzas.is_empty() {
+        return None;
+    }
+    Some((header_parts.join("\n\n"), stanzas))
+}
+
+fn try_resolve_stanza_lockfile(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let (b_hdr, b_map) = parse_stanza_lockfile(base)?;
+    let (o_hdr, o_map) = parse_stanza_lockfile(ours)?;
+    let (t_hdr, t_map) = parse_stanza_lockfile(theirs)?;
+
+    if b_hdr != o_hdr || b_hdr != t_hdr {
+        return None;
+    }
+
+    let mut all_keys: BTreeSet<String> = BTreeSet::new();
+    for k in b_map.keys().chain(o_map.keys()).chain(t_map.keys()) {
+        all_keys.insert(k.clone());
+    }
+
+    let mut merged = Vec::new();
+    for k in all_keys {
+        let b = b_map.get(&k);
+        let o = o_map.get(&k);
+        let t = t_map.get(&k);
+        match (b, o, t) {
+            (_, Some(ov), Some(tv)) if ov == tv => merged.push(ov.clone()),
+            (_, None, None) => {}
+            (bv, ov, tv) if tv == bv => {
+                if let Some(v) = ov {
+                    merged.push(v.clone());
+                }
+            }
+            (bv, ov, tv) if ov == bv => {
+                if let Some(v) = tv {
+                    merged.push(v.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let eol = detect_eol(base);
+    let sep = format!("{eol}{eol}");
+    let mut out = String::new();
+    if !b_hdr.is_empty() {
+        out.push_str(&b_hdr);
+        out.push_str(&sep);
+    }
+    out.push_str(&merged.join(&sep));
+    if base.ends_with('\n') && !out.is_empty() {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+// ── Tier 2: DevMap Symbol-Disjoint Resolution ────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct TopLevelSymbol {
+    span: Span,
+    start_line: usize, // 0-based inclusive
+    end_line: usize,   // 0-based inclusive
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LineHunk {
+    /// 0-based inclusive start line in `base`.
+    base_start: usize,
+    /// 0-based exclusive end line in `base`.
+    base_end: usize,
+    /// Replacement lines from the branch.
+    replacement: Vec<String>,
+}
+
+fn load_fresh_devmap_top_level_spans(
+    repo: &Path,
+    rel_path: &str,
+    base_text: &str,
+) -> Option<Vec<TopLevelSymbol>> {
+    let repo_str = repo.to_str()?;
+    let store = crate::codeintel::open_repo_map(repo_str).ok()?;
+    let page = store.latest_symbols_for_file(rel_path).ok()??;
+    if page.rows.is_empty() {
+        return None;
+    }
+
+    // Fail closed if DevMap spans are stale relative to the base blob bytes.
+    let base_hash = devmap_extract::source_identity(base_text);
+    if page.rows.iter().any(|r| r.content_hash != base_hash) {
+        return None;
+    }
+
+    let mut raw_spans: Vec<Span> = Vec::new();
+    for row in &page.rows {
+        if row.kind.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        if row.span_start >= row.span_end
+            || row.span_end > base_text.len()
+            || !base_text.is_char_boundary(row.span_start)
+            || !base_text.is_char_boundary(row.span_end)
+        {
+            return None;
+        }
+        raw_spans.push(Span {
+            start_byte: row.span_start,
+            end_byte: row.span_end,
+        });
+    }
+    if raw_spans.is_empty() {
+        return None;
+    }
+
+    // Sort by start ascending, then end descending so outer symbols come first.
+    raw_spans.sort_by(|a, b| {
+        a.start_byte
+            .cmp(&b.start_byte)
+            .then_with(|| b.end_byte.cmp(&a.end_byte))
+    });
+
+    // Keep only outermost (top-level) non-overlapping spans.
+    let mut top_level: Vec<TopLevelSymbol> = Vec::new();
+    for span in raw_spans {
+        if let Some(prev) = top_level.last() {
+            if span.start_byte >= prev.span.start_byte && span.end_byte <= prev.span.end_byte {
+                // Nested symbol inside `prev` (e.g. method in impl/class) -> skip.
+                continue;
+            }
+            if span.start_byte < prev.span.end_byte {
+                // Partially overlapping top-level spans -> fail closed.
+                return None;
+            }
+        }
+        let (start_1, end_1) = span.line_range(base_text);
+        if start_1 == 0 || end_1 < start_1 {
+            return None;
+        }
+        top_level.push(TopLevelSymbol {
+            span,
+            start_line: (start_1 - 1) as usize,
+            end_line: (end_1 - 1) as usize,
+        });
+    }
+
+    if top_level.is_empty() {
+        None
+    } else {
+        Some(top_level)
+    }
+}
+
+fn try_tier2_devmap(
+    repo: &Path,
+    rel_path: &str,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Option<(String, ResolutionTier)> {
+    let symbols = load_fresh_devmap_top_level_spans(repo, rel_path, base)?;
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let import_lang = ImportLanguage::from_ext(&ext);
+
+    let eol = detect_eol(base);
+    let trailing_newline = base.ends_with('\n');
+    let base_lines = split_lines_lossless(base);
+    let ours_lines = split_lines_lossless(ours);
+    let theirs_lines = split_lines_lossless(theirs);
+
+    // Optional additive import block resolution at the top of the file so
+    // parallel agents can add imports AND edit disjoint functions in one pass.
+    let (prefix_lines, base_body_start, ours_body_start, theirs_body_start) =
+        if let Some(lang) = import_lang {
+            if let Some((hdr, b_end, o_end, t_end)) =
+                merge_import_header(lang, &base_lines, &ours_lines, &theirs_lines)
+            {
+                (hdr, b_end, o_end, t_end)
+            } else {
+                (Vec::new(), 0, 0, 0)
+            }
+        } else {
+            (Vec::new(), 0, 0, 0)
+        };
+
+    // Ensure no top-level symbol overlaps the import prefix we already merged.
+    if symbols.iter().any(|s| s.start_line < base_body_start) {
+        return None;
+    }
+
+    let base_body = &base_lines[base_body_start..];
+    let ours_body = &ours_lines[ours_body_start..];
+    let theirs_body = &theirs_lines[theirs_body_start..];
+
+    let ours_hunks = compute_line_hunks(base_body, ours_body, base_body_start)?;
+    let theirs_hunks = compute_line_hunks(base_body, theirs_body, base_body_start)?;
+
+    let last_symbol_end = symbols.iter().map(|s| s.end_line).max()?;
+
+    // Classify every hunk from `ours` and `theirs`.
+    let mut ours_touched_symbols: HashSet<usize> = HashSet::new();
+    let mut theirs_touched_symbols: HashSet<usize> = HashSet::new();
+    let mut ours_eof_insertions: Vec<&LineHunk> = Vec::new();
+    let mut theirs_eof_insertions: Vec<&LineHunk> = Vec::new();
+    let mut regular_hunks: Vec<LineHunk> = Vec::new();
+
+    for hunk in &ours_hunks {
+        if let Some(sym_idx) = classify_hunk_against_symbols(hunk, &symbols, base_lines.len()) {
+            ours_touched_symbols.insert(sym_idx);
+            regular_hunks.push(hunk.clone());
+        } else if is_eof_new_symbol_insertion(hunk, last_symbol_end, base_lines.len()) {
+            ours_eof_insertions.push(hunk);
+        } else {
+            // Hunk touches file-level preamble, inter-symbol code, or crosses a symbol boundary.
+            return None;
+        }
+    }
+
+    for hunk in &theirs_hunks {
+        if let Some(sym_idx) = classify_hunk_against_symbols(hunk, &symbols, base_lines.len()) {
+            // Fail closed if both sides touch the same top-level symbol.
+            if ours_touched_symbols.contains(&sym_idx) {
+                return None;
+            }
+            theirs_touched_symbols.insert(sym_idx);
+            regular_hunks.push(hunk.clone());
+        } else if is_eof_new_symbol_insertion(hunk, last_symbol_end, base_lines.len()) {
+            theirs_eof_insertions.push(hunk);
+        } else {
+            return None;
+        }
+    }
+
+    // Also verify EOF new-symbol insertions define distinct top-level symbol names.
+    if !ours_eof_insertions.is_empty() && !theirs_eof_insertions.is_empty() {
+        let ours_names = extract_declared_symbol_names(&ours_eof_insertions)?;
+        let theirs_names = extract_declared_symbol_names(&theirs_eof_insertions)?;
+        if ours_names.is_empty()
+            || theirs_names.is_empty()
+            || !ours_names.is_disjoint(&theirs_names)
+        {
+            return None;
+        }
+    }
+
+    // Sort regular hunks by base_start and verify strict non-overlap.
+    regular_hunks.sort_by_key(|h| (h.base_start, h.base_end));
+    for pair in regular_hunks.windows(2) {
+        if pair[0].base_end > pair[1].base_start
+            || (pair[0].base_start == pair[1].base_start && pair[0].base_end == pair[1].base_end)
+        {
+            return None;
+        }
+    }
+
+    // Synthesize merged body from `base_lines[base_body_start..]` + regular hunks.
+    let mut out_lines: Vec<String> = prefix_lines;
+    let mut cursor = base_body_start;
+    for hunk in &regular_hunks {
+        if hunk.base_start < cursor || hunk.base_end > base_lines.len() {
+            return None;
+        }
+        out_lines.extend(
+            base_lines[cursor..hunk.base_start]
+                .iter()
+                .map(|s| (*s).to_string()),
+        );
+        out_lines.extend(hunk.replacement.iter().cloned());
+        cursor = hunk.base_end;
+    }
+    out_lines.extend(base_lines[cursor..].iter().map(|s| (*s).to_string()));
+
+    // Append distinct EOF new-symbol insertions deterministically (ours then theirs).
+    for hunk in ours_eof_insertions
+        .iter()
+        .chain(theirs_eof_insertions.iter())
+    {
+        if !out_lines.is_empty()
+            && !out_lines.last().is_some_and(|l| l.trim().is_empty())
+            && !hunk
+                .replacement
+                .first()
+                .is_some_and(|l| l.trim().is_empty())
+        {
+            out_lines.push(String::new());
+        }
+        out_lines.extend(hunk.replacement.iter().cloned());
+    }
+
+    let mut merged = out_lines.join(eol);
+    if trailing_newline && !merged.is_empty() {
+        merged.push_str(eol);
+    }
+
+    Some((merged, ResolutionTier::Tier2DevMapSymbolDisjoint))
+}
+
+/// Returns `Some(sym_idx)` iff `hunk` lies strictly within one top-level symbol span.
+fn classify_hunk_against_symbols(
+    hunk: &LineHunk,
+    symbols: &[TopLevelSymbol],
+    total_base_lines: usize,
+) -> Option<usize> {
+    if hunk.base_start == hunk.base_end {
+        // Pure insertion: must fall strictly inside an existing symbol (not at EOF).
+        if hunk.base_start >= total_base_lines {
+            return None;
+        }
+        return symbols
+            .iter()
+            .position(|s| hunk.base_start > s.start_line && hunk.base_start <= s.end_line);
+    }
+    let last_touched = hunk.base_end.checked_sub(1)?;
+    symbols
+        .iter()
+        .position(|s| hunk.base_start >= s.start_line && last_touched <= s.end_line)
+}
+
+fn is_eof_new_symbol_insertion(
+    hunk: &LineHunk,
+    last_symbol_end: usize,
+    total_base_lines: usize,
+) -> bool {
+    if hunk.base_start != hunk.base_end || hunk.base_start < last_symbol_end + 1 {
+        return false;
+    }
+    if hunk.base_start > total_base_lines || hunk.replacement.is_empty() {
+        return false;
+    }
+    let joined = hunk.replacement.join("\n");
+    if !balanced_delimiters(&joined) {
+        return false;
+    }
+    extract_declared_symbol_names(&[hunk]).is_some_and(|names| !names.is_empty())
+}
+
+fn extract_declared_symbol_names(hunks: &[&LineHunk]) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut saw_decl = false;
+    for hunk in hunks {
+        for line in &hunk.replacement {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            // Only top-level (unindented) lines can start a new symbol declaration.
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            if let Some(name) = parse_top_level_decl_name(trimmed) {
+                saw_decl = true;
+                names.insert(name);
+            } else if trimmed == "}" || trimmed == "};" || trimmed.starts_with("///") {
+                continue;
+            } else if !saw_decl {
+                // Non-declaration top-level code (e.g. executable statements) -> fail closed.
+                return None;
+            }
+        }
+    }
+    Some(names)
+}
+
+fn parse_top_level_decl_name(trimmed: &str) -> Option<String> {
+    let prefixes = [
+        "pub async fn ",
+        "pub(crate) async fn ",
+        "pub fn ",
+        "pub(crate) fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "export async function ",
+        "export function ",
+        "async function ",
+        "function ",
+        "export class ",
+        "class ",
+        "async def ",
+        "def ",
+        "func ",
+    ];
+    for prefix in prefixes {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic LCS-based line diff returning minimal base-relative hunks.
+/// Bounds matrix size to prevent excessive memory use on huge files (fails closed).
+fn compute_line_hunks(
+    base: &[&str],
+    other: &[&str],
+    base_line_offset: usize,
+) -> Option<Vec<LineHunk>> {
+    // Strip common prefix and suffix first so the DP table only covers the changed middle.
+    let mut prefix = 0usize;
+    while prefix < base.len() && prefix < other.len() && base[prefix] == other[prefix] {
+        prefix += 1;
+    }
+    let mut b_end = base.len();
+    let mut o_end = other.len();
+    while b_end > prefix && o_end > prefix && base[b_end - 1] == other[o_end - 1] {
+        b_end -= 1;
+        o_end -= 1;
+    }
+
+    if prefix == b_end && prefix == o_end {
+        return Some(Vec::new());
+    }
+
+    let b_mid = &base[prefix..b_end];
+    let o_mid = &other[prefix..o_end];
+    let n = b_mid.len();
+    let m = o_mid.len();
+
+    // Bound DP table to ~4M cells (~16 MiB) and fail closed beyond that.
+    if n.saturating_mul(m) > 4_000_000 {
+        return None;
+    }
+
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if b_mid[i] == o_mid[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    // Reconstruct matching pairs and group non-matching spans into hunks.
+    let mut hunks: Vec<LineHunk> = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < n || j < m {
+        if i < n && j < m && b_mid[i] == o_mid[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let h_b_start = i;
+        let h_o_start = j;
+        while i < n || j < m {
+            if i < n && j < m && b_mid[i] == o_mid[j] {
+                break;
+            }
+            if i < n && (j == m || dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        hunks.push(LineHunk {
+            base_start: base_line_offset + prefix + h_b_start,
+            base_end: base_line_offset + prefix + i,
+            replacement: o_mid[h_o_start..j]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        });
+    }
+
+    Some(hunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::land_proposals::FileResolutionOutcome;
+
+    fn dummy_key(path: &str) -> ConflictFileKey {
+        ConflictFileKey::new(
+            path,
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+            "3333333333333333333333333333333333333333",
+            "100644",
+            "100644",
+            "100644",
+        )
+    }
+
+    #[test]
+    fn tier1_merges_additive_rust_imports() {
+        let base = "use std::collections::HashMap;\n\nfn main() {}\n";
+        let ours = "use std::collections::HashMap;\nuse std::fs;\n\nfn main() {}\n";
+        let theirs = "use std::collections::HashMap;\nuse std::io;\n\nfn main() {}\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("src/main.rs"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier1Imports));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            "use std::collections::HashMap;\nuse std::fs;\nuse std::io;\n\nfn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn tier1_imports_fail_closed_on_deletion() {
+        let base = "use std::fs;\nuse std::io;\n\nfn main() {}\n";
+        let ours = "use std::fs;\nuse std::path::Path;\n\nfn main() {}\n";
+        let theirs = "use std::fs;\nuse std::io;\nuse std::env;\n\nfn main() {}\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("src/main.rs"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, None);
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+    }
+
+    #[test]
+    fn tier1_merges_key_disjoint_json_manifest() {
+        let base = "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n";
+        let ours = "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"2.0.0\"\n  }\n}\n";
+        let theirs = "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"c\": \"3.0.0\"\n  }\n}\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("package.json"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier1ManifestJson));
+        let merged: serde_json::Value =
+            serde_json::from_slice(res.verdict.resolved_bytes.as_ref().unwrap()).unwrap();
+        assert_eq!(merged["dependencies"]["a"], "1.0.0");
+        assert_eq!(merged["dependencies"]["b"], "2.0.0");
+        assert_eq!(merged["dependencies"]["c"], "3.0.0");
+    }
+
+    #[test]
+    fn tier1_json_manifest_fails_closed_on_same_key_conflict() {
+        let base = "{\"version\": \"1.0.0\"}\n";
+        let ours = "{\"version\": \"1.1.0\"}\n";
+        let theirs = "{\"version\": \"2.0.0\"}\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("package.json"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+    }
+
+    #[test]
+    fn tier1_merges_key_disjoint_toml_manifest() {
+        let base = "[package]\nname = \"demo\"\n\n[dependencies]\nserde = \"1.0\"\n";
+        let ours = "[package]\nname = \"demo\"\n\n[dependencies]\nserde = \"1.0\"\nlog = \"0.4\"\n";
+        let theirs =
+            "[package]\nname = \"demo\"\n\n[dependencies]\nserde = \"1.0\"\nurl = \"2.0\"\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("Cargo.toml"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier1ManifestToml));
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("serde = \"1.0\""));
+        assert!(merged.contains("log = \"0.4\""));
+        assert!(merged.contains("url = \"2.0\""));
+    }
+
+    #[test]
+    fn tier1_merges_additive_cargo_lock() {
+        let base = "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n";
+        let ours = "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"beta\"\nversion = \"0.2.0\"\n";
+        let theirs = "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"gamma\"\nversion = \"0.3.0\"\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("Cargo.lock"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier1Lockfile));
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("name = \"alpha\""));
+        assert!(merged.contains("name = \"beta\""));
+        assert!(merged.contains("name = \"gamma\""));
+    }
+}

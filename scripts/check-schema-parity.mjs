@@ -28,7 +28,7 @@
  *   GitPulse keeps a copy it builds its side of the seam against. That row
  *   compares the two files byte for byte.
  *
- * - GitPulse serves 12 `devmap_*` tools through gitpulse-mcp without vendoring
+ * - GitPulse serves 13 `devmap_*` tools through gitpulse-mcp without vendoring
  *   devmap-serve, so no Rust test can see upstream's `TOOL_NAMES`. That row
  *   asserts GitPulse's names are a subset of devmap-serve's at the vendored
  *   DevCouncil commit.
@@ -492,23 +492,64 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
 /**
+ * @typedef {"DevCouncil" | "Manvi" | "GitPulse"} ContractRepo
+ * @typedef {{ repo: ContractRepo, path: string, reader: string }} ContractConsumer
+ * @typedef {{ id: string, owner: { repo: ContractRepo, path: string }, consumers: ContractConsumer[] }} ContractOwnershipEntry
+ * @typedef {{ schema_version: number, note?: string, contracts: ContractOwnershipEntry[] }} ContractOwnershipMap
+ */
+
+/** Committed single-owner map of shared contracts and protocols across DevCouncil, Manvi, and GitPulse. */
+export const CONTRACT_OWNERSHIP = /** @type {ContractOwnershipMap} */ (
+  JSON.parse(readFileSync(new URL("./contract-ownership.json", import.meta.url), "utf8"))
+);
+
+/**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
- * number, there is nothing to compare but the text, so any difference is
+ * number, there is nothing to compare but the bytes, so any difference is
  * stale: the copy no longer describes what the owner speaks.
  *
  * @param {string} reader
- * @param {string} copy GitPulse's file
+ * @param {string} copy consumer's copied file path
  * @param {string | null} ownerCheckout the owning app's checkout, or null when not found
+ * @param {string} [ownerRelPath] path within `ownerCheckout` (defaults to `SERVE_CONTRACT`)
  * @returns {Row}
  */
-export function contractRow(reader, copy, ownerCheckout) {
+export function contractRow(reader, copy, ownerCheckout, ownerRelPath = SERVE_CONTRACT) {
   if (ownerCheckout === null) return { reader, verdict: "absent", detail: "no owner checkout found" };
-  const owned = path.join(ownerCheckout, SERVE_CONTRACT);
+  const owned = path.join(ownerCheckout, ownerRelPath);
   if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
-  return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
+  return readFileSync(copy).equals(readFileSync(owned))
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+    : { reader, verdict: "stale", detail: `differs from ${owned}; run node scripts/sync-contracts.mjs to sync consumer copies and regenerate CHECKSUMS` };
+}
+
+/**
+ * Compares every shared contract and protocol copy declared in `ownership`
+ * against its single canonical owner, byte for byte. A missing owner or
+ * consumer checkout reports `absent` explicitly and never `match`.
+ *
+ * @param {Partial<Record<ContractRepo, string | null>>} checkouts
+ * @param {ContractOwnershipMap} [ownership]
+ * @returns {Row[]}
+ */
+export function sharedContractRows(checkouts, ownership = CONTRACT_OWNERSHIP) {
+  /** @type {Row[]} */
+  const rows = [];
+  for (const entry of ownership.contracts) {
+    const ownerCheckout = checkouts[entry.owner.repo] ?? null;
+    for (const consumer of entry.consumers) {
+      const consumerCheckout = checkouts[consumer.repo] ?? null;
+      if (ownerCheckout === null) {
+        rows.push({ reader: consumer.reader, verdict: "absent", detail: `no ${entry.owner.repo} checkout found` });
+      } else if (consumerCheckout === null) {
+        rows.push({ reader: consumer.reader, verdict: "absent", detail: `no ${consumer.repo} checkout found` });
+      } else {
+        rows.push(contractRow(consumer.reader, path.join(consumerCheckout, consumer.path), ownerCheckout, entry.owner.path));
+      }
+    }
+  }
+  return rows;
 }
 
 /**
@@ -730,7 +771,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
   const rows = readings.map((reading) => judge(owner, reading));
-  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(...sharedContractRows({ DevCouncil: devcouncil, Manvi: manvi, GitPulse: REPO_ROOT }));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }
