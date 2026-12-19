@@ -3,7 +3,7 @@
 //! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
 //! standalone `devmap mcp` server. Waylode does not vendor that crate (it
 //! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (12 of upstream's tools) with
+//! instead this module serves a subset of it (13 of upstream's tools) with
 //! in-process dispatch through [`crate::codeintel`]. That every name served
 //! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
 //! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
@@ -42,6 +42,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_affected_tests",
     "devmap_ask_evidence",
+    "devmap_blast",
 ];
 
 fn depth_spec() -> Spec {
@@ -230,6 +231,15 @@ tool_args! {
         min_confidence: Option<f32> = confidence_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         languages: Option<Vec<String>> = languages_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct BlastArgs {
+        repo_path: String = repo_spec(),
+        since: Option<String> = path_spec("The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both."),
+        at: Option<String> = path_spec("An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both."),
+        depth: Option<u32> = depth_spec(),
     }
 }
 
@@ -511,6 +521,38 @@ fn ask_evidence_output_schema() -> Value {
     )
 }
 
+fn blast_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "response": envelope_schema(json!({
+                "type": "object",
+                "properties": {
+                    "qualified_name": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "distance": { "type": "integer", "minimum": 0 },
+                    "confidence": { "type": "number" }
+                },
+                "required": ["qualified_name", "file_path", "distance", "confidence"]
+            })),
+            "change": { "type": "string" },
+            "complete": { "type": "boolean" },
+            "seeds": { "type": "array" },
+            "unattributed": { "type": "array" },
+            "impacted": { "type": "array" },
+            "files": { "type": "array" },
+            "modules": { "type": "array" },
+            "affected_tests": { "type": "array" },
+            "owners": { "type": "array" },
+            "scope": { "type": ["object", "null"] }
+        },
+        "required": [
+            "response", "change", "complete", "seeds", "unattributed",
+            "impacted", "files", "modules", "affected_tests", "owners", "scope"
+        ]
+    })
+}
+
 /// Tool definitions for the DevMap-parity surface, each requiring `repo_path`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -609,6 +651,14 @@ pub fn tool_definitions() -> Vec<Value> {
             AskEvidenceArgs::properties(),
             &AskEvidenceArgs::required(),
             ask_evidence_output_schema(),
+        ),
+        tool(
+            "devmap_blast",
+            "DevMap blast",
+            "Forward change-set blast radius from a revision range (`since`) or explicit location (`at`), preserving unattributed ranges, affected tests, and completeness.",
+            BlastArgs::properties(),
+            &BlastArgs::required(),
+            blast_output_schema(),
         ),
     ]
 }
@@ -756,6 +806,15 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 &paths,
                 &languages,
                 true,
+            )))
+        }
+        "devmap_blast" => {
+            let a: BlastArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::blast::blast_report(
+                &a.repo_path,
+                a.since.as_deref(),
+                a.at.as_deref(),
+                a.depth,
             )))
         }
         _ => Err(format!("Unknown tool: {name}").into()),
@@ -907,7 +966,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 13. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -917,7 +976,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 13);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1647,5 +1706,123 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn blast_schema_matches_upstream_contract() {
+        let schema = BlastArgs::object_schema();
+        assert_eq!(schema["required"], json!(["repo_path"]));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert!(schema["properties"]["since"].is_object());
+        assert!(schema["properties"]["at"].is_object());
+        assert_eq!(schema["properties"]["depth"]["minimum"], json!(1));
+        assert_eq!(schema["properties"]["depth"]["maximum"], json!(64));
+    }
+
+    #[test]
+    fn devmap_blast_rejects_invalid_since_and_at_combinations() {
+        let missing = ask("devmap_blast", json!({ "repo_path": "/no/such/repo" }));
+        assert_eq!(missing["response"]["available"], false, "{missing}");
+        assert_eq!(missing["complete"], false, "{missing}");
+        assert!(
+            missing["response"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("since") && r.contains("at")),
+            "{missing}"
+        );
+
+        let both = ask(
+            "devmap_blast",
+            json!({
+                "repo_path": "/no/such/repo",
+                "since": "HEAD~1",
+                "at": "src/lib.rs:1"
+            }),
+        );
+        assert_eq!(both["response"]["available"], false, "{both}");
+        assert_eq!(both["complete"], false, "{both}");
+        assert!(
+            both["response"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("not both")),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn devmap_blast_dispatches_to_codeintel_blast_on_indexed_fixture() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        let callee_src = "fn probe_callee() {}\n";
+        std::fs::write(dir.path().join("src/callee.rs"), callee_src).unwrap();
+        std::fs::write(dir.path().join("src/island.rs"), "fn probe_island() {}\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "src/"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ],
+        );
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["-C", dir.path().to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .expect("git rev-parse HEAD")
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let root = dir.path().to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
+            .expect("open fixture db");
+        conn.execute("UPDATE generations SET head_sha = ?1 WHERE id = 1", [&head])
+            .expect("set head_sha");
+        let callee_hash = devmap_extract::source_identity(callee_src) as i64;
+        conn.execute(
+            "UPDATE file_payloads SET content_hash = ?1 WHERE file_id = 2",
+            [callee_hash],
+        )
+        .expect("set callee content_hash");
+        conn.execute(
+            "UPDATE payload_nodes SET qualified_name = 'src/caller.rs::probe_caller' WHERE name = 'probe_caller'",
+            [],
+        )
+        .expect("qualify caller node");
+        conn.execute(
+            "UPDATE payload_nodes SET qualified_name = 'src/callee.rs::probe_callee' WHERE name = 'probe_callee'",
+            [],
+        )
+        .expect("qualify callee node");
+        conn.execute(
+            "UPDATE edge_rows SET source_symbol = 'src/caller.rs::probe_caller', target_symbol = 'src/callee.rs::probe_callee' WHERE source_symbol = 'probe_caller' AND target_symbol = 'probe_callee'",
+            [],
+        )
+        .expect("qualify edge");
+        conn.close().expect("close fixture db");
+
+        let out = ask(
+            "devmap_blast",
+            json!({ "repo_path": root, "at": "src/callee.rs:1", "depth": 3 }),
+        );
+        assert_eq!(out["response"]["available"], true, "{out}");
+        assert!(
+            out["seeds"].as_array().is_some_and(|seeds| seeds
+                .iter()
+                .any(|s| s["qualified_name"] == "src/callee.rs::probe_callee")),
+            "expected probe_callee seed in devmap_blast: {out}"
+        );
+        assert!(
+            out["impacted"].as_array().is_some_and(|items| items
+                .iter()
+                .any(|s| s["qualified_name"] == "src/caller.rs::probe_caller")),
+            "expected probe_caller in devmap_blast impacted: {out}"
+        );
     }
 }

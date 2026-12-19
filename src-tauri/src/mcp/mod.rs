@@ -700,6 +700,9 @@ tool_args! {
     struct ChangeContextArgs {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to describe; defaults to repo_path"),
+        include_blast: Option<bool> = Spec::flag(
+            "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        ),
     }
 }
 
@@ -2823,6 +2826,61 @@ fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": names })
 }
 
+/// Opt-in bounded DevMap blast summary returned inside `waylode_change_context`
+/// when `include_blast: true`.
+fn change_context_blast_output() -> Value {
+    let freshness = json!({
+        "type": "object",
+        "properties": {
+            "available": { "type": "boolean" },
+            "is_fresh": { "type": ["boolean", "null"] },
+            "source_freshness": { "type": ["boolean", "null"] },
+            "analyzer_freshness": { "type": ["boolean", "null"] },
+            "pending_count": { "type": ["integer", "null"] },
+            "generation_id": { "type": ["integer", "null"] },
+            "freshness_reason": { "type": "string" },
+            "reason": { "type": "string" }
+        },
+        "required": [
+            "available",
+            "is_fresh",
+            "source_freshness",
+            "analyzer_freshness",
+            "pending_count",
+            "generation_id"
+        ]
+    });
+    json!({
+        "type": "object",
+        "description": "Opt-in bounded DevMap blast summary (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`). Present only when `include_blast: true` and the store is available.",
+        "properties": {
+            "change": { "type": "string" },
+            "complete": { "type": "boolean" },
+            "truncated": { "type": "boolean" },
+            "seeds_count": { "type": "integer", "minimum": 0 },
+            "impacted_count": { "type": "integer", "minimum": 0 },
+            "unattributed_count": { "type": "integer", "minimum": 0 },
+            "impacted": { "type": "array" },
+            "unattributed": { "type": "array" },
+            "affected_tests": { "type": "array" },
+            "walk_incomplete": { "type": "string" },
+            "freshness": freshness
+        },
+        "required": [
+            "change",
+            "complete",
+            "truncated",
+            "seeds_count",
+            "impacted_count",
+            "unattributed_count",
+            "impacted",
+            "unattributed",
+            "affected_tests",
+            "freshness"
+        ]
+    })
+}
+
 /// The collision facet ([`insights::CollisionRisk`]): the answer of
 /// `waylode_collision_risk`, and the `collisions` field of
 /// `waylode_change_context`, which carries the whole facet so its rows keep
@@ -3119,7 +3177,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_change_context",
             "Change context",
-            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, and collisions that involve it.",
+            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, and an optional bounded DevMap blast summary when `include_blast: true`.",
             ChangeContextArgs::properties(),
             &ChangeContextArgs::required(),
             json!({
@@ -3142,6 +3200,9 @@ fn build_tools() -> Vec<Value> {
                         "description": "How current the ledger data this context read is: `as_of` is the `ts_utc` of the newest row it could see (null when none), with the same `stale` and `last_catch_up` as the ledger tool.",
                         "properties": ledger_freshness_properties()
                     },
+                    "blast": change_context_blast_output(),
+                    "blast_ok": { "type": "boolean" },
+                    "blast_error": { "type": "string" },
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 },
@@ -5200,7 +5261,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 74 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5776,12 +5837,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_change_context" => {
             let a: ChangeContextArgs = parse(name, arguments)?;
+            let include_blast = a.include_blast.unwrap_or(false);
             Ok(with_production_retry(|retry| {
                 read_insights(
                     || {
-                        json!(insights::change_context(
+                        json!(insights::change_context_with_options(
                             &a.repo_path,
-                            a.worktree_path.as_deref()
+                            a.worktree_path.as_deref(),
+                            include_blast,
                         ))
                     },
                     retry,
@@ -15695,6 +15758,7 @@ mod tests {
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
             ("devmap_ask_evidence", dm::AskEvidenceArgs),
+            ("devmap_blast", dm::BlastArgs),
         ]
     }
 
@@ -15849,6 +15913,7 @@ mod tests {
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
                 ("devmap_ask_evidence", dm::AskEvidenceArgs),
+                ("devmap_blast", dm::BlastArgs),
             ]
         }
 
@@ -18403,6 +18468,42 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_change_context_respects_include_blast_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+
+        let default_res = handle_tool_call("waylode_change_context", &json!({ "repo_path": root }))
+            .expect("default change_context");
+        assert!(default_res.get("blast").is_none(), "{default_res}");
+        assert!(default_res.get("blast_ok").is_none(), "{default_res}");
+        assert!(default_res.get("blast_error").is_none(), "{default_res}");
+
+        let explicit_false = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": false }),
+        )
+        .expect("explicit false change_context");
+        assert!(explicit_false.get("blast").is_none(), "{explicit_false}");
+        assert!(explicit_false.get("blast_ok").is_none(), "{explicit_false}");
+
+        let with_blast = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": true }),
+        )
+        .expect("include_blast true change_context");
+        assert_eq!(with_blast["blast_ok"], json!(false), "{with_blast}");
+        assert!(
+            with_blast["blast_error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{with_blast}"
+        );
+        assert!(with_blast.get("blast").is_none(), "{with_blast}");
     }
 }
 

@@ -336,6 +336,53 @@ export interface ActiveChanges {
  * values, so a context read against an unreachable repository was
  * indistinguishable from a clean one with nothing bound to it.
  */
+export interface ChangeContextBlastFreshness {
+  available: boolean;
+  is_fresh: boolean | null;
+  source_freshness: boolean | null;
+  analyzer_freshness: boolean | null;
+  pending_count: number | null;
+  generation_id: number | null;
+  freshness_reason?: string | null;
+  reason?: string | null;
+}
+
+export interface ChangeContextBlastImpactedSymbol {
+  qualified_name: string;
+  file_path: string;
+  distance: number;
+  confidence: number;
+}
+
+export interface ChangeContextBlastUnattributed {
+  path: string;
+  start_line: number;
+  end_line: number | null;
+  reason_kind: string;
+  reason: string;
+  nearest_symbol?: string | null;
+  lines_away?: number | null;
+}
+
+export interface ChangeContextBlastTest {
+  path: string;
+  distance: number;
+}
+
+export interface ChangeContextBlast {
+  change: string;
+  complete: boolean;
+  truncated: boolean;
+  seeds_count: number;
+  impacted_count: number;
+  unattributed_count: number;
+  impacted: ChangeContextBlastImpactedSymbol[];
+  unattributed: ChangeContextBlastUnattributed[];
+  affected_tests: ChangeContextBlastTest[];
+  walk_incomplete?: string | null;
+  freshness: ChangeContextBlastFreshness;
+}
+
 export interface ChangeContext {
   repo_path: string;
   worktree: WorktreeSummary;
@@ -356,6 +403,12 @@ export interface ChangeContext {
    * within `stale_after_secs`, or when freshness could not be read.
    */
   ledger_freshness: Freshness;
+  /** Opt-in bounded DevMap blast summary; omitted unless `include_blast: true`. */
+  blast?: ChangeContextBlast;
+  /** Whether the opt-in blast probe ran cleanly; omitted unless `include_blast: true`. */
+  blast_ok?: boolean;
+  /** Error reason when `blast_ok` is false; omitted otherwise. */
+  blast_error?: string;
 }
 
 export interface McpToolInfo {
