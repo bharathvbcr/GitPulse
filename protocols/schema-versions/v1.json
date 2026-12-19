@@ -1,0 +1,34 @@
+{
+  "description": "Schema numbers owned by DevCouncil. Each is pinned to the crate constant by dc-parity and integration tests (devmap-cli, dc-store, dc-verify, dc-evidence, and dc-grep tests/schema_versions_manifest.rs); change the code and this file together. Consumed by cross-repo parity checks (dc-parity across DevCouncil, Waylode, and Manvi; e.g. Waylode scripts/check-schema-parity.mjs).",
+  "devmap_store": {
+    "current_schema_version": 45,
+    "min_reader_schema_version": 30
+  },
+  "devmap_formats": {
+    "extraction_schema_version": "143",
+    "code_graph_schema_version": 2,
+    "resolution_reuse_epoch": "33",
+    "stack_lease_format": 2,
+    "host_contract_version": 3,
+    "csr_graph_version": 2
+  },
+  "dc_store": {
+    "schema_version": 11,
+    "workbench_schema": 19
+  },
+  "dc_verify": {
+    "schema_version": 2,
+    "evidence_schema_version": 1,
+    "schema_path": "protocols/dcverify/v2.schema.json"
+  },
+  "dc_evidence": {
+    "schema_version": 1
+  },
+  "dc_grep": {
+    "schema_version": 1,
+    "cache_schema": 6,
+    "lexical_schema": 6,
+    "lexical_store_schema": 6,
+    "lexical_encoded_schema": 1
+  }
+}
