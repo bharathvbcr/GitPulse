@@ -159,6 +159,8 @@
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));
   let readDetails = $derived(details !== null && details.id === selectedCommit?.id ? details : null);
+  let mergeParents = $derived(readDetails && readDetails.parent_ids.length > 1 ? readDetails.parent_ids : []);
+  let activeParentIndex = $derived($repoStore.selectedCommitParentIndex ?? 1);
   let headerSummary = $derived(
     offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
   );
@@ -474,6 +476,23 @@
         </div>
       </div>
       <div class="flex items-center gap-4 text-meta text-textMuted shrink-0">
+        {#if mergeParents.length > 1}
+          <div class="gp-segmented" role="group" aria-label="Merge parent" data-testid="commit-merge-parents">
+            {#each mergeParents as parentId, i (parentId)}
+              {@const parentNum = i + 1}
+              <button
+                type="button"
+                onclick={() => repoStore.setCommitParentIndex(parentNum)}
+                aria-pressed={activeParentIndex === parentNum}
+                data-active={activeParentIndex === parentNum ? "true" : "false"}
+                title={`Diff against Parent ${parentNum} (${shortHash(parentId, 8)})`}
+                class="gp-seg-btn"
+              >
+                Parent {parentNum}
+              </button>
+            {/each}
+          </div>
+        {/if}
         <span class="flex items-center gap-1.5 select-text"><AuthorAvatar name={headerAuthor} email={headerAuthorEmail} class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-micro font-semibold text-white" ariaHidden /> {headerAuthor || "—"}</span>
         <span class="flex items-center gap-1.5 select-text"><Calendar size={13} /> {details?.author_date || (offGraph ? "—" : formatDate(selectedCommit.timestamp))}</span>
         <span class="flex items-center gap-1 {sig.ok ? 'text-ok' : 'text-textMuted'}">

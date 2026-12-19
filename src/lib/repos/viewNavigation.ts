@@ -31,6 +31,11 @@ export interface ViewNavigationDeps {
     commitId: string,
     opts?: { summary?: string; pin?: boolean },
   ) => Promise<void>;
+  reloadCommitDetails?: (
+    commitId: string,
+    parentIndex: number | null,
+    repoPath?: string,
+  ) => Promise<void>;
   setFleetOpen?: (open: boolean) => void;
   /** Feature ids turned off in Settings → Features. Defaults to the feature store. */
   disabledFeatures?: () => readonly string[];
@@ -60,6 +65,10 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   const selectCommitById =
     deps.selectCommitById ??
     ((commitId, opts) => graphStore.selectCommitById(commitId, opts));
+  const reloadCommitDetails =
+    deps.reloadCommitDetails ??
+    ((commitId, parentIndex, repoPath) =>
+      graphStore.reloadDetailsForParent(commitId, parentIndex, repoPath));
   const setFleetOpen =
     deps.setFleetOpen ?? ((open) => interfaceStore.setFleetOpen(open));
 
@@ -115,29 +124,71 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
-  function selectCommitDiff(commitId: string): Promise<void> {
+  /** Normalizes a 1-based parent index: `null` represents Parent 1 (default). */
+  function normalizeParentIndex(parentIndex: number | null | undefined): number | null {
+    return parentIndex != null && parentIndex > 1 ? parentIndex : null;
+  }
+
+  /**
+   * Resolves the merge parent index for a commit diff request: explicit value
+   * wins, otherwise preserves the active parent when staying on the same
+   * commit, and resets to `null` (Parent 1) when opening a different commit.
+   */
+  function resolveCommitParentIndex(
+    commitId: string,
+    explicitParentIndex?: number | null,
+  ): number | null {
+    if (explicitParentIndex !== undefined) {
+      return normalizeParentIndex(explicitParentIndex);
+    }
+    const session = deps.activeSession();
+    if (session?.selectedCommitId === commitId && session.selectionKind === "commit") {
+      return session.selectedCommitParentIndex ?? null;
+    }
+    return null;
+  }
+
+  function selectCommitDiff(
+    commitId: string,
+    parentIndex?: number | null,
+  ): Promise<void> {
+    const resolvedParent = resolveCommitParentIndex(commitId, parentIndex);
     return diffSelection.select({
-      read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
+      read: (invoke, repoPath, ignoreWhitespace) =>
+        invoke<DiffPayload>("cmd_get_commit_diff", {
+          repoPath,
+          commitId,
+          ignoreWhitespace,
+          ...(resolvedParent !== null ? { parentIndex: resolvedParent } : {}),
+        }),
       filePath: null,
       commitId,
+      commitParentIndex: resolvedParent,
       isStaged: false,
       kind: "commit",
       history: "never",
     });
   }
 
-  function selectCommitFileDiff(commitId: string, filePath: string): Promise<void> {
+  function selectCommitFileDiff(
+    commitId: string,
+    filePath: string,
+    parentIndex?: number | null,
+  ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
+    const resolvedParent = resolveCommitParentIndex(commitId, parentIndex);
     return diffSelection.select({
-      read: (invoke, repoPath) =>
+      read: (invoke, repoPath, ignoreWhitespace) =>
         invoke<DiffPayload>("cmd_get_commit_file_diff", {
           repoPath,
           commitId,
           filePath,
+          ignoreWhitespace,
+          ...(resolvedParent !== null ? { parentIndex: resolvedParent } : {}),
         }),
       filePath,
       commitId,
+      commitParentIndex: resolvedParent,
       isStaged: false,
       kind: "commit",
       history: "always",
@@ -147,8 +198,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   function selectRangeDiff(from: string, to: string): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
-      read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
+      read: (invoke, repoPath, ignoreWhitespace) =>
+        invoke<DiffPayload>("cmd_get_range_diff", {
+          repoPath,
+          from,
+          to,
+          ignoreWhitespace,
+        }),
       filePath: `${from}...${to}`,
       commitId: null,
       isStaged: false,
@@ -164,12 +220,13 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
-      read: (invoke, repoPath) =>
+      read: (invoke, repoPath, ignoreWhitespace) =>
         invoke<DiffPayload>("cmd_get_compare_diff", {
           repoPath,
           from: base,
           to: target,
           filePath,
+          ignoreWhitespace,
         }),
       filePath,
       commitId: target,
@@ -218,6 +275,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     deps.applyToSession(session.id, session.generation, {
       selectedFilePath: file?.path ?? null,
       selectedCommitId: null,
+      selectedCommitParentIndex: null,
       selectedCompareBase: null,
       selectedDiff: null,
       selectedDiffTruncated: false,
@@ -246,6 +304,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       deps.applyToSession(session.id, session.generation, {
         selectedFilePath: filePath,
         selectedCommitId: null,
+        selectedCommitParentIndex: null,
         selectedCompareBase: null,
         selectionKind: "file",
         selectedDiffPending: false,
@@ -257,14 +316,41 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       if (session.selectedIgnoreWhitespace === next) return;
       const {
         selectedFilePath: filePath,
+        selectedCommitId: commitId,
+        selectedCommitParentIndex: parentIndex,
+        selectedCompareBase: compareBase,
         selectedIsStaged: isStaged,
         selectionKind,
       } = session;
       deps.applyToSession(session.id, session.generation, {
         selectedIgnoreWhitespace: next,
       });
-      if (selectionKind !== "file" || !filePath) return;
-      void selectFileDiff(filePath, isStaged);
+      if (selectionKind === "file") {
+        if (filePath) void selectFileDiff(filePath, isStaged);
+      } else if (selectionKind === "commit") {
+        if (!commitId) return;
+        if (filePath) void selectCommitFileDiff(commitId, filePath, parentIndex);
+        else void selectCommitDiff(commitId, parentIndex);
+      } else if (selectionKind === "range") {
+        if (!filePath) return;
+        const sep = filePath.indexOf("...");
+        if (sep <= 0) return;
+        const from = filePath.slice(0, sep);
+        const to = filePath.slice(sep + 3);
+        if (from && to) void selectRangeDiff(from, to);
+      } else if (selectionKind === "compare") {
+        if (compareBase && commitId) void selectComparison(compareBase, commitId, filePath);
+      }
+    },
+    setCommitParentIndex: (parentIndex: number) => {
+      const session = deps.activeSession();
+      if (!session || session.selectionKind !== "commit" || !session.selectedCommitId) return;
+      const normalized = normalizeParentIndex(parentIndex);
+      if ((session.selectedCommitParentIndex ?? null) === normalized) return;
+      const { selectedCommitId: commitId, selectedFilePath: filePath, path: repoPath } = session;
+      void reloadCommitDetails(commitId, normalized, repoPath);
+      if (filePath) void selectCommitFileDiff(commitId, filePath, normalized);
+      else void selectCommitDiff(commitId, normalized);
     },
     selectHistoryCommit: (
       commitId: string,

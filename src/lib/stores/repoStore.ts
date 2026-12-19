@@ -672,6 +672,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     bumpOpenEpoch: () => ++openEpoch,
     openRepo: tabActions.openRepo,
     flushPersist,
+    reloadCommitDetails: (commitId, parentIndex, repoPath) =>
+      graph.reloadDetailsForParent?.(commitId, parentIndex, repoPath) ?? Promise.resolve(),
   });
 
   mutationRunner = createMutationRunner({
