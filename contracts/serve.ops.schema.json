@@ -2040,6 +2040,16 @@
           "required": false,
           "omitempty": true
         },
+        "contract_manifest_digest": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "contract_package_version": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "governance": {
           "type": "object",
           "required": false,
@@ -5839,7 +5849,7 @@
             },
             "checks": {
               "type": "array",
-              "required": true,
+              "required": false,
               "nullable": true,
               "items": {
                 "type": "object",

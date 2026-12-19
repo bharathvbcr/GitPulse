@@ -157,20 +157,7 @@ export const idleMemoryMode: Readable<IdleMemoryMode> = { subscribe: modeStore.s
 
 let activeShedder: IdleShedder | null = null;
 let stopSubscriptions: (() => void) | null = null;
-let bootListenersPromise: Promise<unknown> = Promise.resolve();
-
-/**
- * Registers async Tauri event-listener promises installed by `main.ts` so
- * `App.svelte` waits for them before calling `cmd_main_ready`.
- */
-export function registerBootListenersPromise(promise: Promise<unknown>): void {
-  bootListenersPromise = promise;
-}
-
-/** Resolves once `main.ts` boot event listeners have finished attaching. */
-export async function waitForBootListeners(): Promise<void> {
-  await bootListenersPromise.catch(() => undefined);
-}
+export { registerBootListenersPromise, waitForBootListeners } from "./bootListeners";
 
 export async function loadIdleMemoryMode(
   deps: { isTauri?: () => boolean; invoke?: InvokeLike } = {},

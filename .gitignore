@@ -420,6 +420,7 @@ blob-report/
 *.pid.lock
 *.sock
 *.tgz
+!contracts/packages/*.tgz
 *.stackdump
 *.pdb
 

@@ -409,6 +409,8 @@ export interface WorktreeMergeBatchOutcome {
   error: string | null;
   conflict_paths: string[];
   held_reason: HeldReason | null;
+  plan_batch_index?: number | null;
+  plan_degraded_reason?: string | null;
 }
 
 export interface WorktreeMergeBatchResult {
@@ -416,6 +418,8 @@ export interface WorktreeMergeBatchResult {
   before_oid: string | null;
   after_oid: string | null;
   policy: PolicyVerdict;
+  plan_applied?: boolean;
+  plan_degraded_reason?: string | null;
   outcomes: WorktreeMergeBatchOutcome[];
 }
 

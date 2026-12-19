@@ -663,7 +663,7 @@
         "src/linguist.rs": "b551ff55726c022b1d6657cb7a9709b730d3feb28c5f45b252447a10416c09bd",
         "src/manifest.rs": "691018308b9c0f05683b02c2bd26d77e6f82640a732b3aee378fa19955a5015b",
         "src/map_preview.rs": "a1203fdfdbdcc445cbec62af9860d22fdf65639dad917341d5fa4f1edd7854f4",
-        "src/merge_queue.rs": "7a8da658e15af48c720dffac28d3ded87286a7bc1b58410eea80ece9f042077e",
+        "src/merge_queue.rs": "46c965e032a2137b4f13280ac0116245f5aae30cb2fb002541a1836fcdb5ae09",
         "src/model.rs": "977f12a63fa1bcc51e51cf7a0e2988db90b36f5397098b31eb9c6c3c647f4250",
         "src/overlay.rs": "ef04d2a6d5fe24ecc3394cea6a7125a2eee5d9a96dd5d8deefbf57926bd6bdb5",
         "src/page.rs": "e55f303192ef0828c6ea6d5cff596e9ee38f3da39db97307e2e185d8966d008f",

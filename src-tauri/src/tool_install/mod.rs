@@ -13,6 +13,10 @@ pub mod compat;
 pub mod components;
 pub mod release;
 
+#[cfg(test)]
+#[path = "../../build_support/sidecar_pins.rs"]
+mod build_sidecar_pins;
+
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
 use crate::ipc_error::CommandError;
@@ -33,12 +37,13 @@ pub const PUBLIC_DEVMAP_GIT: &str = "https://github.com/bharathvbcr/DevCouncil.g
 pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// Commits the remote installs build, as 40-hex SHAs rather than tags or
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
-/// last, while a SHA names one tree. Bump them together with the version
-/// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "8fe1482867b1d21a8c911b3fbf402341aed3ff57";
-pub const MANVI_GO_REV: &str = "985821dae1fbfe75ca1542a56c2ca023bbd42028";
-pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@985821dae1fbfe75ca1542a56c2ca023bbd42028";
+/// last, while a SHA names one tree. Derived at compile time by
+/// `src-tauri/build.rs` from `src-tauri/vendored/VENDOR.json` (for DevCouncil)
+/// and `sidecar-pins.json` (for Manvi) so Rung 3 cannot drift from vendored
+/// schemas or CI workflows.
+pub const PUBLIC_DEVMAP_REV: &str = env!("WAYLODE_DEVMAP_REV");
+pub const MANVI_GO_REV: &str = env!("WAYLODE_MANVI_REV");
+pub const MANVI_GO_INSTALL: &str = env!("WAYLODE_MANVI_GO_INSTALL");
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -3051,6 +3056,77 @@ mod tests {
             Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
         );
         assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
+    }
+
+    #[test]
+    fn rung3_pins_match_vendor_and_shared_manifests() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vendor_json =
+            fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
+        let sidecar_pins_json = fs::read_to_string(manifest_dir.join("../sidecar-pins.json"))
+            .expect("sidecar-pins.json");
+
+        assert_eq!(
+            PUBLIC_DEVMAP_REV,
+            build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
+        );
+        let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
+        assert_eq!(MANVI_GO_REV, expected_manvi);
+        assert_eq!(
+            MANVI_GO_INSTALL,
+            build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
+        );
+    }
+
+    #[test]
+    fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+
+        // Missing or non-40-hex manvi_rev fails.
+        assert!(build_sidecar_pins::extract_manvi_rev("{}").is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "main"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "5260fa88"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(&format!(
+            r#"{{"manvi_rev": "{}"}}"#,
+            "A".repeat(40)
+        ))
+        .is_err());
+        assert_eq!(
+            build_sidecar_pins::extract_manvi_rev(&format!(r#"{{"manvi_rev": "{sha_a}"}}"#))
+                .unwrap(),
+            sha_a
+        );
+
+        // VENDOR.json with matching devmap-* commits succeeds.
+        let matching_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}}
+              ]
+            }}"#
+        );
+        assert_eq!(
+            build_sidecar_pins::extract_devmap_rev(&matching_vendor).unwrap(),
+            sha_a
+        );
+
+        // Disagreement across devmap-* crates fails.
+        let mismatched_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_b}"}}}}
+              ]
+            }}"#
+        );
+        assert!(build_sidecar_pins::extract_devmap_rev(&mismatched_vendor).is_err());
+
+        // Missing devmap-* entry or short SHA fails.
+        assert!(build_sidecar_pins::extract_devmap_rev(r#"{"crates": []}"#).is_err());
+        let short_sha_vendor = r#"{"crates": [{"name": "devmap-store", "origin": {"repo": "devcouncil", "commit": "a123c9ee"}}]}"#;
+        assert!(build_sidecar_pins::extract_devmap_rev(short_sha_vendor).is_err());
     }
 
     #[test]

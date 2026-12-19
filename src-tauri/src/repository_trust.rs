@@ -639,11 +639,109 @@ fn stored<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Comm
         .map_err(CommandError::from)
 }
 
-/// The `-v1` names the *storage layout* — a directory of per-record JSON files
-/// — which has not changed; what a record contains carries its own version.
-/// Renaming this would orphan the approvals [`legacy_record`] deliberately
-/// still reads, which is the whole of the upgrade path.
-pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
+const MIGRATION_IDLE: u8 = 0;
+const MIGRATION_IN_FLIGHT: u8 = 1;
+const MIGRATION_DONE: u8 = 2;
+
+static MIGRATION_STATE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(MIGRATION_IDLE);
+static MIGRATION_WAIT: OnceLock<(Mutex<u8>, std::sync::Condvar)> = OnceLock::new();
+
+fn migration_wait() -> &'static (Mutex<u8>, std::sync::Condvar) {
+    MIGRATION_WAIT.get_or_init(|| (Mutex::new(MIGRATION_IDLE), std::sync::Condvar::new()))
+}
+
+struct MigrationGuard;
+
+impl Drop for MigrationGuard {
+    fn drop(&mut self) {
+        finish_async_migration();
+    }
+}
+
+/// Arms the in-process migration barrier before window creation without doing
+/// any disk I/O. Once armed, every trust read or mutation waits in
+/// [`wait_for_migration`] until [`run_async_migration`] finishes.
+pub(crate) fn begin_async_migration() {
+    let (lock, _) = migration_wait();
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *state = MIGRATION_IN_FLIGHT;
+    MIGRATION_STATE.store(MIGRATION_IN_FLIGHT, std::sync::atomic::Ordering::Release);
+}
+
+fn finish_async_migration() {
+    let (lock, cvar) = migration_wait();
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *state = MIGRATION_DONE;
+    MIGRATION_STATE.store(MIGRATION_DONE, std::sync::atomic::Ordering::Release);
+    cvar.notify_all();
+}
+
+/// Runs [`migrate_store`] against the persistent trust store and releases the
+/// once-barrier on completion (even on error or panic) so waiters never hang.
+pub(crate) fn run_async_migration() {
+    let _guard = MigrationGuard;
+    match persistent_root_raw() {
+        Ok(root) => {
+            if let Err(error) = migrate_store(&root) {
+                log::warn!(
+                    target: "trust",
+                    "repository trust migration failed: {error}",
+                    error = error.message()
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                target: "trust",
+                "repository trust migration skipped: {error}",
+                error = error.message()
+            );
+        }
+    }
+}
+
+/// Blocks until any in-flight desktop startup migration finishes. Headless
+/// binaries and tests that never arm the barrier see `MIGRATION_IDLE` on a
+/// single atomic load and return immediately with zero lock contention.
+pub(crate) fn wait_for_migration() {
+    if MIGRATION_STATE.load(std::sync::atomic::Ordering::Acquire) != MIGRATION_IN_FLIGHT {
+        return;
+    }
+    let (lock, cvar) = migration_wait();
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *state == MIGRATION_IN_FLIGHT {
+        state = cvar
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_migration_barrier_for_test() {
+    let (lock, cvar) = migration_wait();
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *state = MIGRATION_IDLE;
+    MIGRATION_STATE.store(MIGRATION_IDLE, std::sync::atomic::Ordering::Release);
+    cvar.notify_all();
+}
+
+#[cfg(test)]
+pub(crate) fn finish_migration_barrier_for_test() {
+    finish_async_migration();
+}
+
+/// Internal root path resolver that does not wait on the migration barrier.
+/// Only [`run_async_migration`] calls this directly to avoid self-deadlock.
+fn persistent_root_raw() -> Result<PathBuf, CommandError> {
     #[cfg(test)]
     {
         Ok(crate::test_support::hermetic_config_dir().join("repository-trust-v1"))
@@ -653,6 +751,15 @@ pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
         crate::path_layout::resolve_state_entry("repository-trust-v1")
             .ok_or_else(|| "Cannot resolve Waylode repository trust storage".into())
     }
+}
+
+/// The `-v1` names the *storage layout* — a directory of per-record JSON files
+/// — which has not changed; what a record contains carries its own version.
+/// Renaming this would orphan the approvals [`legacy_record`] deliberately
+/// still reads, which is the whole of the upgrade path.
+pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
+    wait_for_migration();
+    persistent_root_raw()
 }
 
 /// Legacy `GitPulse/repository-trust-v1` directory for read-only fallback while
@@ -865,6 +972,7 @@ struct Resolution {
 /// `config.worktree` lives outside anything examined here. Membership is read
 /// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
+    wait_for_migration();
     let session = sessions()
         .lock()
         .map_err(|_| "Repository trust state is unavailable")?
