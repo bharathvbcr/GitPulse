@@ -74,6 +74,22 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
+ * Headless CLI archives emitted by the `headless-cli` job in release.yml
+ * (`wl`, `wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`), keyed by
+ * Rust target triple.
+ *
+ * @type {Readonly<Record<string, (version: string) => string>>}
+ */
+export const HEADLESS_CLI_ARCHIVES = Object.freeze({
+  "x86_64-unknown-linux-musl": (version) => `waylode-cli-${version}-x86_64-unknown-linux-musl.tar.gz`,
+  "aarch64-unknown-linux-musl": (version) => `waylode-cli-${version}-aarch64-unknown-linux-musl.tar.gz`,
+  "aarch64-apple-darwin": (version) => `waylode-cli-${version}-aarch64-apple-darwin.tar.gz`,
+  "x86_64-apple-darwin": (version) => `waylode-cli-${version}-x86_64-apple-darwin.tar.gz`,
+  "x86_64-pc-windows-msvc": (version) => `waylode-cli-${version}-x86_64-pc-windows-msvc.zip`,
+  "aarch64-pc-windows-msvc": (version) => `waylode-cli-${version}-aarch64-pc-windows-msvc.zip`,
+});
+
+/**
  * Extra `tauri build` arguments for one release runner at `version`: on a
  * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
  * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
@@ -96,6 +112,25 @@ export function bundleArgs(platform, version) {
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedHeadlessCliNames(version) {
+  return Object.values(HEADLESS_CLI_ARCHIVES).map((name) => name(version)).sort();
+}
+
+/**
+ * Every primary release artifact uploaded by `publish`: desktop installers plus
+ * headless CLI archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedPublishedArtifactNames(version) {
+  return [...expectedInstallerNames(version), ...expectedHeadlessCliNames(version)].sort();
 }
 
 /**
@@ -141,13 +176,14 @@ export function supplementNames(version) {
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The complete published set: every desktop installer, every headless CLI
+ * archive, plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedPublishedArtifactNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */

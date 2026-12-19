@@ -167,7 +167,7 @@ struct AnalysisCrateSpec {
     bin: Option<&'static str>,
 }
 
-const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
+const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 5] = [
     AnalysisCrateSpec {
         id: "devmap",
         subdir: "rust/devmap-cli",
@@ -195,6 +195,13 @@ const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
         alt_subdir: None,
         package: "dc-grep",
         bin: Some("dcgrep"),
+    },
+    AnalysisCrateSpec {
+        id: "dcredact",
+        subdir: "rust/dc-redact-cli",
+        alt_subdir: None,
+        package: "dc-redact-cli",
+        bin: Some("dcredact"),
     },
 ];
 
@@ -3552,7 +3559,7 @@ esac"#,
             .iter()
             .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
             .collect();
-        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered.len(), 5);
         for (id, cmd) in &rendered {
             assert!(cmd.contains("--rev"), "{id}: {cmd}");
             assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
@@ -3562,12 +3569,13 @@ esac"#,
         assert!(rendered[1].1.contains("--bin dcstore dc-store"));
         assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
         assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+        assert!(rendered[4].1.contains("--bin dcredact dc-redact-cli"));
     }
 
     #[test]
-    fn analysis_checkout_targets_require_all_four_crates() {
+    fn analysis_checkout_targets_require_all_five_crates() {
         let tmp = TempDir::new().unwrap();
-        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep"] {
+        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep", "rust/dc-redact-cli"] {
             let dir = tmp.path().join(sub);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
@@ -3579,7 +3587,7 @@ esac"#,
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("Cargo.toml"), "[package]\nname=\"dc-store\"\n").unwrap();
         let targets = analysis_checkout_targets(tmp.path()).unwrap();
-        assert_eq!(targets.len(), 4);
+        assert_eq!(targets.len(), 5);
     }
 
     #[test]
