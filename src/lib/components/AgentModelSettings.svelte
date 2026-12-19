@@ -281,7 +281,7 @@
               {#if listed}
                 <button
                   type="button"
-                  class="ml-auto shrink-0 rounded border border-border px-1.5 py-px text-micro text-textPrimary hover:bg-bgSecondary disabled:opacity-50"
+                  class="ml-auto shrink-0 rounded border border-border px-1.5 py-px text-micro text-textPrimary hover:bg-surfaceHover disabled:opacity-50"
                   data-testid={`agent-models-${row.kind}-list`}
                   disabled={catalogs[row.kind]?.status === "loading"}
                   onclick={() => void loadAgentModels(row.kind, shownCatalog(catalogs[row.kind]) !== null)}

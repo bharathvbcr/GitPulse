@@ -2162,6 +2162,248 @@ impl Drop for SessionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
+        unregister_active_session_cwd(&self.id);
+    }
+}
+
+/// Process-wide map of active PTY session IDs to their canonicalized working
+/// repository roots. Checked by `cow_clone` LRU eviction so an active agent
+/// session's worktree `target/` directory is never evicted mid-flight.
+static ACTIVE_SESSION_CWDS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn active_session_cwds() -> &'static Mutex<HashMap<String, std::path::PathBuf>> {
+    ACTIVE_SESSION_CWDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_active_session_cwd(session_id: &str, root: &std::path::Path) {
+    let canonical =
+        crate::engine::process::canonicalize_plain(root).unwrap_or_else(|_| root.to_path_buf());
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id.to_owned(), canonical);
+}
+
+fn unregister_active_session_cwd(session_id: &str) {
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
+}
+
+/// Returns `true` if any active PTY session in this process is rooted at or
+/// inside `worktree`.
+pub(crate) fn has_active_session_in(worktree: &std::path::Path) -> bool {
+    let canonical = crate::engine::process::canonicalize_plain(worktree)
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .any(|cwd| cwd == &canonical || cwd.starts_with(&canonical) || canonical.starts_with(cwd))
+}
+
+#[cfg(test)]
+pub(crate) struct ActiveSessionCwdGuard {
+    id: String,
+}
+
+#[cfg(test)]
+impl ActiveSessionCwdGuard {
+    pub(crate) fn new(worktree: &std::path::Path) -> Self {
+        let id = format!(
+            "test-active-session-{}",
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        register_active_session_cwd(&id, worktree);
+        Self { id }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveSessionCwdGuard {
+    fn drop(&mut self) {
+        unregister_active_session_cwd(&self.id);
+    }
+}
+
+/// Logged once per process when `waylode-rustc` is not installed so missing
+/// compiler-cache binaries never spam logs or block agent shell launch.
+static MISSING_WAYLODE_RUSTC_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Finds `exe_name` beside `start`, or in the profile directory a cargo test
+/// or bench binary lives under (`target/<profile>/deps/` or
+/// `target/<profile>/build/<pkg>/<hash>/out/`). Mirrors
+/// `waylode-worktree/src/build_cache.rs::find_uplifted_bin`.
+fn find_uplifted_waylode_rustc(
+    start: &std::path::Path,
+    exe_name: &str,
+) -> Option<std::path::PathBuf> {
+    let direct = start.join(exe_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let parent = start.parent()?;
+    let in_parent = parent.join(exe_name);
+    if in_parent.is_file() {
+        return Some(in_parent);
+    }
+    if start.file_name().and_then(|n| n.to_str()) == Some("out") {
+        if let Some(profile) = start.ancestors().nth(4).filter(|_| {
+            start.ancestors().nth(3).and_then(|p| p.file_name()) == Some("build".as_ref())
+        }) {
+            let in_profile = profile.join(exe_name);
+            if in_profile.is_file() {
+                return Some(in_profile);
+            }
+        }
+    }
+    None
+}
+
+/// Locates the `waylode-rustc` compiler wrapper binary via `WAYLODE_RUSTC_BIN`
+/// / `GITPULSE_RUSTC_BIN`, beside the current executable, or on `PATH`.
+pub(crate) fn resolve_waylode_rustc_bin() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+    {
+        let p = std::path::PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["waylode-rustc.exe", "gitpulse-rustc.exe"]
+    } else {
+        &["waylode-rustc", "gitpulse-rustc"]
+    };
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for exe_name in exe_names {
+                if let Some(found) = find_uplifted_waylode_rustc(dir, exe_name) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for exe_name in exe_names {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reports whether automatic `waylode-rustc` shell cache wiring is available on
+/// this host for diagnostics (`StorageHygieneSummary` and `CacheReport`).
+pub(crate) fn cache_wiring_status() -> &'static str {
+    if resolve_waylode_rustc_bin().is_some() {
+        "active"
+    } else {
+        "unavailable"
+    }
+}
+
+/// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository or worktree.
+fn resolve_repo_build_cache_dir(repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    let common_dir = crate::engine::git_cli::resolve_git_common_dir(repo).ok()?;
+    Some(common_dir.join("gitpulse").join("build-cache"))
+}
+
+/// Computes the shared build-cache environment variables to inject into an
+/// agent PTY shell, preserving any explicit overrides already present in
+/// `env_lookup`.
+///
+/// - Injects `RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`,
+///   `WAYLODE_WORKTREE_ROOT`, and `CARGO_INCREMENTAL=0` when `waylode_rustc`
+///   is available and the user has not set explicit overrides.
+/// - Injects `PNPM_STORE_DIR` and `UV_CACHE_DIR` when resolved and not
+///   already overridden by the user.
+fn agent_build_cache_env<'a>(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    repo_root: &std::path::Path,
+    waylode_rustc: Option<&std::path::Path>,
+    build_cache_dir: Option<&std::path::Path>,
+    pnpm_store_dir: Option<&std::path::Path>,
+    uv_cache_dir: Option<&std::path::Path>,
+) -> Vec<(&'a str, String)> {
+    let is_set = |key: &str| {
+        env_lookup(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let mut pairs: Vec<(&'a str, String)> = Vec::new();
+
+    if let Some(wrapper) = waylode_rustc {
+        if !is_set("RUSTC_WRAPPER") {
+            pairs.push(("RUSTC_WRAPPER", wrapper.to_string_lossy().into_owned()));
+            if !is_set("CARGO_INCREMENTAL") {
+                pairs.push(("CARGO_INCREMENTAL", "0".to_owned()));
+            }
+        }
+        if !is_set("WAYLODE_BUILD_CACHE_DIR") && !is_set("GITPULSE_BUILD_CACHE_DIR") {
+            if let Some(cache_dir) = build_cache_dir {
+                pairs.push((
+                    "WAYLODE_BUILD_CACHE_DIR",
+                    cache_dir.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if !is_set("WAYLODE_WORKTREE_ROOT") && !is_set("GITPULSE_WORKTREE_ROOT") {
+            pairs.push((
+                "WAYLODE_WORKTREE_ROOT",
+                repo_root.to_string_lossy().into_owned(),
+            ));
+        }
+    } else if !MISSING_WAYLODE_RUSTC_LOGGED.swap(true, Ordering::Relaxed) {
+        log::info!(
+            target: "terminal",
+            "waylode-rustc binary not found; skipping RUSTC_WRAPPER injection for agent shells"
+        );
+    }
+
+    if !is_set("PNPM_STORE_DIR") {
+        if let Some(dir) = pnpm_store_dir {
+            pairs.push(("PNPM_STORE_DIR", dir.to_string_lossy().into_owned()));
+        }
+    }
+    if !is_set("UV_CACHE_DIR") {
+        if let Some(dir) = uv_cache_dir {
+            pairs.push(("UV_CACHE_DIR", dir.to_string_lossy().into_owned()));
+        }
+    }
+
+    pairs
+}
+
+/// Applies shared build-cache environment variables to an agent PTY command
+/// without clobbering any explicit host or caller overrides.
+fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+    let waylode_rustc = resolve_waylode_rustc_bin();
+    let build_cache_dir = waylode_rustc
+        .as_ref()
+        .and_then(|_| resolve_repo_build_cache_dir(repo));
+    let pnpm_store_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("pnpm");
+    let uv_cache_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("uv");
+    let pairs = agent_build_cache_env(
+        |key| {
+            cmd.get_env(key)
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| std::env::var(key).ok())
+        },
+        repo,
+        waylode_rustc.as_deref(),
+        build_cache_dir.as_deref(),
+        pnpm_store_dir.as_deref(),
+        uv_cache_dir.as_deref(),
+    );
+    for (name, value) in pairs {
+        cmd.env(name, value);
     }
 }
 
@@ -5481,7 +5723,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         };
         #[cfg(not(unix))]
         let enabled = false;
-        let config = crate::tool_config::default_config_dir();
+        let config = crate::path_layout::state_dir();
         for (name, value) in
             crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
         {
@@ -5490,6 +5732,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+    }
+    if launcher_kind(&resolved).is_some() || run_id.is_some() {
+        inject_agent_build_cache_env(&mut cmd, &repo);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
@@ -5639,6 +5884,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
         guard.insert(session_id.clone(), entry);
+        register_active_session_cwd(&session_id, &repo);
     }
 
     // Reader thread: streams output to the session's view through its output sink.
@@ -15101,5 +15347,128 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[test]
+    fn agent_build_cache_env_injects_defaults_and_respects_user_overrides() {
+        let repo = std::path::Path::new("/tmp/wt-repo");
+        let wrapper = std::path::Path::new("/opt/bin/waylode-rustc");
+        let build_cache = std::path::Path::new("/tmp/repo/.git/gitpulse/build-cache");
+        let pnpm_store = std::path::Path::new("/home/dev/.local/share/pnpm/store");
+        let uv_cache = std::path::Path::new("/home/dev/.cache/uv");
+
+        // 1. Defaults injected when no overrides exist and waylode-rustc is present.
+        let injected: HashMap<&str, String> = super::agent_build_cache_env(
+            |_| None,
+            repo,
+            Some(wrapper),
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            injected.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/opt/bin/waylode-rustc")
+        );
+        assert_eq!(
+            injected.get("CARGO_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            injected.get("WAYLODE_BUILD_CACHE_DIR").map(String::as_str),
+            Some("/tmp/repo/.git/gitpulse/build-cache")
+        );
+        assert_eq!(
+            injected.get("WAYLODE_WORKTREE_ROOT").map(String::as_str),
+            Some("/tmp/wt-repo")
+        );
+        assert_eq!(
+            injected.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/home/dev/.local/share/pnpm/store")
+        );
+        assert_eq!(
+            injected.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/home/dev/.cache/uv")
+        );
+
+        // 2. Explicit user overrides are preserved (including RUSTC_WRAPPER,
+        //    PNPM_STORE_DIR, UV_CACHE_DIR, and CARGO_INCREMENTAL).
+        let overrides: HashMap<&str, &str> = HashMap::from([
+            ("RUSTC_WRAPPER", "/usr/local/bin/sccache"),
+            ("PNPM_STORE_DIR", "/custom/pnpm"),
+            ("UV_CACHE_DIR", "/custom/uv"),
+        ]);
+        let with_overrides: HashMap<&str, String> = super::agent_build_cache_env(
+            |k| overrides.get(k).map(|v| (*v).to_owned()),
+            repo,
+            Some(wrapper),
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert!(!with_overrides.contains_key("RUSTC_WRAPPER"));
+        assert!(!with_overrides.contains_key("CARGO_INCREMENTAL"));
+        assert!(!with_overrides.contains_key("PNPM_STORE_DIR"));
+        assert!(!with_overrides.contains_key("UV_CACHE_DIR"));
+        assert_eq!(
+            with_overrides
+                .get("WAYLODE_BUILD_CACHE_DIR")
+                .map(String::as_str),
+            Some("/tmp/repo/.git/gitpulse/build-cache")
+        );
+        assert_eq!(
+            with_overrides
+                .get("WAYLODE_WORKTREE_ROOT")
+                .map(String::as_str),
+            Some("/tmp/wt-repo")
+        );
+
+        // 3. Missing waylode-rustc skips RUSTC_WRAPPER and CARGO_INCREMENTAL
+        //    cleanly while still wiring pnpm and uv shared caches.
+        let without_wrapper: HashMap<&str, String> = super::agent_build_cache_env(
+            |_| None,
+            repo,
+            None,
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert!(!without_wrapper.contains_key("RUSTC_WRAPPER"));
+        assert!(!without_wrapper.contains_key("CARGO_INCREMENTAL"));
+        assert!(!without_wrapper.contains_key("WAYLODE_BUILD_CACHE_DIR"));
+        assert_eq!(
+            without_wrapper.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/home/dev/.local/share/pnpm/store")
+        );
+        assert_eq!(
+            without_wrapper.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/home/dev/.cache/uv")
+        );
+    }
+
+    #[test]
+    fn inject_agent_build_cache_env_applies_to_command_builder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init"]);
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("PNPM_STORE_DIR", "/user/custom/pnpm");
+        super::inject_agent_build_cache_env(&mut cmd, &repo);
+        assert_eq!(
+            cmd.get_env("PNPM_STORE_DIR").and_then(|v| v.to_str()),
+            Some("/user/custom/pnpm"),
+            "explicit user PNPM_STORE_DIR must be preserved"
+        );
+        assert!(
+            cmd.get_env("UV_CACHE_DIR").is_some(),
+            "UV_CACHE_DIR should be wired by default"
+        );
     }
 }

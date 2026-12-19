@@ -959,4 +959,28 @@ describe("graphStore signature label when the details never load", () => {
     expect(details?.id === "c1" ? details : null).toBeNull();
     expect(signatureLabel(details?.signature_check).text).not.toBe("Checking signature…");
   });
+
+  it("reloadDetailsForParent passes parentIndex to cmd_get_commit_details and retryDetails preserves it", async () => {
+    const detailCalls: Array<Record<string, unknown>> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") return payload("m1") as never;
+      if (cmd === "cmd_get_commit_details") {
+        detailCalls.push({ ...(args as Record<string, unknown>) });
+        return { id: "m1", parent_ids: ["p1", "p2"], summary: "merge", changed_files: [] } as never;
+      }
+      if (cmd === "cmd_verify_commit_signature") return null as never;
+      throw new Error(cmd);
+    };
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/merge");
+    await store.loadGraph("/r/merge");
+    detailCalls.length = 0;
+
+    await store.reloadDetailsForParent("m1", 2, "/r/merge");
+    expect(detailCalls).toEqual([{ repoPath: "/r/merge", commitId: "m1", parentIndex: 2 }]);
+
+    detailCalls.length = 0;
+    await store.retryDetails("/r/merge");
+    expect(detailCalls).toEqual([{ repoPath: "/r/merge", commitId: "m1", parentIndex: 2 }]);
+  });
 });
