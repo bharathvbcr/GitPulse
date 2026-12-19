@@ -172,7 +172,7 @@ fn main() {
                             _ => {}
                         })
                     {
-                        eprintln!("failed to attach to session {session_id}: {err}");
+                        eprintln!("failed to attach to waylode-ptyd session: {err}");
                         let _ = client.shutdown();
                         std::process::exit(1);
                     }
