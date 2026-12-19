@@ -1,6 +1,6 @@
 # Stage 3 Native GPUI View Migration Report
 
-> **Merge gate**: This PR is intentionally isolated (`crates/waylode-gpui-views` is **not** wired into `src-tauri/Cargo.toml`) and merge is **gated on owner sign-off of Stages 1 & 2**. The embedded browser pane remains untouched on `wry`. Because the Svelte panel and its 2 IPC commands are deleted in this PR while the GPUI crate remains isolated, a desktop release must not ship from this branch until Stages 1 & 2 are signed off and `LappiSettingsView` is mounted in the desktop app with a production `LappiBackend` reading/writing `src-tauri/src/tool_config.rs` and live `src-tauri/src/lappi/record` status.
+> **Merge gate**: `crates/waylode-gpui-views` is intentionally isolated (it is **not** wired into `src-tauri/Cargo.toml`) and integration is **gated on owner sign-off of Stages 1 & 2**. The embedded browser pane remains untouched on `wry`. The Svelte `LappiSettings` Tauri UI and its 2 IPC commands (`cmd_lappi_settings`, `cmd_lappi_settings_save`) remain active on `main` so desktop releases stay shippable until Stages 1 & 2 are signed off and `LappiSettingsView` is mounted in the desktop app with a production `LappiBackend` reading/writing `src-tauri/src/tool_config.rs` and live `src-tauri/src/lappi/record` status.
 
 ## 1. Migrated View
 
