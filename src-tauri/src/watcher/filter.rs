@@ -201,11 +201,16 @@ impl EventFilter {
         let Some(common_dir) = self.common_dir.as_deref() else {
             return false;
         };
-        let CommonDirEventKind::LooseBranches(branches) =
-            classify_common_dir_event(event, common_dir, self.common_canonical.as_deref())
-        else {
-            return false;
-        };
+        let branches =
+            match classify_common_dir_event(event, common_dir, self.common_canonical.as_deref()) {
+                CommonDirEventKind::LooseBranches(branches)
+                | CommonDirEventKind::RemoteRefs {
+                    branch_refs: branches,
+                } => branches,
+                CommonDirEventKind::SharedBurst(_) | CommonDirEventKind::FailOpenImmediate => {
+                    return false;
+                }
+            };
         let interest = self
             .ref_interest
             .read()
