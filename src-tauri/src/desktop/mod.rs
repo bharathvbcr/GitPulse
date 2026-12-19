@@ -1,13 +1,14 @@
 pub mod accessibility;
 pub mod actions;
 pub mod awake;
+pub mod bridge_migration;
 pub mod confirm;
 pub mod diagnostics;
 pub mod editor;
 pub mod exit;
 pub mod hibernate;
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
@@ -708,7 +709,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
 /// hosted terminal tab (`TerminalSession.svelte`), forwards a peer turn to a
 /// parked Managed run (`managed_run::deliver_peer_follow_up`), or spawns an
 /// unattended kickoff session (`gitpulse_kickoff_agent`).
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub fn serve_agent_deliver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     request: &instance::Request,
@@ -1008,7 +1009,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1184,7 +1185,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
 
 /// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
 /// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(unix, test))]
 fn managed_peer_xml(
     msg_id: &str,
     m: &crate::engine::agent_bus::AgentBusMessage,
@@ -1241,7 +1242,7 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// mounted tab now. Nothing has been written to the PTY when this returns: the
 /// tab's pill (or its auto-wake) does that later, so the outcome says the wake
 /// is scheduled, or queued while the window is hibernated.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn schedule_agy_banner_wake<R: Runtime>(
     app: &AppHandle<R>,
     peer: &crate::engine::agent_bus::PeerRecord,
@@ -2391,7 +2392,7 @@ mod tests {
         crate::harness::hosted::reset_exit_choice();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn serve_agent_deliver_rejects_ide_external_and_working_agy_peers_without_emitting_banner() {
         use tauri::Listener;
@@ -2547,7 +2548,7 @@ mod tests {
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn serve_kickoff_spawn_queues_terminal_when_main_is_hibernated() {
         let repo_dir = crate::codeintel::tests::repo_with_one_generation();
@@ -2582,7 +2583,7 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn agy_record(auto_wake: bool, turn_state: &str) -> crate::engine::agent_bus::PeerRecord {
         crate::engine::agent_bus::PeerRecord {
             peer_id: "agy:wake-test".into(),
@@ -2613,7 +2614,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn a_live_window_gets_a_scheduled_wake_never_a_claimed_immediate_one() {
         let app = tauri::test::mock_builder()
@@ -2650,7 +2651,7 @@ mod tests {
         assert_eq!(manual, "awaiting_banner_confirm");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn a_hibernated_window_keeps_the_wake_for_the_tab_to_pull() {
         let app = tauri::test::mock_builder()
@@ -2681,7 +2682,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn serve_kickoff_spawn_reports_a_request_not_a_start_when_main_is_live() {
         use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -2719,7 +2720,7 @@ mod tests {
         assert_eq!(desktop.hibernation.pending_len(), 0);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn serve_agent_deliver_emits_banner_fallback_when_hosted_claude_waiter_expired() {
         use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
