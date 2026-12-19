@@ -92,6 +92,7 @@ pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
+pub mod startup;
 pub mod storage;
 pub mod supervisor;
 pub mod syntax;
@@ -346,7 +347,7 @@ pub fn run() {
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
-        .manage(mods::ModsState::load_default())
+        .manage(mods::ModsState::empty())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -384,20 +385,6 @@ pub fn run() {
             {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
-            }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                    }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
             }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
@@ -570,20 +557,6 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
-            if !mods::is_safe_mode() {
-                if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
-                        let mut guard = mods_state
-                            .watcher
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(w);
-                    }
-                }
-            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -599,6 +572,10 @@ pub fn run() {
             if let Err(error) = desktop::terminate::install(app.handle()) {
                 log::error!(target: "setup", "quit guard not installed; AppKit quits bypass it: {error}");
             }
+            // Arm the in-memory trust migration barrier before the WebView can
+            // issue any trust read, hook, MCP call, or terminal spawn; the actual
+            // migration runs on a background thread right after window creation.
+            repository_trust::begin_async_migration();
             // Build `"main"` lazily on `--background` when the persisted tray
             // hint confirms the status icon is enabled, so login launches use
             // 0 MB WebView RAM until revealed. When `--background` is absent, or
@@ -643,6 +620,9 @@ pub fn run() {
                     }
                 }
             }
+            // Spawn non-window-blocking disk tasks (trust migration, mod load &
+            // watcher, Antigravity plugin sync) off the pre-WebView critical path.
+            startup::spawn_post_webview_tasks(app.handle());
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.

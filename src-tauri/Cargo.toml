@@ -514,6 +514,12 @@ harness = false
 test = false
 
 [[bench]]
+name = "startup_boot"
+required-features = ["gui"]
+harness = false
+test = false
+
+[[bench]]
 name = "churn_spawns"
 required-features = ["gui"]
 harness = false
