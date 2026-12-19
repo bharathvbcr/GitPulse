@@ -1620,3 +1620,41 @@ jobs:
           fi
           echo "Checking $(git rev-list --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
           bun run check:fixture-authors "$TIP" "$BASE"
+
+  # Enforces Developer Certificate of Origin (DCO 1.1) Signed-off-by trailers on
+  # every non-merge commit added by a pull request (see DCO.txt and CONTRIBUTING.md).
+  dco-check:
+    name: DCO 1.1 Signoff Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The base of the PR range must be present to exclude it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Verify DCO 1.1 Signed-off-by trailers on PR commits
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "DCO 1.1 signoff check applies to pull_request events; skipping on $EVENT_NAME."
+            exit 0
+          fi
+          if [[ -z "$BASE" ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="$(git rev-parse --verify "origin/$DEFAULT_BRANCH")"
+          fi
+          echo "Checking $(git rev-list --no-merges --count "$TIP" --not "$BASE") non-merge commit(s) in $BASE..$TIP for DCO 1.1 signoff"
+          bun run check:dco "$TIP" "$BASE"

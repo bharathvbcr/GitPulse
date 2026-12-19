@@ -41,6 +41,17 @@ export const SPEC_CONTRACT_REL = path.join(
 export const CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
 export const ALLOWLIST_REL = path.join("contracts", "svelte-parity-allowlist.json");
 export const DENYLIST_REL = path.join("contracts", "public-boundary-denylist.json");
+export const LABS_FORBIDDEN_OSS_LICENSE_FILES = Object.freeze(["LICENSE-MIT", "LICENSE-APACHE"]);
+export const PRIMARY_FORBIDDEN_LABS_DIRS = Object.freeze([
+  "cloud",
+  "src-tauri/src/account",
+  "src-tauri/src/team",
+]);
+export const PRIMARY_REQUIRED_OSS_LICENSE_FILES = Object.freeze([
+  "LICENSE",
+  "LICENSE-MIT",
+  "LICENSE-APACHE",
+]);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -373,6 +384,131 @@ export function checkPublicBoundaryDenylist(repoRoot) {
 }
 
 /**
+ * Extracts the `[package]` section body from a `Cargo.toml` string with `#` comments stripped.
+ * @param {string} tomlText
+ * @returns {string | null}
+ */
+function extractCargoPackageSection(tomlText) {
+  const pkgIdx = tomlText.search(/^\[package\]\s*$/m);
+  if (pkgIdx === -1) return null;
+  const afterPkg = tomlText.slice(pkgIdx + "[package]".length);
+  const nextSectionIdx = afterPkg.search(/^\s*\[/m);
+  const rawBody = nextSectionIdx === -1 ? afterPkg : afterPkg.slice(0, nextSectionIdx);
+  return rawBody
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n");
+}
+
+/**
+ * Verifies the licensing boundary between public Waylode Primary (`GitPulse`)
+ * and private Waylode Labs (`GitPulse-labs`).
+ *
+ * - `--mode labs`: fails if root `LICENSE-MIT` or `LICENSE-APACHE` exists, if root `LICENSE`
+ *   declares dual MIT/Apache-2.0 licensing, if `package.json` does not declare `"UNLICENSED"`,
+ *   or if `src-tauri/Cargo.toml` declares `MIT OR Apache-2.0` or omits `publish = false` /
+ *   `license-file = "../LICENSE"`.
+ * - `--mode primary`: fails if proprietary Labs directories (`cloud/`, `src-tauri/src/account/`,
+ *   `src-tauri/src/team/`) exist or if canonical root OSS license files are missing.
+ *
+ * @param {string} repoRoot
+ * @param {Mode} mode
+ * @returns {Row}
+ */
+export function checkLicenseBoundary(repoRoot, mode) {
+  if (mode === "primary") {
+    const reader = "License boundary (Primary OSS)";
+    /** @type {string[]} */
+    const violations = [];
+    for (const rel of PRIMARY_FORBIDDEN_LABS_DIRS) {
+      if (existsSync(path.join(repoRoot, rel))) {
+        violations.push(`proprietary Labs directory present in Primary: ${rel}`);
+      }
+    }
+    for (const rel of PRIMARY_REQUIRED_OSS_LICENSE_FILES) {
+      if (!existsSync(path.join(repoRoot, rel))) {
+        violations.push(`missing canonical OSS license file: ${rel}`);
+      }
+    }
+    if (violations.length > 0) {
+      return { reader, verdict: "stale", detail: violations.join("; ") };
+    }
+    return {
+      reader,
+      verdict: "match",
+      detail: "canonical OSS license files present; proprietary Labs directories absent",
+    };
+  }
+
+  const reader = "License boundary (Labs proprietary)";
+  /** @type {string[]} */
+  const violations = [];
+  for (const rel of LABS_FORBIDDEN_OSS_LICENSE_FILES) {
+    if (existsSync(path.join(repoRoot, rel))) {
+      violations.push(`root OSS license file must be removed: ${rel}`);
+    }
+  }
+
+  const licensePath = path.join(repoRoot, "LICENSE");
+  if (!existsSync(licensePath)) {
+    violations.push("root LICENSE is missing");
+  } else {
+    const licenseText = readFileSync(licensePath, "utf8");
+    if (
+      /\bMIT\s+OR\s+Apache-2\.0\b/i.test(licenseText) ||
+      /dual-licensed under both the MIT License and the Apache License/i.test(licenseText)
+    ) {
+      violations.push("LICENSE declares dual MIT/Apache-2.0 open-source licensing");
+    }
+  }
+
+  const pkgPath = path.join(repoRoot, "package.json");
+  if (!existsSync(pkgPath)) {
+    violations.push("package.json is missing");
+  } else {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      if (typeof pkg?.license !== "string" || /\bMIT\b|\bApache-2\.0\b/i.test(pkg.license) || pkg.license !== "UNLICENSED") {
+        violations.push(`package.json must declare "license": "UNLICENSED" (found ${JSON.stringify(pkg?.license)})`);
+      }
+    } catch (err) {
+      violations.push(`package.json invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const cargoPath = path.join(repoRoot, "src-tauri", "Cargo.toml");
+  if (!existsSync(cargoPath)) {
+    violations.push("src-tauri/Cargo.toml is missing");
+  } else {
+    const pkgBody = extractCargoPackageSection(readFileSync(cargoPath, "utf8"));
+    if (pkgBody === null) {
+      violations.push("src-tauri/Cargo.toml missing [package] section");
+    } else {
+      if (/^\s*license\s*=\s*"[^"]*(?:MIT|Apache-2\.0)[^"]*"/im.test(pkgBody)) {
+        violations.push('src-tauri/Cargo.toml declares MIT/Apache-2.0 license instead of license-file = "../LICENSE"');
+      } else if (/^\s*license\s*=/m.test(pkgBody)) {
+        violations.push('src-tauri/Cargo.toml must use license-file = "../LICENSE" instead of license');
+      }
+      if (!/^\s*license-file\s*=\s*"\.\.\/LICENSE"/m.test(pkgBody)) {
+        violations.push('src-tauri/Cargo.toml missing license-file = "../LICENSE"');
+      }
+      if (!/^\s*publish\s*=\s*false\b/m.test(pkgBody)) {
+        violations.push("src-tauri/Cargo.toml missing publish = false");
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    return { reader, verdict: "stale", detail: violations.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: 'root OSS license files absent; package.json UNLICENSED; Cargo.toml publish=false + license-file="../LICENSE"',
+  };
+}
+
+/**
  * Checks Rust `Tier::as_str` and `RelayCapability` (when present) against
  * `contracts/edition-boundary.schema.json`, including capability-to-tier mappings.
  * @param {string} repoRoot
@@ -643,6 +779,7 @@ export function collect(opts = {}) {
     const rows = [
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
+      checkLicenseBoundary(repoRoot, "primary"),
       checkRelayCapabilityParity(repoRoot),
     ];
     if (explicitSibling || requireSibling) {
@@ -653,6 +790,7 @@ export function collect(opts = {}) {
 
   const rows = [
     checkLocalContractChecksum(repoRoot),
+    checkLicenseBoundary(repoRoot, "labs"),
     checkRelayCapabilityParity(repoRoot),
     checkFeatureSurfaceParity(repoRoot),
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),

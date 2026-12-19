@@ -50,13 +50,16 @@ heavyweight Contributor License Agreement (CLA):
 
 ### Enforcing DCO 1.1 on GitHub
 
-To enforce `Signed-off-by:` automatically on pull requests without blocking
-contributors with legal forms:
+`Signed-off-by:` trailers are enforced automatically on every pull request
+without requiring contributors to sign heavyweight legal forms:
 
-1. Install the [DCO GitHub App](https://github.com/apps/dco) on the public
-   repositories (or add a lightweight workflow step checking every commit in
-   `github.event.pull_request` for a `Signed-off-by:` trailer).
-2. Keep the remediation commands in `CONTRIBUTING.md` (`git commit --amend -s`
+1. The `dco-check` job (`DCO 1.1 Signoff Check`) in `.github/workflows/ci.yml`
+   runs `bun run check:dco` (`scripts/check-dco.mjs`) over every non-merge
+   commit in `BASE..TIP` on `pull_request` events and fails with remediation
+   instructions if any commit lacks a valid `Signed-off-by: Name <email>`
+   trailer. (Installing the [DCO GitHub App](https://github.com/apps/dco) is
+   optional because the native workflow job enforces DCO 1.1 directly.)
+2. Keep the remediation commands in `CONTRIBUTING.md` (`git commit --amend -s --no-edit`
    and `git rebase --signoff main`).
 
 ## 3. Open-Core, Privacy, Cryptography & Trademark Boundaries
@@ -64,11 +67,19 @@ contributors with legal forms:
 - **Code vs. Brand:** Permissive code licenses (`MIT OR Apache-2.0`) do not
   grant trademark rights. Keep [TRADEMARKS.md](../TRADEMARKS.md) explicit about
   both the **Waylode** and historical **`GitPulse`** names and logos.
-- **Public OSS vs. Hosted Relay:** Hosted/commercial relay services (such as
+- **Public OSS vs. Proprietary Labs & Hosted Relay:** Private Waylode Labs
+  (`GitPulse-labs`) carries a proprietary root `LICENSE`, declares
+  `"license": "UNLICENSED"` in `package.json` and `publish = false` /
+  `license-file = "../LICENSE"` in `src-tauri/Cargo.toml`, and removes root
+  `LICENSE-MIT` and `LICENSE-APACHE`. Hosted/commercial relay services (such as
   `gitpulse-relay`, licensed under `FCL-1.0-MIT`) live in separate repositories
   with their own `LICENSE`, `SECURITY.md`, `PRIVACY.md`, and `NOTICE` files.
   Never mix FCL/proprietary files into the public `MIT OR Apache-2.0`
-  repositories.
+  repositories. Both repositories enforce this boundary in CI via
+  `bun run check:edition-parity` (`scripts/check-edition-parity.mjs`), which
+  blocks proprietary Labs directories (`cloud/`, `src-tauri/src/account/`,
+  `src-tauri/src/team/`) in public `GitPulse` and blocks root OSS license
+  files or `"MIT OR Apache-2.0"` manifest metadata in private `GitPulse-labs`.
 - **Privacy & Telemetry Disclosures:** Maintain root [PRIVACY.md](../PRIVACY.md)
   and [TELEMETRY.md](../TELEMETRY.md) accurately scoped to each branch/product
   (`Waylode Primary` on `main` vs. opt-in `Waylode Labs` features).
