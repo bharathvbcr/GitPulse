@@ -1695,7 +1695,8 @@ mod tests {
                     );
                 }
             }
-            ancestry_checks += spawns_named(&repo, "--is-ancestor");
+            ancestry_checks += spawns_named(&repo, "--is-ancestor")
+                + crate::harness::review::contains_checks_in(&repo);
         }
         assert!(carried_answers > 0, "the histories never reused an answer");
         assert!(

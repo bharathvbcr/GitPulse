@@ -51,6 +51,10 @@ function message(error: unknown): string {
 export interface FeatureStore extends Readable<FeatureState> {
   /** Reads Rust's answer and replaces the state (and the cache) with it. */
   load(): Promise<void>;
+  /** Seeds the store from a pre-fetched Rust `FeaturesView` (e.g. `cmd_boot_snapshot`). */
+  hydrate(view: FeaturesView): void;
+  /** Records a non-fatal load error without clearing the cached disabled list. */
+  recordError(error: string): void;
   /** Writes the user's disabled set; resolves false when it was refused. */
   save(disabled: readonly string[]): Promise<boolean>;
   /**
@@ -110,6 +114,12 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
           state.update((current) => ({ ...current, error: message(error) }));
         }
       }),
+    hydrate: (view) => {
+      adopt(view);
+    },
+    recordError: (error) => {
+      state.update((current) => ({ ...current, error }));
+    },
     save: (disabled) => serial(() => saveNow(() => disabled)),
     setFeature: (id, on) =>
       serial(() => saveNow((current) => withFeatureState(current, id, on))),

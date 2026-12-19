@@ -1192,3 +1192,177 @@ fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
     )
     .is_err());
 }
+
+#[test]
+fn dynamic_telemetry_ceilings_admit_50_and_100_sessions_on_high_memory_hosts() {
+    use crate::sysload::{derive_profile, ProfileChoice};
+    use crate::tool_config::{resolve_host_load_sessions, MAX_DYNAMIC_SESSION_REFUSE_AT};
+
+    const GIB: u64 = 1 << 30;
+    let workstation = derive_profile(Reading::Value(64 * GIB), Some(16), ProfileChoice::Auto);
+    let caps = resolve_host_load_sessions(&HostLoadSessions::default(), &workstation);
+    assert_eq!(
+        (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+        (96, MAX_DYNAMIC_SESSION_REFUSE_AT, 64)
+    );
+
+    let clear = clear_report();
+    let elevated = elevated_report();
+    let mut none = false;
+
+    // High-memory workstation admits 50 (no warning) and 100 (warning) sessions,
+    // and still enforces the 128 hard ceiling and the 64 elevated-pressure cap.
+    let at_50 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(50),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect("64 GiB host should admit 50 sessions");
+    assert_eq!(at_50.warning, None);
+
+    let at_100 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(100),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect("64 GiB host should admit 100 sessions");
+    assert!(
+        at_100
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("100 live agent sessions")),
+        "{at_100:?}"
+    );
+
+    let at_128 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(128),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect_err("128 sessions must be refused at the dynamic ceiling");
+    assert_eq!(at_128.verdict.reason, Reason::SessionCap);
+
+    // Under elevated memory pressure, >64 sessions are refused immediately.
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(64),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .is_ok());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(65),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .is_err());
+
+    // Even a 256 GiB / 64-core host is clamped at 128.
+    let huge = derive_profile(Reading::Value(256 * GIB), Some(64), ProfileChoice::Auto);
+    let huge_caps = HostLoadSessions::for_profile(&huge);
+    assert_eq!(huge_caps.refuse_at, MAX_DYNAMIC_SESSION_REFUSE_AT);
+}
+
+#[test]
+fn dynamic_telemetry_ceilings_stay_conservative_on_compact_standard_low_cpu_and_unreadable_hosts() {
+    use crate::sysload::{derive_profile, ProfileChoice};
+    use crate::tool_config::resolve_host_load_sessions;
+
+    const GIB: u64 = 1 << 30;
+    let clear = clear_report();
+    let elevated = elevated_report();
+
+    // Compact 8 GiB laptop: refuse at 16, elevated refuse above 8.
+    let compact = derive_profile(Reading::Value(8 * GIB), Some(8), ProfileChoice::Auto);
+    let compact_caps = HostLoadSessions::for_profile(&compact);
+    assert_eq!(
+        (
+            compact_caps.warn_at,
+            compact_caps.refuse_at,
+            compact_caps.elevated_refuse_above
+        ),
+        (12, 16, 8)
+    );
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(16),
+        &compact_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(9),
+        &compact_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // Standard 16 GiB laptop: refuse at 32, elevated refuse above 16.
+    let standard = derive_profile(Reading::Value(16 * GIB), Some(8), ProfileChoice::Auto);
+    let standard_caps = HostLoadSessions::for_profile(&standard);
+    assert_eq!(
+        (
+            standard_caps.warn_at,
+            standard_caps.refuse_at,
+            standard_caps.elevated_refuse_above
+        ),
+        (24, 32, 16)
+    );
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(50),
+        &standard_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // 64 GiB host with only 4 logical cores is bounded by cores * 8 = 32.
+    let low_cpu = derive_profile(Reading::Value(64 * GIB), Some(4), ProfileChoice::Auto);
+    let low_cpu_caps = HostLoadSessions::for_profile(&low_cpu);
+    assert_eq!(low_cpu_caps.refuse_at, 32);
+
+    // Unreadable physical memory fails closed to conservative default (36 / 48 / 24).
+    let unreadable = derive_profile(
+        Reading::Unavailable(crate::sysload::Why::Failed),
+        Some(16),
+        ProfileChoice::Auto,
+    );
+    let unreadable_caps = HostLoadSessions::for_profile(&unreadable);
+    assert_eq!(unreadable_caps, HostLoadSessions::conservative_fallback());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(48),
+        &unreadable_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // Explicit user override in tools.json takes precedence over host telemetry.
+    let workstation = derive_profile(Reading::Value(64 * GIB), Some(16), ProfileChoice::Auto);
+    let user_override = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 60}));
+    let resolved = resolve_host_load_sessions(&user_override, &workstation);
+    assert_eq!(resolved, user_override);
+}
