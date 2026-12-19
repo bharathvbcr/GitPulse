@@ -5,15 +5,23 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  checkLabsDenylistCoverage,
   checkLocalContractChecksum,
+  checkPrimaryLabsSymbolScan,
   checkPublicBoundaryDenylist,
   checkRelayCapabilityParity,
   checkSharedSvelteParity,
   checkSiblingContractParity,
   collect,
+  computeLabsOnlyPaths,
   parseArgs,
   summarize,
 } from "./check-edition-parity.mjs";
+import {
+  checkoutsPersistingCredentials,
+  hasWorkflowLevelPermissions,
+  unpinnedActions,
+} from "./check-workflows.mjs";
 
 const tempDirs: string[] = [];
 
@@ -201,5 +209,111 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(rustLintStart).toBeGreaterThan(frontendStart);
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("omits nonexistent src-tauri/src/commands/labs.rs and covers previously unprotected Labs paths", () => {
+    const raw = readFileSync(fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url)), "utf8");
+    const doc = JSON.parse(raw) as { denied_paths: string[] };
+    const denied = doc.denied_paths;
+    expect(denied).not.toContain("src-tauri/src/commands/labs.rs");
+    const isCovered = (rel: string) => denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
+    for (const sample of [
+      "crates/waylode-mobile-ssh",
+      "crates/waylode-ptyd-client",
+      "crates/waylode-ptyd-proto",
+      "src-tauri/src/team",
+      "src-tauri/src/vault",
+      "src-tauri/src/commands/vault.rs",
+      "src-tauri/src/commands/mobile_pair.rs",
+      "src-tauri/src/remote/session_relay.rs",
+      "src/lib/team",
+      "src/lib/components/PhonePairingCard.svelte",
+    ]) {
+      expect(isCovered(sample), `expected ${sample} to be covered by denylist`).toBe(true);
+    }
+  });
+
+  it("fails checkPrimaryLabsSymbolScan on leaked Labs crates, Tauri commands, and internal domains while ignoring fixtures", () => {
+    const repo = makeTempDir("primary-sym-");
+    writeFile(repo, "src/lib/app.ts", "export const ok = true;\n");
+    writeFile(repo, "contracts/edition-boundary.schema.json", '{"domain":"relay.waylode.dev"}\n');
+    writeFile(repo, "specs/003-primary-and-labs-editions/spec.md", "cmd_account_status waylode-mobile-ssh\n");
+    writeFile(repo, "src-tauri/src/fixtures/example.rs", 'const _D: &str = "labs.waylode.dev";\n');
+    expect(checkPrimaryLabsSymbolScan(repo).verdict).toBe("match");
+
+    writeFile(repo, "src-tauri/Cargo.toml", '[dependencies]\nwaylode-mobile-ssh = { path = "../crates/waylode-mobile-ssh" }\n');
+    const crateRow = checkPrimaryLabsSymbolScan(repo);
+    expect(crateRow.verdict).toBe("stale");
+    expect(crateRow.detail).toContain("labs-crate");
+
+    writeFile(repo, "src-tauri/Cargo.toml", "[package]\nname = \"waylode\"\n");
+    writeFile(repo, "src/lib/leak.ts", 'invoke("cmd_team_list_spaces");\n');
+    const cmdRow = checkPrimaryLabsSymbolScan(repo);
+    expect(cmdRow.verdict).toBe("stale");
+    expect(cmdRow.detail).toContain("labs-tauri-cmd");
+
+    writeFile(repo, "src/lib/leak.ts", 'export const URL = "https://relay.waylode.dev";\n');
+    const domainRow = checkPrimaryLabsSymbolScan(repo);
+    expect(domainRow.verdict).toBe("stale");
+    expect(domainRow.detail).toContain("labs-domain");
+  });
+
+  it("detects unlisted Labs-only paths and stale denylist entries in checkLabsDenylistCoverage", () => {
+    const primary = makeTempDir("cov-primary-");
+    const labs = makeTempDir("cov-labs-");
+    writeFile(primary, "src/main.ts", "export {};\n");
+    writeFile(labs, "src/main.ts", "export {};\n");
+    writeFile(labs, "cloud/relay.go", "package main\n");
+    writeFile(labs, "src/labs-only.ts", "export {};\n");
+
+    const computed = computeLabsOnlyPaths(labs, primary);
+    expect(computed).toEqual(["cloud", "src/labs-only.ts"]);
+
+    writeFile(
+      labs,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({ schema_version: 1, denied_paths: ["cloud", "src/labs-only.ts", "contracts/public-boundary-denylist.json"] }),
+    );
+    writeFile(primary, "contracts/public-boundary-denylist.json", "{}");
+    // Now contracts/public-boundary-denylist.json is shared -> stale (exists in Primary)
+    expect(checkLabsDenylistCoverage(labs, primary).verdict).toBe("stale");
+
+    // Clean match
+    writeFile(
+      labs,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({ schema_version: 1, denied_paths: ["cloud", "src/labs-only.ts"] }),
+    );
+    expect(checkLabsDenylistCoverage(labs, primary).verdict).toBe("match");
+
+    // Unlisted new Labs-only file causes stale verdict
+    writeFile(labs, "src/unlisted.ts", "export {};\n");
+    const uncoveredRow = checkLabsDenylistCoverage(labs, primary);
+    expect(uncoveredRow.verdict).toBe("stale");
+    expect(uncoveredRow.detail).toContain("src/unlisted.ts");
+  });
+
+  it("wires check:edition-parity -- --mode primary into GitPulse release.yml tests job before build", () => {
+    const release = readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
+    const testsStart = release.indexOf("\n  tests:\n");
+    expect(testsStart).toBeGreaterThan(-1);
+    const brandIdx = release.indexOf("run: bun run check:brand-assets", testsStart);
+    const parityIdx = release.indexOf("run: bun run check:edition-parity -- --mode primary", testsStart);
+    const buildIdx = release.indexOf("run: bun run build", testsStart);
+    expect(brandIdx).toBeGreaterThan(testsStart);
+    expect(parityIdx).toBeGreaterThan(brandIdx);
+    expect(buildIdx).toBeGreaterThan(parityIdx);
+  });
+
+  it("enforces SHA pinning and read-only permissions in secret-scan.yml", () => {
+    const wf = readFileSync(fileURLToPath(new URL("../.github/workflows/secret-scan.yml", import.meta.url)), "utf8");
+    expect(hasWorkflowLevelPermissions(wf)).toBe(true);
+    expect(wf).toMatch(/^permissions:\n  contents: read$/m);
+    expect(unpinnedActions(wf)).toEqual([]);
+    expect(checkoutsPersistingCredentials(wf)).toEqual([]);
+    expect(wf).toContain("pull_request:");
+    expect(wf).toContain("push:");
+    expect(wf).toContain("fetch-depth: 0");
+    expect(wf).toContain("gitleaks/gitleaks-action@");
   });
 });
