@@ -9,6 +9,11 @@ import {
   nextLoadLimit,
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
+import {
+  decodeCommitGraphBinary,
+  getBinaryRowsSignature,
+  isBinaryCommitGraph,
+} from "../graph/binaryGraph";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
@@ -465,6 +470,8 @@ export function graphPayloadSignature(payload: {
 
 /** The part of {@link graphPayloadSignature} that walks the rows. */
 function graphRowsSignature(rows: readonly SignatureRow[]): string {
+  const precomputed = getBinaryRowsSignature(rows);
+  if (precomputed !== null) return precomputed;
   return rows.map(rowSignature).join(";");
 }
 
@@ -969,7 +976,7 @@ export function createGraphStore(
           ? cached.graphToken
           : null;
       try {
-        let pending: Promise<CommitGraphPayload>;
+        let pending: Promise<CommitGraphPayload | ArrayBuffer | Uint8Array>;
         try {
           const invokeArgs: Record<string, unknown> = {
             repoPath,
@@ -985,7 +992,7 @@ export function createGraphStore(
           if (expandedSpanIds.length > 0) {
             invokeArgs.expandedSpanIds = expandedSpanIds;
           }
-          pending = invokeFn<CommitGraphPayload>(
+          pending = invokeFn<CommitGraphPayload | ArrayBuffer | Uint8Array>(
             "cmd_get_commit_graph",
             invokeArgs,
             { signal: controller.signal },
@@ -996,8 +1003,11 @@ export function createGraphStore(
           // only when nobody else waits for it.
           olderLoad?.abort();
         }
-        const payload = await pending;
+        const rawPayload = await pending;
         if (!isCurrent(repoPath, token)) return;
+        const payload = isBinaryCommitGraph(rawPayload)
+          ? decodeCommitGraphBinary(rawPayload)
+          : rawPayload;
         decodeCounters.answers += 1;
         decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
         decodeCounters.refsDecoded += payload.refs?.length ?? 0;

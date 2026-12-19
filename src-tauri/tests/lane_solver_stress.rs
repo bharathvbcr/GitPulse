@@ -87,7 +87,7 @@ fn linear_100k_rows_solve_on_one_lane_in_linear_time() {
         })
         .collect();
     let rows = timed("linear 100k", Duration::from_secs(10), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     assert_eq!(rows.len(), N);
     assert!(
@@ -128,7 +128,7 @@ fn merge_heavy_100k_rows_stay_narrow_and_fast() {
     commits.push(make_commit("root".to_string(), vec![]));
 
     let rows = timed("merge-heavy 100k", Duration::from_secs(15), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     assert_eq!(rows.len(), commits.len());
     assert_basic_row_sanity(&rows);
@@ -139,7 +139,7 @@ fn merge_heavy_100k_rows_stay_narrow_and_fast() {
     );
 
     // Determinism at scale.
-    let again = LaneSolver::new(12).solve(&commits);
+    let again = LaneSolver::new(12).solve(commits.to_vec());
     assert_eq!(rows, again, "100k-row solve is nondeterministic");
 }
 
@@ -154,7 +154,7 @@ fn octopus_500_parents_allocates_500_distinct_columns() {
     commits.push(make_commit("root".to_string(), vec![]));
 
     let rows = timed("octopus 500", Duration::from_secs(5), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     assert_basic_row_sanity(&rows);
     let lanes: HashSet<u32> = rows[1..=P].iter().map(|r| r.lane).collect();
@@ -185,7 +185,7 @@ fn reservation_spanning_50k_rows_is_active_the_whole_way() {
     commits.push(make_commit("far".to_string(), vec![]));
 
     let rows = timed("50k-span reservation", Duration::from_secs(10), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     let far = rows.last().expect("far row");
     assert_eq!(far.id, "far");
@@ -212,7 +212,7 @@ fn duplicate_id_storm_is_deterministic_and_bounded() {
         .map(|_| make_commit("dup".to_string(), vec!["dup".to_string()]))
         .collect();
     let rows = timed("duplicate-id storm", Duration::from_secs(5), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     assert_eq!(rows.len(), N);
     assert_basic_row_sanity(&rows);
@@ -232,7 +232,7 @@ fn duplicate_id_storm_is_deterministic_and_bounded() {
         rows[1..].iter().all(|r| r.lane != 0),
         "a storm row was drawn on the mainline column"
     );
-    let again = LaneSolver::new(12).solve(&commits);
+    let again = LaneSolver::new(12).solve(commits.to_vec());
     assert_eq!(rows, again);
 }
 
@@ -248,7 +248,7 @@ fn empty_parent_storm_never_allocates_columns() {
         })
         .collect();
     let rows = timed("empty-parent storm", Duration::from_secs(5), || {
-        LaneSolver::new(12).solve(&commits)
+        LaneSolver::new(12).solve(commits.to_vec())
     });
     assert_basic_row_sanity(&rows);
     for row in &rows {
@@ -287,7 +287,7 @@ fn fifty_in_flight_closes_hold_their_columns_against_churn() {
     }
     commits.push(make_commit("base".to_string(), vec![]));
 
-    let rows = LaneSolver::new(12).solve(&commits);
+    let rows = LaneSolver::new(12).solve(commits.to_vec());
     assert_basic_row_sanity(&rows);
     let base_idx = rows.len() - 1;
 

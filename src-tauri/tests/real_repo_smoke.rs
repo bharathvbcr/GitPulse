@@ -504,7 +504,7 @@ fn real_repository_mainline_is_one_straight_rail() {
         !resolved.hint.branch_tips.is_empty(),
         "smoke repo {repo} has no default-branch tip to pin — the check did not run"
     );
-    let rows = LaneSolver::new(12).solve_with_mainline(&commits, &resolved.hint);
+    let rows = LaneSolver::new(12).solve_with_mainline(commits.to_vec(), &resolved.hint);
     check_stable_column_invariants(&commits, &rows);
     check_mainline_invariants(&commits, &rows, &resolved.hint);
 
@@ -531,7 +531,7 @@ fn real_repository_mainline_is_one_straight_rail() {
 
     for window in [1, 2, 10, 127, 300, 1000] {
         let cut: Vec<RawCommitNode> = commits.iter().take(window).cloned().collect();
-        let rows = LaneSolver::new(12).solve_with_mainline(&cut, &resolved.hint);
+        let rows = LaneSolver::new(12).solve_with_mainline(cut.to_vec(), &resolved.hint);
         check_stable_column_invariants(&cut, &rows);
         check_mainline_invariants(&cut, &rows, &resolved.hint);
     }
@@ -573,14 +573,14 @@ fn real_repository_history_solves_clean() {
         !commits.is_empty(),
         "smoke repo {repo} produced no history — the check did not run"
     );
-    let rows = LaneSolver::new(12).solve(&commits);
+    let rows = LaneSolver::new(12).solve(commits.to_vec());
     check_stable_column_invariants(&commits, &rows);
 
     // Windowed loads must also hold: truncation turns tail parents into
     // dangling stubs, never into edges pointing at wrong rows.
     for window in [1, 2, 10, 127, 1000] {
         let cut: Vec<RawCommitNode> = commits.iter().take(window).cloned().collect();
-        let rows = LaneSolver::new(12).solve(&cut);
+        let rows = LaneSolver::new(12).solve(cut.to_vec());
         check_stable_column_invariants(&cut, &rows);
     }
 }

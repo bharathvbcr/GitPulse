@@ -361,8 +361,8 @@ fn coarsened_randomized_dags_satisfy_all_invariants_and_round_trip() {
         }
 
         // Solve and check all 4 LaneSolver invariants + determinism.
-        let rows = LaneSolver::new(12).solve_with_mainline(&coarsened.commits, &hint);
-        let rows_again = LaneSolver::new(12).solve_with_mainline(&coarsened.commits, &hint);
+        let rows = LaneSolver::new(12).solve_with_mainline(coarsened.commits.clone(), &hint);
+        let rows_again = LaneSolver::new(12).solve_with_mainline(coarsened.commits.clone(), &hint);
         assert_eq!(
             rows, rows_again,
             "seed={seed}: lane solve is nondeterministic"
@@ -384,8 +384,9 @@ fn coarsened_randomized_dags_satisfy_all_invariants_and_round_trip() {
             "seed={seed}: expanding all spans left {} spans collapsed",
             expanded.collapsed_spans
         );
-        let expanded_rows = LaneSolver::new(12).solve_with_mainline(&expanded.commits, &hint);
-        let baseline_rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+        let expanded_rows =
+            LaneSolver::new(12).solve_with_mainline(expanded.commits.clone(), &hint);
+        let baseline_rows = LaneSolver::new(12).solve_with_mainline(commits.clone(), &hint);
         assert_eq!(
             expanded_rows, baseline_rows,
             "seed={seed}: expanding all supernodes diverged from uncoarsened solve"
