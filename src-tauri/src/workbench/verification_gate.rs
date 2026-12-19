@@ -284,22 +284,38 @@ fn trees_match(checkout: &Path, candidate_commit: &str, record: &Record) -> Resu
     Ok(claimant_tree == record_tree)
 }
 
-/// The local checkout a repository identity (`local:<git dir>`) names, when it
-/// is a directory on this machine.
+/// The local checkout a repository identity (`local:<git dir>` or portable
+/// `repo:<id>`) names, when it is a directory on this machine.
 pub(crate) fn checkout_of(repository_identity: &str) -> Option<String> {
-    let git_dir = Path::new(repository_identity.strip_prefix("local:")?);
-    // By path component, not text: the identity spells a Windows checkout
-    // `\\?\C:\...\.git`, with a backslash before `.git`.
-    let checkout = match git_dir.file_name() {
-        Some(name) if name == ".git" => git_dir
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())?,
-        _ => git_dir,
-    };
-    if !checkout.is_dir() {
-        return None;
+    if let Some(raw_git_dir) = repository_identity.strip_prefix("local:") {
+        let git_dir = Path::new(raw_git_dir);
+        // By path component, not text: the identity spells a Windows checkout
+        // `\\?\C:\...\.git`, with a backslash before `.git`.
+        let checkout = match git_dir.file_name() {
+            Some(name) if name == ".git" => git_dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())?,
+            _ => git_dir,
+        };
+        if !checkout.is_dir() {
+            return None;
+        }
+        return checkout.to_str().map(str::to_owned);
     }
-    checkout.to_str().map(str::to_owned)
+    if repository_identity.starts_with("repo:") {
+        for checkout in crate::repository_trust::approved_checkouts() {
+            if crate::portable_repo_id::read_for_checkout(&checkout).as_deref()
+                == Some(repository_identity)
+            {
+                return checkout.to_str().map(str::to_owned);
+            }
+        }
+        if let Some(checkout) = crate::portable_repo_id::known_checkout_for_id(repository_identity)
+        {
+            return checkout.to_str().map(str::to_owned);
+        }
+    }
+    None
 }
 
 /// Whether `commit` is the tip of, or an ancestor of, the default branch of the
