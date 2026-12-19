@@ -215,7 +215,6 @@
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
-  import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
@@ -1240,6 +1239,7 @@
           if (outcome.ok) return;
           if (record.taskRunId) {
             try {
+              const { openTaskForRun } = await import("./lib/workbench/taskOpen");
               await openTaskForRun(record.taskRunId);
               return;
             } catch {
@@ -1254,6 +1254,7 @@
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
         try {
+          const { openTaskForRun } = await import("./lib/workbench/taskOpen");
           await openTaskForRun(runId);
           return;
         } catch {
