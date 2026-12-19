@@ -54,10 +54,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// How many worktrees collision detection will porcelain-scan. Aligned with
-/// [`MAX_SNAPSHOT_WORKTREES`] and `worktree::MAX_DIRTY_SCANS` so multi-agent
-/// repos with several dozen worktrees scan completely without partial tails.
-pub(crate) const MAX_COLLISION_SCANS: usize = 64;
+/// How many worktrees collision detection will porcelain-scan by default
+/// (configurable via `fleet_limits.max_collision_scans`). Aligned with
+/// [`MAX_SNAPSHOT_WORKTREES`] and `worktree::MAX_DIRTY_SCANS` so 50- and
+/// 100-branch agent fleets scan completely without partial tails.
+pub(crate) const MAX_COLLISION_SCANS: usize = 128;
 /// How many overlapping-file rows the payload keeps.
 pub(crate) const MAX_COLLISION_ITEMS: usize = 256;
 /// The per-worktree path cap must not be the thing that starves the
@@ -67,8 +68,9 @@ pub(crate) const MAX_COLLISION_ITEMS: usize = 256;
 const _: () = assert!(worktree::MAX_CHANGED_PATHS >= MAX_COLLISION_ITEMS);
 /// How many changed files `active_changes` ships.
 const MAX_ACTIVE_FILES: usize = 200;
-/// How many worktree summaries the snapshot lists.
-const MAX_SNAPSHOT_WORKTREES: usize = 64;
+/// How many worktree summaries the snapshot lists by default (configurable
+/// via `fleet_limits.max_snapshot_worktrees`).
+pub(crate) const MAX_SNAPSHOT_WORKTREES: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorktreeSummary {
@@ -555,6 +557,18 @@ pub struct ChangeContext {
     /// be read or was never consulted.
     #[serde(default)]
     pub ledger_freshness: crate::ledger::Freshness,
+    /// Bounded DevMap blast impact summary for this worktree's dirty or branch
+    /// changes. `None` when `impact_ok` is false (store absent, unindexed, or
+    /// probe failure).
+    #[serde(default)]
+    pub impact: Option<crate::codeintel::ChangeImpactSummary>,
+    /// Whether the DevMap blast impact probe ran against a readable code graph.
+    /// False leaves `impact` as `None` with `impact_error` explaining why,
+    /// rather than reading as "zero impact".
+    #[serde(default)]
+    pub impact_ok: bool,
+    #[serde(default)]
+    pub impact_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1128,14 +1142,22 @@ pub(crate) const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
 /// Work view does: worktrees, agent sessions, dirty files, collisions, ledger
 /// and code graph. Individual facets fail independently.
 pub fn snapshot(repo_path: &str) -> InsightsSnapshot {
-    snapshot_within(repo_path, SNAPSHOT_DEADLINE, MAX_SNAPSHOT_WORKTREES)
+    snapshot_within(
+        repo_path,
+        SNAPSHOT_DEADLINE,
+        crate::tool_config::fleet_limits().max_snapshot_worktrees,
+    )
 }
 
 /// [`snapshot`] bounded by `deadline` instead of [`SNAPSHOT_DEADLINE`], for a
 /// caller whose own budget is shorter (such as `SessionStart` after waiting on
 /// a slow app).
 pub(crate) fn snapshot_bounded(repo_path: &str, deadline: Duration) -> InsightsSnapshot {
-    snapshot_within(repo_path, deadline, MAX_SNAPSHOT_WORKTREES)
+    snapshot_within(
+        repo_path,
+        deadline,
+        crate::tool_config::fleet_limits().max_snapshot_worktrees,
+    )
 }
 
 /// [`snapshot`] with the deadline and the worktree cap as arguments, so both
@@ -2143,7 +2165,7 @@ fn collision_from_list_reading(
     type Read = PathsRead;
     let mut scans: Vec<(&WorktreeInfo, Option<Read>)> = Vec::new();
     let mut pending: Vec<usize> = Vec::new();
-    let mut fresh_reads_left = MAX_COLLISION_SCANS;
+    let mut fresh_reads_left = crate::tool_config::fleet_limits().max_collision_scans;
     let mut over_the_cap = 0usize;
     let mut cut_off = 0usize;
     let mut missing_worktrees: Vec<String> = Vec::new();
@@ -2426,11 +2448,12 @@ pub fn dirty_elsewhere(repo_path: &str) -> DirtyElsewhere {
         .filter(|w| !w.is_bare && !same_path(&w.path, repo_path))
         .partition(|w| !matches!(w.status_read, StatusRead::Missing));
     let missing_worktrees: Vec<String> = gone.into_iter().map(|w| w.path.clone()).collect();
-    let unscanned = others.len().saturating_sub(MAX_COLLISION_SCANS);
+    let max_collision_scans = crate::tool_config::fleet_limits().max_collision_scans;
+    let unscanned = others.len().saturating_sub(max_collision_scans);
     let caller = CallerScope::capture();
     let worktrees: Vec<DirtyElsewhereWorktree> = others
         .into_iter()
-        .take(MAX_COLLISION_SCANS)
+        .take(max_collision_scans)
         .collect::<Vec<_>>()
         .into_par_iter()
         .map(|wt| {
@@ -2742,10 +2765,13 @@ fn unresolved_context(repo_path: &str, requested: &str, error: String) -> Change
         collisions: empty_collisions(error.clone()),
         operation: None,
         operation_ok: false,
-        operation_error: error,
+        operation_error: error.clone(),
         ledger_freshness: crate::ledger::Freshness::unavailable(
             "the repository was not resolved, so the ledger was not read",
         ),
+        impact: None,
+        impact_ok: false,
+        impact_error: error,
     }
 }
 
@@ -2864,6 +2890,17 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
             Err(error) => (String::new(), false, error.to_string()),
         };
 
+    // The family was resolved above, so the target needs no second proof.
+    let changes = changes_in(repo_path, &target, None);
+    let (impact, impact_ok, impact_error) = match crate::codeintel::change_context_impact(
+        &target,
+        &changes,
+        worktree.branch.as_deref(),
+    ) {
+        Ok(summary) => (Some(summary), true, String::new()),
+        Err(error) => (None, false, error),
+    };
+
     ChangeContext {
         repo_path: repo_path.to_string(),
         worktree,
@@ -2872,13 +2909,15 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
         task_id,
         task_ok,
         task_error,
-        // The family was resolved above, so the target needs no second proof.
-        changes: changes_in(repo_path, &target, None),
+        changes,
         collisions,
         operation,
         operation_ok,
         operation_error,
         ledger_freshness: ledger_freshness(repo_path),
+        impact,
+        impact_ok,
+        impact_error,
     }
 }
 
@@ -5666,6 +5705,58 @@ mod tests {
         assert_eq!(unread.collisions.scanned_worktrees, 0);
         assert!(!unread.worktree_error.is_empty());
         assert!(!unread.collisions.error.is_empty());
+        assert!(!unread.impact_ok, "{unread:?}");
+        assert!(unread.impact.is_none());
+        assert!(!unread.impact_error.is_empty());
+    }
+
+    #[test]
+    fn change_context_is_fail_open_when_devmap_store_is_absent() {
+        let main = init_repo();
+        let ctx = change_context(main.path().to_str().unwrap(), None);
+        assert!(ctx.worktree_ok, "{ctx:?}");
+        assert!(ctx.changes.ok, "{:?}", ctx.changes);
+        assert!(ctx.collisions.ok, "{:?}", ctx.collisions);
+        assert!(ctx.task_ok, "{}", ctx.task_error);
+        assert!(ctx.operation_ok, "{}", ctx.operation_error);
+        assert!(!ctx.impact_ok, "unindexed repo must report impact_ok=false");
+        assert!(ctx.impact.is_none());
+        assert!(!ctx.impact_error.is_empty());
+    }
+
+    #[test]
+    fn change_context_populates_bounded_impact_when_store_is_available() {
+        let (dir, _c1, c2) = crate::codeintel::blast::tests::indexed_blast_fixture();
+        let repo_str = dir.path().to_str().unwrap();
+
+        // Dirty an indexed file in the working tree so the working-tree impact path runs.
+        std::fs::write(
+            dir.path().join("src/callee.rs"),
+            "pub fn callee() -> i32 {\n    99\n}\n",
+        )
+        .unwrap();
+
+        let ctx = change_context(repo_str, None);
+        assert!(ctx.worktree_ok, "{}", ctx.worktree_error);
+        assert!(ctx.changes.ok, "{}", ctx.changes.error);
+        assert!(ctx.impact_ok, "impact_error: {}", ctx.impact_error);
+        let impact = ctx.impact.as_ref().expect("impact summary present");
+        assert_eq!(impact.indexed_head.as_deref(), Some(c2.as_str()));
+        assert!(impact.impacted_files_count > 0, "{impact:?}");
+        assert!(
+            impact
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller.rs::caller"),
+            "expected src/caller.rs::caller in impact: {impact:?}"
+        );
+        assert!(
+            impact
+                .affected_tests
+                .iter()
+                .any(|t| t.path == "tests/caller_test.rs"),
+            "expected tests/caller_test.rs in affected_tests: {impact:?}"
+        );
     }
 
     #[test]
@@ -6937,6 +7028,49 @@ mod tests {
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");
         assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
+    }
+
+    #[test]
+    fn hundred_branch_fleet_fits_within_collision_and_snapshot_caps() {
+        const { assert!(MAX_COLLISION_SCANS >= 100) };
+        const { assert!(MAX_SNAPSHOT_WORKTREES >= 100) };
+        let list: Vec<WorktreeInfo> = (0..100)
+            .map(|i| WorktreeInfo {
+                path: format!("/tmp/synthetic-wt-{i:03}"),
+                name: format!("wt-{i:03}"),
+                head: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                branch: Some(format!("feat/lane-{i:03}")),
+                is_bare: false,
+                is_detached: false,
+                is_main: i == 0,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: Some(0),
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: StatusRead::Read {
+                    paths: Vec::new(),
+                    truncated: false,
+                },
+            })
+            .collect();
+        let clock = ScanDeadline::after(Instant::now(), Duration::from_secs(10));
+        let observation = live_sessions::Observation::default();
+        let derived = derive_facets(
+            "/tmp/synthetic-wt-000",
+            &clock,
+            crate::tool_config::fleet_limits().max_snapshot_worktrees,
+            &observation,
+            &Ok(list),
+            false,
+        );
+        assert!(derived.worktrees.ok, "{:?}", derived.worktrees);
+        assert!(!derived.worktrees.truncated);
+        assert_eq!(derived.worktrees.items.len(), 100);
+        assert!(derived.collisions.ok, "{:?}", derived.collisions);
+        assert_eq!(derived.collisions.unscanned_worktrees, 0);
     }
 }
 

@@ -155,7 +155,7 @@ describe("only real keys can be bound", () => {
   });
 
   it("accepts the supported keys with a modifier", () => {
-    for (const chord of ["⌘J", "⌘7", "⌘F1", "⌘F24", "⌘ArrowUp", "Ctrl+ArrowLeft", "⌘Enter", "⌘Tab", "⌘Space", "⌘Backspace", "⌘Delete", "⌘Home", "⌘End", "⌘PageUp", "⌘PageDown", "⌘.", "⌘[", "⌘]", "⌘;", "⌘'", "⌘\\", "⌥-", "⌥="]) {
+    for (const chord of ["⌘J", "⌘7", "⌘F1", "⌘F24", "⌘ArrowUp", "Ctrl+ArrowLeft", "⌥Enter", "⌘Tab", "⌘Space", "⌥Backspace", "⌘Delete", "⌘Home", "⌘End", "⌘PageUp", "⌘PageDown", "⌘.", "⌥[", "⌥]", "⌘;", "⌘'", "⌘\\", "⌥-", "⌥="]) {
       const verdict = judge("zen.toggle", chord);
       expect(verdict.ok, chord).toBe(true);
     }
