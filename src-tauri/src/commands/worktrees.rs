@@ -2162,7 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_to_true_and_allows_opt_out() {
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
         let dir = tempfile::tempdir().expect("temp repo");
         let repo = dir.path();
         crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
@@ -2178,12 +2178,12 @@ mod tests {
 
         crate::test_support::git_in(
             repo,
-            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
+            &["checkout", "-q", "-b", "lane/default-verify", &base_oid],
         );
-        std::fs::write(repo.join("u.txt"), "u\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "u.txt"]);
-        crate::test_support::git_in(repo, &["commit", "-q", "-m", "lane u"]);
-        let oid_u = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        std::fs::write(repo.join("feat.txt"), "feature\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "feat.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
             .trim()
             .to_string();
@@ -2191,16 +2191,16 @@ mod tests {
         crate::test_support::trust_repo(repo);
 
         let workbench = crate::workbench::WorkbenchState::default();
-        // Default verify_in_scratch: None must default to true and fail closed
-        // when the repo has no CI steps configured.
+        // Omitting verify_in_scratch (None) must default to true and fail closed
+        // on a repository with no CI manifests.
         let default_res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
             Some("main"),
             &[WorktreeMergeBatchLane {
                 worktree_path: None,
-                branch: "lane/unverified".to_string(),
-                source_oid: Some(oid_u.clone()),
+                branch: "lane/default-verify".to_string(),
+                source_oid: Some(source_oid.clone()),
                 squash: Some(true),
                 commit_message: None,
                 hot_files: None,
@@ -2209,10 +2209,11 @@ mod tests {
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
-        .expect("default batch land returns outcome");
+        .expect("batch call returns isolated outcomes");
+        assert_eq!(default_res.outcomes.len(), 1);
         assert!(
             !default_res.outcomes[0].ok,
-            "verify_in_scratch: None must fail closed when no CI steps exist: {:?}",
+            "default verify_in_scratch=true must fail closed without CI manifests: {:?}",
             default_res.outcomes[0]
         );
         assert_eq!(
@@ -2222,15 +2223,15 @@ mod tests {
             base_oid
         );
 
-        // Explicit verify_in_scratch: Some(false) opts out and lands cleanly.
+        // Explicit verify_in_scratch: Some(false) must opt out and land cleanly.
         let opt_out_res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
             Some("main"),
             &[WorktreeMergeBatchLane {
                 worktree_path: None,
-                branch: "lane/unverified".to_string(),
-                source_oid: Some(oid_u),
+                branch: "lane/default-verify".to_string(),
+                source_oid: Some(source_oid),
                 squash: Some(true),
                 commit_message: None,
                 hot_files: None,
@@ -2239,10 +2240,11 @@ mod tests {
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
-        .expect("opt-out batch land");
+        .expect("explicit opt-out lands");
+        assert_eq!(opt_out_res.outcomes.len(), 1);
         assert!(
             opt_out_res.outcomes[0].ok,
-            "explicit verify_in_scratch: Some(false) must allow unverified landing: {:?}",
+            "explicit verify_in_scratch=false must land: {:?}",
             opt_out_res.outcomes[0]
         );
     }

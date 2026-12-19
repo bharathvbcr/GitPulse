@@ -370,6 +370,10 @@ pub struct Response<T> {
     /// cases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_files: Option<Vec<String>>,
+    /// Per-file unreachable entries carrying calibrated confidence and parent
+    /// dead-cluster id. Filtered identically to [`Self::unreachable_files`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files_detailed: Option<Vec<devmap_analyze::UnreachableFileEntry>>,
     /// Production code files with no inbound production wiring evidence.
     ///
     /// Populated by `dead_symbols` from the persisted `UnwiredScan`. `None`
@@ -816,8 +820,17 @@ pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UnwiredReport {
     pub paths: Vec<String>,
+    /// Per-file unwired candidates with calibrated confidence and provenance.
+    #[serde(default)]
+    pub candidates: Vec<devmap_analyze::UnwiredCandidate>,
+    /// Number of unwired candidates shown after scope filtering and capping.
+    #[serde(default)]
+    pub shown: usize,
     /// Total unwired candidates in the generation before any path scope filter.
     pub total: usize,
+    /// Whether `total` exceeds `shown`.
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub excluded_coverage_loss: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1085,6 +1098,9 @@ pub struct UnsampledBlastWalk {
     /// `TRAVERSAL_MAX_NODES`, `starts_dropped`), partial unmatched targets,
     /// coverage gaps, unresolved namesakes, and failed parses.
     pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats for this walk (depth stops, walk caps,
+    /// coverage gaps, failed parses, and unresolved attribution).
+    pub honesty: crate::honesty::HonestySummary,
 }
 
 /// One matched definition, with its source and both call-graph directions.

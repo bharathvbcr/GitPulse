@@ -317,6 +317,9 @@ pub struct LandTelemetry {
     /// Binary bisection depth at which this submission was isolated/landed
     /// (`0` when landed in the initial full batch without bisection).
     pub bisection_depth: usize,
+    /// Number of binary bisection splits performed before this submission
+    /// resolved (`0` when the initial batch succeeded without bisection).
+    pub bisection_steps: usize,
     /// Number of speculative merge-train hits reused for this submission's batch.
     pub speculative_train_hits: usize,
     /// Number of speculative merge-train invalidations incurred before this
@@ -1365,6 +1368,7 @@ impl LandQueueRegistry {
                                 completed_early: true,
                                 solo_fallback: false,
                                 bisection_depth: 0,
+                                bisection_steps: 0,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations: 0,
                                 plan_batch_index: None,
@@ -1393,6 +1397,7 @@ impl LandQueueRegistry {
                                     completed_early: false,
                                     solo_fallback: false,
                                     bisection_depth: 0,
+                                    bisection_steps: 0,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations: 0,
                                     plan_batch_index: None,
@@ -1455,6 +1460,7 @@ impl LandQueueRegistry {
                                     completed_early: false,
                                     solo_fallback: false,
                                     bisection_depth: 0,
+                                    bisection_steps: 0,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations: 0,
                                     plan_batch_index: None,
@@ -1544,6 +1550,7 @@ impl LandQueueRegistry {
         let mut auto_resolved_attempted: HashSet<usize> = HashSet::new();
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
+        let mut bisection_steps = 0usize;
         let mut spawned_spec: Option<(
             Arc<AtomicBool>,
             String,
@@ -1742,6 +1749,7 @@ impl LandQueueRegistry {
                                 completed_early: true,
                                 solo_fallback: sub.from_hook_rejection,
                                 bisection_depth: sub.bisection_depth,
+                                bisection_steps,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations,
                                 plan_batch_index: meta.batch_index,
@@ -1772,6 +1780,7 @@ impl LandQueueRegistry {
                                     completed_early: false,
                                     solo_fallback: sub.from_hook_rejection,
                                     bisection_depth: sub.bisection_depth,
+                                    bisection_steps,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations,
                                     plan_batch_index: meta.batch_index,
@@ -1911,6 +1920,7 @@ impl LandQueueRegistry {
                                 sub.from_hook_rejection,
                                 true,
                                 &lane_plan_meta,
+                                &mut bisection_steps,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -1962,6 +1972,7 @@ impl LandQueueRegistry {
                             sub.from_hook_rejection,
                             true,
                             &lane_plan_meta,
+                            &mut bisection_steps,
                             &mut final_outcomes,
                             &mut pending,
                         );
@@ -2018,6 +2029,7 @@ impl LandQueueRegistry {
                                     completed_early: false,
                                     solo_fallback: sub.from_hook_rejection,
                                     bisection_depth: sub.bisection_depth,
+                                    bisection_steps,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations,
                                     plan_batch_index: meta.batch_index,
@@ -2079,6 +2091,7 @@ impl LandQueueRegistry {
                                                 completed_early: false,
                                                 solo_fallback: sub.from_hook_rejection,
                                                 bisection_depth: sub.bisection_depth,
+                                                bisection_steps,
                                                 speculative_train_hits: speculative_hits,
                                                 train_invalidations,
                                                 plan_batch_index: meta.batch_index,
@@ -2121,6 +2134,7 @@ impl LandQueueRegistry {
                             true,
                             allow_bisect,
                             &lane_plan_meta,
+                            &mut bisection_steps,
                             &mut final_outcomes,
                             &mut pending,
                         );
@@ -2142,6 +2156,7 @@ impl LandQueueRegistry {
                             sub.from_hook_rejection,
                             true,
                             &lane_plan_meta,
+                            &mut bisection_steps,
                             &mut final_outcomes,
                             &mut pending,
                         );
@@ -3277,6 +3292,7 @@ fn bisect_or_fail_sub_batch(
     mark_hook_rejection: bool,
     allow_bisect: bool,
     lane_plan_meta: &[LandPlanMeta],
+    bisection_steps: &mut usize,
     final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
     pending: &mut VecDeque<SubBatch>,
 ) {
@@ -3307,6 +3323,7 @@ fn bisect_or_fail_sub_batch(
                         completed_early: false,
                         solo_fallback: sub.from_hook_rejection,
                         bisection_depth: sub.bisection_depth,
+                        bisection_steps: *bisection_steps,
                         speculative_train_hits: speculative_hits,
                         train_invalidations,
                         plan_batch_index: meta.batch_index,
@@ -3329,6 +3346,7 @@ fn bisect_or_fail_sub_batch(
     }
 
     if allow_bisect && members.len() > 1 {
+        *bisection_steps += 1;
         let mid = members.len() / 2;
         let left = members[..mid].to_vec();
         let right = members[mid..].to_vec();
