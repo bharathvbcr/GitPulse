@@ -8,3 +8,8 @@
 
 pub mod bench;
 pub mod lappi_settings;
+#[cfg(feature = "waylode-backend")]
+pub mod waylode_backend;
+
+#[cfg(feature = "waylode-backend")]
+pub use waylode_backend::WaylodeLappiBackend;

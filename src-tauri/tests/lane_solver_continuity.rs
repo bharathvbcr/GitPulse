@@ -9,7 +9,9 @@ mod common;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
-use waylode_lib::commands::{cmd_get_commit_graph, graph_window_cache_stats, CommitGraphPayload};
+use waylode_lib::commands::{
+    cmd_get_commit_graph, decode_commit_graph_payload, graph_window_cache_stats, CommitGraphPayload,
+};
 use waylode_lib::graph::{LaneHint, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow};
 use waylode_lib::procguard::LockedSpawn;
 
@@ -69,7 +71,7 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
         branch_tips: vec!["m2".to_string()],
         fallback_tip: None,
     };
-    let initial = LaneSolver::new(12).solve_with_mainline(&base_commits, &mainline);
+    let initial = LaneSolver::new(12).solve_with_mainline(base_commits.clone(), &mainline);
     let hints = hints_from(&initial);
 
     // 1. New commit appended on main: every surviving commit stays put.
@@ -80,7 +82,7 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
         fallback_tip: None,
     };
     let solved_main =
-        LaneSolver::new(12).solve_with_hints(&after_main_commit, &mainline_next, &hints);
+        LaneSolver::new(12).solve_with_hints(after_main_commit, &mainline_next, &hints);
     assert_eq!(
         count_moved_nodes(&initial, &solved_main),
         0,
@@ -90,7 +92,7 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
     // 2. Brand new branch `fc` introduced ABOVE `fa` and `fb`:
     // Without hints, `fc` takes col 1 and cascade-displaces both `fa` and `fb`.
     // With `solve_with_hints`, `fa` and `fb` keep their exact columns and colors.
-    let mut with_new_branch = vec![
+    let with_new_branch = vec![
         make_commit("fc1", vec!["m0"]),
         make_commit("m2", vec!["m1"]),
         make_commit("fa2", vec!["fa1"]),
@@ -100,12 +102,12 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
         make_commit("m1", vec!["m0"]),
         make_commit("m0", vec![]),
     ];
-    let stateless = LaneSolver::new(12).solve_with_mainline(&with_new_branch, &mainline);
+    let stateless = LaneSolver::new(12).solve_with_mainline(with_new_branch.clone(), &mainline);
     assert!(
         count_moved_nodes(&initial, &stateless) > 0,
         "stateless baseline should displace existing branches when a new branch appears above them"
     );
-    let hinted = LaneSolver::new(12).solve_with_hints(&with_new_branch, &mainline, &hints);
+    let hinted = LaneSolver::new(12).solve_with_hints(with_new_branch, &mainline, &hints);
     assert_eq!(
         count_moved_nodes(&initial, &hinted),
         0,
@@ -114,10 +116,9 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
 
     // 3. New commit appended on `feature_a`: `fa3` inherits `fa2`'s column and
     // color, and 0 surviving nodes move.
-    with_new_branch.remove(0);
     let mut after_fa_commit = vec![make_commit("fa3", vec!["fa2"])];
     after_fa_commit.extend(base_commits);
-    let solved_fa = LaneSolver::new(12).solve_with_hints(&after_fa_commit, &mainline, &hints);
+    let solved_fa = LaneSolver::new(12).solve_with_hints(after_fa_commit, &mainline, &hints);
     assert_eq!(
         count_moved_nodes(&initial, &solved_fa),
         0,
@@ -153,7 +154,7 @@ fn git_with_date(cwd: &Path, args: &[&str], date: &str) {
 
 fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPayload {
     common::unmetered_spawns();
-    tauri::async_runtime::block_on(cmd_get_commit_graph(
+    let response = tauri::async_runtime::block_on(cmd_get_commit_graph(
         path.to_string(),
         max,
         None,
@@ -165,7 +166,16 @@ fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPaylo
         None,
         None,
     ))
-    .expect("cmd_get_commit_graph")
+    .expect("cmd_get_commit_graph");
+    let body = tauri::ipc::IpcResponse::body(response).expect("ipc response body");
+    match body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+            decode_commit_graph_payload(&bytes).expect("decode binary commit graph response")
+        }
+        tauri::ipc::InvokeResponseBody::Json(text) => {
+            decode_commit_graph_payload(text.as_bytes()).expect("decode commit graph response")
+        }
+    }
 }
 
 #[test]

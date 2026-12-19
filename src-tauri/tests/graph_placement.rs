@@ -7,7 +7,9 @@ mod common;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
-use waylode_lib::commands::{cmd_get_commit_graph, CommitGraphPayload};
+use waylode_lib::commands::{
+    cmd_get_commit_graph, decode_commit_graph_payload, CommitGraphPayload,
+};
 use waylode_lib::graph::{LaneHint, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow};
 use waylode_lib::procguard::LockedSpawn;
 
@@ -173,8 +175,8 @@ fn multi_branch_crossing_fixture() -> Vec<RawCommitNode> {
 #[test]
 fn explicit_row_col_non_overlap_and_deterministic_output() {
     let commits = multi_branch_crossing_fixture();
-    let rows_a = LaneSolver::new(12).solve(&commits);
-    let rows_b = LaneSolver::new(12).solve(&commits);
+    let rows_a = LaneSolver::new(12).solve(commits.clone());
+    let rows_b = LaneSolver::new(12).solve(commits.clone());
 
     assert_no_cell_collisions(&rows_a);
     assert_eq!(rows_a, rows_b, "solver output must be deterministic");
@@ -192,7 +194,7 @@ fn explicit_row_col_non_overlap_and_deterministic_output() {
             )
         })
         .collect();
-    let rows_c = LaneSolver::new(12).solve_with_hints(&commits, &MainlineHint::default(), &hints);
+    let rows_c = LaneSolver::new(12).solve_with_hints(commits, &MainlineHint::default(), &hints);
     assert_no_cell_collisions(&rows_c);
     assert_eq!(rows_a, rows_c, "self-hinted solve must preserve layout");
 }
@@ -200,7 +202,7 @@ fn explicit_row_col_non_overlap_and_deterministic_output() {
 #[test]
 fn crossing_aware_allocation_reduces_crossings_while_preserving_optimal_width() {
     let commits = multi_branch_crossing_fixture();
-    let rows = LaneSolver::new(12).solve(&commits);
+    let rows = LaneSolver::new(12).solve(commits);
     assert_no_cell_collisions(&rows);
 
     let side = rows
@@ -251,7 +253,7 @@ fn git_with_date(cwd: &Path, args: &[&str], date: &str) {
 
 fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPayload {
     common::unmetered_spawns();
-    tauri::async_runtime::block_on(cmd_get_commit_graph(
+    let response = tauri::async_runtime::block_on(cmd_get_commit_graph(
         path.to_string(),
         max,
         None,
@@ -263,7 +265,16 @@ fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPaylo
         None,
         None,
     ))
-    .expect("cmd_get_commit_graph")
+    .expect("cmd_get_commit_graph");
+    let body = tauri::ipc::IpcResponse::body(response).expect("ipc response body");
+    match body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+            decode_commit_graph_payload(&bytes).expect("decode binary commit graph response")
+        }
+        tauri::ipc::InvokeResponseBody::Json(text) => {
+            decode_commit_graph_payload(text.as_bytes()).expect("decode commit graph response")
+        }
+    }
 }
 
 fn assert_walk_parity(label: &str, incremental: &CommitGraphPayload, cold: &CommitGraphPayload) {

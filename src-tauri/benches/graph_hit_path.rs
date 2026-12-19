@@ -129,7 +129,7 @@ fn call(
                 .to_string(),
         ),
     };
-    let payload = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
+    let response = tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
         path.to_string(),
         window,
         None,
@@ -142,29 +142,39 @@ fn call(
         None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
-    let wire = serde_json::to_vec(&payload).expect("serialize").len();
+    let body = tauri::ipc::IpcResponse::body(response)
+        .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
+    let raw_bytes = match &body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+    };
+    let wire = raw_bytes.len();
+    let decoded = waylode_lib::graph::decode_graph_binary(raw_bytes)
+        .unwrap_or_else(|error| panic!("decode_graph_binary failed: {error}"));
     if !strict {
-        return (payload.graph_token, wire);
+        return (decoded.meta.graph_token, wire);
     }
     match arm {
         Arm::NewHit => {
-            assert!(payload.unchanged, "the token should have named the state");
-            assert!(payload.rows.is_empty());
+            assert!(
+                decoded.meta.unchanged,
+                "the token should have named the state"
+            );
+            assert_eq!(decoded.row_count, 0);
         }
         Arm::Old | Arm::NewStale | Arm::NewSpliced => {
-            assert!(!payload.unchanged);
+            assert!(!decoded.meta.unchanged);
             assert_eq!(
-                payload.rows.len(),
-                window,
+                decoded.row_count, window,
                 "a short page would time a partial answer"
             );
             assert!(
-                payload.graph_token.is_some(),
+                decoded.meta.graph_token.is_some(),
                 "no token issued: the stamp was unsettled, so this sample is not the path measured"
             );
         }
     }
-    (payload.graph_token, wire)
+    (decoded.meta.graph_token, wire)
 }
 
 fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> usize {
@@ -472,9 +482,19 @@ fn main() {
 
         // Measure crossings and nodes moved on a single-commit ref move.
         let (old_crossings, old_moved, spliced_crossings, spliced_moved) = {
+            let decode_resp = |resp: tauri::ipc::Response| {
+                let body = tauri::ipc::IpcResponse::body(resp)
+                    .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
+                let raw_bytes = match &body {
+                    tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+                    tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+                };
+                waylode_lib::commands::decode_commit_graph_payload(raw_bytes)
+                    .unwrap_or_else(|error| panic!("decode_commit_graph_payload failed: {error}"))
+            };
             let dest = temp.path().join(format!("metrics-{commits}"));
             let path = clone_repo(&source, &dest);
-            let before =
+            let before = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
                     path.clone(),
                     window,
@@ -487,11 +507,12 @@ fn main() {
                     None,
                     None,
                 ))
-                .expect("before load");
+                .expect("before load"),
+            );
             let token = before.graph_token.clone();
             git(&dest, &["commit", "--allow-empty", "-q", "-m", "one more"]);
             std::thread::sleep(Duration::from_secs(4));
-            let after_old =
+            let after_old = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
                     path.clone(),
                     window,
@@ -504,12 +525,14 @@ fn main() {
                     None,
                     None,
                 ))
-                .expect("after old");
-            let after_spliced =
+                .expect("after old"),
+            );
+            let after_spliced = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
                     path, window, None, None, None, None, None, token, None, None,
                 ))
-                .expect("after spliced");
+                .expect("after spliced"),
+            );
             let _ = std::fs::remove_dir_all(&dest);
             (
                 count_horizontal_crossings(&after_old.rows),

@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 pub const HEADING_LABEL: &str = "Lappi";
 pub const ASK_TOGGLE_LABEL: &str = "Ask Lappi on ambiguous commit types";
 pub const ASK_TOGGLE_DESCRIPTION: &str = "Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit.";
+pub const PR_TRIAGE_TOGGLE_LABEL: &str = "Ask Lappi on PR triage";
+pub const PR_TRIAGE_TOGGLE_DESCRIPTION: &str = "Off by default. Sends a bounded, redacted local PR triage summary to the local Lappi process over the local socket when you run PR triage. Advisory only — deterministic local triage always runs without it.";
 pub const RECORD_TOGGLE_LABEL: &str = "Record Lappi caller data (local only)";
 pub const RECORD_TOGGLE_DESCRIPTION: &str = "Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — in Lappi's held-out folder on this computer. Nothing is uploaded.";
 pub const COLLECT_FORCED_OFF_NOTICE: &str = "LAPPI_COLLECT=0 is set, so nothing is recorded.";
@@ -51,7 +53,11 @@ pub fn bind_keys(cx: &mut App) {
 /// Persisted Lappi switches — mirrors `crate::tool_config::LappiSettings`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LappiSettings {
+    #[serde(default)]
     pub ask_on_ambiguous_commit_type: bool,
+    #[serde(default)]
+    pub ask_on_pr_triage: bool,
+    #[serde(default)]
     pub record_caller_data: bool,
 }
 
@@ -71,6 +77,8 @@ pub struct LappiViewState {
     pub settings: LappiSettings,
     pub collect_forced_off: bool,
     pub socket: Option<String>,
+    #[serde(default)]
+    pub socket_available: bool,
     pub store: Option<StoreStatus>,
     pub transport_supported: bool,
 }
@@ -81,6 +89,7 @@ impl Default for LappiViewState {
             settings: LappiSettings::default(),
             collect_forced_off: false,
             socket: None,
+            socket_available: false,
             store: None,
             transport_supported: cfg!(unix),
         }
@@ -97,6 +106,37 @@ pub trait LappiBackend: Send + Sync + 'static {
 
     /// Persists updated switches and returns the refreshed view snapshot.
     fn save(&self, settings: LappiSettings) -> Result<LappiViewState, String>;
+}
+
+/// Production closure-backed [`LappiBackend`] adapter for host applications.
+///
+/// Lets a desktop host bind `LappiSettingsView` directly to `tool_config` and
+/// live `lappi::view()` store status without coupling this crate to `src-tauri`.
+pub struct HostLappiBackend {
+    loader: Arc<dyn Fn() -> Result<LappiViewState, String> + Send + Sync>,
+    saver: Arc<dyn Fn(LappiSettings) -> Result<LappiViewState, String> + Send + Sync>,
+}
+
+impl HostLappiBackend {
+    pub fn new(
+        loader: impl Fn() -> Result<LappiViewState, String> + Send + Sync + 'static,
+        saver: impl Fn(LappiSettings) -> Result<LappiViewState, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            loader: Arc::new(loader),
+            saver: Arc::new(saver),
+        }
+    }
+}
+
+impl LappiBackend for HostLappiBackend {
+    fn load(&self) -> Result<LappiViewState, String> {
+        (self.loader)()
+    }
+
+    fn save(&self, settings: LappiSettings) -> Result<LappiViewState, String> {
+        (self.saver)(settings)
+    }
 }
 
 /// Deterministic in-memory backend for unit tests, benchmarks, and previews.
@@ -185,7 +225,20 @@ impl LappiBackend for InMemoryLappiBackend {
 pub enum FocusedControl {
     AskToggle,
     RecordToggle,
+    PrTriageToggle,
     RetryButton,
+}
+
+/// Formats the local socket availability line.
+pub fn format_socket_status(state: &LappiViewState) -> String {
+    if !state.transport_supported {
+        return "Local Unix socket is not supported on this platform.".to_string();
+    }
+    match state.socket.as_deref().filter(|s| !s.is_empty()) {
+        Some(path) if state.socket_available => format!("Local socket available: {path}"),
+        Some(path) => format!("Local socket not running: {path}"),
+        None => "Local socket path is not configured.".to_string(),
+    }
 }
 
 /// Formats the optional store-status line identically to `LappiSettings.svelte`.
@@ -214,6 +267,7 @@ pub struct LappiSettingsView {
     focus_handle: FocusHandle,
     ask_focus_handle: FocusHandle,
     record_focus_handle: FocusHandle,
+    pr_triage_focus_handle: FocusHandle,
     retry_focus_handle: FocusHandle,
 }
 
@@ -231,6 +285,7 @@ impl LappiSettingsView {
             focus_handle: cx.focus_handle(),
             ask_focus_handle: cx.focus_handle(),
             record_focus_handle: cx.focus_handle(),
+            pr_triage_focus_handle: cx.focus_handle(),
             retry_focus_handle: cx.focus_handle(),
         };
         view.request_initial_load(cx);
@@ -305,6 +360,13 @@ impl LappiSettingsView {
         self.save_settings(next, cx);
     }
 
+    /// Toggles `ask_on_pr_triage`.
+    pub fn toggle_pr_triage(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.state.settings;
+        next.ask_on_pr_triage = !next.ask_on_pr_triage;
+        self.save_settings(next, cx);
+    }
+
     /// Returns the current immutable view state.
     pub fn state(&self) -> &LappiViewState {
         &self.state
@@ -334,6 +396,7 @@ impl LappiSettingsView {
         match control {
             FocusedControl::AskToggle => &self.ask_focus_handle,
             FocusedControl::RecordToggle => &self.record_focus_handle,
+            FocusedControl::PrTriageToggle => &self.pr_triage_focus_handle,
             FocusedControl::RetryButton => &self.retry_focus_handle,
         }
     }
@@ -345,6 +408,8 @@ impl LappiSettingsView {
             FocusedControl::AskToggle
         } else if self.record_focus_handle.is_focused(window) {
             FocusedControl::RecordToggle
+        } else if self.pr_triage_focus_handle.is_focused(window) {
+            FocusedControl::PrTriageToggle
         } else if self.error.is_some() && self.retry_focus_handle.is_focused(window) {
             FocusedControl::RetryButton
         } else {
@@ -353,7 +418,11 @@ impl LappiSettingsView {
     }
 
     fn focus_order(&self) -> Vec<FocusedControl> {
-        let mut order = vec![FocusedControl::AskToggle, FocusedControl::RecordToggle];
+        let mut order = vec![
+            FocusedControl::AskToggle,
+            FocusedControl::RecordToggle,
+            FocusedControl::PrTriageToggle,
+        ];
         if self.error.is_some() {
             order.push(FocusedControl::RetryButton);
         }
@@ -393,6 +462,7 @@ impl LappiSettingsView {
         match active {
             FocusedControl::AskToggle => self.toggle_ask(cx),
             FocusedControl::RecordToggle => self.toggle_record(cx),
+            FocusedControl::PrTriageToggle => self.toggle_pr_triage(cx),
             FocusedControl::RetryButton => {
                 self.reload(cx);
                 if self.error.is_none() {
@@ -434,6 +504,14 @@ impl LappiSettingsView {
                 self.toggle_record(cx);
                 if self.error.is_none() && retry_had_focus {
                     let handle = self.record_focus_handle.clone();
+                    window.focus(&handle, cx);
+                }
+            }
+            FocusedControl::PrTriageToggle => {
+                self.focused_control = control;
+                self.toggle_pr_triage(cx);
+                if self.error.is_none() && retry_had_focus {
+                    let handle = self.pr_triage_focus_handle.clone();
                     window.focus(&handle, cx);
                 }
             }
@@ -505,6 +583,7 @@ impl LappiSettingsView {
                 match control {
                     FocusedControl::AskToggle => this.toggle_ask(cx),
                     FocusedControl::RecordToggle => this.toggle_record(cx),
+                    FocusedControl::PrTriageToggle => this.toggle_pr_triage(cx),
                     FocusedControl::RetryButton => this.reload(cx),
                 }
             }))
@@ -608,7 +687,27 @@ impl Render for LappiSettingsView {
                 FocusedControl::RecordToggle,
                 window,
                 cx,
+            ))
+            .child(self.render_switch_row(
+                "lappi-toggle-pr-triage",
+                PR_TRIAGE_TOGGLE_LABEL,
+                PR_TRIAGE_TOGGLE_DESCRIPTION,
+                self.state.settings.ask_on_pr_triage,
+                FocusedControl::PrTriageToggle,
+                window,
+                cx,
             ));
+
+        let socket_text = SharedString::from(format_socket_status(&self.state));
+        root = root.child(
+            div()
+                .id("lappi-socket-status")
+                .role(Role::Status)
+                .aria_label(socket_text.clone())
+                .text_xs()
+                .text_color(rgb(0x9aa0b2))
+                .child(socket_text),
+        );
 
         if self.state.collect_forced_off {
             root = root.child(
@@ -710,6 +809,7 @@ mod tests {
             settings: LappiSettings::default(),
             collect_forced_off: false,
             socket: Some("/tmp/lappi.sock".to_string()),
+            socket_available: true,
             store: Some(StoreStatus {
                 dir: "/tmp/heldout".to_string(),
                 written: 4,
@@ -877,6 +977,7 @@ mod tests {
         vcx.update(|window, cx| {
             focus.dispatch_action(&FocusNext, window, cx);
             focus.dispatch_action(&FocusNext, window, cx);
+            focus.dispatch_action(&FocusNext, window, cx);
         });
         view.read_with(&vcx, |v, _| {
             assert_eq!(v.focused_control(), FocusedControl::RetryButton);
@@ -899,6 +1000,7 @@ mod tests {
         let mut state = supported_state();
         state.settings = LappiSettings {
             ask_on_ambiguous_commit_type: true,
+            ask_on_pr_triage: false,
             record_caller_data: true,
         };
         let backend = Arc::new(InMemoryLappiBackend::new(state));
@@ -1056,5 +1158,35 @@ mod tests {
             assert!(v.state().settings.record_caller_data);
             assert_eq!(v.focused_control(), FocusedControl::RecordToggle);
         });
+    }
+
+    #[test]
+    fn host_lappi_backend_bridges_production_callbacks_and_socket_status() {
+        let stored = Arc::new(Mutex::new(supported_state()));
+        let stored_load = stored.clone();
+        let stored_save = stored.clone();
+        let backend = HostLappiBackend::new(
+            move || Ok(stored_load.lock().expect("lock").clone()),
+            move |next| {
+                let mut guard = stored_save.lock().expect("lock");
+                guard.settings = next;
+                Ok(guard.clone())
+            },
+        );
+        let initial = backend.load().expect("load");
+        assert!(!initial.settings.ask_on_pr_triage);
+        assert_eq!(
+            format_socket_status(&initial),
+            "Local socket available: /tmp/lappi.sock"
+        );
+
+        let updated = backend
+            .save(LappiSettings {
+                ask_on_ambiguous_commit_type: false,
+                ask_on_pr_triage: true,
+                record_caller_data: false,
+            })
+            .expect("save");
+        assert!(updated.settings.ask_on_pr_triage);
     }
 }
