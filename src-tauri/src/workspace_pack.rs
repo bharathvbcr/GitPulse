@@ -277,6 +277,9 @@ fn set_writable_if_exists(path: &Path) {
     {
         if let Ok(meta) = fs::metadata(path) {
             let mut perms = meta.permissions();
+            // On non-Unix platforms (Windows) `set_readonly(false)` only clears
+            // the read-only attribute; Unix permissions are handled above.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(path, perms);
         }
