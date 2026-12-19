@@ -4,6 +4,7 @@ pub mod budget;
 pub mod campaign_formal;
 pub mod churn_store;
 pub mod commit_signature;
+pub mod conflict_resolver;
 pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
@@ -12,7 +13,9 @@ pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
-pub mod gix_pool;
+pub(crate) mod gix_diff_stat;
+pub(crate) mod gix_pool;
+pub(crate) mod gix_refs;
 pub mod gix_status;
 pub mod handoff;
 pub mod land_proposals;
@@ -33,6 +36,8 @@ pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]
 pub mod research_patch_fusion;
+#[cfg(feature = "research-push-watchdog")]
+pub mod research_push_watchdog;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
@@ -74,10 +79,12 @@ pub use git_reader::{
     PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
-    GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
+    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
 };
-pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
+pub use provenance::{
+    write_session_note, ProvenanceFreshness, SessionEpisodeNote, VerificationNote,
+};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
 pub use repo_op::{OperationAction, OperationKind, RepoOperation};
 pub use stash::{StashAction, StashEntry};

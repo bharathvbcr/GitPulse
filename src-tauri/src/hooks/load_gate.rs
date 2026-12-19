@@ -191,7 +191,7 @@ pub(super) struct LeaseFacts {
 fn live_lease_facts(input: &HookInput, availability: &Availability) -> LeaseFacts {
     use crate::sysload::lease::{self, capacity, Dir, Load, Own};
     let settings = crate::tool_config::host_load_leases();
-    let config = crate::tool_config::default_config_dir();
+    let config = crate::path_layout::state_dir();
     let on = settings.mode == crate::tool_config::LeaseMode::On;
     if !on {
         return LeaseFacts::default();
@@ -347,7 +347,7 @@ impl DiskFacts {
 /// The one line the SessionStart brief carries about host load, read from the
 /// published snapshot: never a sample of the host.
 pub(super) fn brief_line_live() -> String {
-    let Some(dir) = crate::tool_config::default_config_dir() else {
+    let Some(dir) = crate::path_layout::state_dir() else {
         return "host load: UNKNOWN (there is no per-user config directory)".into();
     };
     let path = dir.join(crate::sysload::SNAPSHOT_FILE_NAME);
@@ -488,7 +488,7 @@ fn relief_live() -> ReliefOutcome {
 /// The app's held verdict as a reader may act on it, read from the published
 /// snapshot: what the command gate and the lease wrapper both ask.
 pub(super) fn availability_live() -> Availability {
-    match crate::tool_config::default_config_dir() {
+    match crate::path_layout::state_dir() {
         None => {
             Availability::Unavailable("there is no per-user config directory (HOME unset)".into())
         }

@@ -719,12 +719,18 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
         field(key, value.as_bytes());
     }
 
-    let replace = if let Some(text) =
-        crate::engine::gix_pool::for_each_ref_name_oid(repo, &["refs/replace/"]).ok()?
-    {
-        text
-    } else {
-        ref_cache::git_text(
+    let replace = match crate::engine::gix_refs::for_each_ref_oids(repo, &["refs/replace/"]) {
+        Ok(crate::engine::gix_refs::GixRead::Value(rows)) => {
+            let mut out = String::new();
+            for (name, oid) in rows {
+                out.push_str(&name);
+                out.push('\0');
+                out.push_str(&oid);
+                out.push('\n');
+            }
+            out
+        }
+        Ok(crate::engine::gix_refs::GixRead::Fallback(_)) => ref_cache::git_text(
             repo,
             &["refs/replace"],
             &[
@@ -733,7 +739,8 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
                 "refs/replace/",
             ],
         )
-        .ok()?
+        .ok()?,
+        Err(_) => return None,
     };
     field("replace", replace.as_bytes());
 

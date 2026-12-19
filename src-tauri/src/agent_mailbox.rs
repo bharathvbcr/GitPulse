@@ -869,9 +869,9 @@ impl Mailbox {
     /// The mailbox beside the notification socket, in GitPulse's configuration
     /// directory.
     pub(crate) fn at_default() -> Result<Self, MailboxError> {
-        crate::tool_config::default_config_dir()
-            .map(|dir| Self {
-                root: dir.join("agent-mailbox"),
+        crate::path_layout::resolve_state_entry("agent-mailbox")
+            .map(|root| Self {
+                root,
                 ledger: None,
                 verifier: None,
                 query_broker_socket: true,
