@@ -305,7 +305,7 @@
     if (info.hasActiveTab) {
       return "border-accent/35 bg-accent/10 text-accent font-medium";
     }
-    return "border-edge bg-surface/70 text-textSecondary hover:border-accent/35 hover:bg-surfaceHover hover:text-textPrimary";
+    return "border-edge bg-surface/70 text-textMuted hover:border-accent/35 hover:bg-surfaceHover hover:text-textPrimary";
   }
 
   let unusedRecents = $derived(

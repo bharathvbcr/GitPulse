@@ -1106,7 +1106,7 @@
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
-    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
+    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edgeSoft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
       {#if dirtyQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">

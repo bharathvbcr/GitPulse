@@ -330,7 +330,7 @@
           $previewSummary.unavailableFiles > 0 ||
           $previewSummary.brokenCallerTotal > 0
             ? 'text-warn'
-            : 'text-textSecondary'}"
+            : 'text-textMuted'}"
         >
           {$previewSummary.headline}
         </p>
@@ -357,7 +357,7 @@
                     : 'bg-warn'}"
                 aria-hidden="true"
               ></span>
-              <span class="min-w-0 shrink truncate font-mono text-textSecondary">
+              <span class="min-w-0 shrink truncate font-mono text-textMuted">
                 {formatPathParts(file.file_path).name}
               </span>
               <span
@@ -386,7 +386,7 @@
                 <li
                   class="rounded bg-surface px-1.5 py-1 font-mono text-micro leading-relaxed text-textMuted"
                 >
-                  <div class="truncate text-textSecondary" title={file.file_path}>
+                  <div class="truncate text-textMuted" title={file.file_path}>
                     {file.file_path}
                   </div>
                   <div>
