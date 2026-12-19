@@ -414,6 +414,7 @@
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { askConfirm } from "../stores/modalStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
@@ -1720,8 +1721,27 @@
     "diff.prev_hunk",
     "diff.stage_line",
     "diff.unstage_line",
+    "git.stage_file",
+    "git.unstage_file",
+    "git.stage_hunk",
+    "git.unstage_hunk",
+    "git.discard_changes",
     "code.goto_definition",
   ]);
+
+  async function discardSelectedFile() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || stagingBlocked) return;
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard changes",
+      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
+      confirmLabel: "Discard changes",
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(path, target);
+    reportFailure(outcome, "Couldn't discard the changes");
+  }
 
   function runDiffKeyAction(action: string): boolean {
     switch (action) {
@@ -1746,6 +1766,26 @@
         if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "git.stage_file":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void toggleSelectedFileStaged();
+        return true;
+      case "git.unstage_file":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void toggleSelectedFileStaged();
+        return true;
+      case "git.stage_hunk":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || !currentHunk) return false;
+        void stageHunk(currentHunk.index);
+        return true;
+      case "git.unstage_hunk":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !currentHunk) return false;
+        void stageHunk(currentHunk.index);
+        return true;
+      case "git.discard_changes":
+        if (!isWorkingTreeFile || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        void discardSelectedFile();
         return true;
       case "code.goto_definition": {
         const ident = activeDiffIdentifier();
