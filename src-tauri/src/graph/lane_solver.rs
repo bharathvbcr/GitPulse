@@ -61,6 +61,11 @@ pub struct VisualCommitRow {
     /// existed deserializable.
     #[serde(default)]
     pub is_mainline: bool,
+    /// Present only on virtualized summary rows representing a collapsed
+    /// linear chain of unlabelled commits. Omitted on normal commit rows so
+    /// standard rows carry zero extra serialized bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_run: Option<crate::graph::collapse::CollapsedLinearRun>,
 }
 
 /// The column the mainline is pinned to for the whole window.
@@ -663,6 +668,7 @@ impl LaneSolver {
                 is_merge: commit.parent_ids.len() > 1,
                 is_root: commit.parent_ids.is_empty(),
                 is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                collapsed_run: None,
             });
         }
 

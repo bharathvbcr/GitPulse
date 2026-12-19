@@ -1,18 +1,25 @@
+pub mod collapse;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
+pub use collapse::{
+    collapse_linear_runs, CollapsedHistory, CollapsedLinearRun, LinearRunCollapseOptions,
+    DEFAULT_COLLAPSE_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
+};
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
     MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
 };
 pub use ref_scope::{
-    decoration_patterns, hidden_ref_namespaces, hidden_ref_warning, history_rev_args, is_named_ref,
-    HiddenHistory, RefScope,
+    bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,
+    history_rev_args, is_named_ref, HiddenHistory, RefScope, RefScopeBounds,
+    AUTO_BOUNDED_REF_THRESHOLD, DEFAULT_REF_CAP,
 };
 pub use refs::{
-    list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing, REFS_OTHER_CAP,
+    list_ref_decorations, list_ref_decorations_with_bounds, probe_hidden_history, RefDecoration,
+    RefKind, RefListing, REFS_OTHER_CAP,
 };
 pub use simplify::{
     simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,

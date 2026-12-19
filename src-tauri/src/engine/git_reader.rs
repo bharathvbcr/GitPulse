@@ -996,6 +996,23 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        Self::read_commit_history_paged_with_refs(
+            repo_path, skip, max_count, revision, path, scope, None,
+        )
+    }
+
+    /// Reads one page of history, optionally walking an explicit bounded ref
+    /// list (`walk_refs`) derived by [`crate::graph::list_ref_decorations_with_bounds`]
+    /// so the walk set and decoration set are guaranteed to match.
+    pub fn read_commit_history_paged_with_refs(
+        repo_path: &str,
+        skip: usize,
+        max_count: usize,
+        revision: Option<&str>,
+        path: Option<&str>,
+        scope: RefScope,
+        walk_refs: Option<&[String]>,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
@@ -1038,6 +1055,7 @@ impl GitReader {
                 revision,
                 spec.as_deref(),
                 scope,
+                walk_refs,
                 &run,
             )?
         } else {
@@ -1071,6 +1089,7 @@ impl GitReader {
                     revision,
                     spec.as_deref(),
                     scope,
+                    walk_refs,
                     &run,
                 )?;
                 let ended = rows.len() < wire;
@@ -1092,6 +1111,7 @@ impl GitReader {
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
@@ -1099,9 +1119,10 @@ impl GitReader {
         revision: Option<&str>,
         spec: Option<&str>,
         scope: RefScope,
+        walk_refs: Option<&[String]>,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let argv = history_log_args(skip, count, revision, spec, scope, walk_refs)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1117,7 +1138,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, scope, walk_refs)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -5641,6 +5662,7 @@ fn history_log_args(
     revision: Option<&str>,
     spec: Option<&str>,
     scope: RefScope,
+    walk_refs: Option<&[String]>,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
     if spec.is_some() {
@@ -5672,6 +5694,15 @@ fn history_log_args(
     if let Some(rev) = revision {
         validate_ref_name(rev)?;
         args.push(rev.to_string());
+    } else if let Some(explicit_refs) = walk_refs {
+        // Bounded ref-scope mode: walk the exact refs kept by
+        // `list_ref_decorations_with_bounds` (plus HEAD with `--ignore-missing`
+        // for unborn HEAD tolerance), guaranteeing zero unlabeled lanes.
+        args.push("--ignore-missing".to_string());
+        for r in explicit_refs {
+            validate_ref_name(r)?;
+            args.push(r.clone());
+        }
     } else {
         // NOT `--all`. `--all` walks every namespace under `refs/` —
         // including agent turn checkpoints, prefetch mirrors and CI pull
