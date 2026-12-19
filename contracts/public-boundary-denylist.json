@@ -236,7 +236,6 @@
     "src-tauri/src/github/pr_gate.rs",
     "src-tauri/src/harness/budget_rpc.rs",
     "src-tauri/src/harness/policy_bundles.rs",
-    "src-tauri/src/headless_credentials.rs",
     "src-tauri/src/hooks/ops",
     "src-tauri/src/hooks/pr_mutation_guard.rs",
     "src-tauri/src/hooks/skill.rs",

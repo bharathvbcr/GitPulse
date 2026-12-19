@@ -3681,6 +3681,14 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
+    ("waylode_pr_list", &[Insights]),
+    ("waylode_pr_view", &[Insights]),
+    ("waylode_pr_checks", &[Insights]),
+    ("waylode_pr_preflight", &[Insights]),
+    ("waylode_pr_order", &[Insights]),
+    ("waylode_pr_create", &[Worktrees]),
+    ("waylode_pr_review", &[Worktrees]),
+    ("waylode_pr_merge", &[Worktrees]),
     ("waylode_awake_session", &[Awake]),
 ];
 

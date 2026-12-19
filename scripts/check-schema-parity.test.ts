@@ -16,6 +16,7 @@ import {
   jarvisPin,
   judge,
   localChecksumsRow,
+  manifestFormatsRow,
   manviPin,
   parseArgs,
   pinReading,
@@ -477,7 +478,7 @@ describe("GITPULSE_VENDOR_GIT_TIMEOUT_MS", () => {
 
 describe("parseArgs", () => {
   it("accepts the documented flags and refuses anything else", () => {
-    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({ app: "/x/Waylode.app", timeoutMs: 500, json: true });
+    expect(parseArgs(["--json", "--app", "/x/Waylode.app", "--timeout", "500"])).toEqual({ app: "/x/Waylode.app", timeoutMs: 500, json: true, sourceOnly: false });
     expect(parseArgs(["--timeout", "0"])).toHaveProperty("error");
     expect(parseArgs(["--bogus"])).toHaveProperty("error");
   });
@@ -672,6 +673,109 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("v1.json full format vector and --source-only mode", () => {
+  function writeFullTree(root: string, prefix: string, overrides: Record<string, string | number> = {}) {
+    const vals = {
+      current_schema_version: 45,
+      min_reader_schema_version: 30,
+      extraction_schema_version: "143",
+      code_graph_schema_version: 2,
+      resolution_reuse_epoch: "33",
+      stack_lease_format: 2,
+      host_contract_version: 3,
+      csr_graph_version: 2,
+      schema_version: 11,
+      workbench_schema: 19,
+      ...overrides,
+    };
+    const files: Record<string, string> = {
+      "devmap-store/src/schema.rs": `pub const CURRENT_SCHEMA_VERSION: i32 = ${vals.current_schema_version};\npub const MIN_READER_SCHEMA_VERSION: i32 = ${vals.min_reader_schema_version};\n`,
+      "devmap-extract/src/cache.rs": `pub const EXTRACTION_SCHEMA_VERSION: &str = "${vals.extraction_schema_version}";\n`,
+      "devmap-query/src/code_graph.rs": `pub const CODE_GRAPH_SCHEMA_VERSION: u32 = ${vals.code_graph_schema_version};\n`,
+      "devmap-resolve/src/resolver/resolve_all.rs": `pub const RESOLUTION_REUSE_EPOCH: &str = "${vals.resolution_reuse_epoch}";\n`,
+      "devmap-query/src/stacked.rs": `pub const STACK_FORMAT_VERSION: u32 = ${vals.stack_lease_format};\n`,
+      "devmap-query/src/contract.rs": `pub const HOST_CONTRACT_VERSION: u32 = ${vals.host_contract_version};\n`,
+      "devmap-store/src/csr/graph.rs": `pub const DC_GRAPH_VERSION: u32 = ${vals.csr_graph_version};\n`,
+      "dc-store/src/lib.rs": `pub const SCHEMA_VERSION: u32 = ${vals.schema_version};\n`,
+      "dc-store/src/workbench/mod.rs": `pub const WORKBENCH_SCHEMA: i64 = ${vals.workbench_schema};\n`,
+    };
+    for (const [rel, text] of Object.entries(files)) {
+      const full = path.join(root, prefix, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, text);
+    }
+  }
+
+  function writeV1Manifest(devcouncil: string, doc: Record<string, unknown>) {
+    const full = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
+    mkdirSync(path.dirname(full), { recursive: true });
+    writeFileSync(full, JSON.stringify(doc, null, 2));
+  }
+
+  const baseManifest = {
+    devmap_store: { current_schema_version: 45, min_reader_schema_version: 30 },
+    devmap_formats: {
+      extraction_schema_version: "143",
+      code_graph_schema_version: 2,
+      resolution_reuse_epoch: "33",
+      stack_lease_format: 2,
+      host_contract_version: 3,
+      csr_graph_version: 2,
+    },
+    dc_store: { schema_version: 11, workbench_schema: 19 },
+  };
+
+  it("matches when all 10 v1.json format keys agree between DevCouncil and Waylode vendored crates", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"));
+    writeV1Manifest(dc, baseManifest);
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("csr_graph_version=2");
+    expect(row.detail).toContain("resolution_reuse_epoch=33");
+  });
+
+  it("flags csr_graph_version and resolution_reuse_epoch drift as stale", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-drift-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-drift-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"), { csr_graph_version: 1, resolution_reuse_epoch: "32" });
+    writeV1Manifest(dc, baseManifest);
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("csr_graph_version");
+    expect(row.detail).toContain("resolution_reuse_epoch");
+  });
+
+  it("flags unmapped v1.json keys as unverifiable rather than ignoring them", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-unmapped-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-unmapped-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"));
+    writeV1Manifest(dc, {
+      ...baseManifest,
+      devmap_formats: { ...baseManifest.devmap_formats, future_format_version: 1 },
+    });
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("unmapped v1.json key devmap_formats.future_format_version");
+  });
+
+  it("parses --source-only flag in parseArgs", () => {
+    const parsed = parseArgs(["--source-only", "--json"]);
+    expect("error" in parsed).toBe(false);
+    if (!("error" in parsed)) {
+      expect(parsed.sourceOnly).toBe(true);
+      expect(parsed.json).toBe(true);
+    }
+  });
 });
 
 describe("pinnedContractRow and localChecksumsRow", () => {
