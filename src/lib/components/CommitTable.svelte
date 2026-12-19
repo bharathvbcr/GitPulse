@@ -204,7 +204,7 @@
   // stable columns (the solver's interval allocation keeps width equal to
   // peak concurrent occupancy), so the gutter genuinely reaches every
   // branch — transient holes included — and never shifts under a hover.
-  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows));
+  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, $graphStore.maxLane));
   let graphLayout = $derived(
     resolveGraphLayout({
       measuredLaneWidth: laneAreaWidth,
@@ -332,7 +332,7 @@
 
   let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
 
-  let totalCommits = $derived(filteredRows.length);
+  let totalCommits = $derived($graphStore.totalRows || filteredRows.length);
 
   /**
    * True when a reload for a NEW query, branch or scope failed: the rows on
@@ -366,7 +366,20 @@
   });
   let startIndex = $derived(commitWindow.start);
   let endIndex = $derived(commitWindow.end);
-  let visibleRows = $derived(filteredRows.slice(startIndex, endIndex));
+  let sliceStart = $derived($graphStore.sliceStart);
+  let visibleStartIndex = $derived(
+    sliceStart === 0 && filteredRows.length >= totalCommits
+      ? startIndex
+      : Math.max(startIndex, sliceStart),
+  );
+  let visibleRows = $derived.by(() => {
+    if (sliceStart === 0 && filteredRows.length >= totalCommits) {
+      return filteredRows.slice(startIndex, endIndex);
+    }
+    const localStart = Math.max(0, visibleStartIndex - sliceStart);
+    const localEnd = Math.max(localStart, Math.min(filteredRows.length, endIndex - sliceStart));
+    return filteredRows.slice(localStart, localEnd);
+  });
 
   /**
    * The loaded GitHub picture for a row's author, or null for the initials
@@ -390,7 +403,8 @@
       // are excluded here on purpose — paintGraphFrame draws them whole in the
       // live overlay, since a span beyond the primed lookback cannot be baked
       // into a tile without a mid-edge seam clip.
-      const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
+      const total = $graphStore.totalRows || filteredRows.length;
+      const range = primedRowRange(req.firstRow, req.rowCount, total);
       renderer.render(
         req.ctx,
         filteredRows,
@@ -405,6 +419,9 @@
           showAvatars,
           avatarX: avatarCenterX,
           avatarImageFor,
+          crossingEdges: $graphStore.crossingEdges,
+          rowOffset: $graphStore.sliceStart,
+          totalRows: total,
         },
         null,
       );
@@ -487,6 +504,9 @@
       showAvatars,
       avatarX: avatarCenterX,
       avatarImageFor,
+      crossingEdges: $graphStore.crossingEdges,
+      rowOffset: $graphStore.sliceStart,
+      totalRows: totalCommits,
     });
   }
 
@@ -556,6 +576,7 @@
       endIndex,
       scrollTop,
       showAvatars ? avatarCenterX : null,
+      $graphStore.sliceStart,
     );
   }
 
@@ -724,7 +745,17 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
+    const handle = $graphStore.graphHandle;
+    const path = $currentRepoPath;
+    if (!handle || !path) return;
+    const count = Math.max(1, endIndex - startIndex);
+    void graphStore.requestViewportRange(startIndex, count, path);
+  });
+
+  $effect(() => {
     filteredRows;
+    sliceStart;
+    $graphStore.crossingEdges;
     startIndex;
     endIndex;
     containerHeight;
@@ -1020,7 +1051,7 @@
     <div style="height: {totalCommits * rowHeight}px; width: 100%; position: relative;">
       <div
         class="gp-gpu {previousFilterShown ? 'opacity-60' : ''}"
-        style="transform: translate3d(0, {startIndex * rowHeight}px, 0); width: 100%;"
+        style="transform: translate3d(0, {visibleStartIndex * rowHeight}px, 0); width: 100%;"
       >
         {#each visibleRows as row (row.id)}
           <CommitRow
