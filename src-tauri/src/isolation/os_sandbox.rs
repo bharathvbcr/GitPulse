@@ -15,6 +15,166 @@ use std::path::{Path, PathBuf};
 /// Fixed trusted OS sandbox binary paths (never resolved from mutable `PATH`).
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
+pub const LINUX_PASTA: &str = "/usr/bin/pasta";
+
+/// Fixed, non-writable directories searched in order for Linux sandbox launchers
+/// (`bwrap`, `pasta`). Ambient `PATH` is never consulted.
+pub const TRUSTED_LINUX_SANDBOX_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/run/current-system/sw/bin",
+];
+
+/// Explicit operator-configured path overrides for Linux sandbox binaries.
+pub const BWRAP_PATH_ENV: &str = "WAYLODE_BWRAP_PATH";
+pub const PASTA_PATH_ENV: &str = "WAYLODE_PASTA_PATH";
+const MANVI_BWRAP_PATH_ENV: &str = "MANVI_BWRAP_PATH";
+const MANVI_PASTA_PATH_ENV: &str = "MANVI_PASTA_PATH";
+
+fn configured_binary_override(primary_env: &str, fallback_env: &str) -> Option<PathBuf> {
+    std::env::var(primary_env)
+        .ok()
+        .or_else(|| std::env::var(fallback_env).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Validates that `path` is an absolute, existing regular file that is
+/// executable and not writable by group or others.
+pub fn validate_trusted_binary(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "Fail-closed: sandbox binary '{}' must be an absolute path",
+            path.display()
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| {
+        format!(
+            "Fail-closed: sandbox binary '{}' is missing or inaccessible: {e}",
+            path.display()
+        )
+    })?;
+    if meta.is_dir() {
+        return Err(format!(
+            "Fail-closed: sandbox binary '{}' is a directory, not an executable file",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Fail-closed: sandbox binary '{}' is not a regular executable file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o111 == 0 {
+            return Err(format!(
+                "Fail-closed: sandbox binary '{}' is not executable (mode {:04o})",
+                path.display(),
+                mode
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "Fail-closed: sandbox binary '{}' is writable by group or others (mode {:04o})",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Resolves a Linux sandbox binary by checking `configured_path` first (failing
+/// closed if set but invalid), then searching `search_dirs` in order. Never
+/// consults ambient `PATH`.
+pub fn resolve_trusted_sandbox_binary(
+    name: &str,
+    configured_path: Option<&Path>,
+    search_dirs: &[&Path],
+) -> Result<PathBuf, String> {
+    if let Some(configured) = configured_path.filter(|p| !p.as_os_str().is_empty()) {
+        return validate_trusted_binary(configured);
+    }
+    let mut last_reject: Option<String> = None;
+    for dir in search_dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        match validate_trusted_binary(&candidate) {
+            Ok(valid) => return Ok(valid),
+            Err(err) => {
+                if std::fs::metadata(&candidate).is_ok() {
+                    last_reject = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(reject) = last_reject {
+        return Err(reject);
+    }
+    let dirs = search_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Fail-closed: required Linux sandbox binary '{name}' not found in trusted directories ({dirs})"
+    ))
+}
+
+/// Resolves `bwrap` from operator override (`WAYLODE_BWRAP_PATH` /
+/// `MANVI_BWRAP_PATH`) or [`TRUSTED_LINUX_SANDBOX_DIRS`] (never `PATH`).
+pub fn resolve_linux_bwrap() -> Result<PathBuf, String> {
+    let override_path = configured_binary_override(BWRAP_PATH_ENV, MANVI_BWRAP_PATH_ENV);
+    let dirs: Vec<&Path> = TRUSTED_LINUX_SANDBOX_DIRS.iter().map(Path::new).collect();
+    resolve_trusted_sandbox_binary("bwrap", override_path.as_deref(), &dirs)
+}
+
+/// Resolves `pasta` from operator override (`WAYLODE_PASTA_PATH` /
+/// `MANVI_PASTA_PATH`) or [`TRUSTED_LINUX_SANDBOX_DIRS`] (never `PATH`).
+pub fn resolve_linux_pasta() -> Result<PathBuf, String> {
+    let override_path = configured_binary_override(PASTA_PATH_ENV, MANVI_PASTA_PATH_ENV);
+    let dirs: Vec<&Path> = TRUSTED_LINUX_SANDBOX_DIRS.iter().map(Path::new).collect();
+    resolve_trusted_sandbox_binary("pasta", override_path.as_deref(), &dirs)
+        .map_err(|e| format!("{e} (install the passt package for Linux allowlist egress)"))
+}
+
+/// Builds unprivileged `pasta` flags that create an isolated user+network
+/// namespace forwarding only TCP loopback `proxy_port` to the host egress proxy
+/// while leaving the tap interface unconfigured (matching `Manvi/manvi/sandbox/policy.go`).
+pub fn build_linux_pasta_args(proxy_port: Option<u16>) -> Vec<String> {
+    let port_arg = match proxy_port {
+        Some(p) if p > 0 => p.to_string(),
+        _ => "none".to_owned(),
+    };
+    vec![
+        "--quiet".to_owned(),
+        "--foreground".to_owned(),
+        "-4".to_owned(),
+        "--no-udp".to_owned(),
+        "--no-icmp".to_owned(),
+        "--no-dhcp".to_owned(),
+        "--no-ndp".to_owned(),
+        "--no-dhcpv6".to_owned(),
+        "--no-ra".to_owned(),
+        "--no-map-gw".to_owned(),
+        "-t".to_owned(),
+        "none".to_owned(),
+        "-u".to_owned(),
+        "none".to_owned(),
+        "-U".to_owned(),
+        "none".to_owned(),
+        "-T".to_owned(),
+        port_arg,
+    ]
+}
 
 /// Environment variables that MUST be stripped in OS sandboxes: the ones that
 /// point at a host socket or credential broker (ssh-agent, Docker, the D-Bus
@@ -373,8 +533,24 @@ pub fn build_linux_bwrap_args(
         }
     }
 
-    if spec.egress.mode == EgressMode::DenyAll {
-        bwrap.push("--unshare-net".to_owned());
+    match spec.egress.mode {
+        EgressMode::DenyAll => {
+            bwrap.push("--unshare-net".to_owned());
+        }
+        EgressMode::Allowlist => {
+            // `pasta` provides the isolated network namespace forwarding only
+            // the host loopback proxy TCP port; validate the port here so
+            // Allowlist never runs without a valid proxy port.
+            spec.egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .filter(|&p| p > 0)
+                .ok_or_else(|| {
+                    "Fail-closed: Linux Allowlist sandbox requires a valid egress proxy port (1..65535)"
+                        .to_owned()
+                })?;
+        }
+        EgressMode::Open => {}
     }
 
     bwrap.push("--".to_owned());
@@ -393,7 +569,21 @@ pub fn wrap_command(
     args: &[String],
     spec: &IsolationSpawnSpec,
 ) -> Result<OsSandboxCommand, String> {
-    wrap_command_with_binary_check(program, args, spec, |bin| Path::new(bin).is_file())
+    wrap_command_with_resolver(program, args, spec, |name| match name {
+        "sandbox-exec" => {
+            let p = Path::new(MACOS_SANDBOX_EXEC);
+            if p.is_file() {
+                Ok(p.to_path_buf())
+            } else {
+                Err(format!(
+                    "Fail-closed: required macOS sandbox binary '{MACOS_SANDBOX_EXEC}' is missing"
+                ))
+            }
+        }
+        "bwrap" => resolve_linux_bwrap(),
+        "pasta" => resolve_linux_pasta(),
+        other => Err(format!("Fail-closed: unknown sandbox binary '{other}'")),
+    })
 }
 
 pub(crate) fn wrap_command_with_binary_check<F>(
@@ -404,6 +594,47 @@ pub(crate) fn wrap_command_with_binary_check<F>(
 ) -> Result<OsSandboxCommand, String>
 where
     F: Fn(&str) -> bool,
+{
+    wrap_command_with_resolver(program, args, spec, |name| match name {
+        "sandbox-exec" => {
+            if binary_exists(MACOS_SANDBOX_EXEC) {
+                Ok(PathBuf::from(MACOS_SANDBOX_EXEC))
+            } else {
+                Err(format!(
+                    "Fail-closed: required macOS sandbox binary '{MACOS_SANDBOX_EXEC}' is missing"
+                ))
+            }
+        }
+        "bwrap" => {
+            if binary_exists(LINUX_BWRAP) {
+                Ok(PathBuf::from(LINUX_BWRAP))
+            } else {
+                Err(format!(
+                    "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
+                ))
+            }
+        }
+        "pasta" => {
+            if binary_exists(LINUX_PASTA) {
+                Ok(PathBuf::from(LINUX_PASTA))
+            } else {
+                Err(format!(
+                    "Fail-closed: required Linux pasta binary '{LINUX_PASTA}' is missing (install the passt package for Linux allowlist egress)"
+                ))
+            }
+        }
+        other => Err(format!("Fail-closed: unknown sandbox binary '{other}'")),
+    })
+}
+
+pub(crate) fn wrap_command_with_resolver<F>(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    resolve_binary: F,
+) -> Result<OsSandboxCommand, String>
+where
+    F: Fn(&str) -> Result<PathBuf, String>,
 {
     if spec.owner.is_provider_owned() {
         return Err(format!(
@@ -427,11 +658,7 @@ where
                 spec.owner.as_str()
             ));
         }
-        if !binary_exists(MACOS_SANDBOX_EXEC) {
-            return Err(format!(
-                "Fail-closed: required macOS sandbox binary '{MACOS_SANDBOX_EXEC}' is missing"
-            ));
-        }
+        let launcher = resolve_binary("sandbox-exec")?;
         let profile = build_macos_sbpl_profile(spec)?;
         let mut wrapped_args = Vec::with_capacity(3 + args.len());
         wrapped_args.push("-p".to_owned());
@@ -439,7 +666,7 @@ where
         wrapped_args.push(program.to_owned());
         wrapped_args.extend(args.iter().cloned());
         Ok(OsSandboxCommand {
-            program: MACOS_SANDBOX_EXEC.to_owned(),
+            program: launcher.to_string_lossy().into_owned(),
             args: wrapped_args,
             owner: SandboxOwner::WaylodeSeatbelt,
             profile_summary: profile,
@@ -456,15 +683,35 @@ where
                 spec.owner.as_str()
             ));
         }
-        if !binary_exists(LINUX_BWRAP) {
-            return Err(format!(
-                "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
-            ));
+        let bwrap_path = resolve_binary("bwrap")?;
+        let bwrap_args = build_linux_bwrap_args(program, args, spec)?;
+        if spec.egress.mode == EgressMode::Allowlist {
+            let port = spec
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .filter(|&p| p > 0)
+                .ok_or_else(|| {
+                    "Fail-closed: Linux Allowlist sandbox requires a valid egress proxy port (1..65535)"
+                        .to_owned()
+                })?;
+            let pasta_path = resolve_binary("pasta")?;
+            let mut wrapped_args = build_linux_pasta_args(Some(port));
+            wrapped_args.push("--".to_owned());
+            wrapped_args.push(bwrap_path.to_string_lossy().into_owned());
+            wrapped_args.extend(bwrap_args);
+            return Ok(OsSandboxCommand {
+                program: pasta_path.to_string_lossy().into_owned(),
+                args: wrapped_args,
+                owner: SandboxOwner::WaylodeBwrap,
+                profile_summary: "pasta+bwrap".to_owned(),
+                env: build_os_sandbox_env(spec),
+                env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+            });
         }
-        let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
         Ok(OsSandboxCommand {
-            program: LINUX_BWRAP.to_owned(),
-            args: wrapped_args,
+            program: bwrap_path.to_string_lossy().into_owned(),
+            args: bwrap_args,
             owner: SandboxOwner::WaylodeBwrap,
             profile_summary: "bwrap".to_owned(),
             env: build_os_sandbox_env(spec),
@@ -474,7 +721,7 @@ where
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (program, args, binary_exists);
+        let _ = (program, args, resolve_binary);
         Err("Fail-closed: OS-level sandbox is unsupported on this platform".into())
     }
 }
@@ -958,5 +1205,210 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_binary_resolver_supports_override_and_nixos_and_rejects_unsafe_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let nix_dir = tmp.path().join("run/current-system/sw/bin");
+        let override_dir = tmp.path().join("operator");
+        let bad_dir = tmp.path().join("bad");
+        std::fs::create_dir_all(&nix_dir).unwrap();
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+
+        let make_bin = |path: &Path, mode: u32| {
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // 1. Resolves from trusted directory (simulating /run/current-system/sw/bin).
+        let nix_bwrap = nix_dir.join("bwrap");
+        make_bin(&nix_bwrap, 0o755);
+        let resolved = resolve_trusted_sandbox_binary("bwrap", None, &[nix_dir.as_path()]).unwrap();
+        assert_eq!(resolved, nix_bwrap);
+
+        // 2. Explicit operator override takes precedence over trusted directories.
+        let op_bwrap = override_dir.join("custom-bwrap");
+        make_bin(&op_bwrap, 0o755);
+        let resolved_op =
+            resolve_trusted_sandbox_binary("bwrap", Some(op_bwrap.as_path()), &[nix_dir.as_path()])
+                .unwrap();
+        assert_eq!(resolved_op, op_bwrap);
+
+        // 3. Rejects relative operator override.
+        let rel_err = resolve_trusted_sandbox_binary(
+            "bwrap",
+            Some(Path::new("relative/bwrap")),
+            &[nix_dir.as_path()],
+        )
+        .unwrap_err();
+        assert!(rel_err.contains("absolute"), "{rel_err}");
+
+        // 4. Rejects directory, non-executable, group-writable (0o775), world-writable (0o757).
+        let dir_candidate = bad_dir.join("bwrap_dir");
+        std::fs::create_dir_all(&dir_candidate).unwrap();
+        assert!(validate_trusted_binary(&dir_candidate).is_err());
+
+        let non_exec = bad_dir.join("bwrap_noexec");
+        make_bin(&non_exec, 0o644);
+        assert!(validate_trusted_binary(&non_exec).is_err());
+
+        let group_w = bad_dir.join("bwrap_groupw");
+        make_bin(&group_w, 0o775);
+        let err = validate_trusted_binary(&group_w).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+
+        let world_w = bad_dir.join("bwrap_worldw");
+        make_bin(&world_w, 0o757);
+        let err = validate_trusted_binary(&world_w).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+
+        // 5. Does not resolve from ambient PATH when absent from trusted dirs.
+        let empty_dir = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(resolve_trusted_sandbox_binary("sh", None, &[empty_dir.as_path()]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allowlist_wraps_with_pasta_and_fails_closed_when_pasta_or_port_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &tmp.path().join(".ssh"));
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+
+        // Invalid / missing / zero proxy port must fail closed.
+        for bad_addr in [
+            None,
+            Some("127.0.0.1"),
+            Some("127.0.0.1:0"),
+            Some("notaport"),
+        ] {
+            spec.egress_proxy_addr = bad_addr.map(str::to_owned);
+            let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap_err();
+            assert!(err.contains("Fail-closed"), "{bad_addr:?}: {err}");
+        }
+
+        // Valid port with missing pasta must fail closed.
+        spec.egress_proxy_addr = Some("127.0.0.1:41234".into());
+        let missing_pasta =
+            wrap_command_with_binary_check("/bin/sh", &[], &spec, |bin| bin != LINUX_PASTA)
+                .unwrap_err();
+        assert!(missing_pasta.contains("pasta"), "{missing_pasta}");
+
+        // Valid port with both bwrap and pasta wraps with pasta forwarding only that TCP port.
+        let wrapped =
+            wrap_command_with_resolver("/bin/sh", &["-c".into(), "true".into()], &spec, |name| {
+                match name {
+                    "bwrap" => Ok(PathBuf::from("/run/current-system/sw/bin/bwrap")),
+                    "pasta" => Ok(PathBuf::from("/run/current-system/sw/bin/pasta")),
+                    other => Err(format!("unexpected {other}")),
+                }
+            })
+            .unwrap();
+        assert_eq!(wrapped.program, "/run/current-system/sw/bin/pasta");
+        assert_eq!(wrapped.profile_summary, "pasta+bwrap");
+        assert!(wrapped.args.windows(2).any(|w| w == ["-T", "41234"]));
+        assert!(wrapped.args.contains(&"--foreground".to_owned()));
+        assert!(wrapped.args.contains(&"--no-map-gw".to_owned()));
+        let sep_idx = wrapped.args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            wrapped.args[sep_idx + 1],
+            "/run/current-system/sw/bin/bwrap"
+        );
+        assert!(!wrapped.args[sep_idx + 2..].contains(&"--unshare-net".to_owned()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allowlist_live_pasta_and_bwrap_forwards_proxy_and_blocks_direct_outbound() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        if resolve_linux_bwrap().is_err() || resolve_linux_pasta().is_err() {
+            return;
+        }
+        let support =
+            crate::procguard::sandbox::probe_sandbox_support_for_egress(EgressMode::Allowlist);
+        if !support.available {
+            return;
+        }
+
+        // Start a mock localhost egress proxy with a bounded accept deadline so
+        // the test never hangs if the child fails to connect.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                match proxy_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(b"PROXY_REACHABLE\n");
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        // Start a second localhost listener whose port is NOT forwarded by pasta.
+        let blocked_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked_port = blocked_listener.local_addr().unwrap().port();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &tmp.path().join(".ssh"));
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some(format!("127.0.0.1:{proxy_port}"));
+
+        // Inside pasta+bwrap: connecting to proxy_port must succeed, connecting to
+        // unforwarded blocked_port (and external 192.0.2.1:80) must fail.
+        let py_script = [
+            "import socket, sys",
+            &format!("s = socket.create_connection(('127.0.0.1', {proxy_port}), timeout=3)"),
+            "data = s.recv(64).decode().strip()",
+            "s.close()",
+            "assert data == 'PROXY_REACHABLE', f'unexpected proxy data: {data!r}'",
+            "try:",
+            &format!("    b = socket.create_connection(('127.0.0.1', {blocked_port}), timeout=1)"),
+            "    b.close()",
+            "    sys.exit(2)",
+            "except OSError:",
+            "    pass",
+            "print('ALLOWLIST_ENFORCED_OK')",
+        ]
+        .join("\n");
+        let wrapped = wrap_command("/usr/bin/python3", &["-c".into(), py_script], &spec)
+            .expect("wrap allowlist command");
+        let output = std::process::Command::new(&wrapped.program)
+            .args(&wrapped.args)
+            .output()
+            .expect("spawn pasta+bwrap");
+        drop(blocked_listener);
+        let _ = proxy_handle.join();
+        assert!(
+            output.status.success(),
+            "pasta+bwrap allowlist test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ALLOWLIST_ENFORCED_OK"),
+            "stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

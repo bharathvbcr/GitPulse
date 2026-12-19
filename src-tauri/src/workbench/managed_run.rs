@@ -77,7 +77,11 @@ fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
 
 /// Parameters sent to `work.runs.managed.prepare`, kept in one function so
 /// `scripts/serve-ops-contract.test.ts` checks them against `ManagedPrepareParams`.
-pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value {
+pub(crate) fn prepare_params(
+    id: &str,
+    max_continuations: Option<u32>,
+    isolation: Option<&crate::isolation::policy::IsolationPolicy>,
+) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
     let mut params = json!({
@@ -87,6 +91,11 @@ pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value 
     });
     if let Some(n) = max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
+    }
+    if let Some(policy) =
+        isolation.filter(|p| p.posture != crate::isolation::policy::IsolationPosture::Native)
+    {
+        params["isolation"] = json!(policy);
     }
     params
 }
@@ -114,6 +123,84 @@ struct Prepared {
     session_id: String,
     process_id: u32,
     phase: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_digest: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_recovery: Option<String>,
+    #[serde(default)]
+    effective_isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+}
+
+fn verify_managed_isolation_receipt(
+    requested: &crate::isolation::policy::IsolationPolicy,
+    receipt: Option<&crate::isolation::policy::EffectiveIsolation>,
+) -> Result<(), WorkbenchError> {
+    use crate::isolation::policy::{EgressMode, IsolationPosture, SandboxOwner};
+
+    if requested.posture == IsolationPosture::Native {
+        return Ok(());
+    }
+    let Some(effective) = receipt else {
+        return Err(WorkbenchError::new(
+            "isolation_unsupported",
+            format!(
+                "Manvi did not return an effective_isolation receipt for '{}' posture; failing closed. Update Manvi or switch runtime isolation posture to Native.",
+                requested.posture.as_str()
+            ),
+        ));
+    };
+    if let Some(reason) = effective
+        .degraded_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(WorkbenchError::new(
+            "isolation_unsupported",
+            format!(
+                "Manvi reported degraded '{}' isolation ({reason}); failing closed.",
+                requested.posture.as_str()
+            ),
+        ));
+    }
+    if effective.owner == SandboxOwner::None {
+        return Err(WorkbenchError::new(
+            "isolation_unsupported",
+            format!(
+                "Manvi returned sandbox owner 'none' for '{}' posture; failing closed.",
+                requested.posture.as_str()
+            ),
+        ));
+    }
+    if effective.posture.rank() < requested.posture.rank() {
+        return Err(WorkbenchError::new(
+            "isolation_unsupported",
+            format!(
+                "Manvi returned weaker '{}' posture than requested '{}'; failing closed.",
+                effective.posture.as_str(),
+                requested.posture.as_str()
+            ),
+        ));
+    }
+    let egress_weakened = match (requested.egress.mode, effective.egress_mode) {
+        (EgressMode::DenyAll, EgressMode::DenyAll) => false,
+        (EgressMode::DenyAll, _) => true,
+        (EgressMode::Allowlist, EgressMode::Open) => true,
+        _ => false,
+    };
+    if egress_weakened {
+        return Err(WorkbenchError::new(
+            "isolation_unsupported",
+            format!(
+                "Manvi returned weaker egress mode '{}' than requested '{}'; failing closed.",
+                effective.egress_mode.as_str(),
+                requested.egress.mode.as_str()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -208,6 +295,17 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
 fn launch_with(
     state: &WorkbenchState,
     input: &str,
+    call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
+    observe: impl FnOnce(u32) -> Result<String, String>,
+) -> Result<Value, WorkbenchError> {
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy();
+    launch_with_policy(state, input, isolation_policy, call, observe)
+}
+
+fn launch_with_policy(
+    state: &WorkbenchState,
+    input: &str,
+    isolation_policy: Result<crate::isolation::policy::IsolationPolicy, String>,
     mut call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
     observe: impl FnOnce(u32) -> Result<String, String>,
 ) -> Result<Value, WorkbenchError> {
@@ -220,28 +318,14 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
-    let isolation_policy =
-        crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
-            release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
-        })?;
-    if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-        return Err(release_unclaimed(
-            state,
-            &id,
-            WorkbenchError::new(
-                "isolation_unsupported",
-                format!(
-                    "Managed Manvi runs execute in host-native posture and do not enforce '{}' runtime isolation; switch the attempt to a terminal adapter or set runtime isolation posture to Native.",
-                    isolation_policy.posture.as_str()
-                ),
-            ),
-        ));
-    }
+    let isolation_policy = isolation_policy.map_err(|msg| {
+        release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
+    })?;
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations),
+        prepare_params(&id, max_continuations, Some(&isolation_policy)),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),
@@ -261,6 +345,7 @@ fn launch_with(
                 "The managed provider returned an unexpected preparation receipt.",
             ));
         }
+        verify_managed_isolation_receipt(&isolation_policy, prepared.effective_isolation.as_ref())?;
         let current = saved(state, &id)?;
         if current["item"]["state"] != "starting"
             || current["item"]["owner_id"] != prepared.owner_id
@@ -2070,6 +2155,218 @@ rl.on("line", (line) => {
         host.shutdown();
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn managed_launch_delegates_isolation_and_verifies_receipt_fail_closed() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, EffectiveIsolation, EgressMode, EgressPolicy, IsolationPolicy,
+            IsolationPosture, ResourceLimits, SandboxOwner,
+        };
+
+        // 1. prepare_params omits "isolation" for Native, includes it for Contained/Container.
+        let native = IsolationPolicy::default();
+        assert!(prepare_params("run", None, Some(&native))
+            .get("isolation")
+            .is_none());
+        let contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                ..EgressPolicy::default()
+            },
+            ..IsolationPolicy::default()
+        };
+        let params = prepare_params("run", None, Some(&contained));
+        assert_eq!(params["isolation"]["posture"], "contained");
+        assert_eq!(params["isolation"]["egress"]["mode"], "allowlist");
+
+        // 2. Contained and Container succeed when Manvi returns a valid matching receipt.
+        for (policy, receipt) in [
+            (
+                contained.clone(),
+                EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                },
+            ),
+            (
+                IsolationPolicy {
+                    posture: IsolationPosture::Container,
+                    egress: EgressPolicy {
+                        mode: EgressMode::DenyAll,
+                        ..EgressPolicy::default()
+                    },
+                    ..IsolationPolicy::default()
+                },
+                EffectiveIsolation {
+                    owner: SandboxOwner::OciContainer,
+                    posture: IsolationPosture::Container,
+                    runtime: ContainerRuntimeKind::Docker,
+                    egress_mode: EgressMode::DenyAll,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _root) = prepared_attempt(dir.path(), "codex");
+            let pid = std::process::id();
+            let birth = process_birth::read(pid).unwrap();
+            let mut saw_isolation = false;
+            let result = launch_with_policy(
+                &state,
+                r#"{"id":"run"}"#,
+                Ok(policy.clone()),
+                |op, params| match op {
+                    "work.runs.managed.prepare" => {
+                        saw_isolation = params.get("isolation").is_some();
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.claim",
+                                &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                            )
+                        })?;
+                        Ok(json!({
+                            "protocol_version": 2,
+                            "id": "run",
+                            "owner_id": "owner",
+                            "session_id": "session",
+                            "process_id": pid,
+                            "phase": "awaiting_activation",
+                            "effective_isolation": receipt,
+                        }))
+                    }
+                    "work.runs.managed.activate" => {
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.started",
+                                &json!({"id":"run","request_id":"started","expected_revision":2,"owner_id":"owner","session_id":"session","process_id":pid,"process_start":birth}).to_string(),
+                            )
+                        })?;
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("unexpected op {other}"),
+                },
+                |_| Ok(birth.clone()),
+            )
+            .expect("matching receipt must succeed");
+            assert!(saw_isolation);
+            assert_eq!(result["item"]["state"], "running");
+        }
+
+        // 3. Fail closed (and stop prepared process) on missing, degraded, owner=none, weaker posture, or weaker egress.
+        let bad_cases: Vec<(&str, IsolationPolicy, Option<EffectiveIsolation>)> = vec![
+            ("missing_receipt", contained.clone(), None),
+            (
+                "degraded_receipt",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: Some("fallback".into()),
+                }),
+            ),
+            (
+                "owner_none",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::None,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+            ),
+            (
+                "weaker_posture",
+                IsolationPolicy {
+                    posture: IsolationPosture::Container,
+                    ..IsolationPolicy::default()
+                },
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Open,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+            ),
+            (
+                "weaker_egress",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Open,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+            ),
+        ];
+        for (label, policy, receipt) in bad_cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _root) = prepared_attempt(dir.path(), "codex");
+            let pid = std::process::id();
+            let mut stopped = false;
+            let err = launch_with_policy(
+                &state,
+                r#"{"id":"run"}"#,
+                Ok(policy),
+                |op, _| match op {
+                    "work.runs.managed.prepare" => {
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.claim",
+                                &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                            )
+                        })?;
+                        let mut reply = json!({
+                            "protocol_version": 2,
+                            "id": "run",
+                            "owner_id": "owner",
+                            "session_id": "session",
+                            "process_id": pid,
+                            "phase": "awaiting_activation",
+                        });
+                        if let Some(ref eff) = receipt {
+                            reply["effective_isolation"] = json!(eff);
+                        }
+                        Ok(reply)
+                    }
+                    "work.runs.managed.stop" => {
+                        stopped = true;
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("{label}: unexpected op {other}"),
+                },
+                |_| panic!("{label}: must not observe process on invalid receipt"),
+            )
+            .expect_err(label);
+            assert_eq!(
+                err.code, "isolation_unsupported",
+                "{label}: {}",
+                err.message
+            );
+            assert!(
+                stopped,
+                "{label}: must stop prepared process when receipt fails closed"
+            );
         }
     }
 }

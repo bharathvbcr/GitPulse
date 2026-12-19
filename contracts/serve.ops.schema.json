@@ -3061,6 +3061,118 @@
           "type": "string",
           "required": true
         },
+        "isolation": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "allow_devcontainer": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "break_glass_devcontainer": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "deny_read": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "deny_write": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "egress": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "allowed_domains": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "deny_raw_ips": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "inject_credential_origins": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "mode": {
+                  "type": "string",
+                  "required": true
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "cpus": {
+                  "type": "number",
+                  "required": false,
+                  "omitempty": true
+                },
+                "memory_mib": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "pids_limit": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            },
+            "runtime": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "writable_roots": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
         "max_budget_usd": {
           "type": "number",
           "required": false,
@@ -3091,6 +3203,57 @@
       "type": "object",
       "required": false,
       "fields": {
+        "effective_isolation": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "degraded_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "egress_mode": {
+              "type": "string",
+              "required": true
+            },
+            "limits": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "cpus": {
+                  "type": "number",
+                  "required": false,
+                  "omitempty": true
+                },
+                "memory_mib": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "pids_limit": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
+            "owner": {
+              "type": "string",
+              "required": true
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            },
+            "runtime": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
         "harness_digest": {
           "type": "string",
           "required": false,
@@ -5596,6 +5759,68 @@
                 "complete": {
                   "type": "boolean",
                   "required": true
+                },
+                "completeness_envelope": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "complete": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "degraded_reasons": {
+                      "type": "array",
+                      "required": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "schema_version": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "stale": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "unattributed": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "object",
+                        "required": false,
+                        "fields": {
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "reason": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "status": {
+                            "type": "string",
+                            "required": false,
+                            "omitempty": true
+                          }
+                        }
+                      }
+                    },
+                    "walk_incomplete": {
+                      "type": "boolean",
+                      "required": true
+                    }
+                  }
                 },
                 "completeness_tier": {
                   "type": "string",
