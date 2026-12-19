@@ -329,7 +329,7 @@ pub async fn cmd_isolation_set_policy(
     policy: IsolationPolicy,
 ) -> Result<EnforcedIsolationPolicy, IpcError> {
     off_thread(move || {
-        let config_dir = crate::tool_config::default_config_dir()
+        let config_dir = crate::path_layout::config_dir()
             .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
         set_isolation_policy_in_dir(&config_dir, policy, &crate::desktop::confirm::native)
             .map_err(CommandError::plain)
@@ -342,7 +342,7 @@ pub async fn cmd_isolation_enforce_floor(
     requested: Option<IsolationPolicy>,
 ) -> Result<EnforcedIsolationPolicy, IpcError> {
     off_thread(move || {
-        let config_dir = crate::tool_config::default_config_dir();
+        let config_dir = crate::path_layout::config_dir();
         enforce_floor_with_config_dir(config_dir.as_deref(), requested).map_err(CommandError::plain)
     })
     .await

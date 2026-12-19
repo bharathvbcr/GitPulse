@@ -2408,42 +2408,15 @@ impl Drop for FileLock {
     }
 }
 
-fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("HOME")).map(|home| {
-            home.join("Library")
-                .join("Application Support")
-                .join(app_name)
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("APPDATA"))
-            .map(|base| base.join(app_name))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app_name;
-        crate::env_compat::xdg_base(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-            ".config",
-        )
-        .map(|base| base.join(linux_name))
-    }
-}
-
 /// Where the platform keeps application support / config for Waylode.
+/// Delegates to [`crate::path_layout::config_dir`].
 pub fn default_config_dir() -> Option<PathBuf> {
-    platform_config_dir("Waylode", "waylode")
+    crate::path_layout::config_dir()
 }
 
 /// Where GitPulse kept its application support / config before the Waylode rename.
 pub fn legacy_config_dir() -> Option<PathBuf> {
-    platform_config_dir("GitPulse", "gitpulse")
+    crate::path_layout::platform_config_dir("GitPulse", "gitpulse")
 }
 
 /// Where the platform keeps Waylode state that can be rebuilt at any time:
@@ -3237,14 +3210,15 @@ pub fn migrate_profile_dir(
     config_identifier: Option<&str>,
     on_blocked: impl FnMut(&str) -> bool,
 ) -> Result<(), String> {
-    if crate::env_compat::var_os_compat(TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV).is_some() {
+    if crate::path_layout::any_override_active() {
         return Ok(());
     }
     let own = current_bundle_identifier(config_identifier);
     if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
         return Ok(());
     }
-    let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
+    let (Some(legacy), Some(target)) = (legacy_config_dir(), crate::path_layout::config_dir())
+    else {
         return Ok(());
     };
     resolve_profile_migration_with(
@@ -3279,7 +3253,7 @@ pub fn config_path() -> Result<PathBuf, String> {
     if let Some(result) = explicit_config_path(LEGACY_TOOL_CONFIG_ENV) {
         return result;
     }
-    let dir = default_config_dir().ok_or_else(|| {
+    let dir = crate::path_layout::config_dir().ok_or_else(|| {
         "cannot resolve platform config directory (HOME / APPDATA / XDG_CONFIG_HOME unset)"
             .to_string()
     })?;

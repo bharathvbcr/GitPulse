@@ -650,8 +650,7 @@ pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
     }
     #[cfg(not(test))]
     {
-        crate::tool_config::default_config_dir()
-            .map(|dir| dir.join("repository-trust-v1"))
+        crate::path_layout::resolve_state_entry("repository-trust-v1")
             .ok_or_else(|| "Cannot resolve Waylode repository trust storage".into())
     }
 }
@@ -668,16 +667,10 @@ fn legacy_persistent_root() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        if crate::env_compat::var_os_compat(
-            crate::tool_config::TOOL_CONFIG_ENV,
-            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
-        )
-        .is_some()
-            || std::env::var_os("WAYLODE_CONFIG_DIR").is_some()
-        {
+        if crate::path_layout::any_override_active() {
             return None;
         }
-        let primary = crate::tool_config::default_config_dir()?;
+        let primary = crate::path_layout::state_dir()?;
         let legacy = crate::tool_config::legacy_config_dir()?;
         (legacy != primary).then(|| legacy.join("repository-trust-v1"))
     }

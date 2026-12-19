@@ -705,7 +705,7 @@ pub fn status() -> HostLoadStatus {
             stored_profile_choice(),
         );
     }
-    match crate::tool_config::default_config_dir() {
+    match crate::path_layout::state_dir() {
         Some(dir) => reader_status_with_fallback(
             &dir,
             legacy_host_load_dir(&dir).as_deref(),
@@ -766,13 +766,7 @@ fn legacy_host_load_dir(primary: &Path) -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        if crate::env_compat::var_os_compat(
-            crate::tool_config::TOOL_CONFIG_ENV,
-            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
-        )
-        .is_some()
-            || std::env::var_os("WAYLODE_CONFIG_DIR").is_some()
-        {
+        if crate::path_layout::any_override_active() {
             return None;
         }
         crate::tool_config::legacy_config_dir().filter(|dir| dir != primary)

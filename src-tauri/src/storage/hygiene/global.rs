@@ -2709,7 +2709,7 @@ pub fn current_time() -> u64 {
 }
 
 pub fn service() -> Result<&'static Arc<Cleaner>, CommandError> {
-    let dir = crate::tool_config::default_config_dir()
+    let dir = crate::path_layout::state_dir()
         .ok_or("Application config directory unavailable")?
         .join("hygiene");
     if !dir.is_absolute() {

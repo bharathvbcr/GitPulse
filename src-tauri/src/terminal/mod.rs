@@ -5723,7 +5723,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         };
         #[cfg(not(unix))]
         let enabled = false;
-        let config = crate::tool_config::default_config_dir();
+        let config = crate::path_layout::state_dir();
         for (name, value) in
             crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
         {

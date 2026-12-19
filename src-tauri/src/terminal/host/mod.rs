@@ -33,9 +33,9 @@ const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
 const TRANSCRIPTS_DIR: &str = "transcripts";
 
-/// The host directory in Waylode's config directory.
+/// The host directory in Waylode's runtime directory.
 pub fn default_dir() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir().map(|dir| dir.join("pty-host"))
+    crate::path_layout::runtime_subdir_validated("pty-host", 24)
 }
 
 /// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).
