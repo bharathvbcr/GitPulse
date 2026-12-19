@@ -349,14 +349,6 @@ impl Keychain {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn system_with_broker(
-        authorized: bool,
-        client: crate::cred_broker::BrokerClient,
-    ) -> Result<Self, String> {
-        Self::system_broker(authorized, client)
-    }
-
-    #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
         Self {
             program,

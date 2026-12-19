@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use base64::Engine as _;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -10,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use waylode_lib::cred_broker::{BrokerClient, BrokerHealth};
 use waylode_lib::remote::config::{
-    EffectiveRelayConfig, KeychainStatus, Tier, DEFAULT_KEYCHAIN_ACCESS_GROUP,
-    EXIT_CODE_FREE_OR_DISABLED,
+    EffectiveRelayConfig, KeychainStatus, RemoteApprovalPolicy, Tier,
+    DEFAULT_KEYCHAIN_ACCESS_GROUP, EXIT_CODE_FREE_OR_DISABLED,
 };
 use waylode_lib::remote::revocations::{
     BrokerTrustAnchor, TrustAnchorProvider, HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT,
@@ -33,7 +35,6 @@ impl MiniBroker {
         let sock_path = run_dir.join("broker.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -45,6 +46,9 @@ impl MiniBroker {
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                         handle_conn(
@@ -54,9 +58,6 @@ impl MiniBroker {
                             &host_seed,
                             &host_noise,
                         );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -72,6 +73,7 @@ impl MiniBroker {
 
     fn stop_now(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.sock_path);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -158,6 +160,7 @@ fn test_relay_config() -> EffectiveRelayConfig {
         tier: Tier::Pro,
         relay_url: "wss://relay.example.test/ws".into(),
         org_id: None,
+        remote_approval_policy: RemoteApprovalPolicy::default(),
         pty_input_entitled: false,
         keychain_access_group: DEFAULT_KEYCHAIN_ACCESS_GROUP.into(),
         workspace_roots: Vec::new(),
