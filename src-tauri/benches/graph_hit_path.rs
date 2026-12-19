@@ -173,16 +173,20 @@ fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
     }
 }
 
-/// An APFS clone of `source` with timestamps kept (a copy stamped "now" would
-/// leave its ref directories inside the racy window and no token would issue).
+/// A copy-on-write clone (APFS on macOS, reflink-when-available on Linux) of
+/// `source` with timestamps kept (a copy stamped "now" would leave its ref
+/// directories inside the racy window and no token would issue).
 fn clone_repo(source: &Path, dest: &Path) -> String {
-    let status = std::process::Command::new("cp")
-        .arg("-cRp")
-        .arg(source)
-        .arg(dest)
-        .status_locked()
-        .expect("spawn cp");
+    let mut cmd = std::process::Command::new("cp");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-cRp");
+    #[cfg(not(target_os = "macos"))]
+    cmd.args(["--reflink=auto", "-Rp"]);
+    let status = cmd.arg(source).arg(dest).status_locked().expect("spawn cp");
+    #[cfg(target_os = "macos")]
     assert!(status.success(), "cp -cRp failed");
+    #[cfg(not(target_os = "macos"))]
+    assert!(status.success(), "cp --reflink=auto -Rp failed");
     trust_repo(dest);
     dest.to_str().expect("utf-8").to_string()
 }
@@ -357,7 +361,8 @@ fn main() {
          rounds); cold = a fresh APFS clone per arm per round",
         rounds
     ));
-    let mut rows: Vec<Row> = Vec::new();
+    let mut recorded_rows: Vec<Row> = Vec::new();
+    let mut unrecorded_rows: Vec<Row> = Vec::new();
 
     for (label, commits, window) in SIZES {
         let source = temp.path().join(format!("src-{commits}"));
@@ -530,11 +535,12 @@ fn main() {
                     }
                 );
             }
+            let is_null_pair = pair.first == pair.second;
             for (obs, arm) in [(&pair.a, pair.first), (&pair.b, pair.second)] {
                 let mut ns: Vec<u64> = obs.iter().map(|o| o.ns).collect();
                 ns.sort_unstable();
                 debug_assert!(percentile(&ns, 0.5) > 0);
-                rows.push(Row {
+                let row = Row {
                     name: format!("{label} {} {}", pair.name, Pair::label(arm)),
                     time_gated: false,
                     ns,
@@ -542,10 +548,16 @@ fn main() {
                     metrics: Default::default(),
                     // No metrics, so no ranges beside them.
                     metric_ranges: Default::default(),
-                });
+                };
+                if is_null_pair {
+                    unrecorded_rows.push(row);
+                } else {
+                    recorded_rows.push(row);
+                }
             }
         }
     }
-    report.extend_unrecorded(rows);
+    report.extend(recorded_rows);
+    report.extend_unrecorded(unrecorded_rows);
     report.finish();
 }
