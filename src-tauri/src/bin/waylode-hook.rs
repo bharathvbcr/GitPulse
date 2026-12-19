@@ -197,6 +197,10 @@ fn decide() -> i32 {
         return run_collision_cli(&subcommand, &args[1..]);
     }
 
+    if subcommand == "plugin" {
+        return run_plugin_cli(&args[1..]);
+    }
+
     if subcommand == "install" {
         return run_install_cli(&args[1..]);
     }
@@ -1432,6 +1436,151 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
     code
 }
 
+fn plugin_cli_usage() -> &'static str {
+    "waylode-hook plugin: manage offline cross-agent Waylode plugin bundles.\n\n\
+     Usage:\n\
+       waylode-hook plugin <install|status|uninstall> [options]\n\n\
+     Options:\n\
+       --agents <list>              Comma-separated targets: all, claude, codex, cursor, antigravity (default: all)\n\
+       --all-agents                 Shorthand for --agents all\n\
+       --claude-config-dir <path>   Target a specific CLAUDE_CONFIG_DIR profile (repeatable)\n\
+       --all-claude-profiles        Discover and target all Claude Code profiles under HOME\n\
+       --dry-run                    Print the plan without modifying files or agent registries\n\
+       --json                       Emit the outcome as JSON on stdout\n\
+       -h, --help                   Show this help text\n"
+}
+
+fn parse_plugin_cli(
+    args: &[String],
+) -> Result<Option<waylode_lib::plugin_bundle::PluginOptions>, String> {
+    use std::path::PathBuf;
+    use waylode_lib::plugin_bundle::{PluginOperation, PluginOptions, PluginTarget};
+
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    if HELP_FLAGS.contains(&first) {
+        return Ok(None);
+    }
+    let operation = match first {
+        "install" => PluginOperation::Install,
+        "status" => PluginOperation::Status,
+        "uninstall" => PluginOperation::Uninstall,
+        other => {
+            return Err(format!(
+                "unknown plugin subcommand `{other}`; expected install, status, or uninstall"
+            ));
+        }
+    };
+
+    let mut opts = PluginOptions {
+        operation,
+        ..Default::default()
+    };
+    let mut iter = args[1..].iter();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(None),
+            "--all-agents" => {
+                if inline.is_some() {
+                    return Err("--all-agents takes no value".into());
+                }
+                opts.agents = PluginTarget::ALL.to_vec();
+            }
+            "--agents" => {
+                let value = match inline {
+                    Some(v) => v.to_string(),
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| "--agents requires a value".to_string())?,
+                };
+                opts.agents = PluginTarget::parse_list(&value)?;
+            }
+            "--claude-config-dir" => {
+                let value = match inline {
+                    Some(v) => v.to_string(),
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| "--claude-config-dir requires a path".to_string())?,
+                };
+                let path = PathBuf::from(&value);
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "--claude-config-dir must be an absolute path: {value}"
+                    ));
+                }
+                opts.claude_config_dirs.push(path);
+            }
+            "--all-claude-profiles" => {
+                if inline.is_some() {
+                    return Err("--all-claude-profiles takes no value".into());
+                }
+                opts.all_claude_profiles = true;
+            }
+            "--dry-run" => {
+                if inline.is_some() {
+                    return Err("--dry-run takes no value".into());
+                }
+                opts.dry_run = true;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json takes no value".into());
+                }
+                opts.json = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option `{other}` for `waylode-hook plugin`"
+                ));
+            }
+        }
+    }
+    Ok(Some(opts))
+}
+
+fn run_plugin_cli(args: &[String]) -> i32 {
+    let opts = match parse_plugin_cli(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            emit(plugin_cli_usage().to_string());
+            return 0;
+        }
+        Err(err) => {
+            emit_stderr(format!("waylode-hook plugin: {err}\n"));
+            return 2;
+        }
+    };
+    let outcome = waylode_lib::plugin_bundle::run_for_this_host(&opts);
+    if opts.json {
+        match serde_json::to_string_pretty(&outcome) {
+            Ok(mut text) => {
+                text.push('\n');
+                emit(text);
+            }
+            Err(err) => {
+                emit_stderr(format!(
+                    "waylode-hook plugin: could not serialize JSON: {err}\n"
+                ));
+                return 1;
+            }
+        }
+    } else {
+        emit(waylode_lib::plugin_bundle::format_outcome_text(&outcome));
+    }
+    if outcome.all_ok() {
+        0
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,6 +1976,56 @@ mod tests {
             strip_host_agy_flag(&vec_args(&["peer-inbox"])),
             (false, vec_args(&["peer-inbox"]))
         );
+    }
+
+    #[test]
+    fn parse_plugin_cli_supports_all_flags() {
+        use waylode_lib::plugin_bundle::{PluginOperation, PluginTarget};
+
+        let opts = parse_plugin_cli(&vec_args(&[
+            "install",
+            "--all-agents",
+            "--all-claude-profiles",
+            "--dry-run",
+            "--json",
+        ]))
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(opts.operation, PluginOperation::Install);
+        assert_eq!(opts.agents, PluginTarget::ALL.to_vec());
+        assert!(opts.all_claude_profiles);
+        assert!(opts.dry_run);
+        assert!(opts.json);
+
+        let scoped = parse_plugin_cli(&vec_args(&[
+            "uninstall",
+            "--agents",
+            "claude,cursor",
+            "--claude-config-dir",
+            "/tmp/claude-work",
+        ]))
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(scoped.operation, PluginOperation::Uninstall);
+        assert_eq!(
+            scoped.agents,
+            vec![PluginTarget::Claude, PluginTarget::Cursor]
+        );
+        assert_eq!(
+            scoped.claude_config_dirs,
+            vec![std::path::PathBuf::from("/tmp/claude-work")]
+        );
+
+        let help = parse_plugin_cli(&vec_args(&["--help"])).unwrap();
+        assert!(help.is_none());
+
+        assert!(parse_plugin_cli(&vec_args(&["install", "--agents", "bogus"])).is_err());
+        assert!(parse_plugin_cli(&vec_args(&[
+            "install",
+            "--claude-config-dir",
+            "relative/dir"
+        ]))
+        .is_err());
     }
 
     #[test]

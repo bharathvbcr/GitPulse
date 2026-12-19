@@ -280,3 +280,9 @@ required-features = ["parse"]
 [[test]]
 name = "dual_graph_test_reachability"
 required-features = ["parse"]
+
+# Not `[lints] workspace = true`: its allocation tests install a counting GlobalAlloc, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"
