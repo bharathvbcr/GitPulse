@@ -1676,6 +1676,38 @@ impl GitReader {
         &["--diff-merges=first-parent"]
     }
 
+    /// Resolves an optional 1-based merge parent index for `commit_id`.
+    ///
+    /// `None` and `Some(1)` stay on the existing `--diff-merges=first-parent`
+    /// and `ref_cache` fast path (`Ok(None)`). `Some(0)` or an index past the
+    /// commit's parent list returns a `CommandError` before any diff runs.
+    fn resolve_commit_parent(
+        repo: &Path,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<Option<String>, CommandError> {
+        let Some(index) = parent_index else {
+            return Ok(None);
+        };
+        if index == 0 {
+            return Err("Invalid parent index 0: parent indices are 1-based".into());
+        }
+        if index == 1 {
+            return Ok(None);
+        }
+        let stdout = git_text(repo, &["show", "-s", "--format=%P", commit_id])?;
+        let parents: Vec<&str> = stdout.split_whitespace().collect();
+        let Some(parent_oid) = parents.get(index - 1) else {
+            return Err(format!(
+                "Parent index {index} is out of range for commit {commit_id} ({} parent(s))",
+                parents.len()
+            )
+            .into());
+        };
+        validate_oid(parent_oid)?;
+        Ok(Some((*parent_oid).to_string()))
+    }
+
     /// The one argv for a patch from `source`, whole or narrowed to
     /// `pathspecs`. A commit's file list and details take their merge
     /// rendering from [`Self::merge_render_args_here`] too, so the list, the counts
@@ -1685,18 +1717,25 @@ impl GitReader {
         source: PatchSource<'a>,
         pathspecs: &'a [String],
         diff_filter: Option<&'static str>,
+        ignore_whitespace: bool,
     ) -> Vec<&'a str> {
         let mut args = vec!["-c", "core.quotepath=off"];
         match source {
             PatchSource::Commit(commit_id) => {
                 args.extend(["show", "--unified=3"]);
                 args.extend_from_slice(Self::merge_render_args_here());
+                if ignore_whitespace {
+                    args.push("-w");
+                }
                 args.extend(diff_filter);
                 args.push("--format=");
                 args.push(commit_id);
             }
             PatchSource::Between { from, to } => {
                 args.extend(["diff", "--unified=3"]);
+                if ignore_whitespace {
+                    args.push("-w");
+                }
                 args.extend(diff_filter);
                 args.extend([from, to]);
             }
@@ -1743,11 +1782,31 @@ impl GitReader {
     }
 
     pub fn get_commit_diff(repo_path: &str, commit_id: &str) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_diff_with_options(repo_path, commit_id, false, None)
+    }
+
+    /// Commit patch with optional `-w` whitespace filtering and 1-based merge
+    /// parent selection (`None` or `Some(1)` uses the first-parent fast path;
+    /// `Some(n)` for `n >= 2` diffs `parent_n..commit_id`).
+    pub fn get_commit_diff_with_options(
+        repo_path: &str,
+        commit_id: &str,
+        ignore_whitespace: bool,
+        parent_index: Option<usize>,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
+        let parent_oid = Self::resolve_commit_parent(&repo, commit_id, parent_index)?;
+        let source = match parent_oid.as_deref() {
+            Some(from) => PatchSource::Between {
+                from,
+                to: commit_id,
+            },
+            None => PatchSource::Commit(commit_id),
+        };
         Self::capped_diff(
             &repo,
-            &Self::patch_args(PatchSource::Commit(commit_id), &[], None),
+            &Self::patch_args(source, &[], None, ignore_whitespace),
         )
     }
 
@@ -1756,9 +1815,29 @@ impl GitReader {
         commit_id: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_commit_file_diff_with_options(repo_path, commit_id, file_path, false, None)
+    }
+
+    /// Single-file commit patch with rename pairing, optional `-w` whitespace
+    /// filtering, and 1-based merge parent selection.
+    pub fn get_commit_file_diff_with_options(
+        repo_path: &str,
+        commit_id: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+        parent_index: Option<usize>,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        Self::file_diff_paired(&repo, PatchSource::Commit(commit_id), file_path)
+        let parent_oid = Self::resolve_commit_parent(&repo, commit_id, parent_index)?;
+        let source = match parent_oid.as_deref() {
+            Some(from) => PatchSource::Between {
+                from,
+                to: commit_id,
+            },
+            None => PatchSource::Commit(commit_id),
+        };
+        Self::file_diff_paired(&repo, source, file_path, ignore_whitespace)
     }
 
     /// The direct change from `from` to `to` (`git diff from to`, the two-dot
@@ -1772,12 +1851,27 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_diff_with_options(repo_path, from, to, false)
+    }
+
+    /// Direct change from `from` to `to` with optional `-w` whitespace filtering.
+    pub fn get_compare_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
         Self::capped_diff(
             &repo,
-            &Self::patch_args(PatchSource::Between { from, to }, &[], None),
+            &Self::patch_args(
+                PatchSource::Between { from, to },
+                &[],
+                None,
+                ignore_whitespace,
+            ),
         )
     }
 
@@ -1789,10 +1883,26 @@ impl GitReader {
         to: &str,
         file_path: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_compare_file_diff_with_options(repo_path, from, to, file_path, false)
+    }
+
+    /// One file of [`Self::get_compare_diff`] with optional `-w` whitespace filtering.
+    pub fn get_compare_file_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(from)?;
         validate_oid(to)?;
-        Self::file_diff_paired(&repo, PatchSource::Between { from, to }, file_path)
+        Self::file_diff_paired(
+            &repo,
+            PatchSource::Between { from, to },
+            file_path,
+            ignore_whitespace,
+        )
     }
 
     /// The files [`Self::get_compare_diff`] changes, with their counts, capped
@@ -1909,10 +2019,14 @@ impl GitReader {
         repo: &Path,
         source: PatchSource<'_>,
         file_path: &str,
+        ignore_whitespace: bool,
     ) -> Result<DiffPayload, CommandError> {
         sandbox_join(repo, file_path)?;
         let mut specs = vec![literal_pathspec(file_path)];
-        let narrowed = Self::capped_diff(repo, &Self::patch_args(source, &specs, None))?;
+        let narrowed = Self::capped_diff(
+            repo,
+            &Self::patch_args(source, &specs, None, ignore_whitespace),
+        )?;
         // Only an added file can be the other end of a rename or copy, so a
         // modified or deleted one costs exactly the one `git show` above, and
         // no path costs more than three.
@@ -1938,9 +2052,15 @@ impl GitReader {
                 <= MAX_PAIRED_SOURCE_BYTES;
         let read = if fits {
             specs.extend(sources.iter().map(|source| literal_pathspec(source)));
-            Self::capped_diff(repo, &Self::patch_args(source, &specs, diff_filter))?
+            Self::capped_diff(
+                repo,
+                &Self::patch_args(source, &specs, diff_filter, ignore_whitespace),
+            )?
         } else {
-            Self::capped_diff(repo, &Self::patch_args(source, &[], diff_filter))?
+            Self::capped_diff(
+                repo,
+                &Self::patch_args(source, &[], diff_filter, ignore_whitespace),
+            )?
         };
         // The source pathspecs can pull in another file's section (an old path
         // reused by a new file), and the whole read is every file's.
@@ -1975,26 +2095,54 @@ impl GitReader {
         from: &str,
         to: &str,
     ) -> Result<DiffPayload, CommandError> {
+        Self::get_range_diff_with_options(repo_path, from, to, false)
+    }
+
+    /// Three-dot range diff (`from...to`) with optional `-w` whitespace filtering.
+    pub fn get_range_diff_with_options(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        ignore_whitespace: bool,
+    ) -> Result<DiffPayload, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_ref_name(from)?;
         validate_ref_name(to)?;
         let spec = format!("{}...{}", from, to);
-        Self::capped_diff(
-            &repo,
-            &["-c", "core.quotepath=off", "diff", "--unified=3", &spec],
-        )
+        let mut args = vec!["-c", "core.quotepath=off", "diff", "--unified=3"];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.push(&spec);
+        Self::capped_diff(&repo, &args)
     }
 
     pub fn get_commit_files(
         repo_path: &str,
         commit_id: &str,
     ) -> Result<Vec<CommitFileChange>, CommandError> {
+        Self::get_commit_files_for_parent(repo_path, commit_id, None)
+    }
+
+    /// Changed files for `commit_id` against the 1-based merge parent
+    /// (`None` or `Some(1)` uses the first-parent fast path).
+    pub fn get_commit_files_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<Vec<CommitFileChange>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
-        let mut args = vec!["show", "--pretty=format:", "--numstat", "-z"];
-        args.extend_from_slice(Self::merge_render_args_here());
-        args.push(commit_id);
-        let stdout = git_text(&repo, &args)?;
+        let stdout = if let Some(parent_oid) =
+            Self::resolve_commit_parent(&repo, commit_id, parent_index)?
+        {
+            git_text(&repo, &["diff", "--numstat", "-z", &parent_oid, commit_id])?
+        } else {
+            let mut args = vec!["show", "--pretty=format:", "--numstat", "-z"];
+            args.extend_from_slice(Self::merge_render_args_here());
+            args.push(commit_id);
+            git_text(&repo, &args)?
+        };
         // Not capped here: this returns a bare `Vec`, which cannot say it is
         // a prefix, and a cut slice read as the whole list is the failure the
         // payload budgets exist to prevent. The commit pane no longer comes
@@ -2095,7 +2243,23 @@ impl GitReader {
         repo_path: &str,
         commit_id: &str,
     ) -> Result<CommitDetails, CommandError> {
-        Self::commit_details_capped(repo_path, commit_id, budget::MAX_COMMIT_NUMSTAT_BYTES)
+        Self::get_commit_details_for_parent(repo_path, commit_id, None)
+    }
+
+    /// One commit's metadata and changed files against an optional 1-based
+    /// merge parent (`None` or `Some(1)` keeps the single `git show` +
+    /// `ref_cache` fast path).
+    pub fn get_commit_details_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        parent_index: Option<usize>,
+    ) -> Result<CommitDetails, CommandError> {
+        Self::commit_details_capped_for_parent(
+            repo_path,
+            commit_id,
+            budget::MAX_COMMIT_NUMSTAT_BYTES,
+            parent_index,
+        )
     }
 
     fn commit_details_capped(
@@ -2103,8 +2267,46 @@ impl GitReader {
         commit_id: &str,
         cap: usize,
     ) -> Result<CommitDetails, CommandError> {
+        Self::commit_details_capped_for_parent(repo_path, commit_id, cap, None)
+    }
+
+    fn commit_details_capped_for_parent(
+        repo_path: &str,
+        commit_id: &str,
+        cap: usize,
+        parent_index: Option<usize>,
+    ) -> Result<CommitDetails, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         validate_oid(commit_id)?;
+        if let Some(0) = parent_index {
+            return Err("Invalid parent index 0: parent indices are 1-based".into());
+        }
+        if let Some(index) = parent_index.filter(|&i| i >= 2) {
+            let meta_args = [
+                "show",
+                "-s",
+                "--date=default",
+                COMMIT_SHOW_FORMAT,
+                commit_id,
+            ];
+            let (meta_stdout, meta_cut) = git_text_capped(&repo, &meta_args, cap)?;
+            let mut details = parse_commit_show(&meta_stdout, meta_cut.as_ref())?;
+            let Some(parent_oid) = details.parent_ids.get(index - 1).cloned() else {
+                return Err(format!(
+                    "Parent index {index} is out of range for commit {commit_id} ({} parent(s))",
+                    details.parent_ids.len()
+                )
+                .into());
+            };
+            validate_oid(&parent_oid)?;
+            let (numstat_stdout, numstat_cut) = git_text_capped(
+                &repo,
+                &["diff", "--numstat", "-z", &parent_oid, commit_id],
+                cap,
+            )?;
+            apply_commit_numstat(&mut details, &numstat_stdout, numstat_cut.as_ref());
+            return Ok(details);
+        }
         let mut args = vec!["show", "--numstat", "-z"];
         args.extend_from_slice(Self::merge_render_args_here());
         // `%ad`/`%cd` follow `log.date`; pin git's default rendering
@@ -7424,23 +7626,8 @@ fn parse_commit_show(
     // the message from the diff; it belongs to neither.
     let records = parts.next().unwrap_or("");
     let records = records.trim_prefix('\n');
-    let records = if cut.is_some() {
-        drop_partial_numstat_tail(records)
-    } else {
-        records
-    };
     let body = fields[9].trim().to_string();
-    let mut changed_files = parse_numstat_files(records);
-    // Summed over the full list, before the cap below cuts it: summing the
-    // truncated slice would understate a huge commit's churn silently.
-    let total_additions = changed_files.iter().map(|f| f.additions).sum();
-    let total_deletions = changed_files.iter().map(|f| f.deletions).sum();
-    let files_total = changed_files.len();
-    let over_file_cap = files_total > MAX_COMMIT_FILES;
-    if over_file_cap {
-        changed_files.truncate(MAX_COMMIT_FILES);
-    }
-    Ok(CommitDetails {
+    let mut details = CommitDetails {
         id: fields[0].to_string(),
         parent_ids: if fields[1].is_empty() {
             Vec::new()
@@ -7456,15 +7643,44 @@ fn parse_commit_show(
         summary: fields[8].to_string(),
         co_authors: parse_co_authors(&body),
         body,
-        changed_files,
-        total_additions,
-        total_deletions,
-        // A count taken from a cut stream would be a floor presented as the
-        // commit's size, so it is only offered when git was read to the end.
-        files_total_count: (over_file_cap && cut.is_none()).then_some(files_total),
-        files_list_truncated: over_file_cap || cut.is_some(),
-        numstat_truncation_reason: cut.map(|why| format!("git output {}", why.describe())),
-    })
+        changed_files: Vec::new(),
+        total_additions: 0,
+        total_deletions: 0,
+        files_total_count: None,
+        files_list_truncated: false,
+        numstat_truncation_reason: None,
+    };
+    apply_commit_numstat(&mut details, records, cut);
+    Ok(details)
+}
+
+/// Applies `--numstat -z` records to `details` with the shared `MAX_COMMIT_FILES`
+/// cap and truncation reporting used by both first-parent `git show` and
+/// non-first-parent `git diff`.
+fn apply_commit_numstat(details: &mut CommitDetails, records: &str, cut: Option<&Incomplete>) {
+    let records = if cut.is_some() {
+        drop_partial_numstat_tail(records)
+    } else {
+        records
+    };
+    let mut changed_files = parse_numstat_files(records);
+    // Summed over the full list, before the cap below cuts it: summing the
+    // truncated slice would understate a huge commit's churn silently.
+    let total_additions = changed_files.iter().map(|f| f.additions).sum();
+    let total_deletions = changed_files.iter().map(|f| f.deletions).sum();
+    let files_total = changed_files.len();
+    let over_file_cap = files_total > MAX_COMMIT_FILES;
+    if over_file_cap {
+        changed_files.truncate(MAX_COMMIT_FILES);
+    }
+    details.changed_files = changed_files;
+    details.total_additions = total_additions;
+    details.total_deletions = total_deletions;
+    // A count taken from a cut stream would be a floor presented as the
+    // commit's size, so it is only offered when git was read to the end.
+    details.files_total_count = (over_file_cap && cut.is_none()).then_some(files_total);
+    details.files_list_truncated = over_file_cap || cut.is_some();
+    details.numstat_truncation_reason = cut.map(|why| format!("git output {}", why.describe()));
 }
 
 /// `records` up to, not including, the last numstat record: the one a cut
