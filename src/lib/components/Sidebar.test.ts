@@ -11,6 +11,7 @@ const mockRepo = vi.hoisted(() => ({
   error: null as string | null,
   isLoading: false,
   statusUnavailableSince: null as number | null,
+  statuses: null as RepoState["statuses"] | null,
 }));
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
@@ -26,14 +27,21 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
             error: mockRepo.error,
             isLoading: mockRepo.isLoading,
             statusUnavailableSince: mockRepo.statusUnavailableSince,
+            ...(mockRepo.statuses !== null ? { statuses: mockRepo.statuses } : {}),
           }),
         ),
+      statuses: {
+        subscribe: (run: (value: RepoState["statuses"]) => void) =>
+          real.repoStore.statuses.subscribe((value) =>
+            run(mockRepo.statuses !== null ? mockRepo.statuses : value),
+          ),
+      },
     },
   };
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { error: null, isLoading: false, statusUnavailableSince: null });
+  Object.assign(mockRepo, { error: null, isLoading: false, statusUnavailableSince: null, statuses: null });
 });
 
 const source = readFileSync(
@@ -565,5 +573,28 @@ describe("Sidebar status guards", () => {
     expect(loadBody).not.toContain('data-testid="sidebar-staged-stale"');
 
     expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("keeps populated staged and unstaged file lists visible when error, isLoading, or statusUnavailableSince is set", () => {
+    mockRepo.statuses = [
+      { path: "src/staged.ts", is_staged: true, status_code: "M", is_conflicted: false, additions: 1, deletions: 0 },
+      { path: "src/unstaged.ts", is_staged: false, status_code: "??", is_conflicted: false, additions: 2, deletions: 1 },
+    ];
+    mockRepo.error = "revocation denied";
+    mockRepo.isLoading = true;
+    mockRepo.statusUnavailableSince = 12345;
+
+    const { body } = render(Sidebar);
+    expect(body).toContain("Staged Changes (1)");
+    expect(body).toContain("Changes (1)");
+    expect(body).toContain('style="height: 30px"');
+    expect(body).not.toContain('data-testid="sidebar-staged-error"');
+    expect(body).not.toContain('data-testid="sidebar-staged-loading"');
+    expect(body).not.toContain('data-testid="sidebar-staged-stale"');
+    expect(body).not.toContain('data-testid="sidebar-changes-error"');
+    expect(body).not.toContain('data-testid="sidebar-changes-loading"');
+    expect(body).not.toContain('data-testid="sidebar-changes-stale"');
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
   });
 });
