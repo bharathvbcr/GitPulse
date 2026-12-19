@@ -20,7 +20,7 @@ import { hostPressure, resourceProfile, type PressureInput } from "../stores/hos
 import { interfaceStore } from "../stores/interfaceStore";
 import { isPromptOpen } from "../stores/modalStore";
 import { repoStore } from "../stores/repoStore";
-import { gpuPolicy, gpuSlots } from "../terminal/gpuRenderer";
+import { gpuBudgetTarget } from "../terminal/gpuBudgetRegistry";
 import type { ForegroundDocument } from "./foreground";
 import {
   createIdleShedder,
@@ -235,7 +235,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const invokeFn = deps.invoke ?? (invoke as InvokeLike);
   const pressureSource = deps.pressureSource ?? hostPressure;
   const profileSource = deps.profileSource ?? resourceProfile;
-  const gpu = deps.gpu ?? { policy: gpuPolicy, slots: gpuSlots };
+  const gpu = deps.gpu ?? gpuBudgetTarget;
   const graph = deps.graph ?? graphStore;
   const invalidateListing = deps.invalidateListing ?? invalidateRepoListing;
   const evictHarness = deps.evictHarness ?? (() => harnessStore.evictInactiveRepositories());

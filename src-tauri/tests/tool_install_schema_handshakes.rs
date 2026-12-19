@@ -41,7 +41,12 @@ impl Drop for EnvRestore {
 
 #[test]
 fn devmap_verify_connected_enforces_all_five_canonical_schema_fields() {
-    let _guard = EnvRestore::new(&["WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN"]);
+    let _guard = EnvRestore::new(&[
+        "WAYLODE_DEVMAP_BIN",
+        "GITPULSE_DEVMAP_BIN",
+        "DC_COMPAT_BINARY",
+    ]);
+    std::env::remove_var("DC_COMPAT_BINARY");
     let tmp = tempfile::tempdir().expect("tempdir");
 
     let valid_json = serde_json::json!({
@@ -125,12 +130,14 @@ exit 1
 fn suite_status_enforces_dcstore_dcverify_dcgrep_and_devcouncil_handshakes() {
     let _guard = EnvRestore::new(&[
         "PATH",
+        "DC_COMPAT_BINARY",
         "WAYLODE_DCSTORE_BIN",
         "WAYLODE_DCVERIFY_BIN",
         "WAYLODE_DCGREP_BIN",
         "WAYLODE_DEVCOUNCIL_BIN",
     ]);
     for key in [
+        "DC_COMPAT_BINARY",
         "WAYLODE_DCSTORE_BIN",
         "WAYLODE_DCVERIFY_BIN",
         "WAYLODE_DCGREP_BIN",

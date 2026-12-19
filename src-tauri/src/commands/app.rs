@@ -300,7 +300,7 @@ pub async fn cmd_host_load_leases(
         #[cfg(not(unix))]
         let misses = Err("build leases are not supported on this platform".to_string());
         Ok(crate::sysload::lease::status(
-            crate::tool_config::default_config_dir().as_deref(),
+            crate::path_layout::state_dir().as_deref(),
             &crate::tool_config::host_load_leases(),
             &load,
             misses,

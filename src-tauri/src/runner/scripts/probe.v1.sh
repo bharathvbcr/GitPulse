@@ -124,6 +124,15 @@ main() {
   }
   waylode_tool waylode-hook waylode_hook_path waylode_hook_version
   waylode_tool waylode-mcp waylode_mcp_path waylode_mcp_version
+  waylode_tool waylode-ptyd waylode_ptyd_path waylode_ptyd_version
+  ptyd_path=$(absolute "$(command -v waylode-ptyd 2>/dev/null | one_line)")
+  if [ -n "$ptyd_path" ]; then
+    if bounded 10 "$ptyd_path" --help 2>&1 | grep -q 'connect'; then
+      emit waylode_ptyd_connect yes
+    else
+      emit waylode_ptyd_connect no
+    fi
+  fi
 
   # Free space under $HOME, in KiB (POSIX df).
   free_kib=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 { print $4 }' | one_line)

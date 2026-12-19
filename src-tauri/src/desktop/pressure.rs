@@ -364,7 +364,7 @@ fn cap_notice(detail: &str) -> Notice {
 /// snapshot that cannot be acted on says nothing here: the item then simply
 /// does not claim Severe. The second value is what the verdict is bound by.
 fn severity_now() -> (bool, Option<Binding>) {
-    let Some(dir) = crate::tool_config::default_config_dir() else {
+    let Some(dir) = crate::path_layout::state_dir() else {
         return (false, None);
     };
     let (report, snapshot) =

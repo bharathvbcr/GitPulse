@@ -414,6 +414,62 @@ type ProbeAnswer = Result<(bool, String), String>;
 /// found", and a test asserting "not installed" would pass without ever
 /// running the binary it claims to reject.
 fn probe_located(spec: &Spec<'_>, located: Option<String>) -> ComponentStatus {
+    if super::compat::is_managed_by_compat(spec.id) && super::compat::is_available() {
+        let base = |installed: bool,
+                    path: Option<String>,
+                    version: VersionReading,
+                    reason: Option<String>| ComponentStatus {
+            id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            need: spec.need,
+            purpose: spec.purpose.to_string(),
+            installed,
+            path,
+            version,
+            reason,
+            presets: spec.presets.iter().map(|p| p.to_string()).collect(),
+        };
+        let Some(path) = located else {
+            return base(
+                false,
+                None,
+                VersionReading::Unavailable {
+                    detail: "not found".into(),
+                },
+                Some(format!("`{}` is not on PATH", spec.id)),
+            );
+        };
+        return match super::compat::verify_binary(spec.id, &path) {
+            Ok(res) => {
+                let version = match res.version.as_deref() {
+                    Some(v) if !v.trim().is_empty() => VersionReading::Reported {
+                        version: v.trim().to_string(),
+                    },
+                    _ => VersionReading::NotExposed {
+                        detail: "version not reported".into(),
+                    },
+                };
+                if res.ok {
+                    base(true, Some(path), version, None)
+                } else {
+                    base(
+                        false,
+                        Some(path),
+                        version,
+                        Some(super::compat::format_diagnostics(&res)),
+                    )
+                }
+            }
+            Err(err) => base(
+                false,
+                Some(path),
+                VersionReading::Unavailable {
+                    detail: err.clone(),
+                },
+                Some(err),
+            ),
+        };
+    }
     probe_located_with(spec, located, &mut |path, id, args| {
         run_probe(path, id, args)
     })

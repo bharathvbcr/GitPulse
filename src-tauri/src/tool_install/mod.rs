@@ -9,6 +9,7 @@
 //! Precedence for resolution: env → saved config → sibling (source) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
+pub mod compat;
 pub mod components;
 pub mod release;
 
@@ -34,10 +35,10 @@ pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
 /// last, while a SHA names one tree. Bump them together with the version
 /// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
-pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
+pub const PUBLIC_DEVMAP_REV: &str = "8fe1482867b1d21a8c911b3fbf402341aed3ff57";
+pub const MANVI_GO_REV: &str = "985821dae1fbfe75ca1542a56c2ca023bbd42028";
 pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@985821dae1fbfe75ca1542a56c2ca023bbd42028";
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -2563,6 +2564,62 @@ fn verify_devmap() -> VerifyReport {
         }
     };
 
+    // Prefer the shared DevCouncil compatibility verifier (`dc-compat`) when
+    // installed or configured, failing closed if the verifier or devmap binary
+    // is stale or mixed-schema. When `dc-compat` is not installed, fall back
+    // to our direct fail-closed `devmap doctor --json` handshake enforcing all
+    // five canonical schema fields against GitPulse's vendored crates.
+    if compat::is_available() {
+        return match compat::verify_binary("devmap", &binary) {
+            Ok(res) => {
+                let spoken = res
+                    .reported
+                    .get("expected_schema_version")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                let cg = res
+                    .reported
+                    .get("code_graph_schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let detail = if res.ok {
+                    format!(
+                        "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}",
+                        cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                    )
+                } else if let Some(reason) = devmap_too_old(spoken) {
+                    format!("{reason}; {}", compat::format_diagnostics(&res))
+                } else {
+                    compat::format_diagnostics(&res)
+                };
+                VerifyReport {
+                    tool: ExternalTool::Devmap,
+                    ok: res.ok,
+                    binary: Some(binary),
+                    detail,
+                    store_schema: spoken,
+                    expected_store_schema: Some(expected_store),
+                    code_graph_schema: cg,
+                    expected_code_graph_schema: Some(expected_cg),
+                    manvi_protocol: None,
+                    manvi_posture: None,
+                }
+            }
+            Err(err) => VerifyReport {
+                tool: ExternalTool::Devmap,
+                ok: false,
+                binary: Some(binary),
+                detail: err,
+                store_schema: None,
+                expected_store_schema: Some(expected_store),
+                code_graph_schema: None,
+                expected_code_graph_schema: Some(expected_cg),
+                manvi_protocol: None,
+                manvi_posture: None,
+            },
+        };
+    }
+
     // Prefer `devmap doctor --json` over scraping `--version` prose.
     // Run in temp_dir so the probe never creates or mutates workspace state.
     let mut cmd = Command::new(&binary);
@@ -3556,11 +3613,39 @@ doctor) echo '{"schema_version":null,"expected_schema_version":22,"code_graph_sc
 *) echo 'devmap 0.2.3 (store schema 22)';;
 esac"#,
         );
+        let compat_bin = dir.path().join("dc-compat-stub");
+        std::fs::write(
+            &compat_bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
+  exit 0
+fi
+printf '{{"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"{}","ok":false,"status":"incompatible","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"mismatches":[{{"field":"expected_schema_version","expected":30,"reported":22}}],"missing_fields":[],"detail":"devmap expected_schema_version mismatch: expected 30, reported 22","remediation":"Upgrade devmap."}}]}}\n'
+exit 0
+"#,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                binary,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&compat_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&compat_bin, perms).unwrap();
+        }
         let cfg = dir.path().join("tools.json");
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
             .set("GITPULSE_DEVMAP_BIN", &binary)
+            .set(compat::ENV_COMPAT_BINARY, &compat_bin)
             .invalidating(crate::tool_config::invalidate_cache)
             .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
         let outcome = finish_ok(

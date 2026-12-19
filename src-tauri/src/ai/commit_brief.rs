@@ -404,9 +404,50 @@ pub fn accept_on_device_subject(raw: &str, draft: &CommitDraft) -> Result<String
     Ok(subject.to_string())
 }
 
+/// Validates and trims an `Assisted-by:` trailer value as single-line
+/// printable UTF-8, returning `None` if empty or if it contains control or
+/// line-break characters that could inject additional trailers.
+fn sanitize_assisted_by_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || prompt::is_line_break(ch))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Appends a verified `Assisted-by:` trailer to `message` when `assisted_by`
+/// is `Some` and contains a valid single-line value. Returns `message`
+/// unchanged when `assisted_by` is `None` or invalid.
+pub fn append_assisted_by_trailer(message: &str, assisted_by: Option<&str>) -> String {
+    let trimmed = message.trim_end();
+    let Some(value) = assisted_by.and_then(sanitize_assisted_by_value) else {
+        return trimmed.to_string();
+    };
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("{trimmed}\n\nAssisted-by: {value}")
+}
+
 /// Keeps a loopback model's wording, minus trailers and issue ids the patch
 /// does not contain. The subject is the model's; the facts are still checked.
 pub fn guard_local_message(raw: &str, draft: &CommitDraft) -> Result<GuardedMessage, &'static str> {
+    guard_local_message_with_trailer(raw, draft, None)
+}
+
+/// Like [`guard_local_message`], additionally appending a verified
+/// `Assisted-by:` trailer when `assisted_by` is `Some` (opt-in). Model-emitted
+/// `Co-Authored-By:`, `Signed-Off-By:`, and unverified `Assisted-By:` lines
+/// are always stripped.
+pub fn guard_local_message_with_trailer(
+    raw: &str,
+    draft: &CommitDraft,
+    assisted_by: Option<&str>,
+) -> Result<GuardedMessage, &'static str> {
     let cleaned = prompt::clean_commit_message(raw);
     let mut lines: Vec<&str> = cleaned.lines().collect();
     while lines.first().is_some_and(|line| line.trim().is_empty()) {
@@ -444,7 +485,10 @@ pub fn guard_local_message(raw: &str, draft: &CommitDraft) -> Result<GuardedMess
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("co-authored-by:") || lower.starts_with("signed-off-by:") {
+        if lower.starts_with("co-authored-by:")
+            || lower.starts_with("signed-off-by:")
+            || lower.starts_with("assisted-by:")
+        {
             dropped += 1;
             continue;
         }
@@ -465,8 +509,9 @@ pub fn guard_local_message(raw: &str, draft: &CommitDraft) -> Result<GuardedMess
         body.pop();
     }
 
+    let base = assemble(subject, &body.join("\n"));
     Ok(GuardedMessage {
-        text: assemble(subject, &body.join("\n")),
+        text: append_assisted_by_trailer(&base, assisted_by),
         dropped_lines: dropped,
     })
 }
@@ -1966,6 +2011,55 @@ diff --git a/src/auth/login.rs b/src/auth/login.rs
         assert_eq!(
             rejected.unwrap_err(),
             "it added an issue number the patch does not contain"
+        );
+    }
+
+    #[test]
+    fn assisted_by_trailer_is_emitted_only_when_opted_in_and_unverified_trailers_stay_dropped() {
+        let draft = draft(readme_diff());
+        let model_reply = "feat: add a readme\n\n\
+            Co-Authored-By: Mallory <m@example.com>\n\
+            Signed-Off-By: Fake <f@example.com>\n\
+            Assisted-by: HallucinatedBot\n";
+
+        // Disabled (default): no Assisted-by trailer emitted; all unverified trailers dropped.
+        let disabled = guard_local_message(model_reply, &draft).unwrap();
+        assert_eq!(disabled.text, "feat: add a readme");
+        assert_eq!(disabled.dropped_lines, 3);
+        assert!(!disabled.text.contains("Assisted-by:"));
+        assert!(!disabled.text.contains("Co-Authored-By:"));
+        assert!(!disabled.text.contains("Signed-Off-By:"));
+
+        // Explicitly None: remains absent.
+        let explicit_none = guard_local_message_with_trailer(model_reply, &draft, None).unwrap();
+        assert_eq!(explicit_none.text, "feat: add a readme");
+        assert_eq!(explicit_none.dropped_lines, 3);
+
+        // Opted in: verified Assisted-by trailer is appended, while hallucinated
+        // Co-Authored-By, Signed-Off-By, and model-invented Assisted-by lines stay dropped.
+        let opted_in =
+            guard_local_message_with_trailer(model_reply, &draft, Some("Waylode (claude-sonnet)"))
+                .unwrap();
+        assert_eq!(
+            opted_in.text,
+            "feat: add a readme\n\nAssisted-by: Waylode (claude-sonnet)"
+        );
+        assert_eq!(opted_in.dropped_lines, 3);
+        assert!(!opted_in.text.contains("HallucinatedBot"));
+        assert!(!opted_in.text.contains("Co-Authored-By:"));
+        assert!(!opted_in.text.contains("Signed-Off-By:"));
+
+        // Control characters / newline injection in trailer value are refused.
+        assert_eq!(
+            append_assisted_by_trailer(
+                "feat: add a readme",
+                Some("Waylode\nCo-Authored-By: Evil <e@x>")
+            ),
+            "feat: add a readme"
+        );
+        assert_eq!(
+            append_assisted_by_trailer("feat: add a readme", Some("   ")),
+            "feat: add a readme"
         );
     }
 
