@@ -6,15 +6,15 @@
  *     + deferred sidecar probes (gated behind `cmd_main_ready`)
  *
  * Run in smoke mode:
- *   bun run src/lib/boot/bootSequence.bench.ts --smoke
+ *   bun run scripts/boot-sequence-bench.ts --smoke
  */
 import { performance } from "node:perf_hooks";
 import { writable } from "svelte/store";
-import { runBootSequence } from "./bootSequence";
-import type { BootSnapshot } from "./bootSnapshot";
-import { markMainReady, resetMainReadyForTest, whenMainReady } from "./bootReady";
-import { createRepoStore, type InvokeFn } from "../stores/repoStore";
-import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../repos/persist";
+import { runBootSequence } from "../src/lib/boot/bootSequence";
+import type { BootSnapshot } from "../src/lib/boot/bootSnapshot";
+import { markMainReady, resetMainReadyForTest, whenMainReady } from "../src/lib/boot/bootReady";
+import { createRepoStore, type InvokeFn } from "../src/lib/stores/repoStore";
+import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../src/lib/repos/persist";
 
 const FOUR_TABS = [
   "/workspace/repo-alpha",
