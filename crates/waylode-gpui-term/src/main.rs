@@ -11,7 +11,7 @@ use waylode_gpui_term::bench::{
 };
 use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient};
 use waylode_gpui_term::terminal::TerminalPaneState;
-use waylode_gpui_term::view::{PtyWriteCallback, TerminalPaneView};
+use waylode_gpui_term::view::{PtyResizeCallback, PtyWriteCallback, TerminalPaneView};
 
 struct CliArgs {
     local_pty_bench: bool,
@@ -153,142 +153,168 @@ fn main() {
     }
 
     let state = Arc::new(Mutex::new(TerminalPaneState::new(24, 80, cli.agent, None)));
-    let pty_write: PtyWriteCallback = if let (Some(sock), Some(session_id)) =
-        (cli.socket, cli.session)
-    {
-        match PtydClient::connect(&sock, "waylode-gpui-term-stage1") {
-            Ok(mut client) => {
-                let mut replay_ack_bytes = 0usize;
-                if let Err(err) =
-                    client.attach_and_wait(&session_id, 24, 80, |frame, payload| match frame {
-                        HostFrame::Output { session } if session == session_id => {
-                            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.feed_replay(&payload);
-                            replay_ack_bytes += payload.len();
-                        }
-                        HostFrame::Loss { loss } if loss.id == session_id => {
-                            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_status = Some(format!("Output loss: {}", loss.message));
-                        }
-                        _ => {}
-                    })
-                {
-                    eprintln!("failed to attach to session {session_id}: {err}");
-                    let _ = client.shutdown();
-                    std::process::exit(1);
-                }
-                if replay_ack_bytes > 0 {
-                    let _ = client.ack(&session_id, replay_ack_bytes);
-                }
-
-                let mut reader_stream = match client.try_clone_stream() {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        eprintln!("failed to clone waylode-ptyd socket stream: {err}");
+    let (pty_write, pty_resize): (PtyWriteCallback, PtyResizeCallback) =
+        if let (Some(sock), Some(session_id)) = (cli.socket, cli.session) {
+            match PtydClient::connect(&sock, "waylode-gpui-term-stage1") {
+                Ok(mut client) => {
+                    let mut replay_ack_bytes = 0usize;
+                    if let Err(err) =
+                        client.attach_and_wait(&session_id, 24, 80, |frame, payload| match frame {
+                            HostFrame::Output { session } if session == session_id => {
+                                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.feed_replay(&payload);
+                                replay_ack_bytes += payload.len();
+                            }
+                            HostFrame::Loss { loss } if loss.id == session_id => {
+                                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_status = Some(format!("Output loss: {}", loss.message));
+                            }
+                            _ => {}
+                        })
+                    {
+                        eprintln!("failed to attach to session {session_id}: {err}");
                         let _ = client.shutdown();
                         std::process::exit(1);
                     }
-                };
+                    if replay_ack_bytes > 0 {
+                        let _ = client.ack(&session_id, replay_ack_bytes);
+                    }
 
-                let client = Arc::new(Mutex::new(client));
-                let writer_client = Arc::clone(&client);
-                let reader_state = Arc::clone(&state);
-                let reader_session = session_id.clone();
-
-                // Dedicated reader thread owns its cloned UnixStream so blocking reads
-                // never hold the writer mutex needed by interactive keyboard callbacks.
-                std::thread::spawn(move || loop {
-                    let next = match read_frame(&mut reader_stream) {
-                        Ok(Some((hdr, payload))) => {
-                            decode::<HostFrame>(&hdr).map(|f| Some((f, payload)))
+                    let mut reader_stream = match client.try_clone_stream() {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            eprintln!("failed to clone waylode-ptyd socket stream: {err}");
+                            let _ = client.shutdown();
+                            std::process::exit(1);
                         }
-                        Ok(None) => Ok(None),
-                        Err(err) => Err(err),
                     };
-                    match next {
-                        Ok(Some((HostFrame::Output { session }, payload)))
-                            if session == reader_session =>
-                        {
-                            let replies = {
-                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                                st.feed(&payload)
-                            };
-                            let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                            for reply in replies {
-                                let _ = c.write_pty(&reader_session, &reply);
+
+                    let client = Arc::new(Mutex::new(client));
+                    let writer_client = Arc::clone(&client);
+                    let reader_state = Arc::clone(&state);
+                    let reader_session = session_id.clone();
+
+                    // Dedicated reader thread owns its cloned UnixStream so blocking reads
+                    // never hold the writer mutex needed by interactive keyboard callbacks.
+                    std::thread::spawn(move || loop {
+                        let next = match read_frame(&mut reader_stream) {
+                            Ok(Some((hdr, payload))) => {
+                                decode::<HostFrame>(&hdr).map(|f| Some((f, payload)))
                             }
-                            let _ = c.ack(&reader_session, payload.len());
-                        }
-                        Ok(Some((HostFrame::Loss { loss }, _))) if loss.id == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_status = Some(format!("Output loss: {}", loss.message));
-                        }
-                        Ok(Some((HostFrame::End { session }, _))) if session == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            st.session_status = Some("Session ended".to_owned());
-                        }
-                        Ok(Some((HostFrame::Exit { ended }, _)))
-                            if ended.payload.id == reader_session =>
-                        {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            let detail = match ended.payload.exit_code {
-                                Some(code) => format!("Session exited (code {code})"),
-                                None if !ended.payload.signal.is_empty() => {
-                                    format!("Session exited (signal {})", ended.payload.signal)
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(err),
+                        };
+                        match next {
+                            Ok(Some((HostFrame::Output { session }, payload)))
+                                if session == reader_session =>
+                            {
+                                let replies = {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.feed(&payload)
+                                };
+                                let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
+                                for reply in replies {
+                                    let _ = c.write_pty(&reader_session, &reply);
                                 }
-                                None => "Session exited".to_owned(),
-                            };
-                            st.session_status = Some(detail);
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => {
+                                let _ = c.ack(&reader_session, payload.len());
+                            }
+                            Ok(Some((HostFrame::Loss { loss }, _)))
+                                if loss.id == reader_session =>
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_status = Some(format!("Output loss: {}", loss.message));
+                            }
+                            Ok(Some((HostFrame::End { session }, _)))
+                                if session == reader_session =>
                             {
                                 let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
                                 st.session_ended = true;
-                                if st.session_status.is_none() {
-                                    st.session_status =
-                                        Some("Disconnected from waylode-ptyd".to_owned());
-                                }
+                                st.session_status = Some("Session ended".to_owned());
                             }
-                            let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                            let _ = c.shutdown();
-                            break;
+                            Ok(Some((HostFrame::Exit { ended }, _)))
+                                if ended.payload.id == reader_session =>
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_ended = true;
+                                let detail = match ended.payload.exit_code {
+                                    Some(code) => format!("Session exited (code {code})"),
+                                    None if !ended.payload.signal.is_empty() => {
+                                        format!("Session exited (signal {})", ended.payload.signal)
+                                    }
+                                    None => "Session exited".to_owned(),
+                                };
+                                st.session_status = Some(detail);
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => {
+                                {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.session_ended = true;
+                                    if st.session_status.is_none() {
+                                        st.session_status =
+                                            Some("Disconnected from waylode-ptyd".to_owned());
+                                    }
+                                }
+                                let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = c.shutdown();
+                                break;
+                            }
                         }
-                    }
-                });
+                    });
 
-                let write_state = Arc::clone(&state);
-                Arc::new(move |bytes: &[u8]| {
-                    if write_state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .session_ended
-                    {
-                        return;
-                    }
-                    let mut c = client.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = c.write_pty(&session_id, bytes);
-                })
+                    let write_client = Arc::clone(&client);
+                    let write_state = Arc::clone(&state);
+                    let write_session = session_id.clone();
+                    let write_cb: PtyWriteCallback = Arc::new(move |bytes: &[u8]| {
+                        if write_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .session_ended
+                        {
+                            return;
+                        }
+                        let mut c = write_client.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = c.write_pty(&write_session, bytes);
+                    });
+
+                    let resize_state = Arc::clone(&state);
+                    let resize_cb: PtyResizeCallback = Arc::new(move |rows: u16, cols: u16| {
+                        if resize_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .session_ended
+                        {
+                            return;
+                        }
+                        let mut c = client.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = c.resize(&session_id, rows, cols);
+                    });
+
+                    (write_cb, resize_cb)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "failed to connect to waylode-ptyd at {}: {err}",
+                        sock.display()
+                    );
+                    std::process::exit(1);
+                }
             }
-            Err(err) => {
-                eprintln!(
-                    "failed to connect to waylode-ptyd at {}: {err}",
-                    sock.display()
-                );
-                std::process::exit(1);
-            }
-        }
-    } else {
-        Arc::new(|_bytes: &[u8]| {})
-    };
+        } else {
+            (
+                Arc::new(|_bytes: &[u8]| {}),
+                Arc::new(|_rows: u16, _cols: u16| {}),
+            )
+        };
 
     gpui_platform::application().run(move |cx| {
         let state = Arc::clone(&state);
         let pty_write = Arc::clone(&pty_write);
+        let pty_resize = Arc::clone(&pty_resize);
         drop(cx.open_window(WindowOptions::default(), |_window, cx| {
-            cx.new(|cx| TerminalPaneView::new(state, pty_write, cx))
+            cx.new(|cx| TerminalPaneView::with_resize(state, pty_write, pty_resize, cx))
         }));
     });
 }
