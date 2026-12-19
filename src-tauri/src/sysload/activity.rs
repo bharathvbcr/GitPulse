@@ -486,7 +486,7 @@ pub fn report(state: &crate::terminal::TerminalSessions) -> IdleReport {
 /// slot state could not be read.
 #[cfg(unix)]
 fn lease_sessions() -> (Vec<String>, bool) {
-    let Some(config) = crate::tool_config::default_config_dir() else {
+    let Some(config) = crate::path_layout::state_dir() else {
         return (Vec::new(), true);
     };
     let dir = match super::lease::Dir::open(&super::lease::lease_dir(&config)) {
