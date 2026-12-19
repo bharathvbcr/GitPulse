@@ -338,6 +338,7 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -651,6 +652,26 @@ pub fn run() {
                 let argv: Vec<String> = std::env::args().collect();
                 if let Some(path) = desktop::repository_arg(&argv) {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
+                }
+            }
+            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
+            // preserving user config checksums and keychain inventory for handoff to the
+            // Developer ID signed unified Waylode release.
+            match desktop::bridge_migration::run_bridge_handoff_default() {
+                Ok(receipt) => {
+                    log::info!(
+                        target: "setup",
+                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
+                        receipt.source_signing_mode,
+                        receipt.config_checksums.len(),
+                        receipt.keychain_services.len()
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "setup",
+                        "bridge migration receipt skipped: {error}"
+                    );
                 }
             }
             // Last, so a request another launch sent while this one started is
