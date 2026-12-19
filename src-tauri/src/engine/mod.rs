@@ -32,6 +32,8 @@ pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]
 pub mod research_patch_fusion;
+#[cfg(feature = "research-push-watchdog")]
+pub mod research_push_watchdog;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
