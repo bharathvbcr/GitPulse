@@ -1294,6 +1294,28 @@ fn forced_failure_matches(cmd: &Command) -> bool {
     })
 }
 
+/// True when a test forced all spawns to fail or specifically forced spawns
+/// containing `arg` (e.g. `"symbolic-ref"`, `"for-each-ref"`, `"remote"`,
+/// `"--shortstat"`) to fail. In-process `gix` readers fall back to `git_cli`
+/// when this holds so forced-failure tests still observe the exact refusal.
+#[cfg(test)]
+pub(crate) fn forced_failure_matches_arg(arg: &str) -> bool {
+    FORCE_SPAWN_FAILURE.get()
+        || FORCED_FAILURE_ARG.with(|slot| slot.borrow().as_deref() == Some(arg))
+}
+
+/// True when a test forced all spawns to fail or forced spawns whose needle
+/// contains `needle` (e.g. `"ahead-behind:"`).
+#[cfg(test)]
+pub(crate) fn forced_failure_matches_substr(needle: &str) -> bool {
+    FORCE_SPAWN_FAILURE.get()
+        || FORCED_FAILURE_ARG.with(|slot| {
+            slot.borrow()
+                .as_deref()
+                .is_some_and(|arg| arg.contains(needle))
+        })
+}
+
 /// [`with_forced_spawn_failure`], calling `hook` at each forced failure.
 #[cfg(test)]
 pub(crate) fn with_forced_spawn_failure_then<T>(

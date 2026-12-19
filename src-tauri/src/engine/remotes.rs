@@ -311,15 +311,21 @@ fn destination_may_match(spec: &str, target: &str) -> bool {
 pub fn list(repo_path: &str) -> Result<RemoteList, CommandError> {
     let repo = validate_repo(repo_path)?;
     let records = read_remote_records(repo.as_path())?;
-    let tracking: Vec<String> = git_text(
-        repo.as_path(),
-        &["for-each-ref", "--format=%(refname)", "refs/remotes/"],
-    )
-    .map_err(|e| e.wrap(|e| format!("Could not list remote-tracking branches: {e}")))?
-    .lines()
-    .map(str::trim)
-    .map(str::to_string)
-    .collect();
+    let tracking: Vec<String> =
+        match crate::engine::gix_refs::for_each_ref_oids(repo.as_path(), &["refs/remotes/"])? {
+            crate::engine::gix_refs::GixRead::Value(refs) => {
+                refs.into_iter().map(|(name, _)| name).collect()
+            }
+            crate::engine::gix_refs::GixRead::Fallback(_) => git_text(
+                repo.as_path(),
+                &["for-each-ref", "--format=%(refname)", "refs/remotes/"],
+            )
+            .map_err(|e| e.wrap(|e| format!("Could not list remote-tracking branches: {e}")))?
+            .lines()
+            .map(str::trim)
+            .map(str::to_string)
+            .collect(),
+        };
     Ok(assemble(&records, &tracking))
 }
 
@@ -635,6 +641,11 @@ pub(crate) fn require_configured(repo: &Path, name: &str) -> Result<(), CommandE
 }
 
 pub(crate) fn list_names(repo: &Path) -> Result<Vec<String>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Value(names) =
+        crate::engine::gix_refs::list_remote_names(repo)?
+    {
+        return Ok(names);
+    }
     let raw = git_text(repo, &["remote"])?;
     Ok(raw
         .lines()

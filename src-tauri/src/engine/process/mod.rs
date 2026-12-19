@@ -129,9 +129,10 @@ pub(crate) use runner::{
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use runner::{
-    forced_failure_active, run_observed_with, run_with_gate, run_with_gate_options,
-    spawn_labels_during, with_forced_deferral, with_forced_spawn_failure,
-    with_forced_spawn_failure_of, with_forced_spawn_failure_then,
+    forced_failure_active, forced_failure_matches_arg, forced_failure_matches_substr,
+    run_observed_with, run_with_gate, run_with_gate_options, spawn_labels_during,
+    with_forced_deferral, with_forced_spawn_failure, with_forced_spawn_failure_of,
+    with_forced_spawn_failure_then,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]
