@@ -3353,3 +3353,186 @@ fn a_tag_and_a_branch_survive_a_create_then_delete_round_trip() {
     GitWriter::create_tag(&path, "light", Some(&head), None).expect("recreate the tag");
     assert_eq!(tags_of(repo.dir.path()), ["light"]);
 }
+
+#[test]
+fn ignore_whitespace_suppresses_whitespace_only_hunks_across_diff_paths() {
+    let repo = TestRepo::init();
+    repo.write("ws.txt", "alpha\nbeta\n");
+    repo.write("code.txt", "let x = 1;\n");
+    repo.commit_all("base");
+    let base_oid = git_lines(repo.dir.path(), &["rev-parse", "HEAD"]).remove(0);
+
+    run_git(repo.dir.path(), &["checkout", "-b", "feat/ws"]);
+    repo.write("ws.txt", "  alpha  \n\tbeta\n");
+    repo.write("code.txt", "let x = 2;\n");
+    repo.commit_all("whitespace and semantic changes");
+    let head_oid = git_lines(repo.dir.path(), &["rev-parse", "HEAD"]).remove(0);
+    let path = repo.path_str();
+
+    // Commit diff: -w drops ws.txt hunks while keeping code.txt.
+    let commit_raw =
+        GitReader::get_commit_diff_with_options(&path, &head_oid, false, None).expect("raw commit");
+    let commit_ws =
+        GitReader::get_commit_diff_with_options(&path, &head_oid, true, None).expect("ws commit");
+    assert!(commit_raw.text.contains("-alpha"));
+    assert!(!commit_ws.text.contains("-alpha"));
+    assert!(commit_ws.text.contains("+let x = 2;"));
+
+    // Commit file diff: whitespace-only file produces no hunks under -w.
+    let file_raw =
+        GitReader::get_commit_file_diff_with_options(&path, &head_oid, "ws.txt", false, None)
+            .expect("raw commit file");
+    let file_ws =
+        GitReader::get_commit_file_diff_with_options(&path, &head_oid, "ws.txt", true, None)
+            .expect("ws commit file");
+    assert!(file_raw.text.contains("-alpha"));
+    assert!(!file_ws.text.contains("-alpha"));
+
+    // Compare diff & compare file diff.
+    let cmp_raw = GitReader::get_compare_diff_with_options(&path, &base_oid, &head_oid, false)
+        .expect("raw compare");
+    let cmp_ws = GitReader::get_compare_diff_with_options(&path, &base_oid, &head_oid, true)
+        .expect("ws compare");
+    assert!(cmp_raw.text.contains("-alpha"));
+    assert!(!cmp_ws.text.contains("-alpha"));
+    assert!(cmp_ws.text.contains("+let x = 2;"));
+
+    let cmp_file_ws =
+        GitReader::get_compare_file_diff_with_options(&path, &base_oid, &head_oid, "ws.txt", true)
+            .expect("ws compare file");
+    assert!(!cmp_file_ws.text.contains("-alpha"));
+
+    // Range diff (main...feat/ws).
+    let range_raw =
+        GitReader::get_range_diff_with_options(&path, "main", "feat/ws", false).expect("raw range");
+    let range_ws =
+        GitReader::get_range_diff_with_options(&path, "main", "feat/ws", true).expect("ws range");
+    assert!(range_raw.text.contains("-alpha"));
+    assert!(!range_ws.text.contains("-alpha"));
+    assert!(range_ws.text.contains("+let x = 2;"));
+}
+
+#[test]
+fn merge_commit_parent_index_switches_diff_rename_pairing_and_files() {
+    let repo = TestRepo::init();
+    repo.write("shared.txt", "base\n");
+    repo.write(
+        "rename_me.txt",
+        "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n",
+    );
+    repo.commit_all("base");
+
+    run_git(repo.dir.path(), &["checkout", "-b", "topic"]);
+    repo.write("topic_only.txt", "from topic\n");
+    repo.commit_all("topic work");
+
+    run_git(repo.dir.path(), &["checkout", "main"]);
+    repo.write("main_only.txt", "from main\n");
+    run_git(
+        repo.dir.path(),
+        &["mv", "rename_me.txt", "renamed_on_main.txt"],
+    );
+    repo.commit_all("main work with rename");
+
+    run_git(
+        repo.dir.path(),
+        &["merge", "--no-ff", "topic", "-m", "merge topic into main"],
+    );
+    let merge_oid = git_lines(repo.dir.path(), &["rev-parse", "HEAD"]).remove(0);
+    let path = repo.path_str();
+
+    // Parent 1 (None and Some(1)) shows topic's changes relative to main.
+    let diff_default =
+        GitReader::get_commit_diff_with_options(&path, &merge_oid, false, None).expect("default");
+    let diff_p1 =
+        GitReader::get_commit_diff_with_options(&path, &merge_oid, false, Some(1)).expect("p1");
+    assert_eq!(diff_default.text, diff_p1.text);
+    assert!(diff_p1.text.contains("topic_only.txt"));
+    assert!(!diff_p1.text.contains("main_only.txt"));
+
+    // Parent 2 shows main's changes (including the rename) relative to topic.
+    let diff_p2 =
+        GitReader::get_commit_diff_with_options(&path, &merge_oid, false, Some(2)).expect("p2");
+    assert!(diff_p2.text.contains("main_only.txt"));
+    assert!(diff_p2.text.contains("renamed_on_main.txt"));
+    assert!(!diff_p2.text.contains("topic_only.txt"));
+
+    // Rename pairing works against Parent 2 in single-file commit diff.
+    let renamed_p2 = GitReader::get_commit_file_diff_with_options(
+        &path,
+        &merge_oid,
+        "renamed_on_main.txt",
+        false,
+        Some(2),
+    )
+    .expect("renamed file p2");
+    assert!(
+        renamed_p2.text.contains("rename from rename_me.txt")
+            && renamed_p2.text.contains("rename to renamed_on_main.txt"),
+        "expected rename pairing against parent 2, got:\n{}",
+        renamed_p2.text
+    );
+
+    // Changed files and CommitDetails agree with Parent 2.
+    let files_p2 =
+        GitReader::get_commit_files_for_parent(&path, &merge_oid, Some(2)).expect("files p2");
+    let paths_p2: Vec<&str> = files_p2.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths_p2.contains(&"main_only.txt"));
+    assert!(!paths_p2.contains(&"topic_only.txt"));
+
+    let details_p2 =
+        GitReader::get_commit_details_for_parent(&path, &merge_oid, Some(2)).expect("details p2");
+    assert_eq!(details_p2.parent_ids.len(), 2);
+    assert!(details_p2
+        .changed_files
+        .iter()
+        .any(|f| f.path == "main_only.txt"));
+    assert!(!details_p2
+        .changed_files
+        .iter()
+        .any(|f| f.path == "topic_only.txt"));
+
+    // Invalid indices (0 and out-of-range) return errors.
+    assert!(GitReader::get_commit_diff_with_options(&path, &merge_oid, false, Some(0)).is_err());
+    assert!(GitReader::get_commit_diff_with_options(&path, &merge_oid, false, Some(3)).is_err());
+    assert!(GitReader::get_commit_files_for_parent(&path, &merge_oid, Some(0)).is_err());
+    assert!(GitReader::get_commit_files_for_parent(&path, &merge_oid, Some(3)).is_err());
+    assert!(GitReader::get_commit_details_for_parent(&path, &merge_oid, Some(0)).is_err());
+    assert!(GitReader::get_commit_details_for_parent(&path, &merge_oid, Some(3)).is_err());
+}
+
+#[test]
+fn octopus_merge_supports_third_parent_and_rejects_fourth() {
+    let repo = TestRepo::init();
+    repo.write("base.txt", "base\n");
+    repo.commit_all("base");
+
+    run_git(repo.dir.path(), &["checkout", "-b", "b2"]);
+    repo.write("b2.txt", "two\n");
+    repo.commit_all("b2");
+
+    run_git(repo.dir.path(), &["checkout", "main"]);
+    run_git(repo.dir.path(), &["checkout", "-b", "b3"]);
+    repo.write("b3.txt", "three\n");
+    repo.commit_all("b3");
+
+    run_git(repo.dir.path(), &["checkout", "main"]);
+    repo.write("b1.txt", "one\n");
+    repo.commit_all("b1");
+
+    run_git(
+        repo.dir.path(),
+        &["merge", "--no-ff", "b2", "b3", "-m", "octopus merge"],
+    );
+    let merge_oid = git_lines(repo.dir.path(), &["rev-parse", "HEAD"]).remove(0);
+    let path = repo.path_str();
+
+    let details_p3 =
+        GitReader::get_commit_details_for_parent(&path, &merge_oid, Some(3)).expect("p3 details");
+    assert_eq!(details_p3.parent_ids.len(), 3);
+    assert!(details_p3.changed_files.iter().any(|f| f.path == "b1.txt"));
+    assert!(details_p3.changed_files.iter().any(|f| f.path == "b2.txt"));
+    assert!(!details_p3.changed_files.iter().any(|f| f.path == "b3.txt"));
+
+    assert!(GitReader::get_commit_details_for_parent(&path, &merge_oid, Some(4)).is_err());
+}
