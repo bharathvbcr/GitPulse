@@ -402,20 +402,44 @@
     }
   }
 
-  function openStackMenu(e: MouseEvent, info: StackHeaderItem) {
+  function isContextMenuShortcut(e: KeyboardEvent): boolean {
+    if (e.ctrlKey || e.altKey || e.metaKey) return false;
+    return e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey);
+  }
+
+  function resolveContextMenuPoint(
+    event: MouseEvent | KeyboardEvent,
+    fallbackEl: HTMLElement | null,
+  ): { x: number; y: number } {
+    if (event instanceof MouseEvent && (event.clientX > 0 || event.clientY > 0)) {
+      return { x: event.clientX, y: event.clientY };
+    }
+    const rect = fallbackEl?.getBoundingClientRect();
+    return {
+      x: Math.round((rect?.left ?? 16) + 8),
+      y: Math.round((rect?.bottom ?? 16) + 4),
+    };
+  }
+
+  function openStackMenu(e: MouseEvent | KeyboardEvent, info: StackHeaderItem) {
     e.preventDefault();
     e.stopPropagation();
     const trigger = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
-    // A click on the switcher anchors under it; a right-click opens at the pointer.
+    // A click on the switcher anchors under it; a right-click opens at the pointer;
+    // a keyboard trigger anchors under the focused stack header.
     const box = e.type === "click" ? trigger?.getBoundingClientRect() : null;
     const wasOpen = stackMenu?.key === info.key;
     closeMenu();
     if (wasOpen && e.type === "click") return;
-    stackMenuOpener =
+    const opener =
       trigger?.closest<HTMLElement>("[data-stack-shell]")?.querySelector<HTMLElement>("[data-stack-head]") ?? trigger;
-    stackMenu = box
-      ? { x: box.left, y: box.bottom + 4, key: info.key }
-      : { x: e.clientX, y: e.clientY, key: info.key };
+    stackMenuOpener = opener;
+    if (box) {
+      stackMenu = { x: box.left, y: box.bottom + 4, key: info.key };
+    } else {
+      const point = resolveContextMenuPoint(e, opener);
+      stackMenu = { x: point.x, y: point.y, key: info.key };
+    }
   }
 
   async function confirmCloseCheckouts(info: StackHeaderItem, keepId: string | null) {
@@ -564,12 +588,16 @@
     }
   });
 
-  function onContext(e: MouseEvent, id: string) {
+  function onContext(e: MouseEvent | KeyboardEvent, id: string) {
     e.preventDefault();
-    menuOpener = e.currentTarget instanceof HTMLElement
-      ? e.currentTarget.querySelector<HTMLElement>('[role="tab"]')
-      : null;
-    menu = { x: e.clientX, y: e.clientY, id };
+    e.stopPropagation();
+    const target = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const opener = target?.matches('[role="tab"]')
+      ? target
+      : (target?.querySelector<HTMLElement>('[role="tab"]') ?? target);
+    const point = resolveContextMenuPoint(e, opener);
+    menuOpener = opener;
+    menu = { x: point.x, y: point.y, id };
     menuPage = "root";
     recentsOpen = false;
     groupMenu = null;
@@ -577,17 +605,20 @@
     stripMenu = null;
   }
 
-  function onGroupContext(e: MouseEvent, group: string) {
+  function onGroupContext(e: MouseEvent | KeyboardEvent, group: string) {
     e.preventDefault();
-    groupMenuOpener = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
-    groupMenu = { x: e.clientX, y: e.clientY, group };
+    e.stopPropagation();
+    const opener = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const point = resolveContextMenuPoint(e, opener);
+    groupMenuOpener = opener;
+    groupMenu = { x: point.x, y: point.y, group };
     menu = null;
     stackMenu = null;
     stripMenu = null;
     recentsOpen = false;
   }
 
-  function onStripContext(e: MouseEvent) {
+  function onStripContext(e: MouseEvent | KeyboardEvent) {
     if (
       e.target instanceof Element &&
       (e.target.closest("[data-tab-id]") ||
@@ -598,8 +629,14 @@
       return;
     }
     e.preventDefault();
-    stripMenuOpener = scroller ?? null;
-    stripMenu = { x: e.clientX, y: e.clientY };
+    e.stopPropagation();
+    const opener =
+      (e instanceof KeyboardEvent && e.target instanceof HTMLElement ? e.target : null) ??
+      scroller ??
+      null;
+    const point = resolveContextMenuPoint(e, opener);
+    stripMenuOpener = opener;
+    stripMenu = { x: point.x, y: point.y };
     menu = null;
     groupMenu = null;
     stackMenu = null;
@@ -854,6 +891,10 @@
   }
 
   function onGroupKeydown(e: KeyboardEvent, info: GroupHeaderItem) {
+    if (isContextMenuShortcut(e)) {
+      onGroupContext(e, info.group);
+      return;
+    }
     if (e.key === "ArrowRight" && (info.isCollapsed || info.collapsedInactiveCount > 0)) {
       e.preventDefault();
       if (collapsedGroupSet.has(info.group)) repoStore.setGroupCollapsed(info.group, false);
@@ -939,6 +980,10 @@
    * already the tablist's roving keys here.
    */
   function onStackKeydown(e: KeyboardEvent, info: StackHeaderItem) {
+    if (isContextMenuShortcut(e)) {
+      openStackMenu(e, info);
+      return;
+    }
     // Alt+Enter is the one chorded key here. Anything else held down belongs
     // to someone else — Cmd+= / Cmd+- are the zoom accelerators.
     const bare = !e.metaKey && !e.ctrlKey && !e.altKey;
@@ -971,6 +1016,10 @@
    * edges. Ctrl+Shift+←/→ reorders the focused (or active) tab instead.
    */
   function onTablistKeydown(e: KeyboardEvent) {
+    if (isContextMenuShortcut(e)) {
+      onStripContext(e);
+      return;
+    }
     if (
       (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
       e.ctrlKey &&
@@ -1491,13 +1540,17 @@
     role="tab"
       tabindex={tab.isActive && viewingRepo ? 0 : -1}
       aria-selected={tab.isActive && viewingRepo}
-      aria-keyshortcuts="Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight"
+      aria-keyshortcuts="Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight ContextMenu Shift+F10"
       data-active-repo={tab.isActive ? "true" : "false"}
       data-tab-index={index}
       data-tab-id={tab.id}
       data-parked={tab.watch === "parked" ? "true" : undefined}
       onclick={() => selectRepoTab(tab.id)}
       onkeydown={(e) => {
+        if (isContextMenuShortcut(e)) {
+          onContext(e, tab.id);
+          return;
+        }
         if (e.key === "p" || e.key === "P") {
           e.preventDefault();
           repoStore.pinTab(tab.id, !tab.pinned);
@@ -1591,7 +1644,7 @@
         e.stopPropagation();
         void repoStore.closeTab(tab.id);
       }}
-      class="ml-auto p-0.5 rounded-full opacity-0 group-hover:opacity-100 hover:bg-background hover:text-danger {tab.isActive ? 'opacity-100' : ''}"
+      class="ml-auto p-0.5 rounded-full opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger {tab.isActive ? 'opacity-100' : ''}"
     >
       <X size={11} />
     </button>
@@ -1663,7 +1716,7 @@
         tabindex={info.hasActiveTab && viewingRepo ? 0 : -1}
         aria-selected={info.hasActiveTab && viewingRepo}
         aria-label={stackAriaLabel(info)}
-        aria-keyshortcuts="Enter ArrowDown + Control+Shift+ArrowLeft Control+Shift+ArrowRight"
+        aria-keyshortcuts="Enter ArrowDown + Control+Shift+ArrowLeft Control+Shift+ArrowRight ContextMenu Shift+F10"
         data-stack-head={info.key}
         data-tab-id={current.id}
         data-active-repo={info.hasActiveTab ? "true" : "false"}
