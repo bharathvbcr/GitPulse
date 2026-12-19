@@ -38,7 +38,7 @@ fn make_commit(id: &str, parents: Vec<&str>) -> RawCommitNode {
 }
 
 fn solve(commits: &[RawCommitNode]) -> Vec<VisualCommitRow> {
-    LaneSolver::new(12).solve(commits)
+    LaneSolver::new(12).solve(commits.to_vec())
 }
 
 fn row<'a>(rows: &'a [VisualCommitRow], id: &str) -> &'a VisualCommitRow {
@@ -331,7 +331,7 @@ fn adjacent_column_reuse_does_not_inherit_the_previous_colour() {
         make_commit("m1", vec!["m0"]),
         make_commit("m0", vec![]),
     ];
-    let rows = LaneSolver::new(3).solve(&commits);
+    let rows = LaneSolver::new(3).solve(commits.to_vec());
     let a = row(&rows, "a2");
     let b = row(&rows, "b2");
     assert_eq!(

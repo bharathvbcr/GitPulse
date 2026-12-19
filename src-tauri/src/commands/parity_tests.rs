@@ -198,7 +198,7 @@ impl Observed {
 
     /// Nothing that changes the repository was started.
     fn assert_nothing_mutated(&self, label: &str) {
-        let mutating = ["branch", "tag", "push", "apply"];
+        let mutating = ["branch", "tag", "push", "apply", "restore"];
         let started: Vec<&Vec<String>> = self
             .spawned
             .iter()
@@ -571,4 +571,73 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
 
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
+    // 1. Denied by the gate: nothing is restored and no `git restore` spawns.
+    let fx = Fixture::new(DENY);
+    let repo = fx.repo.clone();
+    let c1 = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: second"]);
+
+    let (result, seen) = fx.observe(cmd_restore_file_from_commit(
+        repo.clone(),
+        c1.clone(),
+        "app.txt".to_string(),
+        Some(false),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("denied restore_file_from_commit");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "two\n"
+    );
+
+    // 2. Allowed by the gate: exact judged `git restore --source <oid> -- :(literal)app.txt` runs.
+    drop(fx);
+    let fx = Fixture::new(ALLOW);
+    let repo = fx.repo.clone();
+    let c1 = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    std::fs::write(fx.path().join("app.txt"), "two\n").unwrap();
+    git(fx.path(), &["add", "app.txt"]);
+    git(fx.path(), &["commit", "-m", "feat: second"]);
+    let c2 = git_out(fx.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    let (result, seen) = fx.observe(cmd_restore_file_from_commit(
+        repo.clone(),
+        c1.clone(),
+        "app.txt".to_string(),
+        Some(false),
+    ));
+    result.expect("allowed restore from commit runs");
+    seen.assert_run_as_judged("restore_file_from_commit", 1);
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n"
+    );
+
+    // 3. Allowed with parent=true: exact judged `git restore --source <c2>^ -- :(literal)app.txt` runs.
+    std::fs::write(fx.path().join("app.txt"), "dirty\n").unwrap();
+    let (result, seen) = fx.observe(cmd_restore_file_from_commit(
+        repo,
+        c2,
+        "app.txt".to_string(),
+        Some(true),
+    ));
+    result.expect("allowed parent restore runs");
+    seen.assert_run_as_judged("restore_file_from_commit parent", 1);
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n"
+    );
 }

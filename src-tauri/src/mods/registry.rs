@@ -122,6 +122,17 @@ pub struct ModRegistry {
 }
 
 impl ModRegistry {
+    /// Creates an empty in-memory registry without touching disk. Used at
+    /// startup so `ModsState` can be managed before WebView creation and
+    /// populated asynchronously on a background thread.
+    pub fn empty(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            persisted: PersistedModState::default(),
+            state_error: None,
+        }
+    }
+
     /// Loads the saved consent. A missing `state.json` is a fresh start. One that
     /// exists but cannot be read or parsed is NOT replaced by `state.json.bak`
     /// (an older file could carry consent the person has since withdrawn): every

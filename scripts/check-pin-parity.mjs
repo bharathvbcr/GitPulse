@@ -26,6 +26,11 @@ const DEFAULT_RUST = "1.100.0";
 const DEFAULT_MAX_LAG = 50;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 
+/**
+ * @param {string} repoDir
+ * @param {string} pinnedSha
+ * @returns {number | null}
+ */
 function measureLocalCommitLag(repoDir, pinnedSha) {
   if (!existsSync(path.join(repoDir, ".git"))) return null;
   try {
@@ -40,6 +45,18 @@ function measureLocalCommitLag(repoDir, pinnedSha) {
   }
 }
 
+/**
+ * @typedef {Object} CheckGitPulseParityOptions
+ * @property {string} [root]
+ * @property {string} [manifestPath]
+ * @property {string} [localWorkspace]
+ * @property {number} [maxLag]
+ * @property {Record<string, number | null>} [lagOverrides]
+ */
+
+/**
+ * @param {CheckGitPulseParityOptions} [options]
+ */
 export function checkGitPulseParity({
   root = DEFAULT_ROOT,
   manifestPath = "",
@@ -63,7 +80,10 @@ export function checkGitPulseParity({
   const expectedGo = manifest?.toolchains?.go ?? DEFAULT_GO;
   const expectedToolchain = manifest?.toolchains?.go_toolchain ?? DEFAULT_TOOLCHAIN;
   const expectedRust = manifest?.toolchains?.rust ?? DEFAULT_RUST;
-  const ceiling = Number.isInteger(maxLag) ? maxLag : (manifest?.lag_limits?.max_commits ?? DEFAULT_MAX_LAG);
+  const ceiling =
+    typeof maxLag === "number" && Number.isInteger(maxLag)
+      ? maxLag
+      : (manifest?.lag_limits?.max_commits ?? DEFAULT_MAX_LAG);
 
   /** @type {Map<string, string>} */
   const dcPins = new Map();
@@ -196,10 +216,14 @@ export function checkGitPulseParity({
   return { ok: errors.length === 0, errors };
 }
 
+/**
+ * @param {string[]} argv
+ */
 function main(argv) {
   let root = DEFAULT_ROOT;
   let manifestPath = "";
   let localWorkspace = "";
+  /** @type {number | undefined} */
   let maxLag;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];

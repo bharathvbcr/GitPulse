@@ -1,25 +1,11 @@
 <script lang="ts">
   import { hostPlatform } from "../stores/platformStore";
-  import { chordToKeyTokens, keymapStore } from "../stores/keymapStore";
+  import { KEY_ACTION_CATALOG, canonicalAction, chordToKeyTokens, keymapStore } from "../stores/keymapStore";
   import { LAYERS } from "../ui/layers";
 
-  const ACTION_LABELS: Readonly<Record<string, string>> = {
-    "agent.next": "Next agent",
-    "agent.prev": "Previous agent",
-    "agent.next_urgent": "Next urgent agent",
-    "agents.open": "Open Agents",
-    "fleet.open": "Open Fleet",
-    "focus.toggle": "Toggle Agent Focus",
-    "palette.open": "Command palette",
-    "terminal.dock": "Toggle Dock",
-    "shortcuts.open": "Keyboard shortcuts",
-    "settings.open": "Settings",
-    "mavi.next_waiting": "Next waiting Mavi",
-    "worktree.next_review": "Next worktree review",
-    "diff.stage_line": "Stage diff line",
-    "code.goto_definition": "Go to definition",
-    "zoom.reset": "Actual size",
-  };
+  const ACTION_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+    KEY_ACTION_CATALOG.map((entry) => [entry.id, entry.label]),
+  );
 
   const leaderTokens = $derived(
     $keymapStore.leaderKey ? chordToKeyTokens($keymapStore.leaderKey, $hostPlatform.os) : [],
@@ -30,7 +16,7 @@
       .slice(0, 12)
       .map(([key, action]) => ({
         key,
-        label: ACTION_LABELS[action] ?? action,
+        label: ACTION_LABELS[canonicalAction(action)] ?? action,
       })),
   );
 </script>

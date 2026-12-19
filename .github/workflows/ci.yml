@@ -24,8 +24,10 @@ env:
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
   DEVMAP_REV: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
-  # The Manvi commit the MANVI gate tests run against (see the manvi steps).
-  # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
+  # The Manvi commit the MANVI gate tests run against (see the manvi steps),
+  # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
+  # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
+  # no local `replace` directives so Rung 3 `go install` succeeds.
   MANVI_REV: f13549ef90d089d9c333ba54a99f6162f90e8cfb
 
 jobs:
@@ -124,6 +126,12 @@ jobs:
       - name: Brand Assets Parity Check
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
+
+      - name: Stack Docs Parity Check
+        if: ${{ !cancelled() }}
+        run: |
+          bun run check:docs
+          node --test scripts/gen-docs.test.mjs
 
       - name: Edition Parity Check (Primary)
         if: ${{ !cancelled() }}
@@ -310,6 +318,33 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:headless-tests
 
+      - name: Checkout DevCouncil for MCP Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Setup Go for MCP Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          cache: false
+
+      - name: MCP Negotiation Conformance
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd third_party/DevCouncil/tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript third_party/DevCouncil/protocols/mcp/negotiation.v1.json \
+            -- src-tauri/target/debug/waylode-mcp
+
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
       # with src-tauri/target. Nothing else builds it: before these steps the
@@ -468,6 +503,17 @@ jobs:
           src="$RUNNER_TEMP/manvi-src/Manvi"
           git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
           git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Sidecar Rung 3 compatibility smoke check
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
+          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          node scripts/check-sidecar-smoke.mjs \
+            --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi
         if: ${{ !cancelled() }}
@@ -729,6 +775,17 @@ jobs:
           src="$RUNNER_TEMP/manvi-src/Manvi"
           git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
           git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Sidecar Rung 3 compatibility smoke check
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
+          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          node scripts/check-sidecar-smoke.mjs \
+            --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi
         if: ${{ !cancelled() }}
@@ -1075,6 +1132,17 @@ jobs:
           src="$RUNNER_TEMP/manvi-src/Manvi"
           git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
           git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Sidecar Rung 3 compatibility smoke check
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/devcouncil-schema-v1.json"
+          curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
+          node scripts/check-sidecar-smoke.mjs \
+            --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi
         if: ${{ !cancelled() }}

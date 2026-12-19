@@ -1,0 +1,4 @@
+{
+  "note": "Shared sidecar pin manifest. Read at compile time by src-tauri/build.rs (WAYLODE_MANVI_REV / WAYLODE_MANVI_GO_INSTALL) and enforced against CI workflows and Containerfile.linux-test by scripts/check-workflows.test.ts and scripts/devmap-pin-contract.test.ts.",
+  "manvi_rev": "f13549ef90d089d9c333ba54a99f6162f90e8cfb"
+}

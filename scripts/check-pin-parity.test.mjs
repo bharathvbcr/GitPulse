@@ -9,6 +9,9 @@ const DC = "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131";
 const MANVI = "f13549ef90d089d9c333ba54a99f6162f90e8cfb";
 const GUSSET = "4bf426aeaa18a3f70908b87f7385835be553bd9a";
 
+/**
+ * @param {{ ciYml?: string; vendorCommit?: string; goMod?: string; rustToml?: string }} [overrides]
+ */
 function makeGitPulseFixture(overrides = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "gp-pin-parity-"));
   mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });

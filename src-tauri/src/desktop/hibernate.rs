@@ -554,7 +554,7 @@ struct BootTrayHint {
 static LAST_BOOT_TRAY_HINT: Mutex<Option<BootTrayHint>> = Mutex::new(None);
 
 fn boot_tray_hint_path() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir().map(|dir| dir.join(BOOT_TRAY_HINT_FILE))
+    crate::path_layout::state_dir().map(|dir| dir.join(BOOT_TRAY_HINT_FILE))
 }
 
 fn read_bounded_regular_hint(path: &Path) -> Option<String> {
