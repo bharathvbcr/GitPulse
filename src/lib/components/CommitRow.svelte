@@ -245,21 +245,37 @@
   aria-expanded={isMenuOpen}
   class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
-  <!-- Short SHA with interactive Copy Button -->
-  <button
-    type="button"
-    onclick={handleCopySha}
-    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
-    title="Click to copy full SHA ({row.id})"
-    aria-label="Copy full SHA {row.id}"
-  >
-    <span>{row.id.substring(0, 7)}</span>
-    {#if isCopied}
-      <Check size={11} class="text-ok shrink-0" />
-    {:else}
-      <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
-    {/if}
-  </button>
+  <!-- Short SHA with interactive Copy Button, or Supernode expand pill -->
+  {#if row.supernode}
+    <span
+      class="shrink-0 flex items-center {isCompact ? 'w-16' : 'w-20'}"
+      data-supernode-pill
+      title="Expand {row.supernode.commit_count} collapsed commits"
+    >
+      <span
+        class="gp-chip font-mono font-semibold"
+        data-tone="accent"
+        data-kind="count"
+      >
+        +{row.supernode.commit_count}
+      </span>
+    </span>
+  {:else}
+    <button
+      type="button"
+      onclick={handleCopySha}
+      class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
+      title="Click to copy full SHA ({row.id})"
+      aria-label="Copy full SHA {row.id}"
+    >
+      <span>{row.id.substring(0, 7)}</span>
+      {#if isCopied}
+        <Check size={11} class="text-ok shrink-0" />
+      {:else}
+        <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
+      {/if}
+    </button>
+  {/if}
 
   <!-- Commit Summary, Badges & Ref Pills.
        The chips hold their width and the summary takes what is left: the
@@ -269,6 +285,16 @@
        quarter): a long ref name ellipsizes (see refChipFit), and a chip that
        still does not fit leaves the row whole (see data-row-refs). -->
   <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+    {#if row.supernode}
+      <span
+        class="gp-chip shrink-0 font-medium"
+        data-tone="accent"
+        title="Click to expand {row.supernode.commit_count} commits ({row.supernode.head_commit_id.slice(0, 7)}..{row.supernode.tail_commit_id.slice(0, 7)})"
+      >
+        {row.supernode.kind === "merged_side_branch" ? "collapsed branch" : "collapsed run"}
+      </span>
+    {/if}
+
     {#if conventional}
       <span class="gp-chip shrink-0 font-semibold" data-tone={conventional.tone}>
         {conventional.type}
