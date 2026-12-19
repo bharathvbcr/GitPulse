@@ -137,7 +137,7 @@
     </p>
   </div>
   <div class="space-y-1 pt-1" data-testid="host-load-hook-mode">
-    <p class="text-text">Command gate: heavy commands in agent sessions</p>
+    <p class="text-textPrimary">Command gate: heavy commands in agent sessions</p>
     <p class="text-textMuted text-micro leading-snug">
       Refuse (the default): when the machine is overloaded, Waylode's hook refuses a build or test command (cargo, go, npm test, vitest) in any Claude session with a reason telling the agent to wait, even a session Waylode did not launch. Advise: the same message, but the command runs. Off: the hook says nothing about load. A command it couldn't check (Waylode not running, or too old) is never refused; the agent is told it was not checked.
     </p>
@@ -153,7 +153,7 @@
     />
   </div>
   <div class="space-y-1 pt-1" data-testid="host-load-supervisor">
-    <p class="text-text">When memory runs out</p>
+    <p class="text-textPrimary">When memory runs out</p>
     <p class="text-textMuted text-micro leading-snug">
       Act (the default): pause the heaviest build or test under an agent Waylode launched, never the agent
       itself, until the pressure eases or 10 minutes pass; first, agent processes are slowed to background
@@ -177,7 +177,7 @@
     />
   </div>
   <div class="space-y-1 pt-1" data-testid="host-load-lease-settings">
-    <p class="text-text">Build slots: heavy cargo and go builds</p>
+    <p class="text-textPrimary">Build slots: heavy cargo and go builds</p>
     <p class="text-textMuted text-micro leading-snug">
       Queue (the default): a cargo or go build started from an agent session takes one of this many slots and
       waits when they are all held, so a handful of sessions cannot compile at once. Under elevated load it

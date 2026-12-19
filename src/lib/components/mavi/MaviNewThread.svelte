@@ -48,6 +48,12 @@
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import {
+    composerDraftStore,
+    confirmDiscardDraft,
+    maviNewThreadDraftKey,
+    type MaviNewThreadDraft,
+  } from "../../stores/composerDraftStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
@@ -120,8 +126,18 @@
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
-  let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  const initialDraftKey = untrack(() => maviNewThreadDraftKey($currentRepoPath));
+  const hasExplicitSeed = untrack(
+    () => prefill.length > 0 || (initialAttachments !== undefined && initialAttachments.length > 0),
+  );
+  const initialDraft = hasExplicitSeed
+    ? undefined
+    : composerDraftStore.get<MaviNewThreadDraft>(initialDraftKey);
+
+  let agentChosen = Boolean(untrack(() => initialAgent) || initialDraft?.agent);
+  let agent = $state<"claude" | "agy">(
+    untrack(() => initialAgent ?? initialDraft?.agent ?? maviPrefs.defaultAgent),
+  );
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
@@ -130,13 +146,13 @@
     }
   });
 
-  let where = $state<"local" | "ssh">("local");
-  let host = $state("");
-  let dir = $state("~/");
+  let where = $state<"local" | "ssh">(initialDraft?.where ?? "local");
+  let host = $state(initialDraft?.host ?? "");
+  let dir = $state(initialDraft?.dir ?? "~/");
   let hosts = $state<string[]>([]);
   let probe = $state<Probe | null>(null);
   let probing = $state(false);
-  let mode = $state<MaviModeId>(seededMode());
+  let mode = $state<MaviModeId>(initialDraft?.mode ?? seededMode());
   let acknowledged = $state(false);
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
@@ -151,12 +167,23 @@
     }
   }
   let model = $state(
-    untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+    untrack(
+      () =>
+        initialModel ??
+        initialDraft?.model ??
+        seededModelFor(initialAgent ?? initialDraft?.agent ?? maviPrefs.defaultAgent),
+    ),
   );
   let applyAgyModelAsDefault = $state(true);
-  let message = $state(untrack(() => prefill));
-  let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
-  let caret = $state(untrack(() => prefill.length));
+  let message = $state(untrack(() => (prefill.length > 0 ? prefill : (initialDraft?.message ?? ""))));
+  let attachments = $state<MaviAttachmentDraft[]>(
+    untrack(() =>
+      initialAttachments && initialAttachments.length > 0
+        ? [...initialAttachments]
+        : [...(initialDraft?.attachments ?? [])],
+    ),
+  );
+  let caret = $state(untrack(() => message.length));
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -307,10 +334,98 @@
         ).length
       : 0,
   );
-  let newWorktree = $state(untrack(() => preferWorktree));
+  let newWorktree = $state(untrack(() => (preferWorktree ? true : (initialDraft?.newWorktree ?? false))));
   $effect(() => {
     if (busyHere) newWorktree = true;
   });
+
+  const draftKey = $derived(maviNewThreadDraftKey($currentRepoPath));
+  let hydratedDraftKey = initialDraftKey;
+
+  $effect(() => {
+    const key = draftKey;
+    if (key === hydratedDraftKey) return;
+    hydratedDraftKey = key;
+    const saved = composerDraftStore.get<MaviNewThreadDraft>(key);
+    if (saved && saved.kind === "mavi-new-thread") {
+      message = saved.message;
+      where = saved.where;
+      host = saved.host;
+      dir = saved.dir;
+      newWorktree = saved.newWorktree || untrack(() => busyHere);
+      attachments = [...saved.attachments];
+      if (saved.agent) {
+        agentChosen = true;
+        agent = saved.agent;
+      }
+      if (saved.model !== undefined) model = saved.model;
+      if (saved.mode) mode = saved.mode;
+      caret = saved.message.length;
+    } else {
+      message = "";
+      where = "local";
+      host = "";
+      dir = "~/";
+      newWorktree = untrack(() => preferWorktree || busyHere);
+      attachments = [];
+      caret = 0;
+    }
+  });
+
+  function hasUnsavedDraft(): boolean {
+    return message.trim().length > 0 || attachments.length > 0;
+  }
+
+  function hasPersistableDraft(): boolean {
+    return (
+      message.length > 0 ||
+      attachments.length > 0 ||
+      where === "ssh" ||
+      host.trim().length > 0 ||
+      (dir.trim().length > 0 && dir !== "~/") ||
+      newWorktree !== preferWorktree
+    );
+  }
+
+  function clearDraft(): void {
+    composerDraftStore.delete(draftKey);
+  }
+
+  $effect(() => {
+    const key = draftKey;
+    if (hydratedDraftKey !== key) return;
+    if (hasPersistableDraft()) {
+      composerDraftStore.set(key, {
+        kind: "mavi-new-thread",
+        message,
+        where,
+        host,
+        dir,
+        newWorktree,
+        agent,
+        model,
+        mode,
+        attachments: [...attachments],
+      });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
+
+  async function handleCancel() {
+    const ok = await confirmDiscardDraft({
+      dirty: hasUnsavedDraft(),
+      title: "Discard Mavi draft?",
+      message: "Your unsaved prompt and attachments will be discarded.",
+      confirmLabel: "Discard draft",
+    });
+    if (!ok) return;
+    clearDraft();
+    message = "";
+    attachments = [];
+    caret = 0;
+    onCancel?.();
+  }
 
   let starting = $state(false);
   let error = $state<string | null>(null);
@@ -641,6 +756,7 @@
         const opened = terminalLaunchRequests.request(repoPath, "agy", launchPrompt);
         repoStore.setTerminalOpen(true);
         await opened;
+        clearDraft();
         message = "";
         attachments = [];
         caret = 0;
@@ -664,6 +780,7 @@
         firstMessage: finalMessage,
         attachments: attachments.length > 0 ? [...attachments] : undefined,
       });
+      clearDraft();
       onStarted(key);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -1124,7 +1241,7 @@
         </button>
 
         {#if onCancel}
-          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={onCancel}>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => void handleCancel()}>
             Cancel
           </button>
         {/if}

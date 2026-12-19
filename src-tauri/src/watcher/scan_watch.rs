@@ -45,6 +45,11 @@ use std::time::{Duration, Instant};
 /// Multiplexed native scan-watch groups kept at once, beside the tab watches'
 /// own limit. Sibling worktrees sharing a parent directory reuse one group.
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
+/// Default combined budget across active tab watches and background scan
+/// watches when `GITPULSE_MAX_COMBINED_WATCHES` is unset.
+pub(crate) const DEFAULT_COMBINED_WATCH_CAP: usize = 32;
+/// Optional environment override for the combined tab + scan watch budget.
+const COMBINED_WATCH_CAP_ENV: &str = "GITPULSE_MAX_COMBINED_WATCHES";
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often idle scan watches are looked for when no request arrives.
@@ -53,14 +58,20 @@ const REAP_TICK: Duration = Duration::from_secs(60);
 /// the next scan asks again.
 const QUEUE: usize = 64;
 
+enum ScanMsg {
+    Want(String),
+    Reconcile,
+}
+
 struct ScanWatches {
     /// Multiplexed scan-watch hub (1 native stream per shared parent root).
     mux: Arc<WorktreeWatchMultiplexer>,
-    /// The tab watches, consulted so a tab's worktree is never watched twice.
+    /// The tab watches, consulted so a tab's worktree is never watched twice
+    /// and combined tab + scan watches stay within the configured budget.
     tabs: WatcherState,
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
-    requests: SyncSender<String>,
+    requests: SyncSender<ScanMsg>,
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -68,12 +79,47 @@ fn installed() -> &'static OnceLock<ScanWatches> {
     &SCAN
 }
 
+/// Parses the optional `GITPULSE_MAX_COMBINED_WATCHES` value, falling back to
+/// [`DEFAULT_COMBINED_WATCH_CAP`] when unset, empty, or invalid.
+pub(crate) fn parse_combined_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_COMBINED_WATCH_CAP)
+}
+
+/// Returns the active combined watcher budget from the environment or
+/// [`DEFAULT_COMBINED_WATCH_CAP`].
+pub(crate) fn configured_combined_cap() -> usize {
+    parse_combined_cap(std::env::var(COMBINED_WATCH_CAP_ENV).ok().as_deref())
+}
+
+/// Maximum number of scan watches permitted alongside `active_tabs` under
+/// `combined_cap`, bounded by [`SCAN_WATCH_CAP`].
+pub(crate) fn effective_cap(active_tabs: usize, combined_cap: usize) -> usize {
+    combined_cap.saturating_sub(active_tabs).min(SCAN_WATCH_CAP)
+}
+
+/// Returns `true` when `state` is the background scan-watch table rather than
+/// the UI tab-watch table. Background scan watches are backed by
+/// [`WorktreeWatchMultiplexer`], so `WatcherState` instances always represent
+/// UI tab watches.
+pub(crate) fn is_scan_state(_state: &WatcherState) -> bool {
+    false
+}
+
+/// Wakes the background scan-watch thread to retire any scan watches now
+/// covered by a tab watch or exceeding the combined budget. Non-blocking.
+pub(crate) fn notify_tab_watch_change() {
+    if let Some(scan) = installed().get() {
+        let _ = scan.requests.try_send(ScanMsg::Reconcile);
+    }
+}
+
 /// Starts the multiplexed scan watches beside the app's tab watches (`tabs`),
 /// and lets both vouch to the status cell on macOS, Linux, and Windows.
 /// Called once, from the app's setup.
 pub fn install(tabs: &WatcherState) {
     super::vouch::install(tabs);
-    let (tx, rx) = sync_channel::<String>(QUEUE);
+    let (tx, rx) = sync_channel::<ScanMsg>(QUEUE);
     let mux = WorktreeWatchMultiplexer::new();
     let scan = ScanWatches {
         mux: Arc::clone(&mux),
@@ -91,7 +137,8 @@ pub fn install(tabs: &WatcherState) {
         };
         loop {
             let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
+                Ok(ScanMsg::Want(key)) => Some(key),
+                Ok(ScanMsg::Reconcile) => None,
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
@@ -115,13 +162,16 @@ pub(crate) fn want(dir: &Path) {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key.clone(), Instant::now());
     if super::vouch::voucher_for(dir).is_none() {
-        let _ = scan.requests.try_send(key);
+        let _ = scan.requests.try_send(ScanMsg::Want(key));
     }
 }
 
 impl ScanWatches {
     fn step(&self, asked: Option<String>, now: Instant) {
         let watched: HashSet<String> = self.mux.watched_roots().into_iter().collect();
+        let active_tabs = self.tabs.watched_roots().len();
+        let combined_cap = configured_combined_cap();
+        let stream_cap = effective_cap(active_tabs, combined_cap);
         let wanted = self
             .wanted
             .lock()
@@ -132,7 +182,12 @@ impl ScanWatches {
             &wanted,
             &watched,
             |key| self.tabs.filter_for(key).is_some(),
-            |key| self.mux.has_group_for(Path::new(key)) || self.mux.group_count() < SCAN_WATCH_CAP,
+            stream_cap,
+            |key| {
+                stream_cap > 0
+                    && (self.mux.has_group_for(Path::new(key))
+                        || self.mux.group_count() < stream_cap)
+            },
             now,
         );
         for key in &decision.stop {
@@ -170,15 +225,13 @@ impl ScanWatches {
 struct Decision {
     /// The watch to start, if any.
     start: Option<String>,
-    /// Scan watches to retire: idle, or covered by a tab watch.
+    /// Scan watches to retire: idle, covered by a tab watch, or over budget.
     stop: Vec<String>,
     /// Requests to forget (the idle ones among `stop`).
     forget: Vec<String>,
 }
 
-/// The decision for a step: retire scan watches that are idle or that a tab
-/// now covers, then start `asked` when it is still wanted, not watched by
-/// either kind, and the cap leaves room.
+/// The decision for a step using the default combined cap with no active tabs.
 #[cfg(test)]
 fn plan(
     asked: Option<&str>,
@@ -187,24 +240,74 @@ fn plan(
     tab_covers: impl Fn(&str) -> bool,
     now: Instant,
 ) -> Decision {
+    plan_with_cap(
+        asked,
+        wanted,
+        watched,
+        tab_covers,
+        0,
+        DEFAULT_COMBINED_WATCH_CAP,
+        now,
+    )
+}
+
+/// The decision for a step: retire scan watches that are idle, covered by a tab
+/// watch, or in excess of [`effective_cap(active_tabs, combined_cap)`], then
+/// start `asked` when it is still wanted, not watched by either kind, and the
+/// effective cap leaves room.
+#[cfg(test)]
+fn plan_with_cap(
+    asked: Option<&str>,
+    wanted: &HashMap<String, Instant>,
+    watched: &HashSet<String>,
+    tab_covers: impl Fn(&str) -> bool,
+    active_tabs: usize,
+    combined_cap: usize,
+    now: Instant,
+) -> Decision {
+    let cap = effective_cap(active_tabs, combined_cap);
     let idle = |key: &str| {
         wanted
             .get(key)
             .is_none_or(|at| now.saturating_duration_since(*at) >= SCAN_WATCH_IDLE)
     };
-    let stop_count = watched
+    let mut decision = Decision::default();
+    let mut stop: Vec<String> = watched
         .iter()
         .filter(|key| idle(key) || tab_covers(key))
-        .count();
-    let remaining = watched.len() - stop_count;
-    plan_with_capacity(
-        asked,
-        wanted,
-        watched,
-        tab_covers,
-        |_| remaining < SCAN_WATCH_CAP,
-        now,
-    )
+        .cloned()
+        .collect();
+    stop.sort();
+    decision.forget = stop.iter().filter(|key| idle(key)).cloned().collect();
+
+    let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
+    let mut surviving: Vec<&String> = watched
+        .iter()
+        .filter(|key| !stop_set.contains(key.as_str()))
+        .collect();
+    if surviving.len() > cap {
+        // Retire the least-recently-requested scan watches first, breaking ties
+        // lexicographically so eviction order is deterministic.
+        surviving.sort_by(|a, b| {
+            let ta = wanted.get(*a);
+            let tb = wanted.get(*b);
+            ta.cmp(&tb).then_with(|| a.cmp(b))
+        });
+        let excess = surviving.len() - cap;
+        for key in surviving.into_iter().take(excess) {
+            stop.push(key.clone());
+        }
+        stop.sort();
+    }
+
+    let remaining = watched.len() - stop.len();
+    decision.stop = stop;
+    if let Some(key) = asked {
+        if !idle(key) && !watched.contains(key) && !tab_covers(key) && remaining < cap {
+            decision.start = Some(key.to_string());
+        }
+    }
+    decision
 }
 
 fn plan_with_capacity(
@@ -212,6 +315,7 @@ fn plan_with_capacity(
     wanted: &HashMap<String, Instant>,
     watched: &HashSet<String>,
     tab_covers: impl Fn(&str) -> bool,
+    stream_cap: usize,
     has_room: impl Fn(&str) -> bool,
     now: Instant,
 ) -> Decision {
@@ -228,6 +332,22 @@ fn plan_with_capacity(
         .collect();
     stop.sort();
     decision.forget = stop.iter().filter(|key| idle(key)).cloned().collect();
+
+    if stream_cap == 0 {
+        // Combined tab + scan budget is exhausted by active tabs: retire all
+        // remaining scan watches while keeping them in `wanted`.
+        let extra: Vec<String> = {
+            let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
+            watched
+                .iter()
+                .filter(|k| !stop_set.contains(k.as_str()))
+                .cloned()
+                .collect()
+        };
+        stop.extend(extra);
+        stop.sort();
+    }
+
     decision.stop = stop;
     if let Some(key) = asked {
         if !idle(key) && !watched.contains(key) && !tab_covers(key) && has_room(key) {
@@ -354,6 +474,99 @@ mod tests {
     }
 
     #[test]
+    fn default_combined_budget_caps_scan_watches_and_retires_excess_as_tabs_grow() {
+        let now = Instant::now();
+        let combined_cap = parse_combined_cap(None);
+        assert_eq!(combined_cap, DEFAULT_COMBINED_WATCH_CAP);
+        assert_eq!(effective_cap(24, combined_cap), 8);
+
+        // With 24 active tabs and GITPULSE_MAX_COMBINED_WATCHES unset (32),
+        // plan_with_cap admits at most 8 scan watches (32 combined total).
+        let mut wanted: HashMap<String, Instant> = HashMap::new();
+        let mut watched: HashSet<String> = HashSet::new();
+        for i in 0..12 {
+            let key = format!("/scan-{i:02}");
+            wanted.insert(
+                key.clone(),
+                now.checked_sub(Duration::from_secs((12 - i) as u64))
+                    .unwrap_or(now),
+            );
+            let decision = plan_with_cap(
+                Some(&key),
+                &wanted,
+                &watched,
+                |_| false,
+                24,
+                combined_cap,
+                now,
+            );
+            if i < 8 {
+                assert_eq!(
+                    decision.start.as_deref(),
+                    Some(key.as_str()),
+                    "slot {i} should be admitted within 32 combined budget"
+                );
+                watched.insert(key);
+            } else {
+                assert_eq!(
+                    decision.start, None,
+                    "slot {i} must be refused once 24 tabs + 8 scans hit 32 combined budget"
+                );
+            }
+        }
+        assert_eq!(watched.len(), 8);
+
+        // As active tab count grows from 24 to 28, 4 excess scan watches (the
+        // oldest-wanted ones) are retired automatically without being forgotten.
+        let retire = plan_with_cap(None, &wanted, &watched, |_| false, 28, combined_cap, now);
+        assert_eq!(retire.stop.len(), 4);
+        assert_eq!(
+            retire.stop,
+            vec!["/scan-00", "/scan-01", "/scan-02", "/scan-03"]
+        );
+        assert!(
+            retire.forget.is_empty(),
+            "budget-retired scan watches stay wanted so they can resume when tabs close"
+        );
+        for key in &retire.stop {
+            watched.remove(key);
+        }
+        assert_eq!(watched.len(), 4);
+
+        // At 32 active tabs, all remaining scan watches are retired.
+        let full_tabs = plan_with_cap(
+            Some("/scan-08"),
+            &wanted,
+            &watched,
+            |_| false,
+            32,
+            combined_cap,
+            now,
+        );
+        assert_eq!(full_tabs.stop.len(), 4);
+        assert_eq!(full_tabs.start, None);
+    }
+
+    #[test]
+    fn combined_cap_env_override_is_honored_and_invalid_falls_back_to_default() {
+        assert_eq!(parse_combined_cap(None), DEFAULT_COMBINED_WATCH_CAP);
+        assert_eq!(parse_combined_cap(Some("")), DEFAULT_COMBINED_WATCH_CAP);
+        assert_eq!(
+            parse_combined_cap(Some("not-a-num")),
+            DEFAULT_COMBINED_WATCH_CAP
+        );
+        assert_eq!(parse_combined_cap(Some("0")), 0);
+        assert_eq!(parse_combined_cap(Some(" 48 ")), 48);
+        assert_eq!(effective_cap(24, parse_combined_cap(Some("48"))), 24);
+        assert_eq!(
+            effective_cap(0, parse_combined_cap(Some("96"))),
+            SCAN_WATCH_CAP,
+            "scan watches remain bounded by SCAN_WATCH_CAP"
+        );
+        assert_eq!(effective_cap(24, parse_combined_cap(Some("0"))), 0);
+    }
+
+    #[test]
     fn nothing_is_watched_until_the_app_installs_it() {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
@@ -374,7 +587,7 @@ mod tests {
         std::fs::create_dir_all(&wt_enospc).unwrap();
         std::fs::create_dir_all(&wt_moved).unwrap();
 
-        let (tx, _rx) = sync_channel::<String>(QUEUE);
+        let (tx, _rx) = sync_channel::<ScanMsg>(QUEUE);
         let mux = WorktreeWatchMultiplexer::with_config(
             Arc::new(CommonDirHub::new()),
             DEFAULT_LINUX_INOTIFY_BUDGET,

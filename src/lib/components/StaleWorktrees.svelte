@@ -105,7 +105,7 @@
     {#if error}<p role="alert" class="gp-notice" data-tone="danger">{error}</p>{/if}
     {#if removeError}<p role="alert" class="gp-notice" data-tone="danger">{removeError}</p>{/if}
     {#if staleReport}
-      <p class="text-textSecondary" data-testid="stale-coverage">Examined {staleReport.examined} of {staleReport.listed} linked worktrees · idle threshold {staleReport.idle_days} days</p>
+      <p class="text-textMuted" data-testid="stale-coverage">Examined {staleReport.examined} of {staleReport.listed} linked worktrees · idle threshold {staleReport.idle_days} days</p>
       {#if unexamined > 0}<p class="gp-notice" data-tone="warn">{unexamined} linked worktrees were not examined, so this list is not complete.</p>{/if}
       {#each staleReport.issues as issue}<p class="gp-notice break-all" data-tone="warn">{issue}</p>{/each}
       {#if staleReport.worktrees.length === 0}
@@ -116,9 +116,9 @@
             {#each staleReport.worktrees as row (row.path)}
               <tr class="align-top even:bg-surfaceHover/40">
                 <td class="px-2 py-1.5 font-mono text-textPrimary" title={row.path}>{row.name}</td>
-                <td class="px-2 py-1.5 text-textSecondary">{row.branch ?? "detached"}</td>
-                <td class="px-2 py-1.5 text-textSecondary">{row.stale ? "stale" : row.reasons.join("; ") || "not stale"}</td>
-                <td class="px-2 py-1.5 text-right font-mono text-textSecondary">{row.size ? worktreeSizeText(row.size) : row.stale ? "size not measured" : ""}</td>
+                <td class="px-2 py-1.5 text-textMuted">{row.branch ?? "detached"}</td>
+                <td class="px-2 py-1.5 text-textMuted">{row.stale ? "stale" : row.reasons.join("; ") || "not stale"}</td>
+                <td class="px-2 py-1.5 text-right font-mono text-textMuted">{row.size ? worktreeSizeText(row.size) : row.stale ? "size not measured" : ""}</td>
                 <td class="px-2 py-1.5 text-right whitespace-nowrap">
                   {#if row.stale}
                     {#if confirming === row.path}
