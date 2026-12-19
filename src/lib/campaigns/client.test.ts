@@ -6,6 +6,7 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  compareBestOfNRace,
   computeCampaignDagLayers,
   createCampaign,
   exportCampaignReplayBundle,
@@ -14,6 +15,7 @@ import {
   listCampaigns,
   promoteBestOfNWinner,
   startBestOfNRace,
+  verifyBestOfNCandidate,
 } from "./client";
 
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
@@ -84,6 +86,19 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
+    await verifyBestOfNCandidate("race-1", "cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_verify", {
+      raceId: "race-1",
+      candidateId: "cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
+    await compareBestOfNRace("race-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_compare", {
+      raceId: "race-1",
     });
   });
 });
