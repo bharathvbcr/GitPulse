@@ -151,12 +151,14 @@ pub struct PinnedRelease {
 /// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
 /// no published release is compatible yet, so the table is empty:
 ///
-/// - devmap: the latest release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
+/// BEGIN GENERATED: gitpulse-release-rs-compat
+/// - devmap: the latest published release, v0.2.3, writes store schema 22 and this
+///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 3.
+/// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
+///   build's profile is dc-store 11 / workbench 19, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
+/// END GENERATED: gitpulse-release-rs-compat
 ///
 /// Pin a tool once a release that reads the current schemas is published,
 /// downloaded and checked; until then the rung reports itself unavailable and
