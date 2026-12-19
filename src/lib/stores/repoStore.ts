@@ -140,6 +140,7 @@ import type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RepoStatusViewState,
   InternalState,
   RepoStoreDeps,
 } from "../repos/storeTypes";
@@ -158,6 +159,7 @@ export type {
   DiffPayload,
   RepoSession,
   RepoState,
+  RepoStatusViewState,
   RepoStoreDeps,
 };
 export type { BranchInfo, TagInfo, ViewTab };
@@ -187,6 +189,32 @@ export {
 const MENU_RECENT_CAP = 12;
 /** Trailing debounce for localStorage writes and the native-menu rebuild. */
 const PERSIST_DEBOUNCE_MS = 300;
+
+/**
+ * Classifies the active repository's status surface so subscribing views share
+ * one precedence order and never render clean or empty copy while a read is
+ * loading, failed, or stalled.
+ *
+ * Precedence:
+ * 1. `error` whenever `state.error` is non-null (overrides `stale` and `loading`).
+ * 2. `loading` during unhydrated loads without an error (or while `isLoading` is true).
+ * 3. `stale` when `state.statusUnavailableSince !== null`.
+ * 4. `dirty` when `state.statuses.length > 0`.
+ * 5. `clean` only when hydrated (or no repository is open) with no error, no
+ *    staleness, and zero statuses.
+ */
+export function deriveRepoStatusViewState(
+  state: Pick<
+    RepoState,
+    "error" | "isLoading" | "hasHydrated" | "statusUnavailableSince" | "statuses" | "currentPath"
+  >,
+): RepoStatusViewState {
+  if (state.error !== null) return "error";
+  if (state.isLoading || (state.currentPath !== null && !state.hasHydrated)) return "loading";
+  if (state.statusUnavailableSince !== null) return "stale";
+  if (state.statuses.length > 0) return "dirty";
+  return "clean";
+}
 
 export function createRepoStore(deps: RepoStoreDeps = {}) {
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
@@ -781,6 +809,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     operation: field((state) => state.operation),
     statusUnavailableSince: field((state) => state.statusUnavailableSince),
     isLoading: field((state) => state.isLoading),
+    repoStatusViewState: field(deriveRepoStatusViewState),
     conflictedCount: field((state) => state.conflictedCount),
     stagedCount: field((state) => state.stagedCount),
     commitDraft: commitDrafts,
@@ -1449,3 +1478,5 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 export const repoStore = createRepoStore();
 /** `repoStore.currentPath`, importable as a store of its own. */
 export const currentRepoPath = repoStore.currentPath;
+/** `repoStore.repoStatusViewState`, importable as a store of its own. */
+export const repoStatusViewState = repoStore.repoStatusViewState;
