@@ -555,6 +555,18 @@ pub struct ChangeContext {
     /// be read or was never consulted.
     #[serde(default)]
     pub ledger_freshness: crate::ledger::Freshness,
+    /// Bounded DevMap blast impact summary for this worktree's dirty or branch
+    /// changes. `None` when `impact_ok` is false (store absent, unindexed, or
+    /// probe failure).
+    #[serde(default)]
+    pub impact: Option<crate::codeintel::ChangeImpactSummary>,
+    /// Whether the DevMap blast impact probe ran against a readable code graph.
+    /// False leaves `impact` as `None` with `impact_error` explaining why,
+    /// rather than reading as "zero impact".
+    #[serde(default)]
+    pub impact_ok: bool,
+    #[serde(default)]
+    pub impact_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2742,10 +2754,13 @@ fn unresolved_context(repo_path: &str, requested: &str, error: String) -> Change
         collisions: empty_collisions(error.clone()),
         operation: None,
         operation_ok: false,
-        operation_error: error,
+        operation_error: error.clone(),
         ledger_freshness: crate::ledger::Freshness::unavailable(
             "the repository was not resolved, so the ledger was not read",
         ),
+        impact: None,
+        impact_ok: false,
+        impact_error: error,
     }
 }
 
@@ -2864,6 +2879,17 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
             Err(error) => (String::new(), false, error.to_string()),
         };
 
+    // The family was resolved above, so the target needs no second proof.
+    let changes = changes_in(repo_path, &target, None);
+    let (impact, impact_ok, impact_error) = match crate::codeintel::change_context_impact(
+        &target,
+        &changes,
+        worktree.branch.as_deref(),
+    ) {
+        Ok(summary) => (Some(summary), true, String::new()),
+        Err(error) => (None, false, error),
+    };
+
     ChangeContext {
         repo_path: repo_path.to_string(),
         worktree,
@@ -2872,13 +2898,15 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
         task_id,
         task_ok,
         task_error,
-        // The family was resolved above, so the target needs no second proof.
-        changes: changes_in(repo_path, &target, None),
+        changes,
         collisions,
         operation,
         operation_ok,
         operation_error,
         ledger_freshness: ledger_freshness(repo_path),
+        impact,
+        impact_ok,
+        impact_error,
     }
 }
 
@@ -5666,6 +5694,58 @@ mod tests {
         assert_eq!(unread.collisions.scanned_worktrees, 0);
         assert!(!unread.worktree_error.is_empty());
         assert!(!unread.collisions.error.is_empty());
+        assert!(!unread.impact_ok, "{unread:?}");
+        assert!(unread.impact.is_none());
+        assert!(!unread.impact_error.is_empty());
+    }
+
+    #[test]
+    fn change_context_is_fail_open_when_devmap_store_is_absent() {
+        let main = init_repo();
+        let ctx = change_context(main.path().to_str().unwrap(), None);
+        assert!(ctx.worktree_ok, "{ctx:?}");
+        assert!(ctx.changes.ok, "{:?}", ctx.changes);
+        assert!(ctx.collisions.ok, "{:?}", ctx.collisions);
+        assert!(ctx.task_ok, "{}", ctx.task_error);
+        assert!(ctx.operation_ok, "{}", ctx.operation_error);
+        assert!(!ctx.impact_ok, "unindexed repo must report impact_ok=false");
+        assert!(ctx.impact.is_none());
+        assert!(!ctx.impact_error.is_empty());
+    }
+
+    #[test]
+    fn change_context_populates_bounded_impact_when_store_is_available() {
+        let (dir, _c1, c2) = crate::codeintel::blast::tests::indexed_blast_fixture();
+        let repo_str = dir.path().to_str().unwrap();
+
+        // Dirty an indexed file in the working tree so the working-tree impact path runs.
+        std::fs::write(
+            dir.path().join("src/callee.rs"),
+            "pub fn callee() -> i32 {\n    99\n}\n",
+        )
+        .unwrap();
+
+        let ctx = change_context(repo_str, None);
+        assert!(ctx.worktree_ok, "{}", ctx.worktree_error);
+        assert!(ctx.changes.ok, "{}", ctx.changes.error);
+        assert!(ctx.impact_ok, "impact_error: {}", ctx.impact_error);
+        let impact = ctx.impact.as_ref().expect("impact summary present");
+        assert_eq!(impact.indexed_head.as_deref(), Some(c2.as_str()));
+        assert!(impact.impacted_files_count > 0, "{impact:?}");
+        assert!(
+            impact
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/caller.rs::caller"),
+            "expected src/caller.rs::caller in impact: {impact:?}"
+        );
+        assert!(
+            impact
+                .affected_tests
+                .iter()
+                .any(|t| t.path == "tests/caller_test.rs"),
+            "expected tests/caller_test.rs in affected_tests: {impact:?}"
+        );
     }
 
     #[test]
