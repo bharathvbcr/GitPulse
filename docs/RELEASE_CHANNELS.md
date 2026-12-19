@@ -1,8 +1,9 @@
 # Release channels
 
-Waylode ships on three channels. An installed app follows one of them, and the
-updater (tauri-plugin-updater) reads that channel's manifest to learn whether a
-newer signed build exists. This page is the maintainer's reference for how the
+Waylode ships on four channels (`stable`, `labs`, `beta`, and `nightly`). An installed app follows one of them, and the
+updater (`tauri-plugin-updater`) reads that channel's manifest to learn whether a
+newer signed build exists. Legacy `"preview"` channel preferences in
+`~/.config/waylode/channel.json` are normalized to `"labs"` on load without failing. This page is the maintainer's reference for how the
 channels are produced, how the signing key is kept, and how to cut a nightly by
 hand. The workflows are `release.yml`, `nightly.yml`, `build-installers.yml`,
 `sign-installers.yml` and `channel-manifests.yml`; the scripts are
@@ -14,15 +15,14 @@ hand. The workflows are `release.yml`, `nightly.yml`, `build-installers.yml`,
 
 | Channel | Version | Git tag | Made by | Reaches |
 |---|---|---|---|---|
-| stable | `X.Y.Z` | `vX.Y.Z` | a person, from a verified draft | `stable.json`, `labs.json`, `beta.json`, `nightly.json` |
+| stable | `X.Y.Z` | `vX.Y.Z` | a person, from a verified draft | `stable.json`, `beta.json`, `labs.json`, `nightly.json` |
+| beta | `X.Y.Z-beta.N` | `vX.Y.Z-beta.N` | a person, from a verified draft | `beta.json`, `labs.json`, `nightly.json` |
 | labs | `X.Y.Z-labs.N` | `labs-X.Y.Z-labs.N` | a person, from a verified draft | `labs.json`, `nightly.json` |
-| beta | `X.Y.Z-beta.N` | `vX.Y.Z-beta.N` | a person, from a verified draft | `beta.json`, `nightly.json` |
 | nightly | `X.Y.Z-nightly.YYYYMMDD` | `nightly-YYYYMMDD` | `nightly.yml`, daily | `nightly.json` |
 
 SemVer orders them `X.Y.Z-beta.N` < `X.Y.Z-labs.N` < `X.Y.Z-nightly.D` < `X.Y.Z`, so a nightly
-user moves onto the labs, beta, or stable that passes them and a stable user is never
-offered a pre-release. Legacy `"preview"` preferences in `~/.config/waylode/channel.json`
-are normalized to `"labs"` on first launch of the unified signed build. The grammar (and the ordered examples) lives in one file,
+or labs user moves onto the newer stable that passes them and a stable user is never
+offered a pre-release. The grammar (and the ordered examples) lives in one file,
 `scripts/fixtures/release-versions.json`, which the Rust, TypeScript and script
 tests all read. A nightly's version is built on the app version on `main`: a
 pre-release `X.Y.Z-pre` becomes `X.Y.Z-nightly.D`, a stable `X.Y.Z` becomes
@@ -30,7 +30,7 @@ pre-release `X.Y.Z-pre` becomes `X.Y.Z-nightly.D`, a stable `X.Y.Z` becomes
 
 The manifests are assets of one rolling release, `update-channels`:
 `https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/<channel>.json`.
-Every write recomputes the three channel heads from the published, signature-valid,
+Every write recomputes the four channel heads from the published, signature-valid,
 non-withdrawn releases, and a channel never moves to a lower version than the file
 (or its staged `<channel>.json.next`) already holds: a rerun, a late older release
 or a wrong tag cannot roll a channel back. Only `withdraw` may lower one.

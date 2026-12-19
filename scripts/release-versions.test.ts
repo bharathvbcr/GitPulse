@@ -91,16 +91,12 @@ describe("release version grammar (shared fixture)", () => {
   });
 
   it.each(fixture.tags.valid)("accepts the tag %s", (tag) => {
-    const parsed = tag.startsWith("nightly-")
-      ? parseNightlyTag(tag)
-      : tag.startsWith("labs-")
-        ? parseLabsTag(tag)
-        : parseTag(tag);
+    const parsed = tag.startsWith("nightly-") ? parseNightlyTag(tag) : tag.startsWith("labs-") ? parseLabsTag(tag) : parseTag(tag);
     expect(parsed.ok).toBe(true);
   });
 
   it.each(fixture.tags.invalid)("rejects the tag %j", (tag) => {
-    // Neither tag grammar takes it: parseTag is the v* workflow's, parseLabsTag the labs', parseNightlyTag the nightly's.
+    // Neither tag grammar takes it: parseTag is v*, parseLabsTag is labs-*, parseNightlyTag is nightly-*.
     expect(parseTag(tag).ok || parseLabsTag(tag).ok || parseNightlyTag(tag).ok).toBe(false);
   });
 

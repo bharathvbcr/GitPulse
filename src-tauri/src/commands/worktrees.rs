@@ -510,6 +510,12 @@ pub struct WorktreeMergeBatchOutcome {
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    /// 0-based `CompatibleBatch` index assigned by the DevMap merge-queue planner, if applied.
+    #[serde(default)]
+    pub plan_batch_index: Option<usize>,
+    /// Reason merge-queue planning degraded to FIFO ordering for this lane, if any.
+    #[serde(default)]
+    pub plan_degraded_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +524,12 @@ pub struct WorktreeMergeBatchResult {
     pub before_oid: Option<String>,
     pub after_oid: Option<String>,
     pub policy: crate::harness::PolicyVerdict,
+    /// `true` when the DevMap merge-queue planner ordered this batch.
+    #[serde(default)]
+    pub plan_applied: bool,
+    /// Reason merge-queue planning degraded to FIFO ordering for this batch, if any.
+    #[serde(default)]
+    pub plan_degraded_reason: Option<String>,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
@@ -585,6 +597,8 @@ fn failed_batch_outcome(
         error: Some(message),
         conflict_paths,
         held_reason,
+        plan_batch_index: None,
+        plan_degraded_reason: None,
     }
 }
 
@@ -752,12 +766,21 @@ pub(crate) fn worktree_merge_batch_guarded(
         requests.push(req);
     }
 
+    let mut plan_applied = false;
+    let mut plan_degraded_reason: Option<String> = None;
+
     if !requests.is_empty() {
         let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
+        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
+            if plan_meta.plan_applied {
+                plan_applied = true;
+            }
+            if plan_degraded_reason.is_none() {
+                plan_degraded_reason = plan_meta.degraded_reason.clone();
+            }
             let lane = &lanes[idx];
-            outcomes[idx] = Some(match res {
+            let mut outcome = match res {
                 Ok(landed) if landed.reverted_by.is_some() => failed_batch_outcome(
                     lane,
                     before_oid.as_deref(),
@@ -871,6 +894,8 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error: None,
                         conflict_paths: Vec::new(),
                         held_reason: None,
+                        plan_batch_index: None,
+                        plan_degraded_reason: None,
                     }
                 }
                 Err(err) => {
@@ -885,7 +910,10 @@ pub(crate) fn worktree_merge_batch_guarded(
                         held_reason,
                     )
                 }
-            });
+            };
+            outcome.plan_batch_index = plan_meta.batch_index;
+            outcome.plan_degraded_reason = plan_meta.degraded_reason;
+            outcomes[idx] = Some(outcome);
         }
     }
 
@@ -917,6 +945,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         before_oid,
         after_oid,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
+        plan_applied,
+        plan_degraded_reason,
         outcomes: final_outcomes,
     })
 }

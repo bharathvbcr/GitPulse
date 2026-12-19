@@ -15,7 +15,6 @@
    * parent update).
    */
   const loadStack: ViewLoader = () => import("./CodeStackViewer.svelte");
-  const loadRepoPanel: ViewLoader = () => import("./RepoPanel.svelte");
 
   /**
    * Overview's two collapsed disclosures, branch and tag cleanup and Policy
@@ -69,6 +68,7 @@
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
   import LazyView from "./LazyView.svelte";
+  import { loadRepoPanel } from "./lazyLoaders";
   import {
     degradedSummary,
     dirtyCount,

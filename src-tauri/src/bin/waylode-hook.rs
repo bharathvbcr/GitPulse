@@ -53,6 +53,17 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // Thin Git signing helper (`waylode-hook git-sign ...`) invoked by Git via
+    // `gpg.ssh.program` or `gpg.program` inside opt-in sandboxed lanes.
+    {
+        let mut raw_args = std::env::args().skip(1);
+        if raw_args.next().as_deref() == Some("git-sign") {
+            let helper_args: Vec<String> = raw_args.collect();
+            let code =
+                waylode_lib::isolation::git_signing_broker::run_git_sign_helper(&helper_args);
+            std::process::exit(code);
+        }
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();
