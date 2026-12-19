@@ -9,6 +9,16 @@ import { applyGoPinSync } from "./sync-go-pin.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+/**
+ * @param {{
+ *   gitpulse?: string,
+ *   failset?: string,
+ *   container?: string,
+ *   devcouncil?: string,
+ *   manvi?: string,
+ *   jarvis?: string,
+ * }} [versions]
+ */
 function setupFakeWorkspace(versions = {}) {
   const base = mkdtempSync(path.join(tmpdir(), "gitpulse-go-sync-"));
   const gp = path.join(base, "GitPulse");

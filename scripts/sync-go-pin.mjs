@@ -101,6 +101,9 @@ export function applyGoPinSync({ root = DEFAULT_ROOT, goVersion, devcouncilCommi
   return { goVersion, devcouncilCommit: commit || null, updated };
 }
 
+/**
+ * @param {string[]} argv
+ */
 function main(argv) {
   let goVersion = "";
   let devcouncilCommit = "";

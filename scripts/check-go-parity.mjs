@@ -126,6 +126,9 @@ export function checkGoParity({
   return { expected, checked, errors };
 }
 
+/**
+ * @param {string[]} argv
+ */
 function main(argv) {
   let requireDevCouncil = false;
   let root = DEFAULT_ROOT;
