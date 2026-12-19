@@ -158,6 +158,11 @@ export async function refreshSuiteStatus(repoPath: string | null = null): Promis
   }
 }
 
+/** Seeds tool config from a pre-fetched `cmd_boot_snapshot` payload. */
+export function seedToolConfig(next: ToolConfigView): void {
+  config.set(next);
+}
+
 export async function refreshToolConfig(): Promise<ToolConfigView | null> {
   try {
     const next = await getToolConfig();

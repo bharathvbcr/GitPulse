@@ -12,6 +12,7 @@
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
+  import { extractPatchPaths, runPrTriage, type PrTriageReport } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
@@ -210,6 +211,39 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let triage = $state<PrTriageReport | null>(null);
+  let triageLoading = $state(false);
+  let triageError = $state<string | null>(null);
+  let triageGuard: AsyncGuard | null = null;
+
+  async function refreshTriage() {
+    if (!detail) return;
+    triageGuard?.cancel();
+    const guard = createAsyncGuard();
+    triageGuard = guard;
+    triageLoading = true;
+    triageError = null;
+    try {
+      const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
+      const next = await runPrTriage({
+        repoPath,
+        baseRef: detail.base_ref,
+        headRef: detail.head_ref,
+        paths,
+      });
+      if (guard.isLive()) triage = next;
+    } catch (error) {
+      if (guard.isLive()) triageError = failure("triage", `#${number}`, error);
+    } finally {
+      if (guard.isLive()) triageLoading = false;
+    }
+  }
+
+  function triageTone(risk: string): string {
+    if (risk === "high") return "danger";
+    if (risk === "medium") return "warn";
+    return "ok";
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -275,13 +309,18 @@
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    triageGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    triage = null;
+    triageLoading = false;
+    triageError = null;
     return () => {
       diffGuard?.cancel();
+      triageGuard?.cancel();
     };
   });
 
@@ -431,6 +470,76 @@
         disabled={busy || locked}
         onclick={() => void checkoutInPlace()}
       >Checkout in place</button>
+    </div>
+
+    <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-2" data-testid="pr-local-triage">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="gp-label">Local triage</span>
+          {#if triage}
+            <span class="gp-chip" data-tone={triageTone(triage.deterministic_risk)} data-testid="pr-triage-risk">
+              {triage.deterministic_risk} risk
+            </span>
+            {#if triage.advisor.advisory_label}
+              <span class="gp-chip" data-tone="accent" data-testid="pr-triage-advisory">
+                Lappi: {triage.advisor.advisory_label}
+              </span>
+            {/if}
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={triageLoading}
+          data-testid="pr-triage-refresh"
+          onclick={() => void refreshTriage()}
+        >
+          {triageLoading ? "Checking…" : triage ? "Refresh triage" : "Run local triage"}
+        </button>
+      </div>
+      {#if triageError}
+        <div class="gp-notice" data-tone="danger" role="alert">{triageError}</div>
+      {:else if triage}
+        <div class="flex flex-wrap gap-x-3 gap-y-1 text-micro text-textMuted font-mono">
+          <span>
+            Diff: {triage.diff.file_count} file{triage.diff.file_count === 1 ? "" : "s"}
+            (+{triage.diff.additions} −{triage.diff.deletions})
+          </span>
+          <span>
+            Worktree collisions: {triage.collisions.overlapping_pr_files}
+            {#if !triage.collisions.scan_ok}(partial scan){/if}
+          </span>
+          <span>
+            {#if triage.impact.available}
+              Impact: {triage.impact.total_impacted_files} file{triage.impact.total_impacted_files === 1 ? "" : "s"} ({triage.impact.total_impacted_edges} edges)
+            {:else}
+              Impact: unavailable locally
+            {/if}
+          </span>
+          <span>
+            Advisor: {triage.advisor.enabled
+              ? (triage.advisor.advisory_label ?? (triage.advisor.reason ? triage.advisor.reason.replaceAll("_", " ") : triage.advisor.status.replaceAll("_", " ")))
+              : "off"}
+          </span>
+        </div>
+        {#if triage.collisions.items.length > 0}
+          <div class="text-micro text-warn font-mono">
+            Contended paths: {triage.collisions.items.slice(0, 5).map((item) => item.path).join(", ")}
+          </div>
+        {/if}
+        {#if triage.reasons.length > 0}
+          <ul class="text-micro text-textMuted space-y-0.5">
+            {#each triage.reasons as reason}
+              <li>{reason}</li>
+            {/each}
+          </ul>
+        {/if}
+      {:else}
+        <p class="text-micro text-textMuted">
+          Computes local diff scope, sibling worktree collisions, and code map impact on this machine. Nothing is uploaded.
+        </p>
+      {/if}
     </div>
 
     {#if open}

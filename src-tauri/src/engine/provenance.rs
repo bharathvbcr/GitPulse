@@ -1196,6 +1196,11 @@ fn git_complete_text(repo: &Path, args: &[&str], label: &str) -> Result<String, 
 /// `(ahead, behind)` of `commit` against `base`: one
 /// `rev-list --left-right --count commit...base`.
 fn left_right_count(repo: &Path, commit: &str, base: &str) -> Result<(u32, u32), CommandError> {
+    if let Some((ahead, behind)) = crate::engine::gix_pool::ahead_behind_revs(repo, commit, base)? {
+        if let (Ok(ahead), Ok(behind)) = (u32::try_from(ahead), u32::try_from(behind)) {
+            return Ok((ahead, behind));
+        }
+    }
     let range = format!("{commit}...{base}");
     let text = git_complete_text(
         repo,
@@ -3799,10 +3804,9 @@ mod batch_tests {
         );
         assert!(answer.notes_readable);
         let used = &spawned()[before..];
-        // Four for the freshness, plus the two that say where the commit sits
-        // relative to the base: one `merge-base --is-ancestor`, one
-        // `rev-list --left-right --count`. A commit on the base needs no third.
-        assert_eq!(used.len(), 6, "{used:?}");
+        // Four for the freshness; `merge-base --is-ancestor` and
+        // `rev-list --left-right --count` now run in-process via `gix_pool`.
+        assert_eq!(used.len(), 4, "{used:?}");
         assert!(
             !used.iter().any(|argv| argv.iter().any(|a| a == "show")),
             "{used:?}"
@@ -3822,8 +3826,8 @@ mod batch_tests {
         // The note the listing has, read by the blob it named.
         assert_eq!(count("show"), 0, "{used:?}");
         assert_eq!(count("--batch"), 1, "{used:?}");
-        // Five as before, plus the two relation reads (see above).
-        assert_eq!(used.len(), 7, "{used:?}");
+        // Five as before; the two relation reads now run in-process via `gix_pool`.
+        assert_eq!(used.len(), 5, "{used:?}");
     }
 
     /// Answers are taken by size, so a note holding newlines, a fake header
@@ -4063,7 +4067,7 @@ mod batch_tests {
                 .count()
         };
         assert_eq!(count("rev-list"), 0, "{used:?}");
-        assert_eq!(count("for-each-ref"), 1, "{used:?}");
+        assert_eq!(count("for-each-ref"), 0, "{used:?}");
         let distances: Vec<Option<u32>> = rows.iter().map(|row| row.distance).collect();
         assert_eq!(
             distances,

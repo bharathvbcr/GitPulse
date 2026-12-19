@@ -364,6 +364,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_workspace_pack_and_unpack() {
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "pack",
+                "--repo",
+                "/tmp/a",
+                "--out",
+                "/tmp/a.waylode-pack",
+                "--include-refs",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Pack {
+                    repo: Some("/tmp/a".into()),
+                    out: "/tmp/a.waylode-pack".into(),
+                    profile_dir: None,
+                    include_refs: true,
+                    json: true,
+                }
+            )))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "workspace",
+                "unpack",
+                "--in=/tmp/a.waylode-pack",
+                "--repo=/tmp/b",
+                "--profile-dir=/tmp/prof",
+                "--force"
+            ])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Unpack {
+                    archive: "/tmp/a.waylode-pack".into(),
+                    repo: Some("/tmp/b".into()),
+                    profile_dir: Some("/tmp/prof".into()),
+                    force: true,
+                    json: false,
+                }
+            )))
+        );
+        assert!(matches!(
+            parse_args(&os(&["workspace"])),
+            Some(Ok(CliCommand::Workspace(
+                workspace::WorkspaceCommand::Help(_)
+            )))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "pack"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["workspace", "unpack"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
     fn parses_workspace_options() {
         assert_eq!(
             parse_args(&os(&[

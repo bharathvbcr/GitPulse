@@ -333,6 +333,11 @@ pub(crate) fn is_ancestor(
     ancestor: &str,
     descendant: &str,
 ) -> Result<bool, IntegrateFailure> {
+    if let Some(result) =
+        crate::engine::gix_pool::is_ancestor(repo, ancestor, descendant).map_err(refused)?
+    {
+        return Ok(result);
+    }
     let run = git_captured(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
         .map_err(refused)?;
     match run.status_code {

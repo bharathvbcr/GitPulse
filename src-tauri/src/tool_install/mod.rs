@@ -9,8 +9,13 @@
 //! Precedence for resolution: env → saved config → sibling (source) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
+pub mod compat;
 pub mod components;
 pub mod release;
+
+#[cfg(test)]
+#[path = "../../build_support/sidecar_pins.rs"]
+mod build_sidecar_pins;
 
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
@@ -32,12 +37,13 @@ pub const PUBLIC_DEVMAP_GIT: &str = "https://github.com/bharathvbcr/DevCouncil.g
 pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// Commits the remote installs build, as 40-hex SHAs rather than tags or
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
-/// last, while a SHA names one tree. Bump them together with the version
-/// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "8fe1482867b1d21a8c911b3fbf402341aed3ff57";
-pub const MANVI_GO_REV: &str = "985821dae1fbfe75ca1542a56c2ca023bbd42028";
-pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@985821dae1fbfe75ca1542a56c2ca023bbd42028";
+/// last, while a SHA names one tree. Derived at compile time by
+/// `src-tauri/build.rs` from `src-tauri/vendored/VENDOR.json` (for DevCouncil)
+/// and `sidecar-pins.json` (for Manvi) so Rung 3 cannot drift from vendored
+/// schemas or CI workflows.
+pub const PUBLIC_DEVMAP_REV: &str = env!("WAYLODE_DEVMAP_REV");
+pub const MANVI_GO_REV: &str = env!("WAYLODE_MANVI_REV");
+pub const MANVI_GO_INSTALL: &str = env!("WAYLODE_MANVI_GO_INSTALL");
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -167,7 +173,7 @@ struct AnalysisCrateSpec {
     bin: Option<&'static str>,
 }
 
-const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
+const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 5] = [
     AnalysisCrateSpec {
         id: "devmap",
         subdir: "rust/devmap-cli",
@@ -195,6 +201,13 @@ const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
         alt_subdir: None,
         package: "dc-grep",
         bin: Some("dcgrep"),
+    },
+    AnalysisCrateSpec {
+        id: "dcredact",
+        subdir: "rust/dc-redact-cli",
+        alt_subdir: None,
+        package: "dc-redact-cli",
+        bin: Some("dcredact"),
     },
 ];
 
@@ -2470,6 +2483,9 @@ struct DoctorSchemas {
     /// On-disk store schema when a sqlite exists; null otherwise.
     schema_version: Option<i32>,
     code_graph_schema_version: Option<u32>,
+    csr_graph_version: Option<u32>,
+    extraction_schema_version: Option<String>,
+    resolution_reuse_epoch: Option<String>,
 }
 
 fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
@@ -2495,6 +2511,20 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
             })
         })
     };
+    let string_or_int_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k).and_then(|x| {
+                if x.is_null() {
+                    None
+                } else if let Some(s) = x.as_str() {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    x.as_i64().map(|n| n.to_string())
+                }
+            })
+        })
+    };
     DoctorSchemas {
         // Prefer the binary's declared schema. Legacy aliases kept so an older
         // doctor payload does not force a --version scrape fallback.
@@ -2505,6 +2535,9 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
         ]),
         schema_version: i32_field(&["schema_version"]),
         code_graph_schema_version: u32_field(&["code_graph_schema_version", "code_graph_schema"]),
+        csr_graph_version: u32_field(&["csr_graph_version"]),
+        extraction_schema_version: string_or_int_field(&["extraction_schema_version"]),
+        resolution_reuse_epoch: string_or_int_field(&["resolution_reuse_epoch"]),
     }
 }
 
@@ -2522,6 +2555,9 @@ fn devmap_too_old(spoken: Option<i32>) -> Option<String> {
 fn verify_devmap() -> VerifyReport {
     let expected_store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
     let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
+    let expected_extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    let expected_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
     let binary = match crate::devmap::cli::resolve_binary() {
         Ok(r) => r.path,
         Err(e) => {
@@ -2540,9 +2576,67 @@ fn verify_devmap() -> VerifyReport {
         }
     };
 
+    // Prefer the shared DevCouncil compatibility verifier (`dc-compat`) when
+    // installed or configured, failing closed if the verifier or devmap binary
+    // is stale or mixed-schema. When `dc-compat` is not installed, fall back
+    // to our direct fail-closed `devmap doctor --json` handshake enforcing all
+    // five canonical schema fields against GitPulse's vendored crates.
+    if compat::is_available() {
+        return match compat::verify_binary("devmap", &binary) {
+            Ok(res) => {
+                let spoken = res
+                    .reported
+                    .get("expected_schema_version")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                let cg = res
+                    .reported
+                    .get("code_graph_schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let detail = if res.ok {
+                    format!(
+                        "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}",
+                        cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                    )
+                } else if let Some(reason) = devmap_too_old(spoken) {
+                    format!("{reason}; {}", compat::format_diagnostics(&res))
+                } else {
+                    compat::format_diagnostics(&res)
+                };
+                VerifyReport {
+                    tool: ExternalTool::Devmap,
+                    ok: res.ok,
+                    binary: Some(binary),
+                    detail,
+                    store_schema: spoken,
+                    expected_store_schema: Some(expected_store),
+                    code_graph_schema: cg,
+                    expected_code_graph_schema: Some(expected_cg),
+                    manvi_protocol: None,
+                    manvi_posture: None,
+                }
+            }
+            Err(err) => VerifyReport {
+                tool: ExternalTool::Devmap,
+                ok: false,
+                binary: Some(binary),
+                detail: err,
+                store_schema: None,
+                expected_store_schema: Some(expected_store),
+                code_graph_schema: None,
+                expected_code_graph_schema: Some(expected_cg),
+                manvi_protocol: None,
+                manvi_posture: None,
+            },
+        };
+    }
+
     // Prefer `devmap doctor --json` over scraping `--version` prose.
+    // Run in temp_dir so the probe never creates or mutates workspace state.
     let mut cmd = Command::new(&binary);
     cmd.args(["doctor", "--json"]);
+    cmd.current_dir(std::env::temp_dir());
     if let Ok(run) = process::run_bounded_capped(
         cmd,
         "devmap doctor",
@@ -2553,29 +2647,58 @@ fn verify_devmap() -> VerifyReport {
         if run.success && run.incomplete.is_none() && run.stderr_incomplete.is_none() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout) {
                 let parsed = parse_doctor_json(&v);
-                // Handshake the binary's declared schema against the vendored
-                // constant — not on-disk `schema_version`, which is null with
-                // no store and can belong to a different repo's cwd.
+                // Handshake every declared schema field against vendored
+                // constants — never pass on `expected_schema_version` alone.
                 let spoken = parsed.expected_schema_version;
-                let ok = spoken == Some(expected_store);
                 let cg = parsed.code_graph_schema_version;
+                let csr = parsed.csr_graph_version;
+                let extraction = parsed.extraction_schema_version.as_deref();
+                let epoch = parsed.resolution_reuse_epoch.as_deref();
+
+                let mut mismatches: Vec<String> = Vec::new();
+                if spoken != Some(expected_store) {
+                    mismatches.push(format!(
+                        "expected_schema_version={spoken:?} (expected {expected_store})"
+                    ));
+                }
+                if cg != Some(expected_cg) {
+                    mismatches.push(format!(
+                        "code_graph_schema_version={cg:?} (expected {expected_cg})"
+                    ));
+                }
+                if csr != Some(expected_csr) {
+                    mismatches.push(format!(
+                        "csr_graph_version={csr:?} (expected {expected_csr})"
+                    ));
+                }
+                if extraction != Some(expected_extraction) {
+                    mismatches.push(format!(
+                        "extraction_schema_version={extraction:?} (expected {expected_extraction:?})"
+                    ));
+                }
+                if epoch != Some(expected_epoch) {
+                    mismatches.push(format!(
+                        "resolution_reuse_epoch={epoch:?} (expected {expected_epoch:?})"
+                    ));
+                }
+                let ok = mismatches.is_empty();
+                let detail = if ok {
+                    format!(
+                        "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {expected_cg}, csr_graph_version {expected_csr}, extraction_schema_version {expected_extraction}, resolution_reuse_epoch {expected_epoch}"
+                    )
+                } else if let Some(reason) = devmap_too_old(spoken) {
+                    format!("{reason} ({binary}: {})", mismatches.join("; "))
+                } else {
+                    format!(
+                        "`{binary}` schema handshake failed: {}; update devmap to match Waylode",
+                        mismatches.join("; ")
+                    )
+                };
                 return VerifyReport {
                     tool: ExternalTool::Devmap,
                     ok,
                     binary: Some(binary),
-                    detail: if ok {
-                        format!(
-                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {}",
-                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
-                        )
-                    } else if let Some(reason) = devmap_too_old(spoken) {
-                        reason
-                    } else {
-                        format!(
-                            "doctor expected_schema_version {:?} ≠ vendored {expected_store}",
-                            spoken
-                        )
-                    },
+                    detail,
                     store_schema: spoken.or(parsed.schema_version),
                     expected_store_schema: Some(expected_store),
                     code_graph_schema: cg,
@@ -2589,6 +2712,7 @@ fn verify_devmap() -> VerifyReport {
 
     let mut cmd = Command::new(&binary);
     cmd.arg("--version");
+    cmd.current_dir(std::env::temp_dir());
     let run = match process::run_bounded_capped(
         cmd,
         "devmap --version",
@@ -2618,29 +2742,24 @@ fn verify_devmap() -> VerifyReport {
         String::from_utf8_lossy(&run.stderr)
     );
     let store = scrape_schema(&text, "store schema");
-    let ok = run.success
-        && run.incomplete.is_none()
-        && run.stderr_incomplete.is_none()
-        && store == Some(expected_store);
+    let detail = if let Some(reason) = devmap_too_old(store) {
+        reason
+    } else {
+        format!(
+            "`{binary}` did not answer `devmap doctor --json` with full schema handshake (expected expected_schema_version={expected_store}, code_graph_schema_version={expected_cg}, csr_graph_version={expected_csr}, extraction_schema_version={expected_extraction:?}, resolution_reuse_epoch={expected_epoch:?}); --version output: {}",
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect::<String>()
+        )
+    };
     VerifyReport {
         tool: ExternalTool::Devmap,
-        ok,
+        ok: false,
         binary: Some(binary),
-        detail: if ok {
-            format!("version handshake ok — store schema {expected_store}")
-        } else if let Some(reason) = devmap_too_old(store) {
-            reason
-        } else {
-            format!(
-                "version text did not confirm store schema {expected_store}: {}",
-                text.lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(160)
-                    .collect::<String>()
-            )
-        },
+        detail,
         store_schema: store,
         expected_store_schema: Some(expected_store),
         code_graph_schema: scrape_schema_u32(&text, "code graph schema"),
@@ -2997,6 +3116,77 @@ mod tests {
             Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
         );
         assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
+    }
+
+    #[test]
+    fn rung3_pins_match_vendor_and_shared_manifests() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vendor_json =
+            fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
+        let sidecar_pins_json = fs::read_to_string(manifest_dir.join("../sidecar-pins.json"))
+            .expect("sidecar-pins.json");
+
+        assert_eq!(
+            PUBLIC_DEVMAP_REV,
+            build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
+        );
+        let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
+        assert_eq!(MANVI_GO_REV, expected_manvi);
+        assert_eq!(
+            MANVI_GO_INSTALL,
+            build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
+        );
+    }
+
+    #[test]
+    fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+
+        // Missing or non-40-hex manvi_rev fails.
+        assert!(build_sidecar_pins::extract_manvi_rev("{}").is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "main"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "5260fa88"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(&format!(
+            r#"{{"manvi_rev": "{}"}}"#,
+            "A".repeat(40)
+        ))
+        .is_err());
+        assert_eq!(
+            build_sidecar_pins::extract_manvi_rev(&format!(r#"{{"manvi_rev": "{sha_a}"}}"#))
+                .unwrap(),
+            sha_a
+        );
+
+        // VENDOR.json with matching devmap-* commits succeeds.
+        let matching_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}}
+              ]
+            }}"#
+        );
+        assert_eq!(
+            build_sidecar_pins::extract_devmap_rev(&matching_vendor).unwrap(),
+            sha_a
+        );
+
+        // Disagreement across devmap-* crates fails.
+        let mismatched_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_b}"}}}}
+              ]
+            }}"#
+        );
+        assert!(build_sidecar_pins::extract_devmap_rev(&mismatched_vendor).is_err());
+
+        // Missing devmap-* entry or short SHA fails.
+        assert!(build_sidecar_pins::extract_devmap_rev(r#"{"crates": []}"#).is_err());
+        let short_sha_vendor = r#"{"crates": [{"name": "devmap-store", "origin": {"repo": "devcouncil", "commit": "a123c9ee"}}]}"#;
+        assert!(build_sidecar_pins::extract_devmap_rev(short_sha_vendor).is_err());
     }
 
     #[test]
@@ -3506,11 +3696,39 @@ doctor) echo '{"schema_version":null,"expected_schema_version":22,"code_graph_sc
 *) echo 'devmap 0.2.3 (store schema 22)';;
 esac"#,
         );
+        let compat_bin = dir.path().join("dc-compat-stub");
+        std::fs::write(
+            &compat_bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
+  exit 0
+fi
+printf '{{"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"{}","ok":false,"status":"incompatible","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"mismatches":[{{"field":"expected_schema_version","expected":30,"reported":22}}],"missing_fields":[],"detail":"devmap expected_schema_version mismatch: expected 30, reported 22","remediation":"Upgrade devmap."}}]}}\n'
+exit 0
+"#,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                binary,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&compat_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&compat_bin, perms).unwrap();
+        }
         let cfg = dir.path().join("tools.json");
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
             .set("GITPULSE_DEVMAP_BIN", &binary)
+            .set(compat::ENV_COMPAT_BINARY, &compat_bin)
             .invalidating(crate::tool_config::invalidate_cache)
             .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
         let outcome = finish_ok(
@@ -3541,6 +3759,112 @@ esac"#,
     }
 
     #[test]
+    #[cfg(unix)]
+    fn verify_devmap_validates_all_five_canonical_schema_fields() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+        let cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+        let csr = devmap_store::csr::DC_GRAPH_VERSION;
+        let extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+        let epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+
+        let run_stub = |json_payload: &str| {
+            let dir = TempDir::new().unwrap();
+            let binary = audit_binary(
+                dir.path(),
+                &format!("printf '%s\\n' '{}'", json_payload.replace('\'', "'\\''")),
+            );
+            let bound = crate::devmap::cli::bind_test_binary(binary);
+            let report = verify_devmap();
+            drop(bound);
+            report
+        };
+
+        // 1. Full matching payload passes.
+        let full = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+            "csr_graph_version": csr,
+            "extraction_schema_version": extraction,
+            "resolution_reuse_epoch": epoch,
+        })
+        .to_string();
+        let ok_report = run_stub(&full);
+        assert!(ok_report.ok, "full schema payload must pass: {ok_report:?}");
+
+        // 2. Missing CSR / extraction / epoch fields (legacy doctor JSON) must fail closed.
+        let legacy = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+        })
+        .to_string();
+        let legacy_report = run_stub(&legacy);
+        assert!(
+            !legacy_report.ok,
+            "legacy doctor payload missing CSR/extraction/epoch must fail: {legacy_report:?}"
+        );
+        assert!(legacy_report.detail.contains("csr_graph_version"));
+        assert!(legacy_report.detail.contains("extraction_schema_version"));
+        assert!(legacy_report.detail.contains("resolution_reuse_epoch"));
+
+        // 3. Mixed-schema: store & code_graph match, but each individual format field diverges.
+        let mixed_cases = [
+            (
+                "code_graph_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg + 1,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "csr_graph_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr.saturating_sub(1),
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "extraction_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": "0",
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "resolution_reuse_epoch",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": "0",
+                }),
+            ),
+        ];
+        for (field, payload) in mixed_cases {
+            let report = run_stub(&payload.to_string());
+            assert!(
+                !report.ok,
+                "mixed-schema payload diverging on {field} must fail: {report:?}"
+            );
+            assert!(
+                report.detail.contains(field),
+                "detail must name mismatched field {field}: {}",
+                report.detail
+            );
+        }
+    }
+
+    #[test]
     fn public_urls_are_constants() {
         assert!(PUBLIC_DEVMAP_REPO.contains("DevCouncil"));
         assert!(PUBLIC_MANVI_REPO.contains("Manvi"));
@@ -3552,7 +3876,7 @@ esac"#,
             .iter()
             .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
             .collect();
-        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered.len(), 5);
         for (id, cmd) in &rendered {
             assert!(cmd.contains("--rev"), "{id}: {cmd}");
             assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
@@ -3562,12 +3886,13 @@ esac"#,
         assert!(rendered[1].1.contains("--bin dcstore dc-store"));
         assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
         assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+        assert!(rendered[4].1.contains("--bin dcredact dc-redact-cli"));
     }
 
     #[test]
-    fn analysis_checkout_targets_require_all_four_crates() {
+    fn analysis_checkout_targets_require_all_five_crates() {
         let tmp = TempDir::new().unwrap();
-        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep"] {
+        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep", "rust/dc-redact-cli"] {
             let dir = tmp.path().join(sub);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
@@ -3579,7 +3904,7 @@ esac"#,
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("Cargo.toml"), "[package]\nname=\"dc-store\"\n").unwrap();
         let targets = analysis_checkout_targets(tmp.path()).unwrap();
-        assert_eq!(targets.len(), 4);
+        assert_eq!(targets.len(), 5);
     }
 
     #[test]
