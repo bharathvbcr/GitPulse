@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "description": "Canonical stack release-train manifest owned by DevCouncil and paired with protocols/schema-versions/v1.json. Drives generated versioned doc blocks, installer links, schema compatibility statements, dependency facts, and ordered cross-repo release-train dispatch across DevCouncil, Manvi, GitPulse (Waylode), and Jarvis. Downstream repositories vendor a copy so PR CI stays offline and deterministic.",
+  "schema_versions_ref": "protocols/schema-versions/v1.json",
+  "release_order": [
+    "DevCouncil",
+    "Manvi",
+    "GitPulse",
+    "Jarvis"
+  ],
+  "schemas": {
+    "devmap_store_current": 45,
+    "min_reader_schema_version": 30,
+    "extraction_schema_version": "143",
+    "dc_store_schema": 11,
+    "workbench_schema": 19,
+    "host_contract_version": 3,
+    "dc_verify_schema": 2
+  },
+  "repositories": {
+    "DevCouncil": {
+      "repo": "bharathvbcr/DevCouncil",
+      "display_name": "DevCouncil",
+      "published_tag": "v0.2.3",
+      "target_tag": "v0.2.5",
+      "published_assets_complete": false,
+      "published_installers_available": false,
+      "published_missing_assets": [
+        "devmap-cli-installer.sh",
+        "devmap-cli-installer.ps1",
+        "release-compat.json"
+      ],
+      "required_assets": [
+        "devmap-cli-installer.sh",
+        "devmap-cli-installer.ps1",
+        "release-compat.json",
+        "SHA256SUMS"
+      ],
+      "required_schemas": {
+        "devmap_store_current": 45,
+        "min_reader_schema_version": 30,
+        "extraction_schema_version": "143",
+        "dc_store_schema": 11,
+        "workbench_schema": 19,
+        "host_contract_version": 3,
+        "dc_verify_schema": 2
+      },
+      "go_mod": {
+        "path": "backend/go_orchestrator/go.mod",
+        "has_replace_directives": true,
+        "uses_pinned_pseudo_versions": false,
+        "replaced_modules": [
+          "github.com/bharathvbcr/gusset"
+        ],
+        "note": "DevCouncil/backend/go_orchestrator/go.mod has a local gusset replace directive (../../../gusset), so building the Go orchestrator requires a sibling gusset checkout."
+      }
+    },
+    "Manvi": {
+      "repo": "bharathvbcr/Manvi",
+      "display_name": "MANVI",
+      "published_tag": "v0.0.5",
+      "target_tag": "v0.1.0",
+      "published_assets_complete": false,
+      "published_installers_available": false,
+      "required_assets": [
+        "manvi-{tag}-darwin-arm64",
+        "manvi-{tag}-linux-amd64",
+        "manvi-desktop-{tag}-darwin-arm64",
+        "PROVENANCE.json",
+        "SHA256SUMS"
+      ],
+      "required_schemas": {
+        "min_reader_schema_version": 30,
+        "dc_store_schema": 11,
+        "workbench_schema": 19,
+        "host_contract_version": 3,
+        "dc_verify_schema": 2
+      },
+      "go_mod": {
+        "path": "manvi/go.mod",
+        "has_replace_directives": false,
+        "uses_pinned_pseudo_versions": true,
+        "replaced_modules": [],
+        "note": "Manvi/manvi/go.mod uses pinned pseudo-versions with zero replace directives."
+      }
+    },
+    "GitPulse": {
+      "repo": "bharathvbcr/GitPulse",
+      "display_name": "Waylode",
+      "published_tag": "v0.2.0-beta.1",
+      "target_tag": "v0.2.0-beta.2",
+      "published_platforms": [
+        "macos"
+      ],
+      "target_platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "published_assets_complete": false,
+      "published_installers_available": true,
+      "required_assets": [
+        "Waylode_{version}_universal.dmg",
+        "Waylode_{version}_universal.app.tar.gz",
+        "Waylode_{version}_x64_en-US.msi",
+        "Waylode_{version}_x64-setup.exe",
+        "Waylode_{version}_amd64.deb",
+        "Waylode_{version}_amd64.AppImage",
+        "Waylode_{version}_SHA256SUMS.txt"
+      ],
+      "required_schemas": {
+        "devmap_store_current": 45,
+        "min_reader_schema_version": 30,
+        "dc_store_schema": 11,
+        "workbench_schema": 19,
+        "host_contract_version": 3
+      },
+      "go_mod": null
+    },
+    "Jarvis": {
+      "repo": "bharathvbcr/Jarvis",
+      "display_name": "Jarvis",
+      "published_tag": null,
+      "target_tag": "v0.2.0",
+      "published_assets_complete": false,
+      "published_installers_available": false,
+      "required_assets": [
+        "jarvis-{tag}-darwin-arm64.zip",
+        "jarvis-{tag}-linux-amd64.zip",
+        "build-verification-darwin-arm64.json",
+        "build-verification-linux-amd64.json",
+        "SHA256SUMS"
+      ],
+      "required_schemas": {
+        "min_reader_schema_version": 30,
+        "dc_store_schema": 11,
+        "workbench_schema": 19,
+        "host_contract_version": 3
+      },
+      "go_mod": {
+        "path": "go.mod",
+        "has_replace_directives": false,
+        "uses_pinned_pseudo_versions": true,
+        "replaced_modules": [],
+        "note": "Jarvis uses a generated local go.work for sibling checkouts because DevCouncil/backend/go_orchestrator/go.mod has a local gusset replace directive; Manvi/manvi/go.mod uses pinned pseudo-versions with zero replace directives."
+      }
+    }
+  }
+}

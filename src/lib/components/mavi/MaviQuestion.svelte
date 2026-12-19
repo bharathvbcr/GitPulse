@@ -116,7 +116,7 @@
           />
         </div>
       {:else if given}
-        <p class="mt-1 text-xs text-textSecondary select-text">{given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}</p>
+        <p class="mt-1 text-xs text-textMuted select-text">{given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}</p>
       {/if}
     </fieldset>
   {/each}
@@ -125,7 +125,7 @@
     {#if declined}
       <p class="mt-1 text-meta text-textMuted">Nothing was chosen. The agent was told this is not consent.</p>
     {:else if !given && tool.result}
-      <p class="mt-1 text-xs text-textSecondary whitespace-pre-wrap select-text">{tool.result}</p>
+      <p class="mt-1 text-xs text-textMuted whitespace-pre-wrap select-text">{tool.result}</p>
     {/if}
   {:else}
     <footer class="flex items-center gap-2 mt-2">

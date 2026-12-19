@@ -98,7 +98,7 @@
       {#if scope}
         <div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-lg border border-border/65 bg-background/60 px-2 py-1.5">
           <span class="gp-label">Examined</span>
-          <span class="font-mono text-micro text-textSecondary">
+          <span class="font-mono text-micro text-textMuted">
             <span title="The commit the code map was built at. Commits made since it was built are outside this window, because the blamed lines and the graph's offsets have to describe the same content.">
               {shortHash(scope.indexed_head) || "unknown"}
             </span>
@@ -130,7 +130,7 @@
           otherText={`Suspects unavailable${reasonTitle ? `: ${reasonTitle}` : ""} — not the same as no suspects.`}
         />
       {:else if suspects.length === 0}
-        <p class="gp-notice mx-0 mt-0 text-textSecondary">
+        <p class="gp-notice mx-0 mt-0 text-textMuted">
           Nothing in the cone was touched in this window. The walk ran; it found
           no commit that reaches the symptom.
         </p>
@@ -197,7 +197,7 @@
                 {#if suspect.touched.length > 0}
                   <ul class="flex flex-col gap-0.5 pl-7">
                     {#each suspect.touched.slice(0, 4) as touch (touch.qualified_name + touch.file_path)}
-                      <li class="flex items-baseline gap-2 font-mono text-micro text-textSecondary">
+                      <li class="flex items-baseline gap-2 font-mono text-micro text-textMuted">
                         <span class="min-w-0 truncate" title={touch.file_path}>
                           {touch.qualified_name}
                         </span>
