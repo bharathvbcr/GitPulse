@@ -61,6 +61,9 @@ const DEFERRED = [
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",
+  "RepoPanel",
+  "BranchList",
+  "WorktreesPanel",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -212,5 +215,35 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
   it("lib/mods/boot is only reached through a dynamic import", () => {
     const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
+});
+
+describe("entry-chunk budget: leaked modules stay out of the startup graph", () => {
+  it("CommitComposer defers MarkdownBody so markdownLinks and terminal/links stay lazy", () => {
+    const composer = readFileSync(join(src, "lib/components/CommitComposer.svelte"), "utf8");
+    expect(composer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/MarkdownBody\.svelte["']/m);
+    expect(composer).toContain("loadMarkdownBody");
+    const loaders = readFileSync(join(src, "lib/components/lazyLoaders.ts"), "utf8");
+    expect(loaders).toMatch(/import\(\s*["']\.\/MarkdownBody\.svelte["']\s*\)/);
+  });
+
+  it("WorktreesPanel and App reach workbench/taskOpen only through dynamic imports", () => {
+    const staticTaskOpen = /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/workbench\/taskOpen["']/m;
+    const worktrees = readFileSync(join(src, "lib/components/WorktreesPanel.svelte"), "utf8");
+    expect(worktrees).not.toMatch(staticTaskOpen);
+    expect(worktrees).toContain('import("../workbench/taskOpen")');
+
+    const app = readFileSync(join(src, "App.svelte"), "utf8");
+    expect(app).not.toMatch(staticTaskOpen);
+    expect(app).toContain('import("./lib/workbench/taskOpen")');
+  });
+
+  it("terminal/gpuRenderer is only statically imported by the lazy terminal session", () => {
+    const allowed = new Set(["lib/components/TerminalSession.svelte"]);
+    const staticGpu = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/gpuRenderer["']/m;
+    const importers = files
+      .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
+      .filter((path, index) => staticGpu.test(files[index].text) && !allowed.has(path));
+    expect(importers).toEqual([]);
   });
 });

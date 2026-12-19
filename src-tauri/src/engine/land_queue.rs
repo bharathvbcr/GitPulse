@@ -28,10 +28,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 
+use crate::engine::conflict_resolver::resolve_conflict_file;
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::land_proposals::{
+    decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
+    read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
+    LandAnswer, LandDecisionInput, ProposedFileInput,
+};
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
     verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
@@ -519,6 +525,7 @@ struct LaneKey {
 struct KeyState {
     max_size: usize,
     idle_since: Instant,
+    conflict_cache: ConflictVerdictCache,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -567,6 +574,7 @@ struct Lane {
     queue: Mutex<VecDeque<Arc<QueueEntry>>>,
     cv: Condvar,
     max_size: Mutex<usize>,
+    conflict_cache: Mutex<ConflictVerdictCache>,
 }
 
 struct RegistryInner {
@@ -609,7 +617,6 @@ pub struct LandQueueRegistry {
     policy_verifier: Option<PolicyScratchVerifier>,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
-    verdict_caches: Mutex<HashMap<LaneKey, crate::engine::land_proposals::ConflictVerdictCache>>,
     #[cfg(test)]
     verdict_cache_hits: std::sync::atomic::AtomicUsize,
 }
@@ -635,7 +642,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             #[cfg(test)]
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -655,7 +661,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -674,7 +679,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -697,7 +701,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -719,7 +722,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -742,7 +744,6 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
-            verdict_caches: Mutex::new(HashMap::new()),
             verdict_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -764,11 +765,23 @@ impl LandQueueRegistry {
             repo_common_dir: common_dir,
             target_branch: target_branch.to_string(),
         };
-        let caches = self
-            .verdict_caches
+        let inner = self
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        caches.get(&lane_key)?.get_current(key).cloned()
+        if let Some(lane) = inner.lanes.get(&lane_key) {
+            let cache = lane
+                .conflict_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return cache.get_current(key).cloned();
+        }
+        inner
+            .key_states
+            .get(&lane_key)?
+            .conflict_cache
+            .get_current(key)
+            .cloned()
     }
 
     fn verify_candidate(
@@ -847,7 +860,7 @@ impl LandQueueRegistry {
                 return;
             };
             let started = Instant::now();
-            registry.execute_batch(&lane.key, batch);
+            registry.execute_batch(&lane.key, &lane.conflict_cache, batch);
             let took = started.elapsed();
 
             let mut max_size = lane
@@ -890,12 +903,18 @@ impl LandQueueRegistry {
                         .max_size
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let conflict_cache = lane
+                        .conflict_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     inner.lanes.remove(&lane.key);
                     inner.key_states.insert(
                         lane.key.clone(),
                         KeyState {
                             max_size: adapted,
                             idle_since: Instant::now(),
+                            conflict_cache,
                         },
                     );
                     return None;
@@ -937,7 +956,12 @@ impl LandQueueRegistry {
         Some(batch)
     }
 
-    fn execute_batch(&self, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
+    fn execute_batch(
+        &self,
+        key: &LaneKey,
+        conflict_cache: &Mutex<ConflictVerdictCache>,
+        batch: Vec<Arc<QueueEntry>>,
+    ) {
         if batch.is_empty() {
             return;
         }
@@ -946,6 +970,7 @@ impl LandQueueRegistry {
         let mut remaining: Vec<usize> = (0..batch_size).collect();
         let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
             vec![None; batch_size];
+        let mut auto_resolved_attempted: HashSet<usize> = HashSet::new();
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
         let mut rebuilds = 0usize;
@@ -1008,6 +1033,7 @@ impl LandQueueRegistry {
                 &repo,
                 &key.target_branch,
                 &tip,
+                conflict_cache,
                 &batch,
                 &remaining,
                 batch_size,
@@ -1089,13 +1115,24 @@ impl LandQueueRegistry {
             // advances refs/gitpulse/green/<target_branch>. Under AcceptNarrowed,
             // a narrowed pass lands with a provenance note explaining why the
             // green ref did not advance.
+            //
+            // Auto-resolved conflict merges ALWAYS run verify_in_scratch and
+            // pass decide_land with exact tree-OID equality, even when the
+            // caller did not set LandRequest::verify_in_scratch.
+            let has_auto_resolved = !attempt.auto_resolved_verdicts.is_empty();
+            let candidate_tree_oid = attempt
+                .cur_tree_oid
+                .clone()
+                .or_else(|| read_commit_tree_oid(&repo, &attempt.cur_tip).ok());
             let mut verified_tip: Option<String> = None;
+            let mut verified_tree_oid: Option<String> = None;
             let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
             let mut scratch_note: Option<String> = None;
-            let any_verify = attempt
-                .members
-                .iter()
-                .any(|&idx| batch[idx].req.verify_in_scratch);
+            let any_verify = has_auto_resolved
+                || attempt
+                    .members
+                    .iter()
+                    .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
                 let policy = self
                     .config
@@ -1122,6 +1159,16 @@ impl LandQueueRegistry {
                 match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
                 {
                     Ok(report) => {
+                        if report.verified {
+                            if let Some(ref tree_oid) = candidate_tree_oid {
+                                let mut cache = conflict_cache
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if cache.mark_verified_tree(tree_oid).is_ok() {
+                                    verified_tree_oid = Some(tree_oid.clone());
+                                }
+                            }
+                        }
                         if report.verified
                             && matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed))
                         {
@@ -1140,6 +1187,7 @@ impl LandQueueRegistry {
                     }
                     Err(failure) => {
                         drop(ticket_guard);
+                        auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                         let err = map_integrate_failure(failure);
                         let next = split_dependents_on_failure(
                             &remaining,
@@ -1157,6 +1205,51 @@ impl LandQueueRegistry {
                         remaining = next;
                         continue;
                     }
+                }
+            }
+
+            if has_auto_resolved {
+                let answer = LandAnswer {
+                    files: attempt.auto_resolved_verdicts.clone(),
+                };
+                let candidate_tree_str = candidate_tree_oid.as_deref().unwrap_or("");
+                let cached_verified = {
+                    let cache = conflict_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    verified_tree_oid
+                        .as_deref()
+                        .filter(|oid| cache.is_tree_verified(oid))
+                };
+                let decision = decide_land(&LandDecisionInput {
+                    answer: Some(&answer),
+                    candidate_tree_oid: candidate_tree_str,
+                    verified_tree_oid: cached_verified,
+                    verify_required: true,
+                });
+                if !decision.allowed {
+                    drop(ticket_guard);
+                    auto_resolved_attempted.extend(&attempt.auto_resolved_members);
+                    let err = LandError::Failed {
+                        message: decision.reason_message().unwrap_or_else(|| {
+                            "decide_land blocked auto-resolved candidate".to_string()
+                        }),
+                    };
+                    let next = split_dependents_on_failure(
+                        &remaining,
+                        &attempt.members,
+                        &attempt.steps,
+                        &finalized_set,
+                        &batch,
+                        &tip,
+                        err,
+                        quarantine_runs,
+                        cas_attempts,
+                        batch_size,
+                        &mut final_outcomes,
+                    );
+                    remaining = next;
+                    continue;
                 }
             }
 
@@ -1279,6 +1372,7 @@ impl LandQueueRegistry {
                     for idx in remaining.drain(..) {
                         let solo_res = self.execute_solo_fallback(
                             key,
+                            conflict_cache,
                             &batch[idx].req,
                             &mut quarantine_runs,
                             &mut cas_attempts,
@@ -1317,10 +1411,21 @@ impl LandQueueRegistry {
                 Err(LandError::Conflict { .. }) => {
                     create_conflict_proposal_best_effort(
                         &repo,
-                        key,
+                        &key.target_branch,
                         &entry.req.source_oid,
                         &entry.req.branch,
-                        &self.verdict_caches,
+                        Some(conflict_cache),
+                        #[cfg(test)]
+                        &self.verdict_cache_hits,
+                    );
+                }
+                Err(_) if auto_resolved_attempted.contains(&idx) => {
+                    create_conflict_proposal_best_effort(
+                        &repo,
+                        &key.target_branch,
+                        &entry.req.source_oid,
+                        &entry.req.branch,
+                        Some(conflict_cache),
                         #[cfg(test)]
                         &self.verdict_cache_hits,
                     );
@@ -1331,9 +1436,11 @@ impl LandQueueRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_solo_fallback(
         &self,
         key: &LaneKey,
+        conflict_cache: &Mutex<ConflictVerdictCache>,
         req: &LandRequest,
         quarantine_runs: &mut usize,
         cas_attempts: &mut usize,
@@ -1356,6 +1463,7 @@ impl LandQueueRegistry {
                 &req.repo,
                 &key.target_branch,
                 &tip,
+                conflict_cache,
                 &solo_entries,
                 &[0],
                 batch_size,
@@ -1392,10 +1500,16 @@ impl LandQueueRegistry {
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
 
+            let has_auto_resolved = !attempt.auto_resolved_verdicts.is_empty();
+            let candidate_tree_oid = attempt
+                .cur_tree_oid
+                .clone()
+                .or_else(|| read_commit_tree_oid(&req.repo, &attempt.cur_tip).ok());
             let mut verified_tip = None;
+            let mut verified_tree_oid: Option<String> = None;
             let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
             let mut scratch_note = None;
-            if req.verify_in_scratch {
+            if req.verify_in_scratch || has_auto_resolved {
                 let policy = self
                     .config
                     .resolve_verification_policy(&req.repo, &key.target_branch);
@@ -1418,13 +1532,39 @@ impl LandQueueRegistry {
                     verify_outcome = Some(outcome);
                     Ok(())
                 };
-                let report = verify_candidate_in_scratch(
+                let report = match verify_candidate_in_scratch(
                     &req.repo,
                     &attempt.cur_tip,
                     &mut verifier,
                     &mut gate,
-                )
-                .map_err(map_integrate_failure)?;
+                ) {
+                    Ok(report) => report,
+                    Err(failure) => {
+                        drop(ticket_guard);
+                        if has_auto_resolved {
+                            create_conflict_proposal_best_effort(
+                                &req.repo,
+                                &key.target_branch,
+                                &req.source_oid,
+                                &req.branch,
+                                Some(conflict_cache),
+                                #[cfg(test)]
+                                &self.verdict_cache_hits,
+                            );
+                        }
+                        return Err(map_integrate_failure(failure));
+                    }
+                };
+                if report.verified {
+                    if let Some(ref tree_oid) = candidate_tree_oid {
+                        let mut cache = conflict_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if cache.mark_verified_tree(tree_oid).is_ok() {
+                            verified_tree_oid = Some(tree_oid.clone());
+                        }
+                    }
+                }
                 if report.verified
                     && matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed))
                 {
@@ -1439,6 +1579,44 @@ impl LandQueueRegistry {
                             key.target_branch
                         )),
                     );
+                }
+            }
+
+            if has_auto_resolved {
+                let answer = LandAnswer {
+                    files: attempt.auto_resolved_verdicts.clone(),
+                };
+                let candidate_tree_str = candidate_tree_oid.as_deref().unwrap_or("");
+                let cached_verified = {
+                    let cache = conflict_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    verified_tree_oid
+                        .as_deref()
+                        .filter(|oid| cache.is_tree_verified(oid))
+                };
+                let decision = decide_land(&LandDecisionInput {
+                    answer: Some(&answer),
+                    candidate_tree_oid: candidate_tree_str,
+                    verified_tree_oid: cached_verified,
+                    verify_required: true,
+                });
+                if !decision.allowed {
+                    drop(ticket_guard);
+                    create_conflict_proposal_best_effort(
+                        &req.repo,
+                        &key.target_branch,
+                        &req.source_oid,
+                        &req.branch,
+                        Some(conflict_cache),
+                        #[cfg(test)]
+                        &self.verdict_cache_hits,
+                    );
+                    return Err(LandError::Failed {
+                        message: decision.reason_message().unwrap_or_else(|| {
+                            "decide_land blocked auto-resolved candidate".to_string()
+                        }),
+                    });
                 }
             }
 
@@ -1516,6 +1694,7 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
         tip: &str,
+        conflict_cache: &Mutex<ConflictVerdictCache>,
         batch: &[Arc<QueueEntry>],
         remaining: &[usize],
         _batch_size: usize,
@@ -1528,11 +1707,14 @@ impl LandQueueRegistry {
         })?;
         let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
         let mut cur = tip.to_string();
+        let mut cur_tree_oid: Option<String> = None;
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
         let mut recorded_identities: Vec<(String, String)> = Vec::new();
         let mut steps: Vec<(usize, StepResult)> = Vec::with_capacity(remaining.len());
+        let mut auto_resolved_verdicts: Vec<FileResolutionVerdict> = Vec::new();
+        let mut auto_resolved_members: HashSet<usize> = HashSet::new();
 
         for &orig_idx in remaining {
             let req = &batch[orig_idx].req;
@@ -1631,6 +1813,7 @@ impl LandQueueRegistry {
                 }
             };
 
+            let mut step_auto_verdicts: Vec<FileResolutionVerdict> = Vec::new();
             let merged_tree = match outcome {
                 MergeOutcome::Clean { tree } => tree,
                 MergeOutcome::Conflicted {
@@ -1638,30 +1821,44 @@ impl LandQueueRegistry {
                     paths,
                     paths_total,
                 } => {
-                    let message = format!(
-                        "Merging {} into {target_branch} conflicted in {paths_total} file(s): {}",
-                        req.branch,
-                        paths
-                            .iter()
-                            .take(5)
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                    steps.push((
-                        orig_idx,
-                        StepResult::Conflict {
-                            message,
-                            paths,
-                            total: paths_total,
-                        },
-                    ));
-                    continue;
+                    match attempt_tiered_conflict_resolution(
+                        repo,
+                        &quarantine,
+                        conflict_cache,
+                        &cur,
+                        &req.source_oid,
+                    ) {
+                        Some((resolved_tree, verdicts)) => {
+                            step_auto_verdicts = verdicts;
+                            resolved_tree
+                        }
+                        None => {
+                            let message = format!(
+                                "Merging {} into {target_branch} conflicted in {paths_total} file(s): {}",
+                                req.branch,
+                                paths
+                                    .iter()
+                                    .take(5)
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                            steps.push((
+                                orig_idx,
+                                StepResult::Conflict {
+                                    message,
+                                    paths,
+                                    total: paths_total,
+                                },
+                            ));
+                            continue;
+                        }
+                    }
                 }
             };
 
             let cur_tree = quarantine.tree_of(&cur)?;
-            let next_cur = if !req.squash && fast_forward {
+            let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
                 steps.push((
@@ -1706,6 +1903,11 @@ impl LandQueueRegistry {
             };
 
             cur = next_cur;
+            cur_tree_oid = Some(merged_tree);
+            if !step_auto_verdicts.is_empty() {
+                auto_resolved_verdicts.extend(step_auto_verdicts);
+                auto_resolved_members.insert(orig_idx);
+            }
             members.push(orig_idx);
             landed_as.insert(req.source_oid.clone(), cur.clone());
             recorded_identities.push((req.source_oid.clone(), cur.clone()));
@@ -1720,10 +1922,13 @@ impl LandQueueRegistry {
         Ok(AttemptState {
             quarantine,
             cur_tip: cur,
+            cur_tree_oid,
             members,
             member_count_before,
             recorded_identities,
             steps,
+            auto_resolved_verdicts,
+            auto_resolved_members,
         })
     }
 
@@ -1844,10 +2049,13 @@ impl LandQueueRegistry {
 struct AttemptState {
     quarantine: QuarantineSession,
     cur_tip: String,
+    cur_tree_oid: Option<String>,
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
     steps: Vec<(usize, StepResult)>,
+    auto_resolved_verdicts: Vec<FileResolutionVerdict>,
+    auto_resolved_members: HashSet<usize>,
 }
 
 impl AttemptState {
@@ -2217,22 +2425,181 @@ fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str)
     }
 }
 
+fn read_commit_tree_oid(repo: &Path, commit_oid: &str) -> Result<String, LandError> {
+    let spec = format!("{commit_oid}^{{tree}}");
+    let run = git_captured(repo, &["rev-parse", "--verify", &spec])
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?
+        .require_complete("git rev-parse")
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+    if !run.success {
+        return Err(LandError::Failed {
+            message: format!(
+                "could not resolve tree for {commit_oid}: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ),
+        });
+    }
+    let tree = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if !crate::engine::land_proposals::is_full_lowercase_oid(&tree) {
+        return Err(LandError::Failed {
+            message: format!("commit {commit_oid} resolved to invalid tree OID {tree:?}"),
+        });
+    }
+    Ok(tree)
+}
+
+/// Runs the two-tier deterministic conflict resolver inside the active
+/// [`QuarantineSession`], updating the per-lane [`ConflictVerdictCache`] with
+/// active conflict keys and reusing cached `FileResolutionVerdict::resolved_by_rule`
+/// entries across tip moves.
+///
+/// Returns `Some((candidate_tree_oid, verdicts))` only when every conflicted
+/// file resolves deterministically and the candidate tree materializes cleanly
+/// inside `quarantine`. Any unresolved file leaves its resolved siblings cached
+/// for marker-free fallback proposal persistence and returns `None`.
+fn attempt_tiered_conflict_resolution(
+    repo: &Path,
+    quarantine: &QuarantineSession,
+    conflict_cache: &Mutex<ConflictVerdictCache>,
+    ours_commit: &str,
+    theirs_commit: &str,
+) -> Option<(String, Vec<FileResolutionVerdict>)> {
+    let inspection = inspect_merge_conflicts_in_quarantine(
+        repo,
+        &quarantine.quarantine,
+        &quarantine.alternates,
+        ours_commit,
+        theirs_commit,
+    )
+    .ok()?;
+    if inspection.clean || inspection.conflicts.is_empty() {
+        return Some((inspection.merged_tree_oid, Vec::new()));
+    }
+
+    let active_keys: Vec<ConflictFileKey> =
+        inspection.conflicts.iter().map(|c| c.key.clone()).collect();
+    {
+        let mut cache = conflict_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.set_current(&active_keys);
+    }
+
+    let mut verdicts: Vec<FileResolutionVerdict> = Vec::with_capacity(inspection.conflicts.len());
+    let mut resolved_inputs: Vec<ProposedFileInput> =
+        Vec::with_capacity(inspection.conflicts.len());
+    let mut all_resolved = true;
+
+    for conflict in &inspection.conflicts {
+        let cached = {
+            let cache = conflict_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache
+                .get_current(&conflict.key)
+                .filter(|v| v.is_resolved_by_rule())
+                .cloned()
+        };
+
+        let verdict = if let Some(hit) = cached {
+            hit
+        } else {
+            let base_bytes = read_blob_from_quarantine(
+                repo,
+                &quarantine.quarantine,
+                &quarantine.alternates,
+                &conflict.key.base_oid,
+            )
+            .ok()
+            .flatten();
+            let ours_bytes = read_blob_from_quarantine(
+                repo,
+                &quarantine.quarantine,
+                &quarantine.alternates,
+                &conflict.key.ours_oid,
+            )
+            .ok()
+            .flatten();
+            let theirs_bytes = read_blob_from_quarantine(
+                repo,
+                &quarantine.quarantine,
+                &quarantine.alternates,
+                &conflict.key.theirs_oid,
+            )
+            .ok()
+            .flatten();
+
+            let outcome = resolve_conflict_file(
+                repo,
+                &conflict.key,
+                base_bytes.as_deref(),
+                ours_bytes.as_deref(),
+                theirs_bytes.as_deref(),
+            );
+            if outcome.verdict.is_resolved_by_rule() {
+                let mut cache = conflict_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.insert_verdict(outcome.verdict.clone());
+            }
+            outcome.verdict
+        };
+
+        if verdict.is_resolved_by_rule() {
+            let mode = verdict
+                .resolved_mode
+                .clone()
+                .filter(|m| matches!(m.as_str(), "100644" | "100755" | "120000"))
+                .unwrap_or_else(|| "100644".to_string());
+            if let Some(bytes) = verdict.resolved_bytes.clone() {
+                resolved_inputs.push(ProposedFileInput {
+                    path: conflict.key.path.clone(),
+                    mode,
+                    bytes,
+                });
+            } else {
+                all_resolved = false;
+            }
+        } else {
+            all_resolved = false;
+        }
+        verdicts.push(verdict);
+    }
+
+    if !all_resolved {
+        return None;
+    }
+
+    let candidate_tree_oid = materialize_resolved_tree_in_quarantine(
+        repo,
+        &quarantine.quarantine,
+        &quarantine.alternates,
+        &inspection.merged_tree_oid,
+        &resolved_inputs,
+    )
+    .ok()?;
+
+    Some((candidate_tree_oid, verdicts))
+}
+
 fn create_conflict_proposal_best_effort(
     repo: &Path,
-    lane_key: &LaneKey,
+    target_branch: &str,
     source_oid: &str,
     requested_by: &str,
-    verdict_caches: &Mutex<HashMap<LaneKey, crate::engine::land_proposals::ConflictVerdictCache>>,
+    conflict_cache: Option<&Mutex<ConflictVerdictCache>>,
     #[cfg(test)] verdict_cache_hits: &std::sync::atomic::AtomicUsize,
 ) {
     use crate::engine::land_proposals::{
         create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
-        mechanical_resolver, ConflictFileKey, CreateProposalRequest, FileResolutionOutcome,
-        FileResolutionVerdict, ProposedFileInput, ResolutionOrigin, MAX_PROPOSAL_FILES,
-        MAX_PROPOSAL_FILE_BYTES, MECHANICAL_RESOLVER_ID,
+        mechanical_resolver, ConflictFileKey, CreateProposalRequest, FileResolutionVerdict,
+        ProposedFileInput, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES, MECHANICAL_RESOLVER_ID,
     };
 
-    let target_branch = &lane_key.target_branch;
     if !is_full_lowercase_oid(source_oid) {
         return;
     }
@@ -2266,18 +2633,15 @@ fn create_conflict_proposal_best_effort(
 
     // Update active keys and snapshot any reusable cached verdicts without holding
     // the cache mutex across Git subprocess calls.
-    let cached_hits: HashMap<ConflictFileKey, (String, Vec<u8>)> = {
-        let mut caches = verdict_caches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = caches.entry(lane_key.clone()).or_default();
-        cache.set_current(&conflict_keys);
-        let mut hits = HashMap::new();
-        for key in &conflict_keys {
-            if let Some(verdict) = cache.get_current(key) {
-                if verdict.outcome == FileResolutionOutcome::Resolved
-                    && verdict.origin == ResolutionOrigin::Rule
-                {
+    let cached_hits: HashMap<ConflictFileKey, (String, Vec<u8>)> =
+        if let Some(cache_mutex) = conflict_cache {
+            let mut cache = cache_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.set_current(&conflict_keys);
+            let mut hits = HashMap::new();
+            for key in &conflict_keys {
+                if let Some(verdict) = cache.get_current(key).filter(|v| v.is_resolved_by_rule()) {
                     if let (Some(mode), Some(bytes)) = (
                         verdict.resolved_mode.as_ref(),
                         verdict.resolved_bytes.as_ref(),
@@ -2290,9 +2654,10 @@ fn create_conflict_proposal_best_effort(
                     }
                 }
             }
-        }
-        hits
-    };
+            hits
+        } else {
+            HashMap::new()
+        };
 
     let mut files: Vec<ProposedFileInput> = Vec::with_capacity(conflict_keys.len());
     let mut new_verdicts: Vec<FileResolutionVerdict> = Vec::new();
@@ -2356,12 +2721,13 @@ fn create_conflict_proposal_best_effort(
     }
 
     if !new_verdicts.is_empty() {
-        let mut caches = verdict_caches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = caches.entry(lane_key.clone()).or_default();
-        for verdict in new_verdicts {
-            cache.insert_verdict(verdict);
+        if let Some(cache_mutex) = conflict_cache {
+            let mut cache = cache_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for verdict in new_verdicts {
+                cache.insert_verdict(verdict);
+            }
         }
     }
 
@@ -3636,11 +4002,16 @@ fn submit_inner_with_spawner(
                 .map(|ks| ks.max_size)
                 .unwrap_or(registry.config.initial_max_size)
                 .clamp(1, registry.config.hard_cap);
+            let initial_cache = prev_key_state
+                .as_ref()
+                .map(|ks| ks.conflict_cache.clone())
+                .unwrap_or_default();
             let created = Arc::new(Lane {
                 key: key.clone(),
                 queue: Mutex::new(VecDeque::new()),
                 cv: Condvar::new(),
                 max_size: Mutex::new(initial_size),
+                conflict_cache: Mutex::new(initial_cache),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
             (created, prev_key_state, true)
@@ -4837,11 +5208,15 @@ mod tests {
             .submit(LandRequest::new(repo, "ours-mech", "main", &oid_ours))
             .expect("ours lands cleanly");
 
-        // Conflicted branch must still return LandError::Conflict (never auto-land).
+        // Without a passing scratch verifier, auto-resolved conflicts must not
+        // advance main and must park a marker-free proposal instead.
         let err = registry
             .submit(LandRequest::new(repo, "theirs-mech", "main", &oid_theirs))
             .expect_err("theirs must park a proposal instead of auto-landing");
-        assert!(matches!(err, LandError::Conflict { .. }));
+        assert!(
+            matches!(err, LandError::Conflict { .. } | LandError::Failed { .. }),
+            "expected Conflict or Failed (scratch verify gate), got {err:?}"
+        );
 
         let pkg = crate::engine::land_proposals::read_proposal(repo, "main", &oid_theirs)
             .unwrap()
@@ -5045,8 +5420,11 @@ mod tests {
         let err1 = registry
             .submit(LandRequest::new(repo, "theirs-cache", "main", &oid_theirs))
             .expect_err("first conflict");
-        assert!(matches!(err1, LandError::Conflict { .. }));
-        assert_eq!(registry.verdict_cache_hits(), 0);
+        assert!(
+            matches!(err1, LandError::Conflict { .. } | LandError::Failed { .. }),
+            "expected Conflict or Failed, got {err1:?}"
+        );
+        let hits_after_first = registry.verdict_cache_hits();
 
         let tip1 = git(repo, &["rev-parse", "refs/heads/main"]);
         let keys1 =
@@ -5084,10 +5462,12 @@ mod tests {
         let err2 = registry
             .submit(LandRequest::new(repo, "theirs-cache", "main", &oid_theirs))
             .expect_err("second conflict after unrelated tip move");
-        assert!(matches!(err2, LandError::Conflict { .. }));
-        assert_eq!(
-            registry.verdict_cache_hits(),
-            1,
+        assert!(
+            matches!(err2, LandError::Conflict { .. } | LandError::Failed { .. }),
+            "expected Conflict or Failed, got {err2:?}"
+        );
+        assert!(
+            registry.verdict_cache_hits() > hits_after_first,
             "unchanged ConflictFileKey must reuse cached mechanical verdict across tip move"
         );
         let pkg = crate::engine::land_proposals::read_proposal(repo, "main", &oid_theirs)
@@ -5643,5 +6023,519 @@ main = "require_full_suite"
             override_cfg.resolve_verification_policy(repo, "main"),
             ScratchVerificationPolicy::PromoteToFullSuite
         );
+    }
+
+    fn seed_devmap_file_symbols(
+        repo: &Path,
+        head_sha: &str,
+        rel_path: &str,
+        source: &str,
+        symbols: &[(&str, usize, usize)],
+    ) {
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("INSERT INTO paths (id, path) VALUES (1, ?1)", [rel_path])
+            .unwrap();
+        let analysis = format!(
+            r#"{{"total_files":1,"total_symbols":{},"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+            symbols.len()
+        );
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (head_sha, &analysis, canon.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        let content_hash = devmap_extract::source_identity(source) as i64;
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+        let sym_json: Vec<serde_json::Value> = symbols
+            .iter()
+            .map(|(name, start, end)| {
+                serde_json::json!({
+                    "name": name,
+                    "qualified_name": format!("{rel_path}::{name}"),
+                    "kind": "Function",
+                    "span": { "start_byte": start, "end_byte": end },
+                    "is_exported": true
+                })
+            })
+            .collect();
+        let extraction_json = serde_json::json!({
+            "file_path": rel_path,
+            "language": "rust",
+            "content_hash": content_hash as u64,
+            "parse_outcome": "Clean",
+            "symbols": sym_json,
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5)",
+            (
+                content_hash,
+                &engine_json,
+                &extraction_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (1, 1, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        for (ord, (name, start, end)) in symbols.iter().enumerate() {
+            let qname = format!("{rel_path}::{name}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (1, ?1, ?2, ?3, 'Function', ?4, ?5, 1)",
+                (ord as i64, *name, &qname, *start as i64, *end as i64),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tiered_resolver_auto_lands_imports_manifest_and_lockfile_with_mandatory_verify() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // Commit base files on main.
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "use std::collections::HashMap;\n\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base files"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Branch 1 (ours) lands first.
+        git(repo, &["checkout", "-b", "agent-a", &base]);
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "use std::collections::HashMap;\nuse std::fs;\n\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"2.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"beta\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "agent a"]);
+        let oid_a = git(repo, &["rev-parse", "HEAD"]);
+
+        // Branch 2 (theirs) conflicts on all three files.
+        git(repo, &["checkout", "-b", "agent-b", &base]);
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "use std::collections::HashMap;\nuse std::io;\n\nfn main() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"c\": \"3.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"alpha\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"gamma\"\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "agent b"]);
+        let oid_b = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verify_calls_ref = Arc::clone(&verify_calls);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, _candidate| {
+                verify_calls_ref.fetch_add(1, Ordering::SeqCst);
+                let rs = std::fs::read_to_string(scratch.join("src/main.rs")).unwrap();
+                assert!(rs.contains("use std::fs;") && rs.contains("use std::io;"));
+                assert!(!rs.contains("<<<<<<<"));
+                Ok(())
+            }),
+        ));
+
+        registry
+            .submit(LandRequest::new(repo, "agent-a", "main", &oid_a))
+            .expect("agent-a lands cleanly");
+        // Intentionally leave verify_in_scratch = false on agent-b to verify
+        // mandatory scratch verification for auto-resolved conflicts.
+        let req_b = LandRequest::new(repo, "agent-b", "main", &oid_b);
+        assert!(!req_b.verify_in_scratch);
+        let outcome = registry
+            .submit(req_b)
+            .expect("agent-b must auto-resolve and land cleanly");
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "auto-resolved merge must always run verify_in_scratch"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            outcome.landed_oid
+        );
+
+        let merged_rs = git(repo, &["show", "refs/heads/main:src/main.rs"]);
+        assert!(merged_rs.contains("use std::fs;"));
+        assert!(merged_rs.contains("use std::io;"));
+        let merged_pkg: serde_json::Value =
+            serde_json::from_str(&git(repo, &["show", "refs/heads/main:package.json"])).unwrap();
+        assert_eq!(merged_pkg["dependencies"]["b"], "2.0.0");
+        assert_eq!(merged_pkg["dependencies"]["c"], "3.0.0");
+        let merged_lock = git(repo, &["show", "refs/heads/main:Cargo.lock"]);
+        assert!(merged_lock.contains("name = \"beta\""));
+        assert!(merged_lock.contains("name = \"gamma\""));
+
+        let proposals = crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert!(
+            proposals.is_empty(),
+            "clean auto-land must not leave any proposal refs"
+        );
+    }
+
+    #[test]
+    fn tiered_resolver_auto_lands_devmap_symbol_disjoint_edits() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let base_src = "use std::collections::HashMap;\n\nfn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let alpha_start = base_src.find("fn alpha").unwrap();
+        let alpha_end = base_src[alpha_start..].find('}').unwrap() + alpha_start + 1;
+        let beta_start = base_src.find("fn beta").unwrap();
+        let beta_end = base_src[beta_start..].find('}').unwrap() + beta_start + 1;
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), base_src).unwrap();
+        git(repo, &["add", "src/lib.rs"]);
+        git(repo, &["commit", "-m", "base lib"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        seed_devmap_file_symbols(
+            repo,
+            &base,
+            "src/lib.rs",
+            base_src,
+            &[
+                ("alpha", alpha_start, alpha_end),
+                ("beta", beta_start, beta_end),
+            ],
+        );
+
+        let ours_src = "use std::collections::HashMap;\nuse std::fs;\n\nfn alpha() -> i32 {\n    10\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let theirs_src = "use std::collections::HashMap;\nuse std::io;\n\nfn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    20\n}\n";
+        let oid_a = make_branch_commit(repo, "sym-a", "src/lib.rs", ours_src, &base);
+        let oid_b = make_branch_commit(repo, "sym-b", "src/lib.rs", theirs_src, &base);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        ));
+
+        registry
+            .submit(LandRequest::new(repo, "sym-a", "main", &oid_a))
+            .expect("sym-a lands cleanly");
+        let landed = registry
+            .submit(LandRequest::new(repo, "sym-b", "main", &oid_b))
+            .expect("disjoint DevMap symbol edits must auto-resolve and land");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            landed.landed_oid
+        );
+
+        let merged = git(repo, &["show", "refs/heads/main:src/lib.rs"]);
+        assert!(merged.contains("use std::fs;"));
+        assert!(merged.contains("use std::io;"));
+        assert!(merged.contains("10"));
+        assert!(merged.contains("20"));
+        assert!(!merged.contains("<<<<<<<"));
+    }
+
+    #[test]
+    fn tiered_resolver_overlapping_symbol_parks_proposal_with_marker_free_sibling() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let base_lib = "fn shared() -> i32 {\n    1\n}\n";
+        let shared_end = base_lib.find('}').unwrap() + 1;
+        let base_imports = "use std::collections::HashMap;\n\nfn helper() {}\n";
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), base_lib).unwrap();
+        std::fs::write(repo.join("src/imports.rs"), base_imports).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        seed_devmap_file_symbols(
+            repo,
+            &base,
+            "src/lib.rs",
+            base_lib,
+            &[("shared", 0, shared_end)],
+        );
+
+        // Branch A edits both files.
+        git(repo, &["checkout", "-b", "overlap-a", &base]);
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "fn shared() -> i32 {\n    100\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/imports.rs"),
+            "use std::collections::HashMap;\nuse std::fs;\n\nfn helper() {}\n",
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "overlap a"]);
+        let oid_a = git(repo, &["rev-parse", "HEAD"]);
+
+        // Branch B edits the SAME function `shared` AND adds a disjoint import in sibling file.
+        git(repo, &["checkout", "-b", "overlap-b", &base]);
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "fn shared() -> i32 {\n    200\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/imports.rs"),
+            "use std::collections::HashMap;\nuse std::io;\n\nfn helper() {}\n",
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "overlap b"]);
+        let oid_b = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        ));
+        let landed_a = registry
+            .submit(LandRequest::new(repo, "overlap-a", "main", &oid_a))
+            .expect("overlap-a lands");
+        let err = registry
+            .submit(LandRequest::new(repo, "overlap-b", "main", &oid_b))
+            .expect_err("overlapping symbol edit must fail closed");
+        assert!(matches!(err, LandError::Conflict { .. }));
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            landed_a.landed_oid,
+            "target branch must not advance on overlapping symbol conflict"
+        );
+
+        let pkg = crate::engine::land_proposals::read_proposal(repo, "main", &oid_b)
+            .unwrap()
+            .expect("proposal ref must be parked");
+        let imports_file = pkg
+            .files
+            .iter()
+            .find(|f| f.path == "src/imports.rs")
+            .expect("sibling imports file in proposal");
+        let imports_text = String::from_utf8(imports_file.bytes.clone()).unwrap();
+        assert!(
+            imports_text.contains("use std::fs;") && imports_text.contains("use std::io;"),
+            "resolved sibling must contain merged imports: {imports_text}"
+        );
+        assert!(
+            !imports_text.contains("<<<<<<<"),
+            "resolved sibling must be marker-free"
+        );
+
+        let lib_file = pkg
+            .files
+            .iter()
+            .find(|f| f.path == "src/lib.rs")
+            .expect("unresolved lib file in proposal");
+        let lib_text = String::from_utf8(lib_file.bytes.clone()).unwrap();
+        assert!(
+            lib_text.contains("<<<<<<<"),
+            "unresolved symbol file must preserve raw conflict markers"
+        );
+    }
+
+    #[test]
+    fn tiered_resolver_failing_scratch_verify_blocks_land_and_parks_proposal() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        git(repo, &["add", "package.json"]);
+        git(repo, &["commit", "-m", "base pkg"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_a = make_branch_commit(
+            repo,
+            "pkg-a",
+            "package.json",
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"2.0.0\"\n  }\n}\n",
+            &base,
+        );
+        let oid_b = make_branch_commit(
+            repo,
+            "pkg-b",
+            "package.json",
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"c\": \"3.0.0\"\n  }\n}\n",
+            &base,
+        );
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Err("scratch tests failed".into())),
+        ));
+        let landed_a = registry
+            .submit(LandRequest::new(repo, "pkg-a", "main", &oid_a))
+            .expect("pkg-a lands without conflict");
+        let err = registry
+            .submit(LandRequest::new(repo, "pkg-b", "main", &oid_b))
+            .expect_err("failing scratch test must block auto-resolved land");
+        assert!(matches!(err, LandError::Failed { .. }));
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            landed_a.landed_oid,
+            "main must not advance when scratch verify fails"
+        );
+
+        let proposals = crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert_eq!(
+            proposals.len(),
+            1,
+            "failed scratch verify on auto-resolved candidate must park a proposal ref"
+        );
+        assert_eq!(proposals[0].source_commit_oid, oid_b);
+    }
+
+    #[test]
+    fn tiered_resolver_reuses_verdict_cache_across_unrelated_tip_move() {
+        let dir = init_repo();
+        let repo = dir.path();
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/main.rs"),
+            "use std::collections::HashMap;\n\nfn main() {}\n",
+        )
+        .unwrap();
+        git(repo, &["add", "src/main.rs"]);
+        git(repo, &["commit", "-m", "base"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_a = make_branch_commit(
+            repo,
+            "cache-a",
+            "src/main.rs",
+            "use std::collections::HashMap;\nuse std::fs;\n\nfn main() {}\n",
+            &base,
+        );
+        let oid_b = make_branch_commit(
+            repo,
+            "cache-b",
+            "src/main.rs",
+            "use std::collections::HashMap;\nuse std::io;\n\nfn main() {}\n",
+            &base,
+        );
+
+        // Simulate a CAS race on the first attempt for cache-b where an unrelated
+        // commit lands on main, forcing a rebuild against the new tip.
+        let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_calls_ref = Arc::clone(&gate_calls);
+        let gate: BatchUpdateGate = Arc::new(move |ctx| {
+            let n = gate_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                // Advance main with an unrelated file before returning LostCas.
+                let unrelated = make_branch_commit(
+                    ctx.repo,
+                    "unrelated-race",
+                    "unrelated.txt",
+                    "concurrent\n",
+                    ctx.old_tip,
+                );
+                git(ctx.repo, &["update-ref", "refs/heads/main", &unrelated]);
+                BatchUpdateDecision::LostCas("simulated concurrent tip move".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verify_calls_ref = Arc::clone(&verify_calls);
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            gate,
+            Arc::new(move |_scratch, _candidate| {
+                verify_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        ));
+
+        registry
+            .submit(LandRequest::new(repo, "cache-a", "main", &oid_a))
+            .expect("cache-a lands");
+        let outcome = registry
+            .submit(LandRequest::new(repo, "cache-b", "main", &oid_b))
+            .expect("cache-b must retry with cached verdicts and land");
+        assert!(
+            outcome.telemetry.quarantine_runs >= 2,
+            "expected retry after LostCas"
+        );
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            2,
+            "new candidate tree after tip move must be re-verified in scratch"
+        );
+        let merged = git(repo, &["show", "refs/heads/main:src/main.rs"]);
+        assert!(merged.contains("use std::fs;"));
+        assert!(merged.contains("use std::io;"));
+        let unrelated = git(repo, &["show", "refs/heads/main:unrelated.txt"]);
+        assert_eq!(unrelated.trim(), "concurrent");
     }
 }

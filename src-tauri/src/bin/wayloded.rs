@@ -493,7 +493,7 @@ fn main() {
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
                 .config_dir
-                .or_else(waylode_lib::tool_config::default_config_dir)
+                .or_else(waylode_lib::path_layout::state_dir)
             {
                 Some(dir) => dir,
                 None => {

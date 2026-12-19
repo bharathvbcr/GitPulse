@@ -18,6 +18,7 @@
     keymapStore,
     type KeymapPresetId,
   } from "../stores/keymapStore";
+  import { validateScopedRebind } from "../keyboard/keymapEditing";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -34,8 +35,9 @@
   } = $props();
 
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
-  let activeScope = $state<EditableScope>("global");
+  let selectedScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
+  let recordError = $state<string | null>(null);
 
   let exportCopied = $state(false);
   let importJsonText = $state("");
@@ -43,17 +45,37 @@
   let importError = $state<string | null>(null);
 
   const PRESET_OPTIONS: readonly { value: KeymapPresetId; label: string; title: string }[] = [
-    { value: "default", label: "Default", title: "Standard Waylode keymap with Wave-1 triage chords" },
+    { value: "default", label: "Default", title: "Standard Waylode keymap with Git workflow and triage chords" },
     { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks, gd definition, Space leader)" },
+    { value: "git-keyboard", label: "Git Keyboard", title: "Keyboard-first Git workflow preset (j/k commit graph, Git leader keys)" },
   ];
 
-  const SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
+  const ALL_SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
     { value: "global", label: "Global" },
     { value: "diff", label: "Diff" },
     { value: "terminal", label: "Terminal" },
     { value: "tasks", label: "Tasks" },
     { value: "leader", label: "Leader" },
   ];
+
+  function scopeHasActions(scope: EditableScope, keys: typeof $keymapStore.keys): boolean {
+    if (KEY_ACTION_CATALOG.some((a) => a.scope === scope)) return true;
+    const scopeMap = keys[scope] ?? {};
+    return Object.values(scopeMap).some((raw) => {
+      const act = canonicalAction(raw);
+      return act !== "unbind" && act !== "terminal";
+    });
+  }
+
+  const visibleScopeOptions = $derived(
+    ALL_SCOPE_OPTIONS.filter((sc) => scopeHasActions(sc.value, $keymapStore.keys)),
+  );
+
+  const activeScope = $derived<EditableScope>(
+    visibleScopeOptions.some((sc) => sc.value === selectedScope)
+      ? selectedScope
+      : (visibleScopeOptions[0]?.value ?? "global"),
+  );
 
   const conflicts = $derived(keymapStore.conflicts(isMacOS()));
 
@@ -83,10 +105,24 @@
     event.stopPropagation();
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      recordError = null;
       return;
     }
     if (scope === "leader") {
       if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const verdict = validateScopedRebind(
+          "leader",
+          actionId,
+          event.key,
+          $keymapStore.keys.leader,
+          $hostPlatform.os,
+          canonicalAction,
+        );
+        if (!verdict.ok) {
+          recordError = `${event.key} was not applied: ${verdict.reason}.`;
+          return;
+        }
+        recordError = null;
         keymapStore.rebindAction("leader", actionId, event.key);
         recordingAction = null;
       }
@@ -94,6 +130,19 @@
     }
     const chord = eventToConfigChord(event, isMacOS());
     if (!chord) return;
+    const verdict = validateScopedRebind(
+      scope,
+      actionId,
+      chord,
+      $keymapStore.keys[scope],
+      $hostPlatform.os,
+      canonicalAction,
+    );
+    if (!verdict.ok) {
+      recordError = `${chord} was not applied: ${verdict.reason}.`;
+      return;
+    }
+    recordError = null;
     keymapStore.rebindAction(scope, actionId, chord);
     recordingAction = null;
   }
@@ -157,7 +206,11 @@
           class="gp-btn"
           data-size="sm"
           data-testid="keybindings-reset-all"
-          onclick={() => keymapStore.resetToDefaults()}
+          onclick={() => {
+            keymapStore.resetToDefaults();
+            recordingAction = null;
+            recordError = null;
+          }}
         >
           <RotateCcw size={11} />
           <span>Reset keymap</span>
@@ -171,7 +224,11 @@
             ariaLabel="Keymap preset"
             options={PRESET_OPTIONS}
             value={$keymapStore.preset}
-            onselect={(preset) => keymapStore.applyPreset(preset)}
+            onselect={(preset) => {
+              keymapStore.applyPreset(preset);
+              recordingAction = null;
+              recordError = null;
+            }}
           />
         </div>
         <label class="flex flex-col gap-1 text-meta text-textMuted">
@@ -187,6 +244,13 @@
         </label>
       </div>
 
+      {#if recordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro">{recordError}</div>
+        </div>
+      {/if}
+
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
           <AlertTriangle size={13} class="shrink-0" />
@@ -200,16 +264,18 @@
       {/if}
 
       <div class="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Keybinding scopes">
-        {#each SCOPE_OPTIONS as sc (sc.value)}
+        {#each visibleScopeOptions as sc (sc.value)}
           <button
             type="button"
             role="tab"
             aria-selected={activeScope === sc.value}
+            data-testid="keybindings-scope-{sc.value}"
             class="gp-btn {activeScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
             data-size="sm"
             onclick={() => {
-              activeScope = sc.value;
+              selectedScope = sc.value;
               recordingAction = null;
+              recordError = null;
             }}
           >
             {sc.label}
