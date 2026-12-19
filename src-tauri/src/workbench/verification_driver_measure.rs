@@ -106,7 +106,7 @@ fn profile_copy(real_config: &Path) -> PathBuf {
     let path = path.canonicalize().expect("the profile copy exists");
     let configs = [
         Some(real_config.to_path_buf()),
-        crate::tool_config::default_config_dir(),
+        crate::path_layout::config_dir(),
     ];
     for config in configs.into_iter().flatten() {
         let config = config.canonicalize().unwrap_or(config);

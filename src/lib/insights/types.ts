@@ -329,8 +329,47 @@ export interface ActiveChanges {
   churn_overflowed: boolean;
 }
 
+export interface CodeintelBlastImpactedSymbol {
+  qualified_name: string;
+  file_path: string;
+  distance: number;
+  confidence: number;
+}
+
+export interface CodeintelBlastTest {
+  path: string;
+  distance: number;
+}
+
+export interface CodeintelBlastUnattributed {
+  path: string;
+  start_line: number;
+  end_line: number | null;
+  reason_kind: string;
+  reason: string;
+  nearest_symbol?: string;
+  lines_away?: number;
+}
+
+export interface ChangeImpactSummary {
+  change: string;
+  complete: boolean;
+  truncated: boolean;
+  depth: number;
+  seed_count: number;
+  impacted_symbols_total: number;
+  impacted_files_count: number;
+  unattributed_count: number;
+  impacted: CodeintelBlastImpactedSymbol[];
+  affected_tests: CodeintelBlastTest[];
+  unattributed: CodeintelBlastUnattributed[];
+  walk_incomplete?: string;
+  indexed_head?: string;
+  stacked_overlay: boolean;
+}
+
 /**
- * Five independent probes, each reporting whether it ran.
+ * Six independent probes, each reporting whether it ran.
  *
  * Only `changes` used to carry an `ok`; the other four failed into empty
  * values, so a context read against an unreachable repository was
@@ -403,6 +442,10 @@ export interface ChangeContext {
    * within `stale_after_secs`, or when freshness could not be read.
    */
   ledger_freshness: Freshness;
+  /** Bounded DevMap blast impact summary, or null when the probe could not run. */
+  impact: ChangeImpactSummary | null;
+  impact_ok: boolean;
+  impact_error: string;
   /** Opt-in bounded DevMap blast summary; omitted unless `include_blast: true`. */
   blast?: ChangeContextBlast;
   /** Whether the opt-in blast probe ran cleanly; omitted unless `include_blast: true`. */

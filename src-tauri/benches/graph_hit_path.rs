@@ -135,6 +135,8 @@ fn call(
         None,
         None,
         known,
+        None,
+        None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let wire = serde_json::to_vec(&payload).expect("serialize").len();

@@ -313,7 +313,7 @@ pub fn apply_to_default_shell(
     is_default_shell: bool,
     has_custom_args: bool,
 ) {
-    let Some(config_dir) = crate::tool_config::default_config_dir() else {
+    let Some(config_dir) = crate::path_layout::state_dir() else {
         return;
     };
     apply_to_default_shell_in(

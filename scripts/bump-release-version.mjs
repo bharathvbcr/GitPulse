@@ -20,7 +20,6 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  BETA_BUNDLE_TARGETS,
   CRATE_NAME,
   MARKETPLACE_MANIFESTS,
   OPTIONAL_PLUGIN_MANIFESTS,
@@ -29,6 +28,10 @@ import {
   defaultSources,
   discoverCrateLocks,
   discoverPluginPackages,
+  bundleTargetsFor,
+  channelOf,
+  nightlyVersionFor,
+  tagForVersion,
   msiVersion,
   parseCargoLockVersion,
   parseCargoTomlName,
@@ -47,7 +50,7 @@ const DOC_LINK_FILES = ["README.md", "docs/README.md", "docs/INSTALLATION.md", "
  * Normalize and validate a target version (accepting `X.Y.Z`, `X.Y.Z-beta.N`,
  * or either with a leading `v`), including MSI numeric bounds.
  *
- * @param {string} raw
+ * @param {string | undefined} raw
  * @returns {{ ok: true, version: string, beta: number | null } | { ok: false, reason: string }}
  */
 export function validateTargetVersion(raw) {
@@ -58,10 +61,11 @@ export function validateTargetVersion(raw) {
   if (!parsed) {
     return {
       ok: false,
-      reason: `version ${JSON.stringify(raw)} must be <major>.<minor>.<patch> or <major>.<minor>.<patch>-beta.<n> (1..${MSI_FIELD_MAX})`,
+      reason: `version ${JSON.stringify(raw)} must be <major>.<minor>.<patch>, <major>.<minor>.<patch>-beta.<n> (1..${MSI_FIELD_MAX}) or <major>.<minor>.<patch>-nightly.<YYYYMMDD>`,
     };
   }
-  if (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX) {
+  // A nightly ships no MSI, so the MSI field limits do not bind it.
+  if (parsed.channel !== "nightly" && (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX)) {
     return {
       ok: false,
       reason: `version ${version} exceeds MSI version limits (major/minor <= ${MSI_MAJOR_MINOR_MAX}, patch <= ${MSI_FIELD_MAX})`,
@@ -223,6 +227,8 @@ export function promoteChangelog(markdown, version, date) {
 export function scanDocReleaseLinks(root, nextVersion) {
   /** @type {Array<{ file: string, line: number, tag: string }>} */
   const hits = [];
+  // A nightly's tag carries no version, and no doc links to a dated tag.
+  if (channelOf(nextVersion) === "nightly") return hits;
   const expectedTag = `v${nextVersion}`;
   for (const rel of DOC_LINK_FILES) {
     const full = path.join(root, rel);
@@ -277,14 +283,46 @@ function rollbackEdits(applied) {
 }
 
 /**
+ * A refused bump: nothing was planned or written.
+ *
+ * @param {string} reason
+ */
+function refuse(reason) {
+  return {
+    ok: false,
+    version: null,
+    dryRun: false,
+    updated: /** @type {string[]} */ ([]),
+    unchanged: /** @type {string[]} */ ([]),
+    docReferences: /** @type {Array<{ file: string, line: number, tag: string }>} */ ([]),
+    violations: [reason],
+  };
+}
+
+/**
  * Plan (and optionally apply) a release version bump across `root`.
  *
- * @param {{ root: string, version: string, dryRun?: boolean, promoteChangelog?: boolean, date?: string }} options
+ * `options.nightly` (YYYYMMDD) replaces `options.version`: the target is then
+ * {@link nightlyVersionFor} the version tauri.conf.json carries now.
+ *
+ * @param {{ root: string, version?: string, nightly?: string, dryRun?: boolean, promoteChangelog?: boolean, date?: string }} options
  */
 export function bumpReleaseVersion(options) {
   const { root, dryRun = false, promoteChangelog: doPromote = false } = options;
   const date = options.date ?? new Date().toISOString().slice(0, 10);
-  const validated = validateTargetVersion(options.version);
+  let target = options.version;
+  if (options.nightly !== undefined) {
+    if (options.version !== undefined) return refuse("give a version or --nightly, not both");
+    if (doPromote) return refuse("a nightly has no changelog section to promote");
+    try {
+      const conf = /** @type {{ version?: unknown }} */ (JSON.parse(readFileSync(defaultSources(root).tauriConfPath, "utf8")));
+      if (typeof conf.version !== "string") return refuse("src-tauri/tauri.conf.json has no version to base the nightly on");
+      target = nightlyVersionFor(conf.version, options.nightly);
+    } catch (err) {
+      return refuse(/** @type {Error} */ (err).message);
+    }
+  }
+  const validated = validateTargetVersion(target);
   if (!validated.ok) {
     return {
       ok: false,
@@ -297,7 +335,6 @@ export function bumpReleaseVersion(options) {
     };
   }
   const version = validated.version;
-  const isBeta = validated.beta !== null;
   const sources = defaultSources(root);
 
   /** @type {Array<{ file: string, rel: string, before: string, after: string }>} */
@@ -328,7 +365,7 @@ export function bumpReleaseVersion(options) {
         doc.bundle = {};
       }
       const bundle = /** @type {Record<string, unknown>} */ (doc.bundle);
-      bundle.targets = isBeta ? [...BETA_BUNDLE_TARGETS] : "all";
+      bundle.targets = bundleTargetsFor(version) === "all" ? "all" : [.../** @type {readonly string[]} */ (bundleTargetsFor(version))];
       const expectedWix = msiVersion(version);
       if (expectedWix !== null) {
         if (!bundle.windows || typeof bundle.windows !== "object" || Array.isArray(bundle.windows)) {
@@ -454,7 +491,7 @@ export function bumpReleaseVersion(options) {
   /** @type {string[]} */
   const violations = [];
   if (!dryRun) {
-    const check = runVersionCheck({ sources, tag: `v${version}` });
+    const check = runVersionCheck({ sources, tag: tagForVersion(version) ?? undefined });
     if (!check.ok) {
       rollbackEdits(applied);
       violations.push(...check.violations);
@@ -466,10 +503,10 @@ export function bumpReleaseVersion(options) {
   return {
     ok: violations.length === 0,
     version,
-    tag: `v${version}`,
-    channel: isBeta ? "beta" : "stable",
+    tag: tagForVersion(version),
+    channel: channelOf(validated.version),
     wixVersion: msiVersion(version),
-    bundleTargets: isBeta ? [...BETA_BUNDLE_TARGETS] : "all",
+    bundleTargets: bundleTargetsFor(version),
     dryRun,
     updated,
     unchanged,
@@ -483,6 +520,8 @@ export function parseArgs(argv) {
   let root = REPO_ROOT;
   /** @type {string | null} */
   let version = null;
+  /** @type {string | undefined} */
+  let nightly;
   let dryRun = false;
   let promote = false;
   /** @type {string | undefined} */
@@ -502,21 +541,24 @@ export function parseArgs(argv) {
     else if (arg === "--json") json = true;
     else if (arg === "--root") root = path.resolve(next(arg));
     else if (arg === "--date") date = next(arg);
+    else if (arg === "--nightly") nightly = next(arg);
     else if (arg.startsWith("-")) throw new Error(`unknown argument: ${arg}`);
     else if (version === null) version = arg;
     else throw new Error(`unexpected positional argument: ${arg}`);
   }
 
-  if (version === null) throw new Error("missing target version (expected X.Y.Z or X.Y.Z-beta.N)");
-  return { root, version, dryRun, promoteChangelog: promote, date, json };
+  if (version !== null && nightly !== undefined) throw new Error("give a target version or --nightly <YYYYMMDD>, not both");
+  if (version === null && nightly === undefined) throw new Error("missing target version (expected X.Y.Z, X.Y.Z-beta.N or --nightly YYYYMMDD)");
+  return { root, ...(version === null ? { nightly } : { version }), dryRun, promoteChangelog: promote, date, json };
 }
 
 export function usage() {
   return formatUsage({
     name: "bump-release-version",
-    summary: "Bump every app, crate, lockfile, and plugin manifest to one release version and toggle beta/stable MSI & bundle targets.",
+    summary: "Bump every app, crate, lockfile, and plugin manifest to one release version and set the channel's MSI & bundle targets.",
     flags: [
-      { flag: "<version>", description: "target version: X.Y.Z or X.Y.Z-beta.N (leading v accepted)" },
+      { flag: "<version>", description: "target version: X.Y.Z, X.Y.Z-beta.N or X.Y.Z-nightly.YYYYMMDD (leading v accepted)" },
+      { flag: "--nightly <YYYYMMDD>", description: "instead of <version>: the nightly of that day, built on the version tauri.conf.json carries (X.Y.Z-pre -> X.Y.Z-nightly.D, stable X.Y.Z -> X.Y.(Z+1)-nightly.D)" },
       { flag: "--dry-run", description: "compute and report planned edits without modifying files" },
       { flag: "--promote-changelog", description: "promote CHANGELOG.md ## [Unreleased] into ## [<version>] - <date>" },
       { flag: "--date <YYYY-MM-DD>", description: "release date for --promote-changelog (default: today UTC)" },
@@ -532,7 +574,8 @@ export function usage() {
 export function formatReport(result) {
   const mode = result.dryRun ? "Dry run" : "Bumped";
   const lines = [`Release version bump (${mode}: ${result.version ?? "<invalid>"})`, ""];
-  if (result.ok) {
+  // Only a planned bump carries a channel; a refused one has version null and no plan.
+  if (result.ok && "channel" in result) {
     lines.push(`  channel        : ${result.channel}`);
     lines.push(`  wix.version    : ${result.wixVersion ?? "<removed (stable)>"}`);
     lines.push(`  bundle.targets : ${JSON.stringify(result.bundleTargets)}`);

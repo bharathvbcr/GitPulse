@@ -377,6 +377,22 @@ describe("DiffHistoryGraph", () => {
     expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
     expect(scoped).not.toContain('id="diff-history-');
   });
+
+  it("keeps the compare button in tab order and reveals it on focus, cursor, or armed state", () => {
+    const { body } = render(DiffHistoryGraph, { props: historyProps() });
+    const buttons = [...body.matchAll(/<button\b[^>]*data-compare-button[^>]*>/g)].map((m) => m[0]);
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const button of buttons) {
+      expect(button).not.toMatch(/\bhidden\b/);
+      expect(button).toContain("inline-flex");
+      expect(button).toContain("group-hover:opacity-100");
+      expect(button).toContain("group-focus-within:opacity-100");
+      expect(button).toContain("focus-visible:opacity-100");
+    }
+    const graphSource = readFileSync(new URL("./DiffHistoryGraph.svelte", import.meta.url), "utf8");
+    expect(graphSource).not.toContain("hidden group-hover:inline-flex");
+    expect(graphSource).toContain("armed || index === cursor ? 'opacity-100' : 'opacity-0'");
+  });
 });
 
 describe("DiffFileRail resize handle", () => {

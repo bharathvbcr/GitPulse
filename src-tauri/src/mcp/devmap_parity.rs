@@ -655,7 +655,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_blast",
             "DevMap blast",
-            "Forward change-set blast radius from a revision range (`since`) or explicit location (`at`), preserving unattributed ranges, affected tests, and completeness.",
+            "Forward change-set blast radius over a revision range (`since`) or explicit location (`at`), returning impacted symbols, files, modules, affected tests, and unattributed ranges.",
             BlastArgs::properties(),
             &BlastArgs::required(),
             blast_output_schema(),
@@ -810,11 +810,31 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_blast" => {
             let a: BlastArgs = parse(name, arguments)?;
+            if let Some(depth) = a.depth {
+                if depth == 0 || depth > crate::codeintel::MAX_BLAST_DEPTH {
+                    return Err(format!(
+                        "devmap_blast: `depth` must be between 1 and {}; got {depth}",
+                        crate::codeintel::MAX_BLAST_DEPTH
+                    )
+                    .into());
+                }
+            }
+            let since = a.since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let at = a.at.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            match (since, at) {
+                (Some(_), Some(_)) => {
+                    return Err("devmap_blast: provide either `since` or `at`, never both".into());
+                }
+                (None, None) => {
+                    return Err("devmap_blast: provide either `since` or `at`".into());
+                }
+                _ => {}
+            }
             Ok(json!(crate::codeintel::blast::blast_report(
                 &a.repo_path,
-                a.since.as_deref(),
-                a.at.as_deref(),
-                a.depth,
+                since,
+                at,
+                a.depth
             )))
         }
         _ => Err(format!("Unknown tool: {name}").into()),
@@ -1709,120 +1729,82 @@ mod tests {
     }
 
     #[test]
-    fn blast_schema_matches_upstream_contract() {
+    fn blast_schema_and_argument_validation_match_upstream_contract() {
         let schema = BlastArgs::object_schema();
         assert_eq!(schema["required"], json!(["repo_path"]));
         assert_eq!(schema["additionalProperties"], json!(false));
-        assert!(schema["properties"]["since"].is_object());
-        assert!(schema["properties"]["at"].is_object());
         assert_eq!(schema["properties"]["depth"]["minimum"], json!(1));
         assert_eq!(schema["properties"]["depth"]["maximum"], json!(64));
-    }
+        assert!(schema["properties"]["since"].is_object());
+        assert!(schema["properties"]["at"].is_object());
 
-    #[test]
-    fn devmap_blast_rejects_invalid_since_and_at_combinations() {
-        let missing = ask("devmap_blast", json!({ "repo_path": "/no/such/repo" }));
-        assert_eq!(missing["response"]["available"], false, "{missing}");
-        assert_eq!(missing["complete"], false, "{missing}");
-        assert!(
-            missing["response"]["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("since") && r.contains("at")),
-            "{missing}"
-        );
-
-        let both = ask(
+        let both = handle(
             "devmap_blast",
-            json!({
-                "repo_path": "/no/such/repo",
-                "since": "HEAD~1",
-                "at": "src/lib.rs:1"
-            }),
+            &json!({ "repo_path": "/tmp/nonexistent", "since": "HEAD", "at": "src/lib.rs:1" }),
         );
-        assert_eq!(both["response"]["available"], false, "{both}");
-        assert_eq!(both["complete"], false, "{both}");
         assert!(
-            both["response"]["reason"]
-                .as_str()
-                .is_some_and(|r| r.contains("not both")),
-            "{both}"
+            both.is_err(),
+            "passing both `since` and `at` must be rejected: {both:?}"
+        );
+
+        let neither = handle("devmap_blast", &json!({ "repo_path": "/tmp/nonexistent" }));
+        assert!(
+            neither.is_err(),
+            "passing neither `since` nor `at` must be rejected: {neither:?}"
+        );
+
+        let bad_depth_zero = handle(
+            "devmap_blast",
+            &json!({ "repo_path": "/tmp/nonexistent", "since": "HEAD", "depth": 0 }),
+        );
+        assert!(
+            bad_depth_zero.is_err(),
+            "depth=0 must be rejected: {bad_depth_zero:?}"
+        );
+
+        let bad_depth_high = handle(
+            "devmap_blast",
+            &json!({ "repo_path": "/tmp/nonexistent", "since": "HEAD", "depth": 65 }),
+        );
+        assert!(
+            bad_depth_high.is_err(),
+            "depth=65 must be rejected: {bad_depth_high:?}"
         );
     }
 
     #[test]
-    fn devmap_blast_dispatches_to_codeintel_blast_on_indexed_fixture() {
-        let dir = crate::codeintel::tests::repo_with_one_generation();
-        let callee_src = "fn probe_callee() {}\n";
-        std::fs::write(dir.path().join("src/callee.rs"), callee_src).unwrap();
-        std::fs::write(dir.path().join("src/island.rs"), "fn probe_island() {}\n").unwrap();
-        crate::test_support::git_in(dir.path(), &["add", "src/"]);
-        crate::test_support::git_in(
-            dir.path(),
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-q",
-                "-m",
-                "fixture",
-            ],
-        );
-        let head = String::from_utf8(
-            std::process::Command::new("git")
-                .args(["-C", dir.path().to_str().unwrap(), "rev-parse", "HEAD"])
-                .output()
-                .expect("git rev-parse HEAD")
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
+    fn devmap_blast_returns_valid_reports_for_since_and_at_queries() {
+        let (dir, c1, _c2) = crate::codeintel::blast::tests::indexed_blast_fixture();
         let root = dir.path().to_string_lossy().into_owned();
-        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(&root))
-            .expect("open fixture db");
-        conn.execute("UPDATE generations SET head_sha = ?1 WHERE id = 1", [&head])
-            .expect("set head_sha");
-        let callee_hash = devmap_extract::source_identity(callee_src) as i64;
-        conn.execute(
-            "UPDATE file_payloads SET content_hash = ?1 WHERE file_id = 2",
-            [callee_hash],
-        )
-        .expect("set callee content_hash");
-        conn.execute(
-            "UPDATE payload_nodes SET qualified_name = 'src/caller.rs::probe_caller' WHERE name = 'probe_caller'",
-            [],
-        )
-        .expect("qualify caller node");
-        conn.execute(
-            "UPDATE payload_nodes SET qualified_name = 'src/callee.rs::probe_callee' WHERE name = 'probe_callee'",
-            [],
-        )
-        .expect("qualify callee node");
-        conn.execute(
-            "UPDATE edge_rows SET source_symbol = 'src/caller.rs::probe_caller', target_symbol = 'src/callee.rs::probe_callee' WHERE source_symbol = 'probe_caller' AND target_symbol = 'probe_callee'",
-            [],
-        )
-        .expect("qualify edge");
-        conn.close().expect("close fixture db");
 
-        let out = ask(
+        let by_since = ask(
             "devmap_blast",
-            json!({ "repo_path": root, "at": "src/callee.rs:1", "depth": 3 }),
+            json!({ "repo_path": root, "since": c1, "depth": 3 }),
         );
-        assert_eq!(out["response"]["available"], true, "{out}");
+        assert_eq!(by_since["response"]["available"], true, "{by_since}");
         assert!(
-            out["seeds"].as_array().is_some_and(|seeds| seeds
+            by_since["impacted"].as_array().is_some_and(|items| items
                 .iter()
-                .any(|s| s["qualified_name"] == "src/callee.rs::probe_callee")),
-            "expected probe_callee seed in devmap_blast: {out}"
+                .any(|s| s["qualified_name"] == "src/caller.rs::caller")),
+            "expected caller in since blast: {by_since}"
         );
         assert!(
-            out["impacted"].as_array().is_some_and(|items| items
+            by_since["affected_tests"]
+                .as_array()
+                .is_some_and(|tests| tests.iter().any(|t| t["path"] == "tests/caller_test.rs")),
+            "expected tests/caller_test.rs in since blast: {by_since}"
+        );
+
+        let by_at = ask(
+            "devmap_blast",
+            json!({ "repo_path": root, "at": "src/callee.rs", "depth": 3 }),
+        );
+        assert_eq!(by_at["response"]["available"], true, "{by_at}");
+        assert!(
+            by_at["impacted"].as_array().is_some_and(|items| items
                 .iter()
-                .any(|s| s["qualified_name"] == "src/caller.rs::probe_caller")),
-            "expected probe_caller in devmap_blast impacted: {out}"
+                .any(|s| s["qualified_name"] == "src/caller.rs::caller")),
+            "expected caller in at blast: {by_at}"
         );
     }
 }

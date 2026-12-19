@@ -209,6 +209,65 @@ fn cache_path(id: &str, home: &Path) -> Result<PathBuf, CommandError> {
     Ok(PathBuf::from(raw))
 }
 
+/// Resolves the shared host cache directory for a package/build tool (`"pnpm"` or `"uv"`)
+/// for agent PTY environment injection. Queries the tool via [`cache_path`] first and
+/// falls back to the platform's standard cache location when the CLI is not installed.
+pub(crate) fn resolve_shared_tool_cache_dir(id: &str) -> Option<PathBuf> {
+    let home = home_dir().ok()?;
+    resolve_shared_tool_cache_dir_with_home(id, &home)
+}
+
+pub(crate) fn resolve_shared_tool_cache_dir_with_home(id: &str, home: &Path) -> Option<PathBuf> {
+    if let Ok(path) = cache_path(id, home) {
+        return Some(path);
+    }
+    match id {
+        "pnpm" => {
+            #[cfg(target_os = "macos")]
+            {
+                Some(home.join("Library/pnpm/store"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join("AppData/Local"));
+                Some(base.join("pnpm/store"))
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let base = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".local/share"));
+                Some(base.join("pnpm/store"))
+            }
+        }
+        "uv" => {
+            #[cfg(target_os = "macos")]
+            {
+                Some(home.join("Library/Caches/uv"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join("AppData/Local"));
+                Some(base.join("uv/cache"))
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let base = std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".cache"));
+                Some(base.join("uv"))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn managed_cache_path(path: &Path, home: &Path) -> Result<PathBuf, CommandError> {
     let resolved = crate::engine::process::canonicalize_plain(path).map_err(|e| e.to_string())?;
     let home = crate::engine::process::canonicalize_plain(home).map_err(|e| e.to_string())?;
