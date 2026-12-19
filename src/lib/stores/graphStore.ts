@@ -9,7 +9,16 @@ import {
   nextLoadLimit,
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
-import { isRefScope, type RefScope } from "../graph/refScope";
+import {
+  isGraphRefCap,
+  isLinearRunCollapseMode,
+  isRefScope,
+  linearRunCollapseToArg,
+  refCapToArg,
+  type GraphRefCap,
+  type LinearRunCollapseMode,
+  type RefScope,
+} from "../graph/refScope";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { COMPACT_BUDGETS } from "../resourceBudgets";
@@ -316,6 +325,10 @@ interface CachedGraph {
    * under `all`, so a scope change must invalidate rather than reuse.
    */
   refScope: RefScope;
+  refCap: GraphRefCap;
+  collapseLinearRuns: LinearRunCollapseMode;
+  expandedRunsKey: string;
+  pinnedRefsKey: string;
   maxCommits: number;
   hasMore: boolean;
   warnings: string[];
@@ -415,6 +428,7 @@ function rowSignature(row: SignatureRow): string {
     row.is_merge ? "1" : "0",
     row.is_root ? "1" : "0",
     row.is_mainline ? "1" : "0",
+    row.collapsed_run ? `${row.collapsed_run.start_id}:${row.collapsed_run.count}` : "",
   ].join("|");
 }
 
@@ -504,6 +518,8 @@ export function createGraphStore(
      * to reset query and branch.
      */
     refScope?: () => RefScope;
+    refCap?: () => GraphRefCap;
+    collapseLinearRuns?: () => LinearRunCollapseMode;
     /** How many repositories keep their rows; see {@link GRAPH_CACHE_LIMIT}. */
     cacheLimit?: number;
   } = {}
@@ -515,11 +531,26 @@ export function createGraphStore(
   // deserialize. An unrecognized scope degrades to the named set rather than
   // failing the whole graph load.
   const readRefScope = deps.refScope ?? (() => get(interfaceStore).graphRefScope);
+  const readRefCap = deps.refCap ?? (() => get(interfaceStore).graphRefCap);
+  const readCollapseLinearRuns =
+    deps.collapseLinearRuns ?? (() => get(interfaceStore).graphCollapseLinearRuns);
   const refScopeOf = (override?: RefScope): RefScope => {
     if (isRefScope(override)) return override;
     const stored = readRefScope();
     return isRefScope(stored) ? stored : "named";
   };
+  const refCapOf = (override?: GraphRefCap): GraphRefCap => {
+    if (isGraphRefCap(override)) return override;
+    const stored = readRefCap();
+    return isGraphRefCap(stored) ? stored : "auto";
+  };
+  const collapseModeOf = (override?: LinearRunCollapseMode): LinearRunCollapseMode => {
+    if (isLinearRunCollapseMode(override)) return override;
+    const stored = readCollapseLinearRuns();
+    return isLinearRunCollapseMode(stored) ? stored : "auto";
+  };
+  const expandedRunsByRepo = new Map<string, Set<string>>();
+  const pinnedRefsByRepo = new Map<string, Set<string>>();
   // Injectable so tests can observe breadcrumbs; the app-wide ring is the
   // default sink, same pattern as the invoke seam above.
   const reportFailure =
@@ -862,6 +893,8 @@ export function createGraphStore(
       cache.delete(path);
       shed.delete(path);
       pinned.delete(path);
+      expandedRunsByRepo.delete(path);
+      pinnedRefsByRepo.delete(path);
       // Prune the ordering maps too: entries for closed repos would otherwise
       // grow without bound. A missing entry orphans every outstanding token
       // for this path (undefined === token is false), which is exactly what
@@ -886,7 +919,13 @@ export function createGraphStore(
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: {
+        forceLimit?: number;
+        refScope?: RefScope;
+        refCap?: GraphRefCap;
+        collapseLinearRuns?: LinearRunCollapseMode;
+        withoutToken?: boolean;
+      } = {}
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
@@ -898,12 +937,22 @@ export function createGraphStore(
       // for, shows the loading state: the user just typed a filter and
       // must see it working, not a silent row swap half a second later.
       const refScope = refScopeOf(opts.refScope);
+      const refCap = refCapOf(opts.refCap);
+      const collapseLinearRuns = collapseModeOf(opts.collapseLinearRuns);
+      const expandedRunsList = Array.from(expandedRunsByRepo.get(repoPath) ?? []).sort();
+      const pinnedRefsList = Array.from(pinnedRefsByRepo.get(repoPath) ?? []).sort();
+      const expandedRunsKey = expandedRunsList.join(",");
+      const pinnedRefsKey = pinnedRefsList.join(",");
       const cached = cache.get(repoPath);
       const refining =
         cached !== undefined &&
         (cached.query !== query ||
           cached.revision !== revision ||
-          cached.refScope !== refScope);
+          cached.refScope !== refScope ||
+          cached.refCap !== refCap ||
+          cached.collapseLinearRuns !== collapseLinearRuns ||
+          cached.expandedRunsKey !== expandedRunsKey ||
+          cached.pinnedRefsKey !== pinnedRefsKey);
       if ((!cached || refining) && visiblePath === repoPath) {
         update((s) => ({
           ...s,
@@ -927,19 +976,26 @@ export function createGraphStore(
         !revision
           ? cached.graphToken
           : null;
+      const invokeArgs: Record<string, unknown> = {
+        repoPath,
+        maxCommits: max,
+        query: query || null,
+        revision: revision || null,
+        refScope,
+        knownToken,
+      };
+      const maxRefsArg = refCapToArg(refCap);
+      if (maxRefsArg !== null) invokeArgs.maxRefs = maxRefsArg;
+      if (pinnedRefsList.length > 0) invokeArgs.pinnedRefs = pinnedRefsList;
+      const collapseArg = linearRunCollapseToArg(collapseLinearRuns);
+      if (collapseArg !== null) invokeArgs.collapseLinearRuns = collapseArg;
+      if (expandedRunsList.length > 0) invokeArgs.expandedRuns = expandedRunsList;
       try {
         let pending: Promise<CommitGraphPayload>;
         try {
           pending = invokeFn<CommitGraphPayload>(
             "cmd_get_commit_graph",
-            {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
-            },
+            invokeArgs,
             { signal: controller.signal },
           );
         } finally {
@@ -1010,6 +1066,10 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
+            previous.refCap === refCap &&
+            previous.collapseLinearRuns === collapseLinearRuns &&
+            previous.expandedRunsKey === expandedRunsKey &&
+            previous.pinnedRefsKey === pinnedRefsKey &&
             previous.maxCommits === max
           ) {
             const refs = payload.refs ?? [];
@@ -1065,6 +1125,10 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
+            previous.refCap === refCap &&
+            previous.collapseLinearRuns === collapseLinearRuns &&
+            previous.expandedRunsKey === expandedRunsKey &&
+            previous.pinnedRefsKey === pinnedRefsKey &&
             previous.maxCommits === max
           ) {
             settleVisible(repoPath);
@@ -1081,6 +1145,10 @@ export function createGraphStore(
           previous.query === query &&
           previous.revision === revision &&
           previous.refScope === refScope &&
+          previous.refCap === refCap &&
+          previous.collapseLinearRuns === collapseLinearRuns &&
+          previous.expandedRunsKey === expandedRunsKey &&
+          previous.pinnedRefsKey === pinnedRefsKey &&
           previous.maxCommits === max &&
           previous.signature === signature
         ) {
@@ -1127,6 +1195,10 @@ export function createGraphStore(
           query,
           revision,
           refScope,
+          refCap,
+          collapseLinearRuns,
+          expandedRunsKey,
+          pinnedRefsKey,
           maxCommits: max,
           hasMore: payload.has_more === true,
           warnings: payload.warnings ?? [],
@@ -1213,6 +1285,36 @@ export function createGraphStore(
       if (next === null || !repoPath) return false;
       await api.loadGraph(repoPath, query, revision, { forceLimit: next });
       return true;
+    },
+    /** Expands a collapsed linear run in-place and reloads the current graph view. */
+    expandLinearRun: async (repoPath: string, runId: string) => {
+      if (!repoPath || !runId) return;
+      let setForRepo = expandedRunsByRepo.get(repoPath);
+      if (!setForRepo) {
+        setForRepo = new Set<string>();
+        expandedRunsByRepo.set(repoPath, setForRepo);
+      }
+      if (setForRepo.has(runId)) return;
+      setForRepo.add(runId);
+      const cached = cache.get(repoPath);
+      await api.loadGraph(repoPath, cached?.query ?? "", cached?.revision ?? null, {
+        withoutToken: true,
+      });
+    },
+    /** Pins a ref name so bounded ref-scope always includes it, and reloads. */
+    pinRef: async (repoPath: string, refName: string) => {
+      if (!repoPath || !refName) return;
+      let setForRepo = pinnedRefsByRepo.get(repoPath);
+      if (!setForRepo) {
+        setForRepo = new Set<string>();
+        pinnedRefsByRepo.set(repoPath, setForRepo);
+      }
+      if (setForRepo.has(refName)) return;
+      setForRepo.add(refName);
+      const cached = cache.get(repoPath);
+      await api.loadGraph(repoPath, cached?.query ?? "", cached?.revision ?? null, {
+        withoutToken: true,
+      });
     },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */
     selectCommit: (commit: VisualCommitRow, repoPath?: string) => select(commit, repoPath, false),

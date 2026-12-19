@@ -22,6 +22,21 @@ export interface LaneConnection {
   is_dangling?: boolean;
 }
 
+/**
+ * Metadata carried by a virtualized summary row that collapses an unlabelled
+ * linear commit chain. Mirrors Rust's `CollapsedLinearRun`.
+ */
+export interface CollapsedLinearRun {
+  /** Total commits represented by this summary row (always >= 2). */
+  count: number;
+  /** Newest commit SHA in the collapsed run (matches `VisualCommitRow.id`). */
+  start_id: string;
+  /** Oldest commit SHA in the collapsed run. */
+  end_id: string;
+  /** Timestamp of the oldest commit in the collapsed run. */
+  end_timestamp: number;
+}
+
 export interface VisualCommitRow {
   id: string;
   parent_ids: string[];
@@ -43,6 +58,11 @@ export interface VisualCommitRow {
    * before the flag existed (fixtures, older payloads) omit it.
    */
   is_mainline?: boolean;
+  /**
+   * Present only on virtualized summary rows representing a collapsed linear
+   * chain of unlabelled commits. Omitted on normal commit rows.
+   */
+  collapsed_run?: CollapsedLinearRun;
 }
 
 export interface GraphRenderConfig {

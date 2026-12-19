@@ -1035,6 +1035,10 @@
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            onExpandRun={(runId) => {
+              const path = $repoStore.currentPath;
+              if (path) void graphStore.expandLinearRun(path, runId);
+            }}
           />
         {/each}
       </div>
