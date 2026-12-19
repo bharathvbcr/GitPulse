@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import "../styles/terminal.css";
   import type { HostOS } from "../platform";
   import { platformChord } from "../ui/platformCopy";
   import { isHtmlFile } from "../files/htmlPreview";
@@ -2587,6 +2588,7 @@
             resize: true,
             escape: "capture",
           },
+          menuKeyboard: true,
           onDismiss: () => {
             contextMenu = null;
             contextHtmlTarget = null;

@@ -180,7 +180,7 @@
 
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-col">
-      <span class="text-xs text-textMain">Default isolation level</span>
+      <span class="text-xs text-textPrimary">Default isolation level</span>
       {#if view.savedPolicy.posture !== view.policy.posture}
         <span class="text-meta text-textMuted">
           Saved preference: {view.savedPolicy.posture} (effective: {view.policy.posture})
@@ -197,7 +197,7 @@
   </div>
 
   {#if view.violations.length > 0}
-    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1">
+    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textPrimary flex flex-col gap-1">
       <div class="flex items-center gap-1.5 font-medium text-warn">
         <ShieldAlert size={12} />
         <span>
@@ -208,7 +208,7 @@
       </div>
       {#each view.violations as v (`${v.field}:${v.rule}`)}
         <div class="text-textMuted">
-          <span class="font-mono text-textMain">{v.field}</span> [{v.rule}]: {v.message}
+          <span class="font-mono text-textPrimary">{v.field}</span> [{v.rule}]: {v.message}
         </div>
       {/each}
     </div>
@@ -217,7 +217,7 @@
   {#if view.policy.posture !== "native"}
     <div class="flex flex-col gap-2 pt-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="text-xs text-textMain">Outbound network</span>
+        <span class="text-xs text-textPrimary">Outbound network</span>
         <SettingSegment
           ariaLabel="Outbound network egress mode"
           size="sm"
@@ -246,7 +246,7 @@
   {#if view.policy.posture === "container"}
     <div class="flex flex-col gap-2 pt-2">
       <div class="flex items-center justify-between gap-2">
-        <label class="flex items-center gap-2 text-xs text-textMain" for="isolation-runtime-select">
+        <label class="flex items-center gap-2 text-xs text-textPrimary" for="isolation-runtime-select">
           <span>Container engine</span>
         </label>
         <div class="flex items-center gap-1.5">
@@ -307,7 +307,7 @@
           {:else if !view.devcontainerAudit.found}
             none in repository (plain shells use ubuntu:24.04; provider CLIs require a devcontainer image)
           {:else if view.devcontainerAudit.admitted}
-            <span class="text-success">admitted</span> ({view.devcontainerAudit.safe_image ?? "custom build"})
+            <span class="text-ok">admitted</span> ({view.devcontainerAudit.safe_image ?? "custom build"})
           {:else}
             <span class="text-danger">blocked</span> ({view.devcontainerAudit.findings.length} finding{view.devcontainerAudit.findings.length === 1 ? "" : "s"})
           {/if}
@@ -349,14 +349,14 @@
   {/if}
 
   {#if showAuditLog}
-    <div class="rounded border border-borderSubtle bg-bgElevated p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto">
+    <div class="rounded border border-edgeSoft bg-surface p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto">
       {#if view.egressLog.length === 0}
         <span class="text-textMuted">No egress proxy decisions recorded in this session.</span>
       {:else}
         {#each view.egressLog as entry, idx (`${entry.timestamp_secs}-${idx}`)}
           <div class="flex items-center justify-between gap-2 font-mono text-meta">
             <span class="truncate">{entry.method} {entry.target_host}</span>
-            <span class={entry.decision === "allowed" ? "text-success" : "text-danger"}>
+            <span class={entry.decision === "allowed" ? "text-ok" : "text-danger"}>
               {entry.decision}
             </span>
           </div>

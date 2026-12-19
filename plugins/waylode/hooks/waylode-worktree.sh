@@ -192,10 +192,25 @@ create() {
     exit 1
   fi
   base=$(local_default_base "$root")
+  rel_flag=
+  if git --version 2>/dev/null | awk '
+    /^git version [0-9]+/ {
+      sub(/^git version /, "")
+      n = split($0, v, /[^0-9]+/)
+      maj = (n >= 1 && v[1] != "") ? v[1] + 0 : 0
+      min = (n >= 2 && v[2] != "") ? v[2] + 0 : 0
+      exit !(maj > 2 || (maj == 2 && min >= 48))
+    }
+    { exit 1 }
+  '; then
+    rel_flag=--relative-paths
+  fi
   if [ -n "$base" ]; then
-    git -C "$root" worktree add -b "worktree-$name" "$target" "$base" >&2
+    # shellcheck disable=SC2086
+    git -C "$root" worktree add $rel_flag -b "worktree-$name" "$target" "$base" >&2
   else
-    git -C "$root" worktree add -b "worktree-$name" "$target" >&2
+    # shellcheck disable=SC2086
+    git -C "$root" worktree add $rel_flag -b "worktree-$name" "$target" >&2
   fi || { say "git failed: git worktree add did not create $target"; exit 1; }
   if [ ! -f "$target/.git" ]; then
     say "git reported success but $target is not a ready worktree"

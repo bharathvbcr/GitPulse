@@ -417,10 +417,18 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 471 after Stage 3 native GPUI view migration deleted cmd_lappi_settings
     // and cmd_lappi_settings_save (replaced by crates/waylode-gpui-views).
     // 473 with DiffViewer Git LFS commands: cmd_lfs_read_object_preview and cmd_lfs_pull.
+    // 474 with single-file historical restore: cmd_restore_file_from_commit.
+    // 479 on main after Lappi + binary graph / preflight commands;
+    // 480 with cmd_boot_snapshot (coalesced static startup shell snapshot).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(480);
+    expect(found.has("cmd_lappi_settings")).toBe(true);
+    expect(found.has("cmd_lappi_settings_save")).toBe(true);
+    expect(found.has("cmd_lappi_pr_triage")).toBe(true);
+    expect(found.has("cmd_boot_snapshot")).toBe(true);
     expect(found.has("cmd_lfs_read_object_preview")).toBe(true);
     expect(found.has("cmd_lfs_pull")).toBe(true);
+    expect(found.has("cmd_restore_file_from_commit")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

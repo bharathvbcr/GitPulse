@@ -932,11 +932,31 @@ mod tests {
 
     const FULL_HEALTH: &str = r#"{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true,"include_hidden":true,"preserve_whitespace":true,"include_oversized":true,"include_symlinks":true,"precompose_unicode":true,"include_devcouncil":true,"ignore_dot_ignore":true,"include_git_tracked":true}}"#;
 
+    fn live_dcgrep_required() -> bool {
+        matches!(
+            std::env::var("WAYLODE_REQUIRE_LIVE_DCGREP")
+                .or_else(|_| std::env::var("GITPULSE_REQUIRE_LIVE_DCGREP"))
+                .as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+        )
+    }
+
     #[test]
     fn installed_dcgrep_handles_search_with_zero_git_grep_and_list_uses_git_ls_files() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
-            return;
+        match resolve_usable_binary() {
+            Ok(Some(_)) => {}
+            Ok(None) if live_dcgrep_required() => {
+                panic!(
+                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but no usable dcgrep binary was resolved"
+                );
+            }
+            Err(err) if live_dcgrep_required() => {
+                panic!(
+                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but health/resolution failed: {err}"
+                );
+            }
+            Ok(None) | Err(_) => return,
         }
         let dir = init_repo();
         let root = dir.path();
@@ -990,6 +1010,18 @@ mod tests {
                 .any(|argv| argv.first().map(String::as_str) == Some("search")),
             "expected dcgrep search spawn in log: {after:?}"
         );
+    }
+
+    /// Explicit live-compatibility entrypoint for cross-repo CI (`DevCouncil` consumer matrix).
+    /// When `WAYLODE_REQUIRE_LIVE_DCGREP=1` or `GITPULSE_REQUIRE_LIVE_DCGREP=1` is set, requires a
+    /// working `dcgrep` binary via `WAYLODE_DCGREP_BIN` / `GITPULSE_DCGREP_BIN` (or `PATH`) and
+    /// fails closed if the binary is missing, unhealthy, or incompatible.
+    #[test]
+    fn live_dcgrep_contract_entrypoint() {
+        if !live_dcgrep_required() {
+            return;
+        }
+        installed_dcgrep_handles_search_with_zero_git_grep_and_list_uses_git_ls_files();
     }
 
     #[test]

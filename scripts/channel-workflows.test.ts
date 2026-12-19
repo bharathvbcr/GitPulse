@@ -1,0 +1,263 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { releaseArtifactNames } from "./check-release-assets.mjs";
+import { ACTIONS } from "./publish-channel-manifests.mjs";
+import { checkoutsPersistingCredentials, unpinnedActions, workflowsMissingPermissions } from "./check-workflows.mjs";
+
+/**
+ * The shape of the update-channel pipeline: who may read the signing key, who
+ * may write, what triggers what. A workflow cannot be run from here, so these
+ * pin the properties a review of the YAML would otherwise have to re-derive.
+ */
+const dir = new URL("../.github/workflows/", import.meta.url);
+const read = (name: string) => readFileSync(new URL(name, dir), "utf8");
+const release = read("release.yml");
+const sign = read("sign-installers.yml");
+const manifests = read("channel-manifests.yml");
+const nightly = read("nightly.yml");
+/** The YAML without comment lines, so a comment that names a forbidden thing is not mistaken for using it. */
+const code = (yaml: string) => yaml.replace(/^\s*#.*$/gm, "");
+const all = readdirSync(dir).filter((name) => name.endsWith(".yml"));
+
+/** The text of one top-level job. */
+function job(yaml: string, id: string): string {
+  const start = yaml.indexOf(`\n  ${id}:\n`);
+  expect(start, `job ${id}`).toBeGreaterThan(-1);
+  const rest = yaml.slice(start + 1);
+  const next = rest.slice(1).search(/\n {2}[a-z][a-z-]*:\n/);
+  return next === -1 ? rest : rest.slice(0, next + 1);
+}
+
+describe("the signing key", () => {
+  it("is read as secrets.TAURI_SIGNING_* only inside the sign job, which runs in the release-signing environment: no repository secret, no workflow_call passthrough", () => {
+    // The key is an ENVIRONMENT secret: a repository secret is readable by a workflow on any branch.
+    for (const name of all) {
+      const text = code(read(name));
+      if (name !== "sign-installers.yml") expect(text, name).not.toMatch(/TAURI_SIGNING/);
+    }
+    const signText = code(sign);
+    const outside = signText.replace(code(job(sign, "sign")), "");
+    expect(outside, "sign-installers.yml outside its sign job").not.toMatch(/TAURI_SIGNING/);
+    expect(job(sign, "sign")).toContain("environment: release-signing");
+    expect([...signText.matchAll(/secrets\.TAURI_SIGNING_\w+/g)].map((m) => m[0]).sort()).toEqual(["secrets.TAURI_SIGNING_PRIVATE_KEY", "secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]);
+    // No `secrets:` mapping anywhere on the path: the callers pass nothing, and the callee declares nothing.
+    for (const name of ["release.yml", "nightly.yml", "sign-installers.yml", "build-installers.yml", "channel-manifests.yml"]) {
+      expect(code(read(name)), name).not.toMatch(/^\s*secrets:/m);
+    }
+    for (const caller of [release, nightly]) {
+      const mention = job(caller, "sign");
+      expect(mention).toContain("uses: ./.github/workflows/sign-installers.yml");
+      expect(mention).toContain("contents: read");
+      expect(mention).toMatch(/tag: \$\{\{ [^}]*(tag|ref_name)[^}]* \}\}/);
+    }
+    // No other file of .github (a composite action, say) names the key either.
+    const actions = new URL("../.github/actions/", import.meta.url);
+    for (const entry of readdirSync(actions)) expect(readFileSync(new URL(`${entry}/action.yml`, actions), "utf8"), entry).not.toMatch(/TAURI_SIGNING/);
+    for (const name of all) expect(code(read(name)), name).not.toMatch(/secrets:\s*inherit/);
+  });
+
+  it("reaches the CLI through the environment, in a read-only job that installs no dependency script", () => {
+    const step = sign.slice(sign.indexOf("- name: Sign The Updater Payloads"));
+    expect(step).toContain("TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}");
+    expect(step).not.toMatch(/--private-key|\s-k\s|-f\s|--password|\s-p\s/);
+    expect(sign).toContain("permissions:\n  contents: read");
+    expect(job(sign, "sign")).toContain("contents: read");
+    expect(sign).toContain("bun install --frozen-lockfile --ignore-scripts");
+    expect(sign).not.toContain("contents: write");
+    expect(sign).toContain("node scripts/sign-updater-assets.mjs");
+    expect(sign).toContain("persist-credentials: false");
+  });
+
+  it("restores no cache in the key job, and reads the password as an optional secret with no declared inputs", () => {
+    expect(job(sign, "sign")).toMatch(/uses: oven-sh\/setup-bun@[0-9a-f]{40} # v2\n\s+with:\n(?:\s+[\w-]+: [^\n]+\n)*\s+no-cache: true/);
+    expect(code(job(sign, "sign"))).not.toMatch(/(?<!no-)cache:|actions\/cache|rust-cache/);
+    expect(code(sign)).not.toMatch(/\n\s{4}secrets:/);
+  });
+
+
+  it("is never in a job that holds a write token", () => {
+    for (const [yaml, ids] of [[release, ["publish", "attest", "verify", "prepare"]], [nightly, ["tag", "publish", "manifests", "cleanup", "prune"]]] as const) {
+      for (const id of ids) {
+        const text = job(yaml, id);
+        expect(text, id).not.toContain("TAURI_SIGNING");
+        expect(text, id).not.toContain("secrets.TAURI");
+      }
+    }
+  });
+});
+
+describe("release.yml", () => {
+  it("builds through the shared matrix, signs, and uploads installers plus signatures from a job with no key", () => {
+    expect(job(release, "release")).toContain("uses: ./.github/workflows/build-installers.yml");
+    expect(job(release, "release")).toContain("commit: ${{ needs.preflight.outputs.commit }}");
+    const publish = job(release, "publish");
+    expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli]");
+    expect(publish).toContain("name: release-signatures");
+    expect(publish).toContain("expectedUploadNames");
+    expect(publish).not.toContain("bun install");
+    expect(release).toContain("- 'v*'");
+    // release.yml fires on v* tags and one explicit tag: it has no nightly path.
+    expect(code(release)).not.toMatch(/nightly/i);
+  });
+
+  it("reports a failed signing step as an incomplete draft", () => {
+    const verify = job(release, "verify");
+    expect(verify).toContain("needs.sign.result");
+    expect(verify).toContain("Signing the updater payloads concluded");
+  });
+});
+
+describe("channel-manifests.yml", () => {
+  it("runs on a published release, is callable, and can be re-dispatched for one tag", () => {
+    expect(manifests).toMatch(/release:\n\s+types: \[published\]/);
+    expect(manifests).toContain("workflow_call:");
+    expect(manifests).toContain("workflow_dispatch:");
+  });
+
+  it("offers exactly the publisher's actions as dispatch inputs, validated by the script and passed through env, never interpolated", () => {
+    const options = /action:[\s\S]*?options: \[([^\]]+)\]/.exec(manifests)?.[1].split(",").map((s) => s.trim());
+    expect(options).toEqual([...ACTIONS]);
+    for (const input of ["tag", "version", "channel", "reason", "rollout_percent"]) expect(manifests).toMatch(new RegExp(`\\n      ${input}:\\n`));
+    const step = manifests.slice(manifests.indexOf("- name: Publish The Manifests"));
+    expect(step).not.toMatch(/\$\{\{\s*inputs\./);
+    for (const flag of ["--action", "--tag", "--version", "--channel", "--reason", "--rollout-percent"]) expect(step).toContain(flag);
+    // The checkout keeps tags and history: annotations and the changelog at each tag are read from the clone.
+    expect(manifests).toMatch(/fetch-depth: 0\n\s+fetch-tags: true/);
+    expect(manifests).not.toMatch(/TAURI_SIGNING|secrets\.[A-Z_]*KEY/);
+  });
+
+  it("serialises every manifest write in one literal concurrency group that never cancels", () => {
+    const group = /concurrency:\n\s+group: (.+)\n\s+cancel-in-progress: (.+)/.exec(manifests);
+    expect(group?.[1]).toBe("update-channels-manifests");
+    expect(group?.[1]).not.toContain("github.workflow");
+    expect(group?.[2]).toBe("false");
+    // The nightly reaches it by calling it, so it shares this group instead of making its own.
+    expect(job(nightly, "manifests")).toContain("uses: ./.github/workflows/channel-manifests.yml");
+    expect(nightly).not.toContain("update-channels-manifests");
+  });
+
+  it("skips only a release event for a tag that is not a v* release, and holds no signing key", () => {
+    expect(manifests).toContain("github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')");
+    expect(manifests).not.toContain("TAURI_SIGNING");
+    expect(manifests).toContain("node scripts/publish-channel-manifests.mjs");
+    expect(job(manifests, "publish")).toContain("contents: write");
+  });
+
+  it("supports stable, labs, beta, and nightly channels and labs-* release tags", () => {
+    expect(manifests).toMatch(/stable,\s*labs,\s*beta/);
+    expect(manifests).toContain("startsWith(github.event.release.tag_name, 'labs-')");
+  });
+});
+
+describe("nightly.yml", () => {
+  const crons = (name: string) => [...read(name).matchAll(/cron:\s*'([^']+)'|cron:\s*"([^"]+)"/g)].map((m) => m[1] ?? m[2]);
+
+  it("runs daily off the hour at a time no other workflow uses, and can be dispatched", () => {
+    const [mine] = crons("nightly.yml");
+    expect(crons("nightly.yml")).toHaveLength(1);
+    const [minute, hour, dom, month, dow] = mine.split(" ");
+    expect(Number(minute)).not.toBe(0);
+    expect(Number(minute)).not.toBe(30);
+    expect([dom, month, dow]).toEqual(["*", "*", "*"]);
+    for (const other of all.filter((name) => name !== "nightly.yml")) {
+      for (const cron of crons(other)) {
+        const [m, h] = cron.split(" ");
+        expect(`${m} ${h}`, `${other} ${cron}`).not.toBe(`${minute} ${hour}`);
+      }
+    }
+    expect(nightly).toContain("workflow_dispatch:");
+  });
+
+  it("never pushes a branch and never builds anything but the planned main commit", () => {
+    const pushes = [...nightly.matchAll(/git push [^\n]*/g)].map((m) => m[0]);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0]).toContain('"refs/tags/$NIGHTLY_TAG"');
+    expect(nightly).not.toMatch(/git push[^\n]*(main|HEAD|--force|-f\b)/);
+    expect(job(nightly, "tag")).toContain("ref: ${{ needs.plan.outputs.head }}");
+    expect(job(nightly, "plan")).toContain("ref: ${{ env.DEFAULT_BRANCH }}");
+    expect(nightly).toContain("node scripts/bump-release-version.mjs --nightly");
+    expect(nightly).toContain('node scripts/check-release-version.mjs --tag "$NIGHTLY_TAG"');
+  });
+
+  it("hands the pushed tag's token to git through an askpass helper, never argv or the config", () => {
+    expect(job(nightly, "tag")).toContain("GIT_ASKPASS=");
+    expect(nightly).not.toMatch(/x-access-token:\$|extraheader|persist-credentials: true/);
+  });
+
+  it("builds and signs through the shared workflows with the nightly's commit and version", () => {
+    expect(job(nightly, "build")).toContain("uses: ./.github/workflows/build-installers.yml");
+    expect(job(nightly, "build")).toContain("commit: ${{ needs.tag.outputs.commit }}");
+    expect(job(nightly, "sign")).toContain("version: ${{ needs.plan.outputs.version }}");
+    expect(job(nightly, "publish")).toContain("needs: [plan, tag, build, sign]");
+    expect(job(nightly, "publish")).toContain("node scripts/nightly-release.mjs publish");
+    expect(job(nightly, "manifests")).toContain("needs: [plan, publish]");
+  });
+
+  it("grants write only to the jobs that need it, and keeps the last seven", () => {
+    const writers = ["plan", "tag", "build", "sign", "publish", "manifests", "cleanup", "prune"].filter((id) => job(nightly, id).includes("contents: write"));
+    expect(writers).toEqual(["tag", "publish", "manifests", "cleanup", "prune"]);
+    expect(nightly).toContain("permissions:\n  contents: read");
+    expect(job(nightly, "prune")).toContain("node scripts/nightly-release.mjs prune --keep 7");
+    expect(nightly).toMatch(/concurrency:\n\s+group: nightly\n\s+cancel-in-progress: false/);
+  });
+
+  it("removes a failed run's tag and draft, only that run's, and only after a failure or cancellation", () => {
+    const cleanup = job(nightly, "cleanup");
+    expect(cleanup).toContain("needs: [plan, tag, build, sign, publish, manifests]");
+    expect(cleanup).toMatch(/if: \$\{\{ always\(\) && [^\n]*needs\.plan\.outputs\.skip == 'false'[^\n]*'failure'[^\n]*'cancelled'/);
+    expect(cleanup).toContain("NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}");
+    expect(cleanup).toContain('node scripts/nightly-release.mjs cleanup --tag "$NIGHTLY_TAG"');
+    expect(cleanup).not.toMatch(/prune|--keep|git push|TAURI/);
+    expect(cleanup).toContain("persist-credentials: false");
+  });
+
+  it("runs only in the owner's repository, never a fork", () => {
+    expect(job(nightly, "plan")).toContain("if: github.repository == 'bharathvbcr/GitPulse'");
+    expect(job(nightly, "cleanup")).toContain("github.repository == 'bharathvbcr/GitPulse'");
+  });
+
+  it("skips every later job when the plan decides not to cut", () => {
+    expect(job(nightly, "tag")).toContain("needs.plan.outputs.skip == 'false'");
+    for (const id of ["build", "sign", "publish", "manifests", "prune"]) {
+      expect(job(nightly, id), id).toMatch(/needs: \[[^\]]*(tag|publish|manifests)/);
+    }
+  });
+});
+
+describe("every new workflow meets the repository's workflow policy", () => {
+  it("pins actions, never persists a checkout token, and declares workflow-level permissions", () => {
+    for (const name of ["build-installers.yml", "sign-installers.yml", "channel-manifests.yml", "nightly.yml"]) {
+      const yaml = read(name);
+      expect(unpinnedActions(yaml).filter((use) => !use.startsWith("./")), name).toEqual([]);
+      expect(checkoutsPersistingCredentials(yaml), name).toEqual([]);
+    }
+    expect(workflowsMissingPermissions(fileURLToPath(new URL(".", dir)))).toEqual([]);
+  });
+});
+
+describe("the artifact handoff", () => {
+  const actionYaml = readFileSync(new URL("../.github/actions/download-release-assets/action.yml", import.meta.url), "utf8");
+
+  it("downloads exactly the build artifacts by name, in the order and set check-release-assets owns", () => {
+    const named = [...actionYaml.matchAll(/^\s+name: (release-assets-[\w.-]+)$/gm)].map((m) => m[1]).sort();
+    expect(named).toEqual(releaseArtifactNames());
+    const steps = [...actionYaml.matchAll(/- name: Download (release-assets-[\w.-]+)\n\s+uses: [^\n]+\n\s+with:\n\s+name: (release-assets-[\w.-]+)\n/g)];
+    expect(steps).toHaveLength(releaseArtifactNames().length);
+    for (const [, title, name] of steps) expect(title).toBe(name);
+    expect(code(actionYaml)).not.toMatch(/^\s+(pattern|merge-multiple):/m);
+  });
+
+  it("is used by every consumer, and no workflow downloads release-assets-* by glob", () => {
+    for (const [name, text] of [["sign-installers.yml", sign], ["release.yml", release], ["nightly.yml", nightly]] as const) {
+      expect(code(text), name).toContain("uses: ./.github/actions/download-release-assets");
+      expect(code(text), name).not.toMatch(/pattern:\s*release-assets/);
+      expect(code(text), name).not.toMatch(/merge-multiple/);
+    }
+    for (const name of all) expect(code(read(name)), name).not.toMatch(/release-assets-\*/);
+  });
+
+  it("uploads the update metadata with the signatures, from the one job that signs", () => {
+    expect(job(sign, "sign")).toMatch(/path: \|\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/\*\.sig\n\s+\$\{\{ runner\.temp \}\}\/release-assets\/Waylode_\*_update-meta\.json/);
+  });
+});

@@ -14,6 +14,13 @@ path = "src/lib.rs"
 name = "waylode-gpui-views"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt-in production Lappi backend wired directly to `waylode_lib` (headless
+# library target of `src-tauri` with `default-features = false`, so no Tauri,
+# GTK, or WebKit enters the dependency graph).
+waylode-backend = ["dep:waylode"]
+
 [dependencies]
 # Pinned to exact GPUI 0.3.0 with `test-support` so headless layout/render
 # tests and `--bench-view` run deterministically without a GPU display server.
@@ -21,6 +28,14 @@ path = "src/main.rs"
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+waylode = { path = "../../src-tauri", default-features = false, optional = true }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[[test]]
+name = "waylode_backend_integration"
+required-features = ["waylode-backend"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

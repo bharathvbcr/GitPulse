@@ -14,7 +14,7 @@ use crate::agent_connect::{
     agy_validate_plugin, apply_cleanup_duplicate, apply_link, cap, inspect_link,
     inspect_mcp_servers_json, is_legacy_mcp_command, json_value, link_path,
     registration_for_with_env, remove_mcp_server_from_json, same_file, shell_quote,
-    BoundedCliRunner, CliRunner, ConnectActionState, Registration, SERVER_NAME,
+    BoundedCliRunner, CliRunner, CommandMode, ConnectActionState, Registration, SERVER_NAME,
 };
 use crate::devmap::IntegrationHost;
 use crate::engine::process;
@@ -26,7 +26,7 @@ use crate::workbench::agy_plugin::{
 };
 use crate::workbench::conversation::config_dirs_in;
 use serde::Serialize;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Canonical Agent Plugins 1.0.0 manifest (`plugins/waylode/plugin.json`).
@@ -737,7 +737,7 @@ fn plan_claude_profile_install(
             ],
         ),
         Some(program) => {
-            let envs = [("CLAUDE_CONFIG_DIR", profile_str.as_str())];
+            let envs = [("CLAUDE_CONFIG_DIR", profile_dir.as_os_str())];
             let marketplace_state = inspect_claude_marketplace(&program, env.runner, &marketplace_dir, &envs);
             let plugin_installed = claude_plugin_is_enabled(&program, env.runner, &envs);
             let dup_reg = registration_for_with_env(
@@ -751,6 +751,7 @@ fn plan_claude_profile_install(
             let has_dup_mcp = matches!(
                 dup_reg,
                 Registration::Current { .. }
+                    | Registration::LegacyAbsolute { .. }
                     | Registration::Different { .. }
             );
             if bundle_matches
@@ -861,6 +862,13 @@ fn plan_codex_install(
             ConnectActionState::Todo,
             "Registers bare `waylode-mcp` in Codex via `codex mcp add waylode -- waylode-mcp`."
                 .into(),
+            Vec::new(),
+        ),
+        Registration::LegacyAbsolute { command, .. } => (
+            ConnectActionState::Todo,
+            format!(
+                "Replaces absolute/legacy Codex MCP registration (`{command}`) with bare `waylode-mcp`."
+            ),
             Vec::new(),
         ),
         Registration::Different { command, .. } if is_legacy_mcp_command(&command) => (
@@ -1000,7 +1008,7 @@ fn plan_uninstall(
                         ),
                         Ok(dir_exists) => {
                             let claude_has_plugin = (env.find_tool)("claude").is_some_and(|prog| {
-                                let envs = [("CLAUDE_CONFIG_DIR", profile_str.as_str())];
+                                let envs = [("CLAUDE_CONFIG_DIR", profile.as_os_str())];
                                 claude_plugin_is_enabled(&prog, env.runner, &envs)
                                     || !matches!(
                                         inspect_claude_marketplace(
@@ -1072,6 +1080,13 @@ fn plan_uninstall(
                     Registration::Current { .. } => (
                         ConnectActionState::Todo,
                         "Removes Waylode-owned `waylode` MCP entry from Codex.".into(),
+                        Vec::new(),
+                    ),
+                    Registration::LegacyAbsolute { command, .. } => (
+                        ConnectActionState::Todo,
+                        format!(
+                            "Removes Waylode-owned `{SERVER_NAME}` MCP entry (`{command}`) from Codex."
+                        ),
                         Vec::new(),
                     ),
                     Registration::Different { command, .. } if is_legacy_mcp_command(&command) => (
@@ -1259,7 +1274,7 @@ fn apply_claude_profile_install(env: &PluginEnv<'_>, profile_dir: &Path) -> Resu
     };
 
     let profile_str = profile_dir.to_string_lossy().into_owned();
-    let envs = [("CLAUDE_CONFIG_DIR", profile_str.as_str())];
+    let envs = [("CLAUDE_CONFIG_DIR", profile_dir.as_os_str())];
     let marketplace_str = marketplace_dir.to_string_lossy().into_owned();
 
     // Detect relocated home / stale marketplace path and re-register cleanly.
@@ -1331,7 +1346,7 @@ fn apply_claude_profile_uninstall(
 ) -> Result<String, String> {
     let marketplace_dir = claude_marketplace_dir(profile_dir);
     let profile_str = profile_dir.to_string_lossy().into_owned();
-    let envs = [("CLAUDE_CONFIG_DIR", profile_str.as_str())];
+    let envs = [("CLAUDE_CONFIG_DIR", profile_dir.as_os_str())];
 
     // Check ownership BEFORE touching CLI or disk.
     let owned_dir = verify_owned_or_absent(&marketplace_dir)?;
@@ -1372,6 +1387,16 @@ fn apply_codex_install(env: &PluginEnv<'_>) -> Result<String, String> {
     match reg {
         Registration::Current { .. } => {
             return Ok("Codex already registered with bare `waylode-mcp`.".into());
+        }
+        Registration::LegacyAbsolute { .. } => {
+            let rm_args = vec!["mcp".into(), "remove".into(), SERVER_NAME.into()];
+            let rm_run = env.runner.run(&program, &rm_args)?;
+            if !rm_run.success {
+                return Err(format!(
+                    "Codex refused to remove stale `{SERVER_NAME}` registration: {}",
+                    cap(&rm_run.output)
+                ));
+            }
         }
         Registration::Different { command, .. } if is_legacy_mcp_command(&command) => {
             let rm_args = vec!["mcp".into(), "remove".into(), SERVER_NAME.into()];
@@ -1430,7 +1455,7 @@ fn apply_codex_uninstall(env: &PluginEnv<'_>) -> Result<String, String> {
     );
     match reg {
         Registration::Absent => Ok("No `waylode` MCP entry present in Codex.".into()),
-        Registration::Current { .. } => {
+        Registration::Current { .. } | Registration::LegacyAbsolute { .. } => {
             let rm_args = vec!["mcp".into(), "remove".into(), SERVER_NAME.into()];
             let run = env.runner.run(&program, &rm_args)?;
             if run.success {
@@ -1767,8 +1792,14 @@ fn file_matches(path: &Path, expected: &[u8]) -> bool {
 /// Removes a duplicate `waylode` entry from a host JSON MCP file (`~/.cursor/mcp.json`
 /// or `<antigravity_config>/mcp_config.json`) ONLY if it points to a Waylode MCP binary.
 fn cleanup_waylode_json_mcp(path: &Path) -> Result<bool, String> {
-    match inspect_mcp_servers_json(path, SERVER_NAME, "waylode-mcp") {
-        Registration::Current { .. } => {
+    match inspect_mcp_servers_json(
+        path,
+        SERVER_NAME,
+        CommandMode::Portable,
+        Path::new(""),
+        Path::new(""),
+    ) {
+        Registration::Current { .. } | Registration::LegacyAbsolute { .. } => {
             remove_mcp_server_from_json(path, SERVER_NAME)?;
             Ok(true)
         }
@@ -1796,7 +1827,7 @@ fn inspect_claude_marketplace(
     program: &str,
     runner: &dyn CliRunner,
     expected_dir: &Path,
-    envs: &[(&str, &str)],
+    envs: &[(&str, &OsStr)],
 ) -> MarketplaceState {
     let args = vec![
         "plugin".into(),
@@ -1837,7 +1868,11 @@ fn inspect_claude_marketplace(
     MarketplaceState::Missing
 }
 
-fn claude_plugin_is_enabled(program: &str, runner: &dyn CliRunner, envs: &[(&str, &str)]) -> bool {
+fn claude_plugin_is_enabled(
+    program: &str,
+    runner: &dyn CliRunner,
+    envs: &[(&str, &OsStr)],
+) -> bool {
     let args = vec!["plugin".into(), "list".into(), "--json".into()];
     let Ok(run) = runner.run_with_env(program, &args, envs) else {
         return false;
@@ -1991,17 +2026,22 @@ mod tests {
             &self,
             program: &str,
             args: &[String],
-            envs: &[(&str, &str)],
+            envs: &[(&str, &OsStr)],
         ) -> Result<CliRun, String> {
+            let owned_envs: Vec<(String, String)> = envs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.to_string_lossy().into_owned()))
+                .collect();
             self.calls.borrow_mut().push(RecordedCall {
                 program: program.to_string(),
                 args: args.to_vec(),
-                envs: envs
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect(),
+                envs: owned_envs.clone(),
             });
-            (self.responder)(program, args, envs)
+            let str_envs: Vec<(&str, &str)> = owned_envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            (self.responder)(program, args, &str_envs)
         }
     }
 

@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "description": "Canonical cross-repo golden test vectors for Lappi Unix-socket callers (DevCouncil Go and GitPulse Rust).",
+  "wire_constants": {
+    "schema_version": 1,
+    "max_payload_bytes": 1572864,
+    "socket_env": "LAPPI_SOCKET",
+    "default_socket_relative_to_home": "Library/Caches/qd/qd.sock",
+    "outcomes": [
+      "model_answered",
+      "model_abstained",
+      "request_refused",
+      "backend_failed",
+      "unavailable",
+      "not_asked"
+    ],
+    "unavailable_reasons": [
+      "socket_not_found",
+      "connect_refused",
+      "deadline",
+      "closed_without_reply",
+      "reply_over_cap",
+      "reply_unparseable"
+    ]
+  },
+  "caller_record_constants": {
+    "record": "lappi.caller_record",
+    "record_version": 1,
+    "admission": "not_admitted",
+    "store_relative_to_home": "Library/Application Support/Lappi/heldout/caller-records",
+    "held_out_markers": ["heldout", "held_out", "held-out"],
+    "max_record_bytes": 65536,
+    "max_day_file_bytes": 33554432,
+    "max_store_bytes": 268435456
+  },
+  "reply_vectors": [
+    {
+      "name": "model_answered_choice",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/qwen3.5-2b-base/tessl\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":\"fix\",\"conformal_set\":[\"fix\"],\"score\":0.88,\"noul\":false,\"degraded\":false}}}",
+      "expected_outcome": "model_answered",
+      "expected_kind": null,
+      "expected_backend": "qd-metal/qwen3.5-2b-base/tessl",
+      "expected_choice": "fix"
+    },
+    {
+      "name": "model_abstained_all_noul",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/qwen3.5-2b-base/tessl\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":null,\"conformal_set\":null,\"score\":0.01,\"noul\":true,\"degraded\":false}}}",
+      "expected_outcome": "model_abstained",
+      "expected_kind": null,
+      "expected_backend": "qd-metal/qwen3.5-2b-base/tessl",
+      "expected_choice": null
+    },
+    {
+      "name": "model_abstained_degraded_backend",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"reference-deterministic-v1\",\"degraded\":true,\"slots\":{\"decision\":{\"value\":\"fix\",\"conformal_set\":[\"fix\"],\"score\":0.7,\"noul\":false,\"degraded\":true}}}",
+      "expected_outcome": "model_abstained",
+      "expected_kind": null,
+      "expected_backend": "reference-deterministic-v1",
+      "expected_choice": null
+    },
+    {
+      "name": "request_refused_task_not_trained",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"refused\",\"schema_version\":1,\"refusal\":{\"kind\":\"task_not_trained\",\"task\":\"demo.task\"},\"message\":\"task is not trained\"}",
+      "expected_outcome": "request_refused",
+      "expected_kind": "task_not_trained",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "backend_failed_overloaded",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"error\",\"schema_version\":1,\"error\":{\"kind\":\"overloaded\",\"limit\":8},\"message\":\"agent busy\"}",
+      "expected_outcome": "backend_failed",
+      "expected_kind": "overloaded",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_not_json",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "not json",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_wrong_schema_version",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":2,\"backend\":\"qd-metal/x\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":\"fix\",\"conformal_set\":[\"fix\"],\"score\":0.8,\"noul\":false,\"degraded\":false}}}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_unknown_status",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"maybe\",\"schema_version\":1}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_value_present_while_noul",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/x\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":\"fix\",\"conformal_set\":null,\"score\":0.5,\"noul\":true,\"degraded\":false}}}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_null_value_while_not_noul",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/x\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":null,\"conformal_set\":null,\"score\":0.5,\"noul\":false,\"degraded\":false}}}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_extra_envelope_key",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"ok\",\"schema_version\":1,\"backend\":\"qd-metal/x\",\"degraded\":false,\"slots\":{\"decision\":{\"value\":\"fix\",\"conformal_set\":null,\"score\":0.5,\"noul\":false,\"degraded\":false}},\"extra\":1}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    },
+    {
+      "name": "unavailable_invalid_refusal_kind",
+      "slot_spec": {
+        "name": "decision",
+        "type": "choice",
+        "options": ["fix", "feat", "clean"]
+      },
+      "raw_reply": "{\"status\":\"refused\",\"schema_version\":1,\"refusal\":{\"kind\":\"Not An Id\"},\"message\":\"bad\"}",
+      "expected_outcome": "unavailable",
+      "expected_kind": "reply_unparseable",
+      "expected_backend": null,
+      "expected_choice": null
+    }
+  ],
+  "not_asked_vectors": [
+    {
+      "name": "request_over_payload_cap",
+      "payload_bytes": 1572865,
+      "expected_outcome": "not_asked"
+    }
+  ],
+  "cap_error_vectors": {
+    "record_over_cap": {
+      "line_bytes": 65537,
+      "max_record_bytes": 65536
+    },
+    "day_file_over_cap": {
+      "existing_bytes": 33554400,
+      "append_bytes": 100,
+      "max_day_file_bytes": 33554432
+    },
+    "store_over_cap": {
+      "existing_bytes": 268435400,
+      "append_bytes": 100,
+      "max_store_bytes": 268435456
+    },
+    "held_out_path_cases": [
+      { "relative_path": "Lappi/heldout/caller-records", "allowed": true },
+      { "relative_path": "Lappi/held_out/caller-records", "allowed": true },
+      { "relative_path": "Lappi/held-out/caller-records", "allowed": true },
+      { "relative_path": "Lappi/HELDOUT/caller-records", "allowed": true },
+      { "relative_path": "Lappi/caller-records", "allowed": false },
+      { "relative_path": "Lappi/training/caller-records", "allowed": false }
+    ]
+  }
+}

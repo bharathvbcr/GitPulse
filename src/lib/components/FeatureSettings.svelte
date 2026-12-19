@@ -76,12 +76,12 @@
 <p class="text-textMuted text-micro leading-relaxed">{COPY[group].blurb}</p>
 
 {#if features.unreadable}
-  <p class="text-micro text-warning" role="alert">
+  <p class="text-micro text-warn" role="alert">
     The features block in tools.json couldn't be read, so everything is on and changes are
     refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
   </p>
 {:else if features.error}
-  <p class="text-micro text-warning" role="alert">{features.error}</p>
+  <p class="text-micro text-warn" role="alert">{features.error}</p>
 {/if}
 {#if !features.loaded && features.error}
   <button
