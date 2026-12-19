@@ -2925,11 +2925,10 @@ mod tests {
         let refused = state
             .request("runs.prepare_terminal", &blocked.to_string())
             .unwrap_err();
-        assert_eq!(refused.code, "preflight_conflict", "{}", refused.message);
+        assert_eq!(refused.code, "preflight_conflict");
         assert!(
             refused.message.contains("src/conflict.rs"),
-            "{}",
-            refused.message
+            "preflight refusal must mention the colliding file path"
         );
         assert!(
             !root.join(".git").join("worktrees").exists(),
