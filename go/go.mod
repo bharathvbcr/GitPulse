@@ -1,6 +1,6 @@
 module github.com/bharathvbcr/gitpulse/go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0
