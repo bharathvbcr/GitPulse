@@ -45,6 +45,26 @@ impl Resolver {
         extractions: &[Extraction],
         edges: &mut Vec<ResolvedEdge>,
     ) {
+        self.emit_contract_edges_inner(extractions, true, edges);
+    }
+
+    /// Emit only per-file `DependsOn` contract edges for `extractions`, without
+    /// duplicating the synthetic `contract:<path>` self-`Defines` nodes already
+    /// present in a persisted resolution snapshot.
+    pub(super) fn emit_contract_edges_for_files(
+        &self,
+        extractions: &[Extraction],
+        edges: &mut Vec<ResolvedEdge>,
+    ) {
+        self.emit_contract_edges_inner(extractions, false, edges);
+    }
+
+    fn emit_contract_edges_inner(
+        &self,
+        extractions: &[Extraction],
+        emit_synthetic_nodes: bool,
+        edges: &mut Vec<ResolvedEdge>,
+    ) {
         if self.contracts.is_empty() {
             return;
         }
@@ -70,18 +90,20 @@ impl Resolver {
             // Materialize the synthetic structural contract node so every
             // indexed contract artifact is present in `code_graph.json` even
             // when no consumer references it yet.
-            edges.push(ResolvedEdge::resolved(
-                node_id.clone(),
-                node_id.clone(),
-                node_id.clone(),
-                node_id.clone(),
-                EdgeKind::Defines,
-                Arc::new(Resolution::Structural {
-                    target_symbol: node_id.clone(),
-                    target_file: node_id,
-                }),
-                Some("Shared protocol/schema contract boundary node".to_string()),
-            ));
+            if emit_synthetic_nodes {
+                edges.push(ResolvedEdge::resolved(
+                    node_id.clone(),
+                    node_id.clone(),
+                    node_id.clone(),
+                    node_id.clone(),
+                    EdgeKind::Defines,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: node_id.clone(),
+                        target_file: node_id,
+                    }),
+                    Some("Shared protocol/schema contract boundary node".to_string()),
+                ));
+            }
         }
 
         // Only bind by contract ID when it uniquely identifies one contract.

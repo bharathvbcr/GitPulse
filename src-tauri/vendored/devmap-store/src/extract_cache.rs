@@ -98,6 +98,106 @@ pub fn extract_scanned_for_generation(
     )
 }
 
+/// Extract ONLY the files in `scanned.sources` whose path is in `target_paths`.
+///
+/// Unchanged files outside `target_paths` are never parsed and never
+/// deserialized from SQLite. Budget refusals on the target subset are retried
+/// serially with the same policy as [`extract_scanned_for_generation`].
+pub fn extract_selective_for_generation(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTree,
+    target_paths: &std::collections::BTreeSet<String>,
+    progress: Option<&devmap_extract::progress::FileProgress>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<Vec<Extraction>> {
+    let selected: Vec<&(String, String)> = scanned
+        .sources
+        .iter()
+        .filter(|(path, _)| target_paths.contains(path))
+        .collect();
+    if let Some(progress) = progress {
+        progress.start(selected.len());
+    }
+    let mut extractions = selected
+        .par_iter()
+        .map(|(path, src)| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+            }
+            let result = extract_one_cached_with(
+                store,
+                path,
+                src,
+                CacheAdmission::AtGenerationCommit,
+                extract_file,
+            );
+            if let Some(progress) = progress {
+                let withheld = result
+                    .as_ref()
+                    .is_ok_and(|(extraction, _)| extraction.is_budget_refusal());
+                if !withheld {
+                    finish_extraction_progress(progress, &result);
+                }
+            }
+            result.map(|(extraction, _)| extraction)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let files: Vec<devmap_extract::FileRef<'_>> = selected
+        .iter()
+        .map(|(path, src)| devmap_extract::FileRef {
+            path: path.as_str(),
+            source: src.as_str(),
+        })
+        .collect();
+    let report = devmap_extract::retry_budget_refusals_observing(
+        &files,
+        &mut extractions,
+        progress,
+        devmap_extract::ParseBudgets::default(),
+        cancel,
+        &mut |_| {},
+    );
+    if report.was_cancelled() {
+        return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+    }
+    Ok(extractions)
+}
+
+/// Deserialize cached [`Extraction`] payloads from SQLite ONLY for `paths`
+/// using their known `content_hashes` (without requiring raw source text).
+///
+/// Returns `Ok(None)` if any requested path is missing from the store cache
+/// (the caller should fall back to a full extraction).
+pub fn load_cached_extractions_by_hash(
+    store: &Store,
+    paths: &[String],
+    content_hashes: &std::collections::BTreeMap<String, u64>,
+) -> anyhow::Result<Option<Vec<Extraction>>> {
+    if paths.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let loaded: Vec<Option<Extraction>> = paths
+        .par_iter()
+        .map(|path| -> anyhow::Result<Option<Extraction>> {
+            let Some(&hash) = content_hashes.get(path) else {
+                return Ok(None);
+            };
+            let language = detect_language(Path::new(path));
+            let key = CacheKey::for_content_hash(language, hash);
+            let cached = store.try_get_cached_extraction_for_path(path, &key)?;
+            Ok(cached.filter(|ext| ext.file_path == *path))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut out = Vec::with_capacity(loaded.len());
+    for item in loaded {
+        match item {
+            Some(ext) => out.push(ext),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheAdmission {
     Immediate,

@@ -23,6 +23,7 @@ use std::ops::RangeBounds;
 use std::sync::Arc;
 
 use devmap_extract::model::SymbolKind;
+use serde::{Deserialize, Serialize};
 
 use crate::model::LangFamily;
 
@@ -203,7 +204,7 @@ pub(super) fn record_buckets(ids: &[u64]) {
 }
 
 /// Unique identifier for every tracked index table in [`super::Resolver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u16)]
 pub(super) enum TableId {
     SymbolIndex = 1,
@@ -551,13 +552,13 @@ impl<K: Fingerprint, V: Fingerprint> Fingerprint for BTreeMap<K, V> {
 
 /// A `BTreeMap` whose reads are recorded into the active thread-local
 /// [`DepRecordGuard`].
-#[derive(Debug, Clone)]
-pub(super) struct TrackedMap<K, V> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct TrackedMap<K: Ord, V> {
     table: TableId,
     inner: BTreeMap<K, V>,
 }
 
-impl<K, V> TrackedMap<K, V> {
+impl<K: Ord, V> TrackedMap<K, V> {
     pub(super) fn new(table: TableId) -> Self {
         Self {
             table,
@@ -661,7 +662,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
     }
 }
 
-impl<K: Hash, V: Fingerprint> TrackedMap<K, V> {
+impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         let mut whole = DetHasher::new();
         self.inner.len().hash(&mut whole);
@@ -674,6 +675,53 @@ impl<K: Hash, V: Fingerprint> TrackedMap<K, V> {
         }
         put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
     }
+
+    /// Recompute the bucket fingerprint for a single key (or remove it if absent)
+    /// and record the mutated bucket ID if the fingerprint changed.
+    pub(super) fn refresh_key_fingerprint<Q>(
+        &self,
+        key: &Q,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) where
+        K: Borrow<Q>,
+        Q: Ord + Hash + ?Sized,
+    {
+        let bid = bucket_id(self.table, key);
+        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
+        let new = match self.inner.get(key) {
+            Some(v) => fingerprint_of(v),
+            None => ABSENT_FINGERPRINT,
+        };
+        if old != new {
+            if new == ABSENT_FINGERPRINT {
+                fps.remove(&bid);
+            } else {
+                fps.insert(bid, new);
+            }
+            mutated.insert(bid);
+        }
+    }
+
+    /// Recompute only the whole-table bucket fingerprint (called when any key
+    /// in this table changed during a delta update).
+    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
+        let mut whole = DetHasher::new();
+        self.inner.len().hash(&mut whole);
+        for (k, v) in &self.inner {
+            let bid = bucket_id(self.table, k);
+            let vfp = fps.get(&bid).copied().unwrap_or_else(|| fingerprint_of(v));
+            bid.hash(&mut whole);
+            vfp.hash(&mut whole);
+        }
+        let whole_bid = whole_bucket_id(self.table);
+        let new = whole.finish_non_zero();
+        let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
+        if old != new {
+            fps.insert(whole_bid, new);
+            mutated.insert(whole_bid);
+        }
+    }
 }
 
 impl<K: Ord, V> Extend<(K, V)> for TrackedMap<K, V> {
@@ -684,13 +732,13 @@ impl<K: Ord, V> Extend<(K, V)> for TrackedMap<K, V> {
 
 /// A `BTreeSet` whose reads are recorded into the active thread-local
 /// [`DepRecordGuard`].
-#[derive(Debug, Clone)]
-pub(super) struct TrackedSet<K> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct TrackedSet<K: Ord> {
     table: TableId,
     inner: BTreeSet<K>,
 }
 
-impl<K> TrackedSet<K> {
+impl<K: Ord> TrackedSet<K> {
     pub(super) fn new(table: TableId) -> Self {
         Self {
             table,
@@ -708,6 +756,14 @@ impl<K> TrackedSet<K> {
 
     pub(super) fn as_untracked(&self) -> &BTreeSet<K> {
         &self.inner
+    }
+
+    pub(super) fn remove<Q>(&mut self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.inner.remove(value)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -741,7 +797,7 @@ impl<K: Ord> TrackedSet<K> {
     }
 }
 
-impl<K: Hash> TrackedSet<K> {
+impl<K: Ord + Hash> TrackedSet<K> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
         let mut whole = DetHasher::new();
         self.inner.len().hash(&mut whole);
@@ -751,6 +807,48 @@ impl<K: Hash> TrackedSet<K> {
             bid.hash(&mut whole);
         }
         put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
+    }
+
+    pub(super) fn refresh_key_fingerprint<Q>(
+        &self,
+        key: &Q,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) where
+        K: Borrow<Q>,
+        Q: Ord + Hash + ?Sized,
+    {
+        let bid = bucket_id(self.table, key);
+        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
+        let new = if self.inner.contains(key) {
+            PRESENT_FINGERPRINT
+        } else {
+            ABSENT_FINGERPRINT
+        };
+        if old != new {
+            if new == ABSENT_FINGERPRINT {
+                fps.remove(&bid);
+            } else {
+                fps.insert(bid, new);
+            }
+            mutated.insert(bid);
+        }
+    }
+
+    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
+        let mut whole = DetHasher::new();
+        self.inner.len().hash(&mut whole);
+        for k in &self.inner {
+            let bid = bucket_id(self.table, k);
+            bid.hash(&mut whole);
+        }
+        let whole_bid = whole_bucket_id(self.table);
+        let new = whole.finish_non_zero();
+        let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
+        if old != new {
+            fps.insert(whole_bid, new);
+            mutated.insert(whole_bid);
+        }
     }
 }
 
@@ -762,7 +860,7 @@ impl<K: Ord> Extend<K> for TrackedSet<K> {
 
 /// A `Vec` whose reads record its whole-table bucket (for small manifest and
 /// configuration tables).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct TrackedVec<T> {
     table: TableId,
     inner: Vec<T>,
@@ -824,7 +922,7 @@ impl<T: fmt::Debug> TrackedVec<T> {
 }
 
 /// A scalar/optional index value whose reads record its whole-table bucket.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct TrackedValue<T> {
     table: TableId,
     inner: T,

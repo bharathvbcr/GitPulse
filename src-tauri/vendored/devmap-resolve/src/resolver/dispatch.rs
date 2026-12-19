@@ -313,6 +313,153 @@ impl Resolver {
         })
     }
 
+    /// Resolve extracted Python `dynamic_dispatch` (`getattr(receiver, name)(..)`)
+    /// sites for a single file.
+    ///
+    /// Owner-scoped (`self`/`cls`) sites with a non-empty literal prefix bind to
+    /// matching methods on the enclosing class at [`Confidence::LOW`]
+    /// ([`Resolution::Dispatch`], strictly below the 0.90 confident-edge
+    /// threshold) up to [`DISPATCH_FANOUT_CAP`]. Unbounded sites, non-owner
+    /// receivers, zero-match prefixes, and sites exceeding [`DISPATCH_FANOUT_CAP`]
+    /// abstain with an explicit `dynamic_dispatch:` unresolved ledger row.
+    pub(super) fn resolve_dynamic_dispatches(
+        &self,
+        ext: &Extraction,
+        edges: &mut Vec<ResolvedEdge>,
+        unresolved: &mut Vec<UnresolvedReference>,
+    ) {
+        for dd in &ext.dynamic_dispatch {
+            let caller_sym = dd
+                .caller_symbol
+                .clone()
+                .unwrap_or_else(|| ext.file_path.clone());
+            let callee_label = match dd.name_prefix.as_deref().filter(|p| !p.is_empty()) {
+                Some(prefix) if dd.name_is_literal => prefix.to_string(),
+                Some(prefix) => format!("{prefix}*"),
+                None => "getattr".to_string(),
+            };
+            let site = Some(SiteBytes {
+                start: dd.start_byte,
+                end: dd.start_byte,
+            });
+
+            let record_unresolved = |unresolved: &mut Vec<UnresolvedReference>, reason: String| {
+                unresolved.push(UnresolvedReference {
+                    source_file: ext.file_path.clone(),
+                    source_symbol: caller_sym.clone(),
+                    callee_name: callee_label.clone(),
+                    kind: UnresolvedKind::Call,
+                    resolution: Arc::new(Resolution::Unresolved { reason }),
+                    class: UnresolvedClass::Unresolved,
+                    receiver: dd.receiver.clone(),
+                    site,
+                });
+            };
+
+            let Some(prefix) = dd.name_prefix.as_deref().filter(|p| !p.is_empty()) else {
+                record_unresolved(
+                    unresolved,
+                    format!(
+                        "dynamic_dispatch: unbounded getattr target on {:?}",
+                        dd.receiver.as_deref().unwrap_or("<expr>")
+                    ),
+                );
+                continue;
+            };
+
+            let is_owner_receiver = matches!(dd.receiver.as_deref(), Some("self" | "cls"));
+            if !is_owner_receiver {
+                record_unresolved(
+                    unresolved,
+                    format!(
+                        "dynamic_dispatch: non-owner getattr receiver {:?} for prefix {prefix:?}",
+                        dd.receiver.as_deref().unwrap_or("<expr>")
+                    ),
+                );
+                continue;
+            }
+
+            let Some(enclosing_type) = dd
+                .caller_symbol
+                .as_deref()
+                .and_then(|caller| self.self_type_at(&ext.file_path, LangFamily::Python, caller))
+            else {
+                record_unresolved(
+                    unresolved,
+                    format!(
+                        "dynamic_dispatch: no enclosing class for {} with prefix {prefix:?}",
+                        caller_sym
+                    ),
+                );
+                continue;
+            };
+
+            let mut candidates: Vec<(String, String)> = ext
+                .symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Method)
+                .filter(|sym| {
+                    self.declaring_type_of(&ext.file_path, &sym.qualified_name)
+                        .is_some_and(|owner| owner == enclosing_type)
+                })
+                .filter(|sym| {
+                    if dd.name_is_literal {
+                        sym.name == prefix
+                    } else {
+                        sym.name.starts_with(prefix)
+                    }
+                })
+                .map(|sym| (ext.file_path.clone(), sym.qualified_name.clone()))
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+
+            if candidates.is_empty() {
+                record_unresolved(
+                    unresolved,
+                    format!(
+                        "dynamic_dispatch: no methods matching prefix {prefix:?} on {enclosing_type}"
+                    ),
+                );
+                continue;
+            }
+
+            if candidates.len() > DISPATCH_FANOUT_CAP {
+                record_unresolved(
+                    unresolved,
+                    format!(
+                        "dynamic_dispatch: prefix {prefix:?} on {enclosing_type} matched {} methods (exceeds fan-out cap {DISPATCH_FANOUT_CAP})",
+                        candidates.len()
+                    ),
+                );
+                continue;
+            }
+
+            let recv_display = dd.receiver.as_deref().unwrap_or("self");
+            let detail = if dd.name_is_literal {
+                format!("dynamic_dispatch getattr({recv_display}, {prefix:?})")
+            } else {
+                format!("dynamic_dispatch getattr({recv_display}, {prefix:?}*)")
+            };
+            let resolution = Arc::new(Resolution::Dispatch {
+                candidates: candidates.clone().into(),
+                via_file: ext.file_path.clone(),
+                via_symbol: detail.clone(),
+            });
+            for (target_f, target_sym) in &candidates {
+                edges.push(ResolvedEdge::resolved(
+                    ext.file_path.clone(),
+                    target_f.clone(),
+                    caller_sym.clone(),
+                    self.qualified_for(target_f, target_sym),
+                    EdgeKind::Calls,
+                    Arc::clone(&resolution),
+                    Some(detail.clone()),
+                ));
+            }
+        }
+    }
+
     /// Swift: `Meter(v: 1).bump()` — a receiver that is itself a construction
     /// is a value of the constructed type. The text must be exactly one call of
     /// a capitalised name (generic arguments allowed) and the name must be an

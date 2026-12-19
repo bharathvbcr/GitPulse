@@ -8963,7 +8963,7 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
         ..devmap_query::MergeQueuePlanOptions::default()
     };
 
-    let report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
+    let mut report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
         Ok(report) => report,
         Err(err) => devmap_query::MergeQueuePlanReport::degraded(
             &a.targets,
@@ -8971,6 +8971,31 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
             format!("merge-queue planning failed: {err}"),
         ),
     };
+    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
+        && options.external_conflicts.is_empty()
+    {
+        match crate::devmap::serve::plan_merge_queue_via_mcp(
+            &repo,
+            &a.targets,
+            options.base_ref.as_deref(),
+            options.limit,
+            options.max_targets,
+            std::time::Duration::from_millis(options.budget_ms),
+        ) {
+            Ok(remote_report) => {
+                report = remote_report;
+            }
+            Err(err) => {
+                let base_reason = report.degraded_reason.unwrap_or_else(|| {
+                    "semantic conflict detection requires tree-sitter parse support".to_string()
+                });
+                report.degraded_reason = Some(format!(
+                    "{base_reason}; devmap-serve MCP delegation failed ({})",
+                    err.into_message()
+                ));
+            }
+        }
+    }
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 

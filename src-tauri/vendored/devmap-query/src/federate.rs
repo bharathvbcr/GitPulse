@@ -139,7 +139,7 @@ pub struct FederatedStatusReport {
     pub repos_total: usize,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
-    pub walk_incomplete: bool,
+    pub walk_incomplete: Option<String>,
     pub repos: Vec<FederatedRepoStatus>,
 }
 
@@ -227,7 +227,7 @@ pub struct FederatedImpactReport {
     /// empty), regardless of staleness, truncation, or resolution caveats.
     #[serde(default)]
     pub all_repos_examined: bool,
-    pub walk_incomplete: bool,
+    pub walk_incomplete: Option<String>,
     pub walk_incomplete_reasons: Vec<String>,
     /// Typed honesty caveats backing `walk_incomplete` and
     /// `walk_incomplete_reasons`. Empty and omitted from JSON on clean walks.
@@ -315,7 +315,7 @@ pub struct FederatedCloneReport {
     pub repos_degraded: Vec<FederatedDegradedRepo>,
     #[serde(default)]
     pub repos_unexamined: Vec<String>,
-    pub walk_incomplete: bool,
+    pub walk_incomplete: Option<String>,
     pub walk_incomplete_reasons: Vec<String>,
     pub signed_symbols: usize,
     pub unsigned_symbols: usize,
@@ -422,7 +422,7 @@ pub struct FederatedDeadReport {
     #[serde(default)]
     pub repos_unexamined: Vec<String>,
     pub coverage_complete: bool,
-    pub walk_incomplete: bool,
+    pub walk_incomplete: Option<String>,
     pub walk_incomplete_reasons: Vec<String>,
     pub examined_exports: usize,
     pub confirmed_dead_count: usize,
@@ -1360,7 +1360,16 @@ pub fn federate_status_in(workspace: &OpenedWorkspace) -> FederatedStatusReport 
     // A repository is queried when its store opened; one that opened stale is
     // queried *and* degraded.
     let queried = repos.iter().filter(|row| row.generation.is_some()).count();
-    let walk_incomplete = !degraded.is_empty() || queried == 0;
+    let walk_incomplete = if queried == 0 {
+        Some("zero workspace repositories were queried".to_string())
+    } else if !degraded.is_empty() {
+        Some(format!(
+            "{} declared repository store(s) were degraded, stale, or unreadable",
+            degraded.len()
+        ))
+    } else {
+        None
+    };
     FederatedStatusReport {
         workspace_path: workspace.manifest_path().display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
@@ -3683,7 +3692,8 @@ fn federate_impact_in_with_bounds(
         .iter()
         .map(|caveat| caveat.message().to_string())
         .collect();
-    let walk_incomplete = !walk_incomplete_reasons.is_empty();
+    let walk_incomplete =
+        (!walk_incomplete_reasons.is_empty()).then(|| walk_incomplete_reasons.join("; "));
     let all_repos_examined = repos_unexamined.is_empty();
     let complete = !honesty.has_warnings() && all_repos_examined && !truncated;
 
@@ -4184,7 +4194,8 @@ pub fn federate_clones_in_with_options(
             "result set truncated to {shown} of {total} clone group(s) (limit={capped_limit})"
         ));
     }
-    let walk_incomplete = !walk_incomplete_reasons.is_empty();
+    let walk_incomplete =
+        (!walk_incomplete_reasons.is_empty()).then(|| walk_incomplete_reasons.join("; "));
 
     Ok(FederatedCloneReport {
         workspace_path: workspace_path.display().to_string(),
@@ -5900,7 +5911,8 @@ fn federate_dead_in_with_limits(
             "result set truncated to {shown} of {total} exported symbol(s) (limit={capped_limit})"
         ));
     }
-    let walk_incomplete = !walk_incomplete_reasons.is_empty();
+    let walk_incomplete =
+        (!walk_incomplete_reasons.is_empty()).then(|| walk_incomplete_reasons.join("; "));
 
     Ok(FederatedDeadReport {
         workspace_path: workspace_path.display().to_string(),
@@ -6010,7 +6022,7 @@ mod tests {
 
         let status = federate_status(&ws_path).unwrap();
         assert_eq!(status.repos_queried, 0);
-        assert!(status.walk_incomplete);
+        assert!(status.walk_incomplete.is_some());
         #[cfg(unix)]
         {
             let _ = symlink_repo;
@@ -6029,7 +6041,7 @@ mod tests {
 
         let impact = federate_impact(&ws_path, "ComputeScore", None, 50).unwrap();
         assert_eq!(impact.repos_queried, 0);
-        assert!(impact.walk_incomplete);
+        assert!(impact.walk_incomplete.is_some());
         assert!(!impact.repos_degraded.is_empty());
 
         // C11: relative root resolves against workspace.json directory, and absolute db outside root is refused.
@@ -6242,12 +6254,12 @@ mod tests {
             "unexpected degraded repos: {:?}",
             status.repos_degraded
         );
-        assert!(!status.walk_incomplete);
+        assert!(status.walk_incomplete.is_none());
 
         let report = federate_impact(&ws_path, "CalculateInvoiceTotal", None, 200).unwrap();
         assert_eq!(report.repos_queried, 3);
         assert!(report.repos_degraded.is_empty());
-        assert!(!report.walk_incomplete);
+        assert!(report.walk_incomplete.is_none());
         assert!(!report.truncated);
         assert_eq!(report.defining_repos.len(), 1);
         assert_eq!(report.defining_repos[0].repo, "billing-lib");
@@ -6272,7 +6284,7 @@ mod tests {
         // Verify bounded truncation flag
         let capped = federate_impact(&ws_path, "CalculateInvoiceTotal", None, 1).unwrap();
         assert!(capped.truncated);
-        assert!(capped.walk_incomplete);
+        assert!(capped.walk_incomplete.is_some());
         assert_eq!(capped.shown, 1);
         assert!(capped.total > 1);
 
@@ -6284,8 +6296,8 @@ mod tests {
         .unwrap();
         let stale_impact = federate_impact(&ws_path, "CalculateInvoiceTotal", None, 200).unwrap();
         assert!(
-            stale_impact.walk_incomplete,
-            "stale sibling store must mark walk_incomplete=true"
+            stale_impact.walk_incomplete.is_some(),
+            "stale sibling store must set walk_incomplete"
         );
         assert!(
             stale_impact
@@ -6425,7 +6437,7 @@ export function onlyInRepoA2(xs: number[]): number {
         assert_eq!(all.repos_total, 2);
         assert_eq!(all.repos_queried, 2);
         assert!(all.repos_degraded.is_empty());
-        assert!(!all.walk_incomplete);
+        assert!(all.walk_incomplete.is_none());
         assert!(all.signed_symbols >= 6, "signed={}", all.signed_symbols);
 
         // Expect cross-repo exact group (computeTotals in repo-a & repo-b)
@@ -6512,7 +6524,7 @@ export function onlyInRepoA2(xs: number[]): number {
         let cancelled = federate_clones_in(&bounded_ws, None, 0, false, 200).unwrap();
         assert_eq!(cancelled.repos_queried, 0);
         assert_eq!(cancelled.repos_unexamined.len(), 2);
-        assert!(cancelled.walk_incomplete);
+        assert!(cancelled.walk_incomplete.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6797,7 +6809,7 @@ def assert_invoice_totals(rows, expected, tolerance):
         // Named re-export chain
         let tax_impact = federate_impact(&ws_path, "calculateTax", Some("core-lib"), 200).unwrap();
         assert!(
-            !tax_impact.walk_incomplete,
+            tax_impact.walk_incomplete.is_none(),
             "resolved re-export chain should clear walk_incomplete: {:?}",
             tax_impact.walk_incomplete_reasons
         );
@@ -6814,7 +6826,7 @@ def assert_invoice_totals(rows, expected, tolerance):
         let disc_impact =
             federate_impact(&ws_path, "computeDiscount", Some("core-lib"), 200).unwrap();
         assert!(
-            !disc_impact.walk_incomplete,
+            disc_impact.walk_incomplete.is_none(),
             "resolved wildcard re-export should clear walk_incomplete: {:?}",
             disc_impact.walk_incomplete_reasons
         );
@@ -6878,7 +6890,7 @@ def assert_invoice_totals(rows, expected, tolerance):
         .unwrap();
 
         let cyc_report = federate_impact(&ws_cycle, "cycleFn", Some("core"), 200).unwrap();
-        assert!(cyc_report.walk_incomplete);
+        assert!(cyc_report.walk_incomplete.is_some());
         assert!(
             cyc_report
                 .walk_incomplete_reasons
@@ -6922,7 +6934,7 @@ def assert_invoice_totals(rows, expected, tolerance):
         .unwrap();
 
         let depth_report = federate_impact(&ws_depth, "deepFn", Some("r0"), 200).unwrap();
-        assert!(depth_report.walk_incomplete);
+        assert!(depth_report.walk_incomplete.is_some());
         assert!(
             depth_report
                 .walk_incomplete_reasons
@@ -7004,7 +7016,7 @@ def assert_invoice_totals(rows, expected, tolerance):
             "expected complete coverage: {:?}",
             clean.walk_incomplete_reasons
         );
-        assert!(!clean.walk_incomplete);
+        assert!(clean.walk_incomplete.is_none());
         assert_eq!(clean.repos_queried, 3);
 
         // trulyUnused -> ConfirmedDead
@@ -7062,7 +7074,7 @@ def assert_invoice_totals(rows, expected, tolerance):
 
         let degraded = federate_dead(&ws_degraded, Some("core-lib"), 200).unwrap();
         assert!(!degraded.coverage_complete);
-        assert!(degraded.walk_incomplete);
+        assert!(degraded.walk_incomplete.is_some());
         assert_eq!(degraded.confirmed_dead_count, 0);
         assert!(degraded.unverified_unused_count >= 1);
         assert!(degraded
@@ -7650,7 +7662,7 @@ def assert_invoice_totals(rows, expected, tolerance):
         assert!(timed_out.unwired_candidates.is_none());
         assert!(timed_out.unwired_incomplete.is_some());
         assert_eq!(timed_out.repos_unexamined.len(), 2);
-        assert!(timed_out.walk_incomplete);
+        assert!(timed_out.walk_incomplete.is_some());
         assert!(!timed_out.walk_incomplete_reasons.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

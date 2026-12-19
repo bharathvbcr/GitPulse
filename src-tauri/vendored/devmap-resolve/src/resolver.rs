@@ -8,10 +8,14 @@ use devmap_extract::model::*;
 
 use crate::model::*;
 
+pub mod bincodec;
+mod delta;
 mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod snapshot;
+pub use snapshot::DeltaIndexOutcome;
 mod structural;
 
 /// A protocol method's own declaration, and the conformers' declarations of it:
@@ -241,7 +245,7 @@ fn is_global_stylesheet(language: &str) -> bool {
 /// Measured on GitPulse before this flag existed: 672 cross-file selector edges,
 /// 668 of them into the global `src/app.css` and correct, and three of the
 /// remaining four into another component's scoped stylesheet and wrong.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SelectorDeclaration {
     file: String,
     /// Whether the declaring file's stylesheet is document-wide: a `.css`,
@@ -250,7 +254,7 @@ struct SelectorDeclaration {
 }
 
 /// One Python file's `sys.path`, as far as its own source fixes it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PySearchPath {
     /// Module-level inserts: the byte offset of each, and its repo-relative
     /// directory. An import after the offset resolves through it.
@@ -368,6 +372,7 @@ impl Fingerprint for rust_site_scope::RustImplRecord {
 
 type RustLocalSummary = (Option<String>, Option<String>, Option<String>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Resolver {
     symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
     file_symbols: TrackedMap<String, Vec<String>>, // file_path -> symbol_names
@@ -462,6 +467,7 @@ pub struct Resolver {
     /// name` — and not only by its directory. Set by
     /// [`Self::index_project_manifests`], which a caller runs before
     /// [`Self::index_extractions`]; that one builds `rust_crate_roots` from it.
+    #[serde(skip, default = "snapshot::default_rust_manifest_crates")]
     rust_manifest_crates: TrackedVec<devmap_extract::RustCrateManifest>,
     /// Indexed crate root files a manifest places by hand (`[lib] path`,
     /// `[[bin]] path`), keyed by the directory each keeps its modules in.
@@ -475,6 +481,7 @@ pub struct Resolver {
     /// The Python source roots each manifest declares, deepest directory
     /// first. Set by [`Self::index_project_manifests`]; read by
     /// [`Self::python_root_candidates`].
+    #[serde(skip, default = "snapshot::default_python_manifest_roots")]
     python_manifest_roots: TrackedVec<devmap_extract::pyproject::PythonSourceRoots>,
     /// Top-level Python package name → the directories that hold a package of
     /// that name (`<dir>/<name>/__init__.py` indexed, `<dir>/__init__.py`
@@ -482,6 +489,7 @@ pub struct Resolver {
     /// is importable from it.
     py_package_parents: TrackedMap<String, BTreeSet<String>>,
     /// The Swift targets the manifests declare; see [`Self::swift_modules_of`].
+    #[serde(skip, default = "snapshot::default_swift_targets")]
     swift_targets: TrackedVec<devmap_extract::SwiftTarget>,
     /// `(file, qualified name)` → the header a Rust function was declared
     /// with. Read by the rungs that type a binding from a return type or a
@@ -816,6 +824,7 @@ pub struct Resolver {
     /// scope made a bare read cost O(types sharing the name): 2,000 types each
     /// declaring `id` retired 10.8x the instructions of 2,000 distinct names.
     scope_children: ScopeChildren,
+    #[serde(skip, default = "snapshot::default_go_modules")]
     go_modules: TrackedVec<GoModule>,
     /// Whether `go_modules` was supplied for the snapshot currently indexed.
     ///
@@ -832,17 +841,23 @@ pub struct Resolver {
     /// exactly one indexing pass; a second pass that was not given a fresh set
     /// resolves without module prefixes, which under-resolves Go imports rather
     /// than resolving them confidently against a stale map.
+    #[serde(skip)]
     go_modules_fresh: bool,
     /// TypeScript / JavaScript project configs, deepest directory first: the
     /// `paths` / `baseUrl` mapping a non-relative specifier resolves through.
+    #[serde(skip, default = "snapshot::default_ts_projects")]
     ts_projects: TrackedVec<TsProject>,
     /// The `go_modules_fresh` contract, for `ts_projects` and `ts_workspaces`.
+    #[serde(skip)]
     ts_projects_fresh: bool,
     /// Workspace packages by the name an importer spells them, sorted by name.
+    #[serde(skip, default = "snapshot::default_ts_workspaces")]
     ts_workspaces: TrackedVec<devmap_extract::workspaces::WorkspacePackage>,
     /// C# `.csproj` project manifests, deepest directory first.
+    #[serde(skip, default = "snapshot::default_csharp_projects")]
     csharp_projects: TrackedVec<devmap_extract::CSharpProjectManifest>,
     /// The `go_modules_fresh` contract, for `csharp_projects`.
+    #[serde(skip)]
     csharp_projects_fresh: bool,
     /// file_path → Go package identifier (`pkg` in `package pkg`).
     go_package_by_file: TrackedMap<String, String>,
@@ -963,6 +978,7 @@ pub struct Resolver {
     /// `method_invocation` receivers (`Tag.SelfClose`, `Tag.of(...)`).
     jvm_static_receiver_sites: std::collections::HashMap<Arc<str>, Vec<usize>>,
     /// `resolve_name` verdicts by `(file, scope, name, namespace, ...)`.
+    #[serde(skip)]
     name_memo: std::sync::Mutex<std::collections::HashMap<names::MemoKey, NameVerdict>>,
     /// `(owning declaration, member name)` to the members of that name; see
     /// [`jvm_tables`].
@@ -973,13 +989,16 @@ pub struct Resolver {
     field_initializers: TrackedMap<String, String>,
     /// Gradle module directories named by `settings.gradle(.kts)` `include`
     /// statements, repo-relative: each holds `src/<set>/{java,kotlin}` roots.
+    #[serde(skip, default = "snapshot::default_gradle_module_dirs")]
     gradle_module_dirs: TrackedVec<String>,
     /// Composer manifests (`composer.json`), deepest directory first, carrying
     /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
+    #[serde(skip, default = "snapshot::default_composer_manifests")]
     composer_manifests: TrackedVec<devmap_extract::composer::ComposerManifest>,
     /// Checked-in protocol and schema contract artifacts collected by
     /// `devmap-extract` (`ProjectManifests::contracts`), materialized as
     /// synthetic `contract:<repo-relative-path>` boundary nodes.
+    #[serde(skip, default = "snapshot::default_contracts")]
     contracts: TrackedVec<devmap_extract::ContractArtifact>,
     /// module name → every indexed file that constitutes it.
     swift_module_files: TrackedMap<String, BTreeSet<String>>,
@@ -1018,9 +1037,11 @@ pub struct Resolver {
     rust_cfg_bodies: TrackedSet<(String, String)>,
     /// Rust files whose payload predates the scope facts, and the reason each
     /// abstains (§13 Q1 ruling).
+    #[serde(skip, default = "snapshot::default_rust_interim_files")]
     rust_interim_files: TrackedMap<String, &'static str>,
     /// Rungs switched off for this run by `DEVMAP_DISABLE_RUNG`, read once at
     /// construction. See [`RUNG_DISABLE_ENV`].
+    #[serde(skip, default = "snapshot::default_disabled_rungs")]
     disabled_rungs: BTreeSet<String>,
     /// `(file, owner's last path segment, method)` -> every impl or trait block
     /// that declares it (`R-inherent`).
@@ -1096,10 +1117,17 @@ pub struct Resolver {
     fingerprints_built: bool,
     /// Workspace executable binaries collected from `Cargo.toml` and Go `cmd/`
     /// entry packages, used by the post-resolution seam pass (`seams.rs`).
+    #[serde(skip)]
     workspace_binaries: Vec<devmap_extract::WorkspaceBinary>,
     /// Deterministic asset-bundle output -> source-entry mappings collected
     /// from workspace build manifests, used by the post-resolution seam pass.
+    #[serde(skip)]
     asset_bundles: Vec<devmap_extract::AssetBundleMapping>,
+    /// Deterministic fingerprint of the manifests indexed via
+    /// [`Self::index_project_manifests`], verified on snapshot load.
+    manifests_fingerprint: u64,
+    /// Per-file contribution metadata for file-scoped delta updates.
+    file_index_meta: BTreeMap<String, snapshot::FileIndexMeta>,
 }
 
 impl Default for Resolver {
@@ -1124,7 +1152,7 @@ pub const KNOWN_RUNGS: &[&str] = &["rust_type_path"];
 const RUST_TYPE_PATH_RUNG: &str = "rust_type_path";
 
 impl Resolver {
-    fn rungs_disabled_by_env() -> BTreeSet<String> {
+    pub(super) fn rungs_disabled_by_env() -> BTreeSet<String> {
         std::env::var(RUNG_DISABLE_ENV)
             .unwrap_or_default()
             .split(',')
@@ -1347,6 +1375,8 @@ impl Resolver {
             fingerprints_built: false,
             workspace_binaries: Vec::new(),
             asset_bundles: Vec::new(),
+            manifests_fingerprint: 0,
+            file_index_meta: BTreeMap::new(),
         }
     }
 
@@ -1660,8 +1690,9 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
-    ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, DeltaResolutionPatch, ResolutionBudgetUsage,
+    ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
+    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;

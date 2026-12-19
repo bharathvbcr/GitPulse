@@ -1537,13 +1537,14 @@ impl LandQueueRegistry {
                                             ));
                                         }
                                     } else {
-                                        final_outcomes[orig_idx] =
-                                            Some(Err(LandError::CasExhausted {
+                                        final_outcomes[orig_idx] = Some(Err(
+                                            LandError::CasExhausted {
                                                 message: format!(
                                                     "CAS rebuilds exhausted after {} attempts ({reason})",
                                                     self.config.max_rebuilds
                                                 ),
-                                            }));
+                                            },
+                                        ));
                                     }
                                 }
                                 break;
@@ -2160,7 +2161,7 @@ fn plan_remaining_lanes(
         ..Default::default()
     };
 
-    let report = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+    let mut report = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
         Ok(report) => report,
         Err(err) => {
             return fifo_fallback(
@@ -2171,6 +2172,45 @@ fn plan_remaining_lanes(
             );
         }
     };
+
+    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse") {
+        match crate::devmap::serve::plan_merge_queue_via_mcp(
+            repo,
+            &targets,
+            Some(tip),
+            opts.limit,
+            opts.max_targets,
+            std::time::Duration::from_millis(plan_budget_ms),
+        ) {
+            Ok(remote_report) => {
+                // Ensure external_conflicts (which are local to land_queue) are not violated
+                // by any compatible batch returned by devmap-serve.
+                let external_pair_collides = external_conflicts.iter().any(|ec| {
+                    remote_report.compatible_batches.iter().any(|cb| {
+                        cb.targets.iter().any(|t| t == &ec.target_a)
+                            && cb.targets.iter().any(|t| t == &ec.target_b)
+                    })
+                });
+                if external_pair_collides {
+                    report.degraded_reason = Some(
+                        "devmap-serve MCP plan conflicted with local external_conflicts; falling back to FIFO order"
+                            .to_string(),
+                    );
+                } else {
+                    report = remote_report;
+                }
+            }
+            Err(err) => {
+                let base_reason = report.degraded_reason.unwrap_or_else(|| {
+                    "semantic conflict detection requires tree-sitter parse support".to_string()
+                });
+                report.degraded_reason = Some(format!(
+                    "{base_reason}; devmap-serve MCP delegation failed ({})",
+                    err.into_message()
+                ));
+            }
+        }
+    }
 
     if !report.verified || report.compatible_batches.is_empty() {
         let reason = report.degraded_reason.unwrap_or_else(|| {

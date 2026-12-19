@@ -25,7 +25,7 @@
 
 use super::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CppSymbolEntry {
     file: String,
     qualified_name: String,
@@ -46,6 +46,7 @@ impl Fingerprint for CppSymbolEntry {
 
 /// Corpus-wide C++ namespace and symbol lookup index built during
 /// [`Resolver::index_extractions`].
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CppIndex {
     /// Every non-anonymous `::`-joined namespace path declared anywhere in the
     /// indexed CStyle corpus (including prefixes: `"a::b"` inserts `"a"` and
