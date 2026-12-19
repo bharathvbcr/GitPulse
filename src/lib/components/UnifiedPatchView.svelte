@@ -214,7 +214,7 @@
 
 <div class="space-y-2 text-meta">
   {#if redacted || truncated}
-    <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
+    <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-textPrimary">
       {#if redacted}
         <span>Potential secrets/env values were redacted before rendering this diff.</span>
       {/if}
@@ -263,7 +263,7 @@
           type="text"
           placeholder="Filter files…"
           aria-label="Filter changed files"
-          class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+          class="flex-1 min-w-0 bg-transparent text-micro text-textPrimary outline-none placeholder:text-textMuted"
         />
       </div>
     {/if}
@@ -278,7 +278,7 @@
             aria-expanded={open}
             onclick={() => toggleFile(key)}
           >
-            <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-text">
+            <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-textPrimary">
               {#if open}
                 <ChevronDown size={13} class="shrink-0 text-textMuted" />
               {:else}
@@ -339,9 +339,9 @@
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
+                          ? 'bg-ok/10 text-textPrimary'
                           : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
+                            ? 'bg-danger/10 text-textPrimary'
                             : line.kind === 'meta'
                               ? 'text-textMuted italic'
                               : 'text-textMuted'}"

@@ -520,7 +520,7 @@
     {#if suspect}
       <!-- The Suspects verdict on this commit, under whichever list selected it.
            Told apart from the header by its tint, not by a rule. -->
-      <div class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textSecondary min-w-0" aria-label="Suspect verdict">
+      <div class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textMuted min-w-0" aria-label="Suspect verdict">
         <span
           class="gp-chip shrink-0"
           data-tone={evidenceTone(suspect.suspect.evidence)}
