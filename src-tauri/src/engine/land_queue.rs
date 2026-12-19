@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
@@ -276,6 +277,40 @@ pub struct LandOutcome {
     /// it and refuses nothing.
     pub would_refuse: Option<String>,
     pub telemetry: LandTelemetry,
+}
+
+/// Request to verify, gate (`decide_land`), and atomically CAS-land a resolved
+/// conflict proposal tree onto `target_branch` under the per-branch lane lock.
+#[derive(Clone)]
+pub struct ResolvedProposalLandRequest {
+    pub repo: PathBuf,
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub expected_target_tip_oid: String,
+    pub tree_oid: String,
+    pub answer: crate::engine::land_proposals::LandAnswer,
+    pub resolver: String,
+    pub requested_by: String,
+    pub commit_message: Option<String>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Successful outcome of [`LandQueueRegistry::land_resolved_proposal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedProposalLandOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub source_commit_oid: String,
+    pub tree_oid: String,
+    pub verified_tree_oid: String,
+    pub landed_oid: String,
+    pub green_ref_advanced: bool,
+    pub green_ref_note: Option<String>,
+    pub checkout_advanced: bool,
+    pub checkout_note: Option<String>,
+    pub proposal_dropped: bool,
+    pub proposes: bool,
 }
 
 /// Failure outcome of a [`LandRequest`].
@@ -571,6 +606,7 @@ struct Lane {
 
 struct RegistryInner {
     lanes: HashMap<LaneKey, Arc<Lane>>,
+    lane_exec_locks: HashMap<LaneKey, Arc<Mutex<()>>>,
     key_states: HashMap<LaneKey, KeyState>,
     closed: bool,
     next_entry_id: u64,
@@ -628,6 +664,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -645,6 +682,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -662,6 +700,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -683,6 +722,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -703,6 +743,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -724,6 +765,7 @@ impl LandQueueRegistry {
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
+                lane_exec_locks: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
                 next_entry_id: 1,
@@ -776,6 +818,325 @@ impl LandQueueRegistry {
         requests: Vec<LandRequest>,
     ) -> Vec<Result<LandOutcome, LandError>> {
         submit_batch_inner(RegistryRef::Static(self), requests)
+    }
+
+    fn lane_exec_lock(&self, key: &LaneKey) -> Arc<Mutex<()>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            inner
+                .lane_exec_locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Verifies, gates through [`crate::engine::land_proposals::decide_land`], and
+    /// atomically CAS-lands a resolved conflict proposal tree onto `target_branch`.
+    ///
+    /// Executes strictly under the per-branch lane lock and an [`ObjectQuarantine`],
+    /// never mutating the user's working tree or `.git/index`. Only advances
+    /// `refs/gitpulse/green/<target_branch>` on a full-suite scratch verification pass,
+    /// and drops the parked proposal ref only after CAS publication succeeds.
+    pub fn land_resolved_proposal(
+        &self,
+        req: ResolvedProposalLandRequest,
+    ) -> Result<ResolvedProposalLandOutcome, LandError> {
+        use crate::engine::land_proposals::{
+            branch_proposal_hash, decide_land, is_full_lowercase_oid, read_proposal_by_ref,
+            validate_proposal_ref, validate_trailer_value, LandDecisionInput,
+        };
+
+        if self.is_closed() {
+            return Err(LandError::Failed {
+                message: "land queue is closed".into(),
+            });
+        }
+        if req
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(LandError::Canceled);
+        }
+
+        let target_branch = req
+            .target_branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&req.target_branch)
+            .to_string();
+        let expected_branch_hash =
+            branch_proposal_hash(&target_branch).map_err(|e| LandError::InvalidArgument {
+                message: e.into_message(),
+            })?;
+        validate_proposal_ref(&req.proposal_ref).map_err(|e| LandError::InvalidArgument {
+            message: e.into_message(),
+        })?;
+        if !is_full_lowercase_oid(&req.tree_oid) {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "resolved tree OID must be full lowercase hex, got {:?}",
+                    req.tree_oid
+                ),
+            });
+        }
+        if !is_full_lowercase_oid(&req.expected_target_tip_oid) {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "expected_target_tip_oid must be full lowercase hex, got {:?}",
+                    req.expected_target_tip_oid
+                ),
+            });
+        }
+        let resolver =
+            validate_trailer_value(&req.resolver).map_err(|e| LandError::InvalidArgument {
+                message: format!("invalid Resolver trailer: {}", e.into_message()),
+            })?;
+        let requested_by =
+            validate_trailer_value(&req.requested_by).map_err(|e| LandError::InvalidArgument {
+                message: format!("invalid Requested-By trailer: {}", e.into_message()),
+            })?;
+
+        refuse_partial_clone(&req.repo).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+
+        let key = lane_key(&req.repo, &target_branch);
+        let exec_lock = self.lane_exec_lock(&key);
+        let _lane_guard = exec_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let mut ticket_req =
+            LandRequest::new(&req.repo, &target_branch, &target_branch, &req.tree_oid);
+        ticket_req.branch_wide_ticket = true;
+        ticket_req.cancel = req.cancel.clone();
+        let ticket_guard = acquire_single_ticket(&req.repo, &key, &ticket_req)?;
+
+        let pkg = read_proposal_by_ref(&req.repo, &req.proposal_ref)
+            .map_err(|e| LandError::Failed {
+                message: e.into_message(),
+            })?
+            .ok_or_else(|| LandError::InvalidArgument {
+                message: format!("proposal ref {} does not exist", req.proposal_ref),
+            })?;
+
+        if pkg.summary.branch_hash != expected_branch_hash {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "proposal ref {} belongs to branch hash {}, which does not match target branch {} ({expected_branch_hash})",
+                    req.proposal_ref, pkg.summary.branch_hash, target_branch
+                ),
+            });
+        }
+
+        if let Some(ref expected_proposal_oid) = req.expected_proposal_commit_oid {
+            if pkg.summary.proposal_commit_oid != *expected_proposal_oid {
+                return Err(LandError::CasExhausted {
+                    message: format!(
+                        "proposal ref {} moved from {expected_proposal_oid} to {}",
+                        req.proposal_ref, pkg.summary.proposal_commit_oid
+                    ),
+                });
+            }
+        }
+
+        let actual_tip = read_target_tip(&req.repo, &target_branch)?;
+        if actual_tip != req.expected_target_tip_oid {
+            return Err(LandError::CasExhausted {
+                message: format!(
+                    "target branch {target_branch} moved from {} to {actual_tip}",
+                    req.expected_target_tip_oid
+                ),
+            });
+        }
+
+        // Fast-fail non-verification decide_land blockers (held files, unresolved files,
+        // missing answer) before spawning a scratch checkout.
+        let pre_decision = decide_land(&LandDecisionInput {
+            answer: Some(&req.answer),
+            candidate_tree_oid: &req.tree_oid,
+            verified_tree_oid: Some(&req.tree_oid),
+            verify_required: true,
+        });
+        if !pre_decision.allowed {
+            return Err(LandError::Rejected {
+                message: pre_decision
+                    .reason_message()
+                    .unwrap_or_else(|| "decide_land blocked resolved proposal".to_string()),
+            });
+        }
+
+        let subject = req
+            .commit_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Merge resolved conflict proposal for {target_branch}"));
+        let message = format!("{subject}\n\nResolver: {resolver}\nRequested-By: {requested_by}");
+
+        let mut quarantine = QuarantineSession::open(&req.repo, Instant::now() + DEFAULT_TIMEOUT)?;
+        if !quarantine.commit_exists(&pkg.summary.source_commit_oid)? {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "proposal source commit {} does not exist",
+                    pkg.summary.source_commit_oid
+                ),
+            });
+        }
+        let resolved_tree_check = quarantine.tree_of(&req.tree_oid)?;
+        if resolved_tree_check != req.tree_oid {
+            return Err(LandError::InvalidArgument {
+                message: format!(
+                    "resolved tree OID {} resolved to unexpected tree {resolved_tree_check}",
+                    req.tree_oid
+                ),
+            });
+        }
+        let candidate_commit_oid = quarantine.commit_tree(
+            &req.tree_oid,
+            &actual_tip,
+            Some(&pkg.summary.source_commit_oid),
+            &message,
+        )?;
+        quarantine.pack_and_migrate()?;
+        drop(quarantine);
+
+        // Fail-closed scratch verification on the quarantined merge commit.
+        let policy = self
+            .config
+            .resolve_verification_policy(&req.repo, &target_branch);
+        let manifest = match policy {
+            ScratchVerificationPolicy::RequireFullSuite => {
+                crate::ci_local::PreResolvedTestManifest::full_suite(format!(
+                    "branch `{target_branch}` policy requires full suite"
+                ))
+            }
+            ScratchVerificationPolicy::AcceptNarrowed
+            | ScratchVerificationPolicy::PromoteToFullSuite => {
+                pre_resolve_affected_manifest(&req.repo, &actual_tip, &candidate_commit_oid)
+            }
+        };
+        let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
+        let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+        let mut verifier = |scratch: &Path, candidate: &str| {
+            let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
+            verify_outcome = Some(outcome);
+            Ok(())
+        };
+        let report =
+            verify_candidate_in_scratch(&req.repo, &candidate_commit_oid, &mut verifier, &mut gate)
+                .map_err(map_integrate_failure)?;
+
+        if !report.verified {
+            return Err(LandError::Rejected {
+                message: "scratch verification did not verify the candidate commit".into(),
+            });
+        }
+
+        let verified_tree_run = git_captured(
+            &req.repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{candidate_commit_oid}^{{tree}}"),
+            ],
+        )
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?
+        .require_complete("git rev-parse")
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        if !verified_tree_run.success {
+            return Err(LandError::Failed {
+                message: format!(
+                    "failed to resolve verified tree for {candidate_commit_oid}: {}",
+                    String::from_utf8_lossy(&verified_tree_run.stderr).trim()
+                ),
+            });
+        }
+        let verified_tree_oid = String::from_utf8_lossy(&verified_tree_run.stdout)
+            .trim()
+            .to_string();
+
+        let decision = decide_land(&LandDecisionInput {
+            answer: Some(&req.answer),
+            candidate_tree_oid: &req.tree_oid,
+            verified_tree_oid: Some(&verified_tree_oid),
+            verify_required: true,
+        });
+        if !decision.allowed {
+            return Err(LandError::Rejected {
+                message: decision
+                    .reason_message()
+                    .unwrap_or_else(|| "decide_land blocked resolved proposal".to_string()),
+            });
+        }
+
+        let green_ref_advanced =
+            matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed));
+        let verified_tip = green_ref_advanced.then_some(candidate_commit_oid.as_str());
+        let mut scratch_note = scratch_report_note(report);
+        if matches!(verify_outcome, Some(ScratchVerifyOutcome::NarrowedPassed)) {
+            scratch_note = join_notes(
+                scratch_note,
+                Some(format!(
+                    "narrowed verification passed (passed-affected); refs/gitpulse/green/{target_branch} not advanced (full suite required for green ref)"
+                )),
+            );
+        }
+
+        let identities = [(
+            pkg.summary.source_commit_oid.clone(),
+            candidate_commit_oid.clone(),
+        )];
+        let publish = self.publish_attempt(
+            &req.repo,
+            &target_branch,
+            &actual_tip,
+            &candidate_commit_oid,
+            &identities,
+            1,
+            verified_tip,
+            true,
+        );
+        drop(ticket_guard);
+
+        match publish {
+            PublishOutcome::Applied {
+                checkout_advanced,
+                checkout_note,
+                green_ref_note,
+            } => {
+                let proposal_dropped = drop_proposal_best_effort(
+                    &req.repo,
+                    &target_branch,
+                    &pkg.summary.source_commit_oid,
+                );
+                Ok(ResolvedProposalLandOutcome {
+                    proposal_ref: pkg.summary.ref_name,
+                    target_branch,
+                    source_commit_oid: pkg.summary.source_commit_oid,
+                    tree_oid: req.tree_oid,
+                    verified_tree_oid,
+                    landed_oid: candidate_commit_oid,
+                    green_ref_advanced,
+                    green_ref_note: join_notes(green_ref_note, scratch_note),
+                    checkout_advanced,
+                    checkout_note,
+                    proposal_dropped,
+                    proposes: decision.proposes,
+                })
+            }
+            PublishOutcome::LostCas(msg) => Err(LandError::CasExhausted { message: msg }),
+            PublishOutcome::Rejected(msg) => Err(LandError::Rejected { message: msg }),
+            PublishOutcome::Failed(err) => Err(err),
+        }
     }
 
     pub fn close(&self) {
@@ -901,6 +1262,10 @@ impl LandQueueRegistry {
         if batch.is_empty() {
             return;
         }
+        let exec_lock = self.lane_exec_lock(key);
+        let _lane_guard = exec_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
         let mut remaining: Vec<usize> = (0..batch_size).collect();
@@ -2160,17 +2525,20 @@ fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
         .map_err(CommandError::plain)
 }
 
-fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str) {
+fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str) -> bool {
     if !crate::engine::land_proposals::is_full_lowercase_oid(source_oid) {
-        return;
+        return false;
     }
-    if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid)
-    {
-        log::warn!(
-            target: "land_queue",
-            "failed to drop proposal ref for {target_branch}/{source_oid}: {}",
-            err.message()
-        );
+    match crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid) {
+        Ok(dropped) => dropped,
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to drop proposal ref for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            false
+        }
     }
 }
 
@@ -5186,6 +5554,282 @@ main = "require_full_suite"
         assert_eq!(
             override_cfg.resolve_verification_policy(repo, "main"),
             ScratchVerificationPolicy::PromoteToFullSuite
+        );
+    }
+
+    fn setup_conflict_proposal_fixture(
+        repo: &Path,
+    ) -> (
+        String,
+        String,
+        crate::engine::land_proposals::ProposalSummary,
+        crate::diff::conflict_session::ResolvedProposalTree,
+    ) {
+        use crate::diff::conflict_session::{
+            build_resolved_proposal_tree, BuildProposalTreeRequest, ProposalFileResolution,
+            ProposalResolutionChoice,
+        };
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        std::fs::write(repo.join("shared.txt"), "line1\nbase\nline3\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "base shared"]);
+        let base_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let feat_oid = make_branch_commit(
+            repo,
+            "feat/proposal",
+            "shared.txt",
+            "line1\ntheirs\nline3\n",
+            &base_oid,
+        );
+        std::fs::write(repo.join("shared.txt"), "line1\nours\nline3\n").unwrap();
+        git(repo, &["add", "shared.txt"]);
+        git(repo, &["commit", "-m", "main shared"]);
+        let main_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let summary = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"line1\nmerged-by-proposal\nline3\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+
+        let built = build_resolved_proposal_tree(
+            repo.to_str().unwrap(),
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: Some(main_oid.clone()),
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "shared.txt".to_string(),
+                    revision: None,
+                    choice: ProposalResolutionChoice::AcceptProposal,
+                }],
+            },
+        )
+        .expect("build_resolved_proposal_tree");
+
+        (main_oid, feat_oid, summary, built)
+    }
+
+    #[test]
+    fn resolved_proposal_passes_scratch_and_decide_land_advances_branch_and_green_ref_and_drops_proposal(
+    ) {
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer};
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|scratch, _candidate| {
+                let content = std::fs::read_to_string(scratch.join("shared.txt"))
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(content, "line1\nmerged-by-proposal\nline3\n");
+                Ok(())
+            }),
+        );
+
+        let answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                .collect(),
+        };
+
+        let outcome = registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect("resolved proposal must land");
+
+        assert!(outcome.green_ref_advanced);
+        assert!(outcome.proposal_dropped);
+        assert!(outcome.proposes);
+        assert_eq!(outcome.verified_tree_oid, built.tree_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            outcome.landed_oid
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome.landed_oid
+        );
+        let proposal_check =
+            git_captured(repo, &["rev-parse", "--verify", &summary.ref_name]).unwrap();
+        assert!(
+            !proposal_check.success,
+            "proposal ref must be removed after CAS land"
+        );
+        let parents = git(repo, &["show", "-s", "--format=%P", &outcome.landed_oid]);
+        assert_eq!(parents, format!("{main_oid} {feat_oid}"));
+        let body = git(repo, &["show", "-s", "--format=%B", &outcome.landed_oid]);
+        assert!(body.contains("Resolver: test-model"), "{body}");
+        assert!(body.contains("Requested-By: tester"), "{body}");
+    }
+
+    #[test]
+    fn resolved_proposal_blocks_on_failing_scratch_held_verdict_or_moved_tip() {
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer, ResolutionOrigin};
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, _feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+
+        // 1. Failing scratch check blocks landing and leaves all refs unchanged.
+        let failing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Err("unit test suite failed".to_string())),
+        );
+        let ok_answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                .collect(),
+        };
+        let fail_err = failing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: ok_answer.clone(),
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("failing scratch check must block landing");
+        assert!(
+            fail_err.to_string().contains("unit test suite failed"),
+            "{fail_err}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), main_oid);
+        assert!(
+            !git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git_captured(repo, &["rev-parse", "--verify", &summary.ref_name])
+                .unwrap()
+                .success
+        );
+
+        // 2. Held file verdict blocks landing even when scratch verifier passes.
+        let passing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        );
+        let held_answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| {
+                    FileResolutionVerdict::held(
+                        k,
+                        ResolutionOrigin::Model,
+                        "dual-model disagreement",
+                    )
+                })
+                .collect(),
+        };
+        let held_err = passing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: held_answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("held file verdict must block landing");
+        assert!(
+            held_err.to_string().contains("dual-model disagreement"),
+            "{held_err}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), main_oid);
+        assert!(
+            !git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git_captured(repo, &["rev-parse", "--verify", &summary.ref_name])
+                .unwrap()
+                .success
+        );
+
+        // 3. Moved target tip blocks landing with CAS drift and leaves refs unchanged.
+        std::fs::write(repo.join("unrelated.txt"), "advanced\n").unwrap();
+        git(repo, &["add", "unrelated.txt"]);
+        git(repo, &["commit", "-m", "advance main"]);
+        let moved_main_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(moved_main_oid, main_oid);
+
+        let cas_err = passing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: ok_answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("moved target tip must block landing");
+        assert!(cas_err.to_string().contains("moved from"), "{cas_err}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), moved_main_oid);
+        assert!(
+            !git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"])
+                .unwrap()
+                .success
+        );
+        assert!(
+            git_captured(repo, &["rev-parse", "--verify", &summary.ref_name])
+                .unwrap()
+                .success
         );
     }
 }
