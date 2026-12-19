@@ -66,16 +66,16 @@
       ]);
       campaigns = nextCampaigns;
       races = nextRaces;
-      const matrixEntries = await Promise.allSettled(
-        nextRaces.map(async (r) => [r.id, await compareBestOfNRace(r.id)] as const),
-      );
-      const nextMatrices: Record<string, ComparisonMatrix> = {};
-      for (const entry of matrixEntries) {
-        if (entry.status === "fulfilled") {
-          nextMatrices[entry.value[0]] = entry.value[1];
+      if (nextRaces.length > 0) {
+        const settled = await Promise.allSettled(nextRaces.map((r) => compareBestOfNRace(r.id)));
+        const nextMatrices: Record<string, ComparisonMatrix> = { ...matrices };
+        for (const result of settled) {
+          if (result.status === "fulfilled") {
+            nextMatrices[result.value.race_id] = result.value;
+          }
         }
+        matrices = nextMatrices;
       }
-      matrices = nextMatrices;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -156,12 +156,6 @@
     try {
       const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
       races = [created, ...races];
-      try {
-        const matrix = await compareBestOfNRace(created.id);
-        matrices = { ...matrices, [created.id]: matrix };
-      } catch {
-        // Matrix will populate on next refresh or Compare click.
-      }
       raceTitle = "";
       racePrompt = "";
       notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
@@ -172,73 +166,67 @@
     }
   }
 
+  function applyMatrixToRaces(matrix: ComparisonMatrix) {
+    const byId = new Map<string, ComparisonRow>(matrix.rows.map((row) => [row.candidate_id, row]));
+    races = races.map((race) => {
+      if (race.id !== matrix.race_id) return race;
+      return {
+        ...race,
+        candidates: race.candidates.map((cand) => {
+          const row = byId.get(cand.id);
+          if (!row) return cand;
+          return {
+            ...cand,
+            status: row.status,
+            ci_passed: row.ci_passed,
+            files_changed: row.files_changed,
+            insertions: row.insertions,
+            deletions: row.deletions,
+            duration_ms: row.duration_ms,
+            cost_usd: row.cost_usd,
+            score: row.score,
+          };
+        }),
+      };
+    });
+  }
+
+  async function handleCompareRace(raceId: string) {
+    comparingRaceId = raceId;
+    error = null;
+    try {
+      const matrix = await compareBestOfNRace(raceId);
+      matrices = { ...matrices, [raceId]: matrix };
+      applyMatrixToRaces(matrix);
+      notice = `Refreshed comparison matrix for "${matrix.title}".`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      comparingRaceId = null;
+    }
+  }
+
   async function handleVerifyCandidate(raceId: string, candidateId: string) {
     verifyingKey = `${raceId}:${candidateId}`;
-    busy = true;
     error = null;
     notice = null;
     try {
       const matrix = await verifyBestOfNCandidate(raceId, candidateId);
       matrices = { ...matrices, [raceId]: matrix };
-      const repo = $currentRepoPath;
-      if (repo) {
-        races = await listBestOfNRaces(repo);
-      }
+      applyMatrixToRaces(matrix);
       const row = matrix.rows.find((r) => r.candidate_id === candidateId);
       notice = row
-        ? `Verified ${row.label}: ${row.ci_summary} (rank #${row.rank}, score ${row.score.toFixed(2)}).`
+        ? `Verified ${row.label}: ${row.ci_summary} (rank #${row.rank}).`
         : `Verified candidate ${candidateId}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       verifyingKey = null;
-      busy = false;
     }
   }
 
-  async function handleCompareRace(raceId: string) {
-    comparingRaceId = raceId;
-    busy = true;
-    error = null;
-    notice = null;
-    try {
-      const matrix = await compareBestOfNRace(raceId);
-      matrices = { ...matrices, [raceId]: matrix };
-      const top = matrix.rows.find((r) => r.candidate_id === matrix.recommended_winner_id);
-      notice = top
-        ? `Updated comparison matrix for "${matrix.title}". Recommended winner: ${top.label} (#1, score ${top.score.toFixed(2)}).`
-        : `Updated comparison matrix for "${matrix.title}".`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      comparingRaceId = null;
-      busy = false;
-    }
-  }
-
-  async function handlePromoteWinner(raceId: string, candidateId: string) {
-    const repo = $currentRepoPath;
-    if (!repo) return;
-    busy = true;
-    error = null;
-    try {
-      const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
-      races = races.map((r) => (r.id === updated.id ? updated : r));
-      try {
-        const matrix = await compareBestOfNRace(updated.id);
-        matrices = { ...matrices, [updated.id]: matrix };
-      } catch {
-        // Keep existing matrix snapshot if compare fails after promotion.
-      }
-      notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busy = false;
-    }
-  }
-
-  function displayRowsForRace(race: BestOfNRaceView, matrix: ComparisonMatrix | undefined): ComparisonRow[] {
+  function displayRows(race: BestOfNRaceView): ComparisonRow[] {
+    const matrix = matrices[race.id];
     if (matrix && matrix.rows.length > 0) {
       return matrix.rows;
     }
@@ -258,19 +246,35 @@
       duration_ms: c.duration_ms,
       cost_usd: c.cost_usd,
       score: c.score,
-      rationale: "",
+      rationale: "Run Compare Matrix or Verify CI to inspect score rationale.",
     }));
   }
 
-  function formatStatusLabel(status: string): string {
-    return status.replace(/_/g, " ");
+  async function handlePromoteWinner(raceId: string, candidateId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    busy = true;
+    error = null;
+    try {
+      const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      races = races.map((r) => (r.id === updated.id ? updated : r));
+      const refreshed = await compareBestOfNRace(raceId).catch(() => null);
+      if (refreshed) {
+        matrices = { ...matrices, [raceId]: refreshed };
+      }
+      notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
   }
 
   function statusTone(status: string): string {
     const s = status.toLowerCase();
-    if (s === "passed" || s === "completed" || s === "done" || s === "winner" || s === "promoted") return "ok";
+    if (s === "passed" || s === "completed" || s === "done" || s === "winner") return "ok";
     if (s === "failed" || s === "error") return "danger";
-    if (s === "running" || s === "in_progress" || s === "verifying" || s === "ready_for_selection") return "accent";
+    if (s === "running" || s === "in_progress") return "accent";
     return "neutral";
   }
 </script>
@@ -457,14 +461,22 @@
       <div class="flex flex-col gap-3">
         {#each races as race (race.id)}
           {@const matrix = matrices[race.id]}
-          {@const rows = displayRowsForRace(race, matrix)}
-          {@const raceEditable = race.status !== "promoted" && race.status !== "cancelled"}
+          {@const rows = displayRows(race)}
+          {@const recommendedRow = matrix?.recommended_winner_id
+            ? rows.find((r) => r.candidate_id === matrix.recommended_winner_id)
+            : null}
           <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="best-of-n-matrix">
             <div class="flex items-center justify-between gap-2 flex-wrap">
-              <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
+              <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5 flex-wrap">
                 <Trophy size={13} class="text-accent" />
                 <span>{race.title}</span>
-                <span class="gp-chip" data-tone={statusTone(race.status)}>{formatStatusLabel(race.status)}</span>
+                <span class="gp-chip" data-tone={statusTone(race.status)}>{race.status}</span>
+                {#if recommendedRow && !race.winner_id}
+                  <span class="gp-chip" data-tone="ok" data-testid="recommended-winner-badge">
+                    <Award size={10} />
+                    <span>Recommended: {recommendedRow.label}</span>
+                  </span>
+                {/if}
               </div>
               <div class="flex items-center gap-2">
                 <span class="text-micro text-textMuted">{race.candidates.length} candidates</span>
@@ -472,25 +484,25 @@
                   type="button"
                   class="gp-btn"
                   data-size="sm"
-                  disabled={busy}
+                  disabled={busy || comparingRaceId === race.id}
                   onclick={() => void handleCompareRace(race.id)}
-                  data-testid="compare-race-btn"
+                  data-testid="compare-matrix-btn"
                 >
-                  <Scale size={11} class={comparingRaceId === race.id ? "animate-pulse" : ""} />
-                  <span>Compare</span>
+                  <Scale size={11} />
+                  <span>{comparingRaceId === race.id ? "Comparing…" : "Compare Matrix"}</span>
                 </button>
               </div>
             </div>
-            {#if matrix}
-              <div class="text-micro text-textMuted flex items-center justify-between gap-2 flex-wrap" data-testid="comparison-matrix-summary">
-                <span>Ranking rule: {matrix.tie_break_rule}</span>
-              </div>
+            {#if matrix?.tie_break_rule}
+              <p class="text-micro text-textMuted" data-testid="matrix-tie-break-rule">
+                Ranking rule: {matrix.tie_break_rule}
+              </p>
             {/if}
             <div class="overflow-x-auto">
               <table class="w-full text-meta border-collapse">
                 <thead>
                   <tr class="text-left text-micro text-textMuted">
-                    <th class="py-1.5 pr-2">Rank</th>
+                    <th class="py-1.5 pr-3">Rank</th>
                     <th class="py-1.5 pr-3">Candidate</th>
                     <th class="py-1.5 pr-3">Verdict</th>
                     <th class="py-1.5 pr-3">Diff</th>
@@ -501,72 +513,86 @@
                   </tr>
                 </thead>
                 <tbody>
-                  {#each rows as row (row.candidate_id)}
-                    {@const isRecommended = matrix?.recommended_winner_id === row.candidate_id && race.winner_id !== row.candidate_id}
-                    {@const isVerifying = verifyingKey === `${race.id}:${row.candidate_id}`}
+                  {#each rows as c (c.candidate_id)}
+                    {@const isVerifying = verifyingKey === `${race.id}:${c.candidate_id}`}
+                    {@const isRecommended = matrix?.recommended_winner_id === c.candidate_id}
+                    {@const isClosed = race.status === "promoted" || race.status === "cancelled"}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
-                      <td class="py-1.5 pr-2 font-mono text-micro text-textMuted">
-                        #{row.rank}
+                      <td class="py-1.5 pr-3 font-mono text-micro">
+                        <span
+                          class="gp-chip"
+                          data-tone={c.rank === 1 && isRecommended ? "ok" : "neutral"}
+                          data-testid="candidate-rank-badge"
+                        >
+                          #{c.rank}
+                        </span>
                       </td>
                       <td class="py-1.5 pr-3">
-                        <div class="font-medium text-textPrimary flex items-center gap-1.5 flex-wrap">
-                          <span>{row.label}</span>
-                          {#if isRecommended}
-                            <span class="gp-chip" data-tone="accent" data-testid="recommended-winner-badge">
-                              <Award size={10} /> Recommended
-                            </span>
+                        <div class="font-medium text-textPrimary flex items-center gap-1.5">
+                          <span>{c.label}</span>
+                          {#if isRecommended && !race.winner_id}
+                            <span class="gp-chip" data-tone="accent">Top pick</span>
                           {/if}
                         </div>
                         <div class="text-micro text-textMuted font-mono flex items-center gap-1">
                           <GitBranch size={10} />
-                          <span>{row.branch} · {row.provider}{row.model ? `/${row.model}` : ""}</span>
+                          <span>{c.branch} · {c.provider}{c.model ? `/${c.model}` : ""}</span>
                         </div>
                       </td>
                       <td class="py-1.5 pr-3">
                         <div class="flex flex-col gap-0.5 items-start">
-                          <span class="gp-chip" data-tone={row.ci_passed === true ? "ok" : row.ci_passed === false ? "danger" : statusTone(row.status)}>
-                            {row.ci_passed === true ? "CI passed" : row.ci_passed === false ? "CI failed" : formatStatusLabel(row.status)}
+                          <span class="gp-chip" data-tone={c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
+                            {c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
                           </span>
-                          <span class="text-micro text-textMuted" data-testid="candidate-ci-summary">{row.ci_summary}</span>
+                          <span class="text-micro text-textMuted" data-testid="candidate-ci-summary">{c.ci_summary}</span>
                         </div>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">
-                        {row.files_changed}f · <span class="text-ok">+{row.insertions}</span> <span class="text-danger">-{row.deletions}</span>
+                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
                       </td>
-                      <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(row.duration_ms)}</td>
-                      <td class="py-1.5 pr-3 font-mono text-micro">${row.cost_usd.toFixed(3)}</td>
-                      <td class="py-1.5 pr-3 font-mono text-micro" title={row.rationale}>{row.score.toFixed(2)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro">
+                        <span
+                          class="underline decoration-dotted cursor-help"
+                          title={c.rationale}
+                          aria-label={`Score ${c.score.toFixed(2)}: ${c.rationale}`}
+                          data-testid="candidate-score-rationale"
+                        >
+                          {c.score.toFixed(2)}
+                        </span>
+                      </td>
                       <td class="py-1.5 text-right">
-                        {#if race.winner_id === row.candidate_id}
-                          <span class="gp-chip" data-tone="ok"><Award size={10} /> Winner</span>
-                        {:else if raceEditable && row.status !== "retired"}
-                          <div class="inline-flex items-center justify-end gap-1.5">
+                        <div class="flex items-center justify-end gap-1.5">
+                          {#if !isClosed}
                             <button
                               type="button"
                               class="gp-btn"
                               data-size="sm"
-                              disabled={busy}
-                              onclick={() => void handleVerifyCandidate(race.id, row.candidate_id)}
+                              disabled={busy || verifyingKey !== null}
+                              onclick={() => void handleVerifyCandidate(race.id, c.candidate_id)}
                               data-testid="verify-candidate-btn"
                             >
-                              <ShieldCheck size={11} class={isVerifying ? "animate-pulse" : ""} />
+                              <ShieldCheck size={11} />
                               <span>{isVerifying ? "Verifying…" : "Verify CI"}</span>
                             </button>
+                          {/if}
+                          {#if race.winner_id === c.candidate_id}
+                            <span class="gp-chip" data-tone="ok"><Award size={10} /> Winner</span>
+                          {:else if !isClosed}
                             <button
                               type="button"
                               class="gp-btn"
                               data-variant="primary"
                               data-size="sm"
-                              disabled={busy}
-                              onclick={() => void handlePromoteWinner(race.id, row.candidate_id)}
+                              disabled={busy || verifyingKey !== null}
+                              onclick={() => void handlePromoteWinner(race.id, c.candidate_id)}
                               data-testid="promote-winner-btn"
                             >
                               Promote Winner
                             </button>
-                          </div>
-                        {:else}
-                          <span class="text-micro text-textMuted">{formatStatusLabel(row.status)}</span>
-                        {/if}
+                          {/if}
+                        </div>
                       </td>
                     </tr>
                   {/each}

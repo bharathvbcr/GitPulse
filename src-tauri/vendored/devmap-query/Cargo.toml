@@ -109,3 +109,9 @@ name = "query_bench"
 required-features = ["parse"]
 
 # Builds its generations from extracted source.
+
+# Not `[lints] workspace = true`: stacked.rs calls platform APIs and its allocation tests install a counting GlobalAlloc, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"

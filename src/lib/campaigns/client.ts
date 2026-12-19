@@ -195,7 +195,9 @@ export function verifyBestOfNCandidate(
 }
 
 export function compareBestOfNRace(raceId: string): Promise<ComparisonMatrix> {
-  return invoke<ComparisonMatrix>("cmd_best_of_n_compare", { raceId });
+  return invoke<ComparisonMatrix>("cmd_best_of_n_compare", {
+    raceId,
+  });
 }
 
 /**
