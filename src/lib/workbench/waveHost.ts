@@ -6,7 +6,7 @@
 
 import { get } from "svelte/store";
 import { withDeadline } from "../async/deadline";
-import { getCollisionRisk } from "../insights/client";
+import { getCollisionRisk, getLaunchPreflight } from "../insights/client";
 import type { CollisionRisk } from "../insights/types";
 import { invoke } from "../ipc/invoke";
 import { checkTasksReadiness } from "./readiness";
@@ -26,7 +26,7 @@ import { startPreparedAttempt } from "./taskTerminal";
 import { getVerification, runVerification } from "./verification";
 import { supportsManaged } from "./vocabulary";
 import { createWavePersister, findActiveWave, type WaveTaskApi } from "./waveStore";
-import { resumeWave, startWave, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
+import { resumeWave, startWave, type CandidatePreflight, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
 import type { TaskSuggestions } from "./client";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -152,6 +152,33 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
         if (signal.aborted) throw cause;
         return { held: [], unreadable: describeError(cause, "wave") };
       }
+    },
+    preflight: async (candidates, signal) => {
+      const results = new Map<string, CandidatePreflight>();
+      for (const candidate of candidates) {
+        if (signal.aborted) throw new Error("The wave was stopped.");
+        try {
+          const verdict = await stoppable(getLaunchPreflight({
+            repoPath: checkout,
+            checkoutPath: checkout,
+            candidateFiles: [...candidate.files],
+            isolateWorktree: true,
+          }), signal);
+          results.set(candidate.id, {
+            blocked: verdict.blocked,
+            reason: verdict.summary,
+            ...(verdict.degraded && !verdict.blocked ? { degraded: verdict.summary } : {}),
+          });
+        } catch (cause) {
+          if (signal.aborted) throw cause;
+          results.set(candidate.id, {
+            blocked: false,
+            reason: "",
+            degraded: `preflight couldn't run (${describeError(cause, "wave")})`,
+          });
+        }
+      }
+      return results;
     },
     readiness: async (ids, signal) => {
       try {

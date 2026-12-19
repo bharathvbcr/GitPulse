@@ -1167,6 +1167,19 @@ tool_args! {
             1,
             128,
         ),
+        claimed_files: Option<Vec<String>> = Spec::bytes_array(
+            "Optional pre-edit file paths this spawned session intends to touch (checked by preflight gate)",
+            64,
+            512,
+        ),
+        claimed_symbols: Option<Vec<String>> = Spec::bytes_array(
+            "Optional symbols this spawned session intends to touch (checked by preflight gate)",
+            64,
+            256,
+        ),
+        force: Option<bool> = Spec::flag(
+            "Override the 3-layer preflight conflict gate when true (default false refuses on conflict)",
+        ),
     }
 }
 
@@ -1595,6 +1608,9 @@ tool_args! {
         ),
         isolate_worktree: Option<bool> = Spec::flag(
             "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
+        ),
+        force: Option<bool> = Spec::flag(
+            "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
         ),
     }
 }
@@ -3699,12 +3715,13 @@ fn build_tools() -> Vec<Value> {
                     "ledger_row_id": { "type": ["string", "null"] },
                     "provider_session_id": { "type": ["string", "null"] },
                     "load_warning": { "type": ["string", "null"] },
-                    "shared_cwd_warning": { "type": ["string", "null"] }
+                    "shared_cwd_warning": { "type": ["string", "null"] },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "preflight": { "type": "object" }
                 },
-                "required": [
-                    "ok", "repo_path", "child_session_id", "launcher",
-                    "cwd", "split", "baseline_seq", "gate_checked", "gate_notice"
-                ]
+                "required": ["ok"]
             }),
             false,
         )),
@@ -4084,6 +4101,11 @@ fn build_tools() -> Vec<Value> {
                     },
                     "warning": { "type": "string" },
                     "warnings": { "type": "array", "items": { "type": "string" } },
+                    "refused": { "type": "boolean" },
+                    "code": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "preflight": { "type": "object" },
+                    "worktree_created": { "type": "boolean" },
                     "claim": {
                         "type": "object",
                         "properties": {
@@ -4141,8 +4163,7 @@ fn build_tools() -> Vec<Value> {
                     }
                 },
                 "required": [
-                    "ok", "task_id", "task_updated", "provider", "to_agent",
-                    "branch", "worktree_path", "run_id", "thread_key", "claim", "claim_conflicts", "message"
+                    "ok", "task_id", "task_updated", "to_agent", "branch"
                 ]
             }),
             false,
@@ -6580,6 +6601,32 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            if !a.force.unwrap_or(false) {
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: repo_path.clone(),
+                    checkout_path: a.cwd.clone().or_else(|| Some(repo_path.clone())),
+                    target_branch: a.worktree_branch.clone(),
+                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
+                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: caller_session_id.clone(),
+                    exclude_run_id: None,
+                    isolate_worktree: a.isolate_worktree.unwrap_or(false)
+                        || a.worktree_branch.is_some(),
+                };
+                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
+                    .map_err(CommandError::into_message)?;
+                if verdict.blocked {
+                    return Ok(json!({
+                        "ok": false,
+                        "refused": true,
+                        "code": "preflight_conflict",
+                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "repo_path": repo_path,
+                        "preflight": verdict,
+                    }));
+                }
+            }
             let has_agent = a.model.is_some()
                 || a.mode.is_some()
                 || a.settings.is_some()
@@ -6997,6 +7044,38 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 claimed_symbols: a.claimed_symbols.as_deref().unwrap_or(&[]),
                 handoff_id: &slug,
             })?;
+
+            // Run the unified 3-layer preflight conflict gate BEFORE creating any
+            // worktree, updating task state to `in_progress`, or registering lane claims.
+            if !a.force.unwrap_or(false) {
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: a.repo_path.clone(),
+                    checkout_path: Some(a.repo_path.clone()),
+                    target_branch: Some(branch.clone()),
+                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
+                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    exclude_agent_id: Some(a.to_agent.clone()),
+                    exclude_session_id: None,
+                    exclude_run_id: None,
+                    isolate_worktree: a.isolate_worktree.unwrap_or(true),
+                };
+                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
+                    .map_err(CommandError::into_message)?;
+                if verdict.blocked {
+                    return Ok(json!({
+                        "ok": false,
+                        "refused": true,
+                        "code": "preflight_conflict",
+                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "task_id": a.task_id,
+                        "to_agent": a.to_agent,
+                        "branch": branch,
+                        "worktree_created": false,
+                        "task_updated": false,
+                        "preflight": verdict,
+                    }));
+                }
+            }
 
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
@@ -18403,6 +18482,91 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn kickoff_agent_and_terminal_spawn_enforce_preflight_conflict_gate() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+
+        // Register an active lane claiming src/main.rs.
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "agent-other",
+            "feat/other",
+            None,
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. waylode_kickoff_agent refuses before creating any worktree when force is false.
+        let kickoff_refused = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker",
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("kickoff preflight refusal returns structured JSON");
+        assert_eq!(kickoff_refused["ok"], false, "{kickoff_refused}");
+        assert_eq!(kickoff_refused["refused"], true, "{kickoff_refused}");
+        assert_eq!(
+            kickoff_refused["code"], "preflight_conflict",
+            "{kickoff_refused}"
+        );
+        assert_eq!(
+            kickoff_refused["preflight"]["blocked"], true,
+            "{kickoff_refused}"
+        );
+        assert!(
+            !repo.path().join(".git").join("worktrees").exists(),
+            "kickoff refusal must not create a worktree"
+        );
+
+        // 2. waylode_terminal_spawn refuses before orchestrate dispatch when force is false.
+        let spawn_refused = handle_tool_call(
+            "waylode_terminal_spawn",
+            &json!({
+                "repo_path": repo_path,
+                "claimed_files": ["src/main.rs"],
+            }),
+        )
+        .expect("terminal_spawn preflight refusal returns structured JSON");
+        assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");
+        assert_eq!(spawn_refused["refused"], true, "{spawn_refused}");
+        assert_eq!(
+            spawn_refused["code"], "preflight_conflict",
+            "{spawn_refused}"
+        );
+        assert_eq!(
+            spawn_refused["preflight"]["blocked"], true,
+            "{spawn_refused}"
+        );
+
+        // 3. waylode_kickoff_agent with force: true bypasses preflight and creates the worktree.
+        let kickoff_forced = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker",
+                "task_id": "task-1",
+                "branch": "feat/new",
+                "claimed_files": ["src/main.rs"],
+                "force": true,
+            }),
+        )
+        .expect("kickoff with force=true proceeds");
+        assert!(
+            kickoff_forced.get("refused").is_none(),
+            "forced kickoff must not be refused: {kickoff_forced}"
+        );
     }
 }
 

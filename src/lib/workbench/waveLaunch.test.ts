@@ -93,13 +93,27 @@ describe("file-scope collisions", () => {
     expect(plan.skipped).toEqual([{ id: "b", title: "Task b", reason: 'its files overlap "Task a" on src/x.ts' }]);
   });
 
-  it("tells a member its file is claimed elsewhere and still launches it: a claim from another run or batch is a notice, not a hold", () => {
+  it("excludes a candidate whose file is claimed elsewhere instead of admitting it to chosen", () => {
     const scopes = new Map([["a", ["a.rs"]], ["b", ["b.rs"]]]);
     const plan = planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }, [{ path: "a.rs", holder: "run X" }]);
-    expect(plan.chosen.map((c) => c.id)).toEqual(["a", "b"]);
-    expect(plan.skipped).toEqual([]);
-    expect(plan.notices).toEqual([{ id: "a", title: "Task a", reason: "a.rs is claimed by run X" }]);
-    expect(plan.notices[0].reason).not.toMatch(/collision/i);
+    expect(plan.chosen.map((c) => c.id)).toEqual(["b"]);
+    expect(plan.skipped).toEqual([{ id: "a", title: "Task a", reason: "a.rs is claimed by run X" }]);
+    expect(plan.notices).toEqual([]);
+  });
+
+  it("excludes candidates blocked by preflight radar verdicts (dirty files, semantic, or ODB conflicts)", () => {
+    const scopes = new Map([["a", ["a.rs"]], ["b", ["b.rs"]], ["c", ["c.rs"]]]);
+    const preflight = new Map([
+      ["a", { blocked: true, reason: "dirty path a.rs in /wt/other" }],
+      ["b", { blocked: false, reason: "" }],
+      ["c", { blocked: true, reason: "semantic caller conflict on src/lib.rs" }],
+    ]);
+    const plan = planBatch([task("a"), task("b"), task("c")], scopes, 3, new Set(), { caseInsensitive: false }, [], undefined, preflight);
+    expect(plan.chosen.map((c) => c.id)).toEqual(["b"]);
+    expect(plan.skipped).toEqual([
+      { id: "a", title: "Task a", reason: "dirty path a.rs in /wt/other" },
+      { id: "c", title: "Task c", reason: "semantic caller conflict on src/lib.rs" },
+    ]);
   });
 
   it("launches an unknown-scope candidate beside an unrelated claim", () => {
