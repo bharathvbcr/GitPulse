@@ -3,7 +3,14 @@ import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
-import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
+import { chordToTauriAccelerator, KEYBINDING_SPECS, resolveKeymap } from "../keyboard/keymap";
+import {
+  canonicalAction,
+  chordToKeyTokens,
+  DEFAULT_KEYS,
+  effectiveScopeMap,
+  keymapStore,
+} from "../stores/keymapStore";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
@@ -744,9 +751,27 @@ export function buildMenuState(
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
   const accelerators: Record<string, string> = {};
+  // Merge file-backed keymapStore overrides with any direct prefs.keymapOverrides
+  // so both live keybindings.json reloads and unit-test fixtures work cleanly.
+  const kbState = keymapStore.getState();
+  const defaultGlobal = effectiveScopeMap(DEFAULT_KEYS, "global", os);
+  const currentGlobal = effectiveScopeMap(kbState.keys, "global", os);
+  const effectiveOverrides: Record<string, string> = { ...(prefs.keymapOverrides ?? {}) };
+  for (const spec of KEYBINDING_SPECS) {
+    if (!spec.nativeMenuId || spec.id in effectiveOverrides) continue;
+    const canonical = canonicalAction(spec.id);
+    const currentChord = Object.entries(currentGlobal).find(([, act]) => canonicalAction(act) === canonical)?.[0];
+    const defaultChord = Object.entries(defaultGlobal).find(([, act]) => canonicalAction(act) === canonical)?.[0];
+    if (currentChord && currentChord !== defaultChord) {
+      const tokens = chordToKeyTokens(currentChord, os);
+      if (tokens.length > 0) {
+        effectiveOverrides[spec.id] = os === "macos" ? tokens.join("") : tokens.join("+");
+      }
+    }
+  }
   // Only overrides the keymap accepts reach the native menu: a refused chord
   // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
+  for (const binding of resolveKeymap(effectiveOverrides, os)) {
     if (!binding.nativeMenuId || !binding.overridden) continue;
     const accel = chordToTauriAccelerator(binding.chord, os);
     if (accel) accelerators[binding.nativeMenuId] = accel;

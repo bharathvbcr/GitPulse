@@ -3,8 +3,10 @@ import { normalizeEditorChoice, type EditorChoice } from "../desktop/editorChoic
 import { notificationRoutingStore, type NotificationRoutingPrefs } from "../notifications/routing";
 import { interfaceStore } from "../stores/interfaceStore";
 import {
+  DEFAULT_KEYS,
   keymapStore,
   sanitizeUserKeysConfig,
+  serializeKeymapStateToFile,
   type KeymapPresetId,
   type UserKeysConfig,
 } from "../stores/keymapStore";
@@ -23,11 +25,7 @@ export interface PortableNotificationConfig {
 export interface PortableWaylodeConfig {
   version: number;
   exportedAt: string;
-  keybindings: {
-    preset: KeymapPresetId;
-    leaderKey: string;
-    keys: UserKeysConfig;
-  };
+  keybindings: UserKeysConfig;
   editor: {
     preferredEditor: EditorChoice;
   };
@@ -52,11 +50,7 @@ export function exportWaylodeConfig(): PortableWaylodeConfig {
   return {
     version: WAYLODE_CONFIG_VERSION,
     exportedAt: new Date().toISOString(),
-    keybindings: {
-      preset: keymap.preset,
-      leaderKey: keymap.leaderKey,
-      keys: keymap.keys,
-    },
+    keybindings: serializeKeymapStateToFile(keymap),
     editor: {
       preferredEditor: iface.preferredEditor,
     },
@@ -92,6 +86,53 @@ function parseRawConfigObject(input: string | unknown): Record<string, unknown> 
   return raw as Record<string, unknown>;
 }
 
+const KEYBINDINGS_SCOPE_KEYS = ["global", "terminal", "tasks", "diff", "views", "leader", "platform"] as const;
+
+function looksLikeKeybindingsFileRoot(obj: Record<string, unknown>): boolean {
+  if ("keybindings" in obj) return false;
+  return (
+    "leader_key" in obj ||
+    "preset" in obj ||
+    KEYBINDINGS_SCOPE_KEYS.some((k) => k in obj)
+  );
+}
+
+function parseKeybindingsSection(kbRaw: Record<string, unknown>): UserKeysConfig {
+  const current = keymapStore.getState();
+  const preset: KeymapPresetId = kbRaw.preset === "vim-triage" ? "vim-triage" : "default";
+  const leaderRaw = typeof kbRaw.leader_key === "string"
+    ? kbRaw.leader_key
+    : typeof kbRaw.leaderKey === "string"
+      ? kbRaw.leaderKey
+      : current.leaderKey;
+  const leader_key = leaderRaw.trim();
+
+  // Support both canonical keybindings.json (scopes at top level) and legacy `{ keys: { ... } }`.
+  const hasTopLevelScopes = KEYBINDINGS_SCOPE_KEYS.some((k) => k in kbRaw);
+  const keysSource: unknown = hasTopLevelScopes
+    ? kbRaw
+    : kbRaw.keys !== undefined
+      ? kbRaw.keys
+      : current.keys;
+  const sanitized: UserKeysConfig = sanitizeUserKeysConfig(keysSource);
+
+  const payload: UserKeysConfig = {
+    version: typeof kbRaw.version === "number" && kbRaw.version >= 1 ? kbRaw.version : DEFAULT_KEYS.version,
+    preset,
+    leader_key,
+    global: sanitized.global,
+    terminal: sanitized.terminal,
+    tasks: sanitized.tasks,
+    diff: sanitized.diff,
+    views: sanitized.views,
+    leader: sanitized.leader,
+  };
+  if (sanitized.platform) {
+    payload.platform = sanitized.platform;
+  }
+  return payload;
+}
+
 /** Parses and validates a JSON string or object into a sanitized `PortableWaylodeConfig`. */
 export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConfig {
   const obj = parseRawConfigObject(input);
@@ -102,11 +143,10 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   const kbRaw =
     obj.keybindings && typeof obj.keybindings === "object" && !Array.isArray(obj.keybindings)
       ? (obj.keybindings as Record<string, unknown>)
-      : {};
-  const preset: KeymapPresetId = kbRaw.preset === "vim-triage" ? "vim-triage" : "default";
-  const leaderKey =
-    typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
-  const keys = kbRaw.keys ? sanitizeUserKeysConfig(kbRaw.keys) : keymapStore.getState().keys;
+      : looksLikeKeybindingsFileRoot(obj)
+        ? obj
+        : {};
+  const keybindings = parseKeybindingsSection(kbRaw);
 
   const editorRaw =
     obj.editor && typeof obj.editor === "object" && !Array.isArray(obj.editor)
@@ -144,7 +184,7 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   return {
     version: typeof obj.version === "number" ? obj.version : WAYLODE_CONFIG_VERSION,
     exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : new Date().toISOString(),
-    keybindings: { preset, leaderKey, keys },
+    keybindings,
     editor: { preferredEditor },
     notifications: { routing },
     terminalRecipes,
@@ -156,15 +196,17 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   const rawObj = parseRawConfigObject(input);
   const parsed = parseWaylodeConfig(rawObj);
 
-  const hasKeybindings = Boolean(rawObj && typeof rawObj === "object" && "keybindings" in rawObj);
+  const hasKeybindings = Boolean(
+    rawObj && typeof rawObj === "object" && ("keybindings" in rawObj || looksLikeKeybindingsFileRoot(rawObj)),
+  );
   const hasEditor = Boolean(rawObj && typeof rawObj === "object" && "editor" in rawObj);
   const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
 
   if (hasKeybindings) {
-    keymapStore.applyPreset(parsed.keybindings.preset);
-    keymapStore.setLeaderKey(parsed.keybindings.leaderKey);
-    keymapStore.applyKeys(parsed.keybindings.keys);
+    keymapStore.applyPreset(parsed.keybindings.preset ?? "default");
+    keymapStore.setLeaderKey(parsed.keybindings.leader_key ?? "Ctrl+Space");
+    keymapStore.applyKeys(parsed.keybindings);
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);

@@ -3,6 +3,12 @@ import type { GlobalSurfaceName } from "../features/catalog";
 import { reconcileDisabled } from "../features/clamp";
 import { get } from "svelte/store";
 import { acceptedKeymapOverrides } from "../keyboard/keymap";
+import {
+  DEFAULT_KEYS,
+  sanitizeUserKeysConfig,
+  type KeymapPresetId,
+  type UserKeysConfig,
+} from "../stores/keymapStore";
 import type { HostOS } from "../platform";
 import { hostPlatform } from "../stores/platformStore";
 import { isAccentId } from "../ui/accents";
@@ -115,7 +121,17 @@ export const PROFILE_ALLOWLIST_KEYS = [
  */
 export const PROFILE_FEATURES_KEY = "disabledFeatures";
 
-const ALLOWLIST_SET: ReadonlySet<string> = new Set([...PROFILE_ALLOWLIST_KEYS, PROFILE_FEATURES_KEY]);
+/**
+ * Optional portable keybindings.json payload carried in a profile document.
+ * Validated against the unified keybindings.json schema alongside legacy `keymapOverrides`.
+ */
+export const PROFILE_KEYBINDINGS_KEY = "keybindings";
+
+const ALLOWLIST_SET: ReadonlySet<string> = new Set([
+  ...PROFILE_ALLOWLIST_KEYS,
+  PROFILE_FEATURES_KEY,
+  PROFILE_KEYBINDINGS_KEY,
+]);
 const SURFACE_IDS: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
 
 export interface ProfileDocument {
@@ -153,6 +169,8 @@ export interface ProfileImportValidation {
    * applies it through the feature store.
    */
   readonly disabledFeatures: readonly string[] | null;
+  /** Validated portable keybindings.json payload when present in the profile. */
+  readonly keybindings?: UserKeysConfig | null;
   readonly skippedFields: readonly string[];
   readonly errors: readonly string[];
 }
@@ -190,6 +208,7 @@ export function validateProfileImport(
   const patch: { -readonly [K in keyof InterfacePrefs]?: InterfacePrefs[K] } = {};
   const skippedFields: string[] = [];
   let disabledFeatures: string[] | null = null;
+  let keybindings: UserKeysConfig | null = null;
 
   for (const [key, val] of Object.entries(rawSettings as Record<string, unknown>)) {
     if (!ALLOWLIST_SET.has(key)) {
@@ -287,6 +306,33 @@ export function validateProfileImport(
         if (val === 2 || val === 4 || val === 8) patch.tabWidth = val;
         else skippedFields.push(key);
         break;
+      case PROFILE_KEYBINDINGS_KEY: {
+        if (!val || typeof val !== "object" || Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
+        const rec = val as Record<string, unknown>;
+        const preset: KeymapPresetId = rec.preset === "vim-triage" ? "vim-triage" : "default";
+        const leaderRaw = typeof rec.leader_key === "string"
+          ? rec.leader_key
+          : typeof rec.leaderKey === "string"
+            ? rec.leaderKey
+            : "Ctrl+Space";
+        const sanitized = sanitizeUserKeysConfig(rec.keys ?? rec);
+        keybindings = {
+          version: typeof rec.version === "number" && rec.version >= 1 ? rec.version : DEFAULT_KEYS.version,
+          preset,
+          leader_key: leaderRaw.trim(),
+          global: sanitized.global,
+          terminal: sanitized.terminal,
+          tasks: sanitized.tasks,
+          diff: sanitized.diff,
+          views: sanitized.views,
+          leader: sanitized.leader,
+          ...(sanitized.platform ? { platform: sanitized.platform } : {}),
+        };
+        break;
+      }
       case "keymapOverrides":
         if (val && typeof val === "object" && !Array.isArray(val)) {
           const clean: Record<string, string> = {};
@@ -359,7 +405,7 @@ export function validateProfileImport(
       patch.hiddenSections = patch.hiddenSections.filter((key) => !off.has(`section:${key}`));
     }
   }
-  return { ok: true, name, patch, disabledFeatures, skippedFields, errors: [] };
+  return { ok: true, name, patch, disabledFeatures, keybindings, skippedFields, errors: [] };
 }
 
 export function buildSavedProfile(

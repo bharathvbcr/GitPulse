@@ -8,6 +8,7 @@ import { sessionActivity, type SessionActivity } from "../terminal/sessionActivi
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { featureStore } from "../features/featureStore";
 import { hostPlatform } from "../stores/platformStore";
+import { keymapStore } from "../stores/keymapStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
 import { expandedStacks } from "../repos/stackState";
@@ -230,6 +231,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     terminalSessions.subscribe((value) => { records = value; publish(); }),
     featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
     hostPlatform.subscribe((value) => { os = value.os; publish(); }),
+    keymapStore.subscribe(() => publish()),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),

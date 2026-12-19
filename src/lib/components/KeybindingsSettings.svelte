@@ -14,10 +14,13 @@
     KEY_ACTION_CATALOG,
     canonicalAction,
     chordToKeyTokens,
+    effectiveScopeMap,
     eventToConfigChord,
+    isEscapeHatchEvent,
     keymapStore,
     type KeymapPresetId,
   } from "../stores/keymapStore";
+  import { validateKeybindingsJson } from "../keyboard/keybindingsBridge";
   import {
     exportWaylodeConfig,
     importWaylodeConfig,
@@ -36,6 +39,7 @@
   type EditableScope = "global" | "diff" | "terminal" | "tasks" | "leader";
   let activeScope = $state<EditableScope>("global");
   let recordingAction = $state<string | null>(null);
+  let recordError = $state<string | null>(null);
 
   let exportCopied = $state(false);
   let importJsonText = $state("");
@@ -43,11 +47,11 @@
   let importError = $state<string | null>(null);
 
   const PRESET_OPTIONS: readonly { value: KeymapPresetId; label: string; title: string }[] = [
-    { value: "default", label: "Default", title: "Standard Waylode keymap with Wave-1 triage chords" },
-    { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks, gd definition, Space leader)" },
+    { value: "default", label: "Default", title: "Standard Waylode keymap with full Git and triage chords" },
+    { value: "vim-triage", label: "Vim Triage", title: "Opt-in Vim triage preset (j/k hunks and graph, gd definition, Space leader)" },
   ];
 
-  const SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
+  const ALL_SCOPE_OPTIONS: readonly { value: EditableScope; label: string }[] = [
     { value: "global", label: "Global" },
     { value: "diff", label: "Diff" },
     { value: "terminal", label: "Terminal" },
@@ -55,11 +59,17 @@
     { value: "leader", label: "Leader" },
   ];
 
-  const conflicts = $derived(keymapStore.conflicts(isMacOS()));
+  const currentPlatformId = $derived(
+    $hostPlatform.os === "macos" || $hostPlatform.os === "windows" || $hostPlatform.os === "linux"
+      ? $hostPlatform.os
+      : isMacOS()
+        ? "macos"
+        : "linux",
+  );
 
-  const scopedActions = $derived.by(() => {
-    const scopeMap = $keymapStore.keys[activeScope] ?? {};
-    const catalogForScope = KEY_ACTION_CATALOG.filter((a) => a.scope === activeScope);
+  function actionsForScope(scope: EditableScope) {
+    const scopeMap = effectiveScopeMap($keymapStore.keys, scope, currentPlatformId);
+    const catalogForScope = KEY_ACTION_CATALOG.filter((a) => a.scope === scope);
     const seen = new Set(catalogForScope.map((a) => a.id));
     const extras = Object.values(scopeMap)
       .map((raw) => canonicalAction(raw))
@@ -67,7 +77,7 @@
       .map((id) => ({
         id,
         label: id,
-        scope: activeScope,
+        scope,
         description: "Custom binding",
       }));
 
@@ -76,13 +86,31 @@
         Object.entries(scopeMap).find(([, act]) => canonicalAction(act) === entry.id)?.[0] ?? null;
       return { ...entry, boundChord };
     });
-  });
+  }
+
+  const visibleScopeOptions = $derived(
+    ALL_SCOPE_OPTIONS.filter((sc) => actionsForScope(sc.value).length > 0),
+  );
+
+  const effectiveActiveScope = $derived<EditableScope>(
+    visibleScopeOptions.some((sc) => sc.value === activeScope)
+      ? activeScope
+      : (visibleScopeOptions[0]?.value ?? "global"),
+  );
+
+  const conflicts = $derived(keymapStore.conflicts(isMacOS(), $hostPlatform.os));
+  const scopedActions = $derived(actionsForScope(effectiveActiveScope));
 
   function handleRecordKeydown(event: KeyboardEvent, scope: EditableScope, actionId: string) {
     event.preventDefault();
     event.stopPropagation();
+    recordError = null;
     if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      return;
+    }
+    if (isEscapeHatchEvent(event)) {
+      recordError = "Ctrl+Alt+Shift+Escape is reserved as the recovery escape hatch.";
       return;
     }
     if (scope === "leader") {
@@ -117,11 +145,27 @@
     URL.revokeObjectURL(url);
   }
 
-  function handleApplyImport() {
+  async function handleApplyImport() {
     importStatus = null;
     importError = null;
     try {
-      const summary = importWaylodeConfig(importJsonText);
+      const trimmed = importJsonText.trim();
+      // Validate standalone keybindings.json documents through the backend validator.
+      const parsedPeek = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        parsedPeek &&
+        typeof parsedPeek === "object" &&
+        !Array.isArray(parsedPeek) &&
+        !("keybindings" in parsedPeek) &&
+        ("global" in parsedPeek || "diff" in parsedPeek || "leader" in parsedPeek)
+      ) {
+        const check = await validateKeybindingsJson(trimmed);
+        if (!check.valid) {
+          importError = check.errors.join(" ");
+          return;
+        }
+      }
+      const summary = importWaylodeConfig(trimmed);
       const parts: string[] = [];
       if (summary.appliedKeybindings) parts.push("keybindings");
       if (summary.appliedEditor) parts.push("editor");
@@ -140,7 +184,7 @@
     const file = input.files?.[0];
     if (!file) return;
     importJsonText = await file.text();
-    handleApplyImport();
+    await handleApplyImport();
     input.value = "";
   }
 </script>
@@ -187,6 +231,35 @@
         </label>
       </div>
 
+      {#if $keymapStore.errors.length > 0}
+        <div class="gp-notice" data-tone="danger" role="alert" data-testid="keybindings-file-errors">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro flex-1 space-y-1">
+            <div class="font-semibold">Keybindings file has errors — active bindings are frozen until fixed or reset.</div>
+            {#each $keymapStore.errors as err, idx (`${err.file}:${idx}`)}
+              <div class="font-mono break-words">{err.file}: {err.message}</div>
+            {/each}
+          </div>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            data-testid="keybindings-reset-file"
+            onclick={() => keymapStore.resetToDefaults({ force: true })}
+          >
+            <RotateCcw size={11} />
+            <span>Reset file to defaults</span>
+          </button>
+        </div>
+      {/if}
+
+      {#if recordError}
+        <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
+          <AlertTriangle size={13} class="shrink-0" />
+          <div class="text-micro">{recordError}</div>
+        </div>
+      {/if}
+
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
           <AlertTriangle size={13} class="shrink-0" />
@@ -200,16 +273,17 @@
       {/if}
 
       <div class="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Keybinding scopes">
-        {#each SCOPE_OPTIONS as sc (sc.value)}
+        {#each visibleScopeOptions as sc (sc.value)}
           <button
             type="button"
             role="tab"
-            aria-selected={activeScope === sc.value}
-            class="gp-btn {activeScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
+            aria-selected={effectiveActiveScope === sc.value}
+            class="gp-btn {effectiveActiveScope === sc.value ? 'text-accent bg-accent/15 border-accent/35 font-semibold' : 'text-textMuted'}"
             data-size="sm"
             onclick={() => {
               activeScope = sc.value;
               recordingAction = null;
+              recordError = null;
             }}
           >
             {sc.label}
@@ -234,7 +308,7 @@
                   value="Press keys… (Esc cancels)"
                   class="gp-field w-44 text-center font-mono text-micro text-accent"
                   data-testid="keybindings-record-input"
-                  onkeydown={(e) => handleRecordKeydown(e, activeScope, entry.id)}
+                  onkeydown={(e) => handleRecordKeydown(e, effectiveActiveScope, entry.id)}
                   onblur={() => (recordingAction = null)}
                 />
               {:else}
@@ -243,7 +317,10 @@
                   class="gp-btn font-mono"
                   data-size="sm"
                   data-testid="keybindings-rebind-{entry.id}"
-                  onclick={() => (recordingAction = entry.id)}
+                  onclick={() => {
+                    recordError = null;
+                    recordingAction = entry.id;
+                  }}
                 >
                   {#if tokens.length > 0}
                     <span class="inline-flex items-center gap-0.5">
@@ -262,7 +339,7 @@
                   class="gp-btn text-textMuted"
                   data-variant="ghost"
                   data-size="sm"
-                  onclick={() => keymapStore.unbindAction(activeScope, entry.id)}
+                  onclick={() => keymapStore.unbindAction(effectiveActiveScope, entry.id)}
                 >
                   Unbind
                 </button>
@@ -322,7 +399,7 @@
           data-size="sm"
           disabled={!importJsonText.trim()}
           data-testid="config-import-apply"
-          onclick={handleApplyImport}
+          onclick={() => void handleApplyImport()}
         >
           <Upload size={11} />
           <span>Import JSON</span>
