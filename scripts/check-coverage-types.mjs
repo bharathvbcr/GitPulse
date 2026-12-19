@@ -289,6 +289,24 @@ export const CONTRACTS = Object.freeze([
   // here would replay every waiting agent as asking nothing.
   { label: "session-attention-standing", rustPath: rust("alerts", "mod.rs"), tsPath: ts("terminal", "sessionActivity.ts"), structs: ["StandingAttention"] },
   { label: "session-alert-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "sessionAlertsStore.ts"), structs: ["SessionAlertSettings"] },
+  { label: "lappi", rustPath: rust("lappi", "mod.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiView"] },
+  { label: "lappi-settings", rustPath: rust("tool_config.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["LappiSettings"] },
+  { label: "lappi-store", rustPath: rust("lappi", "record.rs"), tsPath: ts("stores", "lappiStore.ts"), structs: ["StoreStatus"] },
+  {
+    label: "lappi-pr-triage",
+    rustPath: rust("lappi", "pr_triage.rs"),
+    tsPath: ts("stores", "lappiStore.ts"),
+    structs: [
+      "PrTriageDiffFile",
+      "PrTriageDiffScope",
+      "PrTriageCollisionItem",
+      "PrTriageCollisionSummary",
+      "PrTriageImpactItem",
+      "PrTriageImpactSummary",
+      "PrTriageAdvisor",
+      "PrTriageReport",
+    ],
+  },
   // Host load (`sysload`). Health reads these to say how much memory agents
   // use and whether the sampler is alive; a renamed field would read as
   // undefined, and an undefined footprint or tick count renders as nothing at
