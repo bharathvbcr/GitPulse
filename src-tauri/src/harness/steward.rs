@@ -5430,6 +5430,7 @@ mod tests {
                     message_agents: Some(true),
                     slow_critical: Some(false),
                     clean_critical: Some(false),
+                    ..Default::default()
                 },
             );
         }

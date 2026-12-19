@@ -57,7 +57,6 @@ pub struct ToolPaths {
 /// `terminal_command::apply_permission_mode` refuses the expansion without
 /// one, so a frontend that forgot to ask cannot produce a bypassed session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct AgentDefaults {
     /// Default permission mode per agent CLI, keyed by launcher name
     /// (`claude`, `codex`, `grok`, `agy`).
@@ -130,6 +129,9 @@ pub struct AgentDefaults {
     /// at runtime. Absent means the launcher's `models` entry, unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One launcher's model settings. Every field is optional and absent means
@@ -137,7 +139,6 @@ pub struct AgentDefaults {
 /// `terminal_command::model_fields`, and a field it does not take is refused
 /// at save rather than silently left out of the launch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     /// The model: an alias (`opus`, `opusplan`, `sonnet[1m]`), a full id, or
     /// for Antigravity a slug from `agy models`.
@@ -153,6 +154,9 @@ pub struct ModelChoice {
     /// The model Claude Code's server-side advisor tool consults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ModelChoice {
@@ -350,6 +354,9 @@ impl LaunchPurpose {
 pub struct StoredAgentPermissions {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub permission: std::collections::BTreeMap<String, String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `agent_launch` on disk: the agent settings added after v1.3.5.
@@ -504,7 +511,6 @@ pub struct OnboardingState {
 /// single implementation of that rule, and a contract test drives the store to
 /// prove the two still agree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct SessionAlertSettings {
     /// Whether a terminal session may raise an OS notification at all.
     pub enabled: bool,
@@ -524,6 +530,9 @@ pub struct SessionAlertSettings {
     pub hook_bridge: bool,
     pub quiet_start: Option<u16>,
     pub quiet_end: Option<u16>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for SessionAlertSettings {
@@ -536,6 +545,7 @@ impl Default for SessionAlertSettings {
             hook_bridge: true,
             quiet_start: None,
             quiet_end: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -591,6 +601,20 @@ impl SessionAlertSettings {
         field(object, "hook_bridge", &mut settings.hook_bridge);
         field(object, "quiet_start", &mut settings.quiet_start);
         field(object, "quiet_end", &mut settings.quiet_end);
+        for (key, value) in object {
+            if !matches!(
+                key.as_str(),
+                "enabled"
+                    | "sound"
+                    | "shell_bell"
+                    | "configure_agents"
+                    | "hook_bridge"
+                    | "quiet_start"
+                    | "quiet_end"
+            ) {
+                settings.extra.insert(key.clone(), value.clone());
+            }
+        }
         if settings.validate().is_err() {
             log::warn!(
                 target: "tool_config",
@@ -617,7 +641,6 @@ where
 /// and nothing recorded is ever sent anywhere. `LAPPI_COLLECT=0` in the
 /// environment forces recording off whatever this says (`crate::lappi`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct LappiSettings {
     /// "Ask Lappi on ambiguous commit types".
     #[serde(default)]
@@ -628,6 +651,9 @@ pub struct LappiSettings {
     /// "Record Lappi caller data (local only)".
     #[serde(default)]
     pub record_caller_data: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LappiSettings {
@@ -655,13 +681,15 @@ where
 /// Off by default so generated commit messages stay trailer-free unless the
 /// user explicitly enables `Assisted-by:` trailers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct CommitTrailerSettings {
     /// When true, append a verified `Assisted-by:` trailer to generated commit
     /// messages while continuing to strip unverified `Co-Authored-By:` and
     /// `Signed-Off-By:` lines.
     #[serde(default)]
     pub assisted_by: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl CommitTrailerSettings {
@@ -1556,7 +1584,6 @@ where
 /// the next tick. Off still publishes — a heartbeat with no readings — so
 /// "switched off" never reads as "no sampler".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct HostLoadSettings {
     /// What the governor decides on besides pressure: swap, load, disk and
     /// the rest (`sysload::thresholds`). Carried over IPC with the switches
@@ -1605,6 +1632,9 @@ pub struct HostLoadSettings {
     /// `host_load_supervisor_terminate`, like `supervisor`.
     #[serde(default)]
     pub supervisor_terminate: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_default_hook_mode(mode: &HostLoadHookMode) -> bool {
@@ -1627,6 +1657,7 @@ impl Default for HostLoadSettings {
             idle: HostLoadIdle::default(),
             supervisor: SupervisorMode::default(),
             supervisor_terminate: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1649,20 +1680,23 @@ impl HostLoadSettings {
     /// Whether the two switches are at their defaults: what decides whether
     /// the `host_load` block is written. The thresholds are stored apart.
     pub fn switches_default(&self) -> bool {
-        self.enabled && self.govern_launches
+        self.enabled && self.govern_launches && self.extra.is_empty()
     }
 }
 
-/// Writes only the two switches into the `host_load` block.
+/// Writes the two switches plus any preserved unknown keys into the `host_load` block.
 fn write_host_load<S>(settings: &HostLoadSettings, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    use serde::ser::SerializeStruct;
-    let mut block = serializer.serialize_struct("HostLoadSettings", 2)?;
-    block.serialize_field("enabled", &settings.enabled)?;
-    block.serialize_field("govern_launches", &settings.govern_launches)?;
-    block.end()
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(2 + settings.extra.len()))?;
+    map.serialize_entry("enabled", &settings.enabled)?;
+    map.serialize_entry("govern_launches", &settings.govern_launches)?;
+    for (k, v) in &settings.extra {
+        map.serialize_entry(k, v)?;
+    }
+    map.end()
 }
 
 /// Reads `host_load_thresholds` one input at a time
@@ -1730,10 +1764,12 @@ where
 /// off, and says so in the log. No UI sets it yet; write the key by hand:
 /// `{ "turn_checkpoints": { "enabled": true } }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl TurnCheckpointSettings {
@@ -1766,12 +1802,14 @@ where
 /// [`review_gate_enabled`] an error, and the gate refuses an attempt merge it
 /// cannot place rather than waving it through on a setting it could not read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ReviewGateSettings {
     #[serde(default)]
     pub default_on: bool,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, bool>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// Set when the stored block could not be read. The block is kept as it
     /// was (`raw`) and written back unchanged, so saving an unrelated setting
     /// cannot replace a setting nobody could read with "off".
@@ -1972,15 +2010,17 @@ pub struct FeaturesView {
 /// on, and a block this cannot read is read as off: posting is the side that
 /// writes to someone else's service, so an unreadable setting never enables it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct VerifyStatusSettings {
     #[serde(default)]
     pub repositories: std::collections::BTreeSet<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl VerifyStatusSettings {
     pub fn is_default(&self) -> bool {
-        self.repositories.is_empty()
+        self.repositories.is_empty() && self.extra.is_empty()
     }
 }
 
@@ -2042,7 +2082,6 @@ fn steward_default_retention_days() -> u32 {
 /// repository share one policy. `None` on any field inherits the host-wide
 /// setting in [`ManviStewardSettings`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct RepoStewardOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -2052,6 +2091,9 @@ pub struct RepoStewardOverride {
     pub slow_critical: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_critical: Option<bool>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RepoStewardOverride {
@@ -2060,6 +2102,7 @@ impl RepoStewardOverride {
             && self.message_agents.is_none()
             && self.slow_critical.is_none()
             && self.clean_critical.is_none()
+            && self.extra.is_empty()
     }
 }
 
@@ -2086,7 +2129,6 @@ pub struct EffectiveStewardPolicy {
 /// invocations when pressure is critical, and reclaims producer-verified
 /// leftover build caches when storage is critically low.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ManviStewardSettings {
     #[serde(default = "steward_default_true")]
     pub enabled: bool,
@@ -2102,6 +2144,9 @@ pub struct ManviStewardSettings {
     pub clean_retention_days: u32,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, RepoStewardOverride>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ManviStewardSettings {
@@ -2114,6 +2159,7 @@ impl Default for ManviStewardSettings {
             clean_critical: false,
             clean_retention_days: STEWARD_DEFAULT_RETENTION_DAYS,
             repositories: std::collections::BTreeMap::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -2249,6 +2295,14 @@ impl ManviStewardSettings {
                         field(entry_obj, "message_agents", &mut over.message_agents);
                         field(entry_obj, "slow_critical", &mut over.slow_critical);
                         field(entry_obj, "clean_critical", &mut over.clean_critical);
+                        for (k, v) in entry_obj {
+                            if !matches!(
+                                k.as_str(),
+                                "enabled" | "message_agents" | "slow_critical" | "clean_critical"
+                            ) {
+                                over.extra.insert(k.clone(), v.clone());
+                            }
+                        }
                         settings.repositories.insert(repo_key.clone(), over);
                     }
                 }
@@ -2257,6 +2311,20 @@ impl ManviStewardSettings {
                     "ignoring non-object manvi_steward.repositories"
                 ),
                 None => {}
+            }
+        }
+        for (k, v) in object {
+            if !matches!(
+                k.as_str(),
+                "enabled"
+                    | "interval_secs"
+                    | "message_agents"
+                    | "slow_critical"
+                    | "clean_critical"
+                    | "clean_retention_days"
+                    | "repositories"
+            ) {
+                settings.extra.insert(k.clone(), v.clone());
             }
         }
         settings.sanitized()
@@ -4213,6 +4281,7 @@ pub fn agent_defaults() -> AgentDefaults {
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
+        extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
     retain_valid_models("commit_models", &mut defaults.commit_models);
@@ -4273,8 +4342,14 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         None => None,
     };
     update(|cfg| {
+        let preserved_extra = if next.extra.is_empty() {
+            std::mem::take(&mut cfg.agent_defaults.extra)
+        } else {
+            next.extra
+        };
         cfg.agent_defaults = StoredAgentPermissions {
             permission: next.permission,
+            extra: preserved_extra,
         };
         cfg.agent_launch = StoredAgentLaunch {
             max_live_runs: next.max_live_runs,
@@ -4847,7 +4922,6 @@ pub enum CustomLauncherMode {
 /// Allows power users to register OpenCode, Gemini CLI, Goose, Cursor Agent,
 /// or custom harnesses without recompiling Waylode.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomLauncherProfile {
     pub id: String,
     pub label: String,
@@ -4860,6 +4934,9 @@ pub struct CustomLauncherProfile {
     pub mode: CustomLauncherMode,
     #[serde(default, alias = "readyPattern")]
     pub ready_pattern: Option<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 const RESERVED_LAUNCHER_IDS: &[&str] = &["claude", "manvi", "codex", "grok", "agy", "shell"];
@@ -5034,6 +5111,7 @@ impl CustomLauncherProfile {
             env,
             mode: self.mode,
             ready_pattern,
+            extra: self.extra.clone(),
         })
     }
 }
@@ -5271,6 +5349,7 @@ mod tests {
                 ask_on_ambiguous_commit_type: true,
                 ask_on_pr_triage: false,
                 record_caller_data: false,
+                ..Default::default()
             })
             .unwrap();
             invalidate_cache();
@@ -5375,6 +5454,7 @@ mod tests {
                 ask_on_ambiguous_commit_type: true,
                 ask_on_pr_triage: false,
                 record_caller_data: false,
+                ..Default::default()
             })
             .unwrap();
             invalidate_cache();
@@ -7064,6 +7144,7 @@ mod model_setting_tests {
                     effort: Some("xhigh".into()),
                     fallback: Some(vec!["sonnet".into(), "haiku".into()]),
                     advisor: Some("fable".into()),
+                    ..Default::default()
                 },
             );
             defaults.models.insert(
@@ -7453,6 +7534,7 @@ mod model_setting_tests {
                 clean_critical: false,
                 clean_retention_days: 14,
                 repositories: std::collections::BTreeMap::new(),
+                ..Default::default()
             })
             .unwrap();
             let updated = set_manvi_steward_repo_override(
@@ -7462,6 +7544,7 @@ mod model_setting_tests {
                     message_agents: Some(false),
                     slow_critical: None,
                     clean_critical: Some(true),
+                    ..Default::default()
                 }),
             )
             .unwrap();
@@ -8071,6 +8154,7 @@ mod model_setting_tests {
                     .collect(),
                 mode: CustomLauncherMode::Acp,
                 ready_pattern: Some(r"^ready>".into()),
+                extra: serde_json::Map::new(),
             };
             let gemini = CustomLauncherProfile {
                 id: "gemini-cli".into(),
@@ -8080,6 +8164,7 @@ mod model_setting_tests {
                 env: Default::default(),
                 mode: CustomLauncherMode::Acp,
                 ready_pattern: None,
+                extra: serde_json::Map::new(),
             };
             let saved = set_custom_launchers(vec![opencode.clone(), gemini.clone()])
                 .expect("valid custom launchers should save");
@@ -8517,6 +8602,179 @@ mod model_setting_tests {
                 "max_merge_pairs": 512
             }))
         );
+    }
+
+    #[test]
+    fn nested_config_structs_round_trip_unknown_keys_and_keep_strict_validation() {
+        // 1. Direct round-trip of AgentDefaults + ModelChoice + CustomLauncherProfile with unknown keys.
+        let ad: AgentDefaults = serde_json::from_value(serde_json::json!({
+            "permission": { "claude": "plan" },
+            "models": {
+                "claude": { "model": "opus", "future_model_flag": true }
+            },
+            "future_agent_defaults_key": "keep-me"
+        }))
+        .expect("AgentDefaults should accept unknown keys");
+        let ad_val = serde_json::to_value(&ad).unwrap();
+        assert_eq!(ad_val["permission"]["claude"], "plan");
+        assert_eq!(ad_val["future_agent_defaults_key"], "keep-me");
+        assert_eq!(ad_val["models"]["claude"]["model"], "opus");
+        assert_eq!(ad_val["models"]["claude"]["future_model_flag"], true);
+
+        let launcher: CustomLauncherProfile = serde_json::from_value(serde_json::json!({
+            "id": "my-cli",
+            "label": "My CLI",
+            "binary": "my-cli",
+            "future_launcher_key": 42
+        }))
+        .expect("CustomLauncherProfile should accept unknown keys");
+        let validated_launcher = launcher.validated().expect("valid launcher");
+        let launcher_val = serde_json::to_value(&validated_launcher).unwrap();
+        assert_eq!(launcher_val["future_launcher_key"], 42);
+
+        // Strict validation of known fields still fails cleanly.
+        assert!(CustomLauncherProfile {
+            id: "claude".into(),
+            label: "Bad".into(),
+            binary: "claude".into(),
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            mode: CustomLauncherMode::Terminal,
+            ready_pattern: None,
+            extra: serde_json::Map::new(),
+        }
+        .validated()
+        .is_err());
+
+        // 2. Full tools.json round-trip across all persisted nested structs.
+        let raw_tools = serde_json::json!({
+            "version": 1,
+            "agent_defaults": {
+                "permission": { "claude": "plan" },
+                "future_agent_perm": "v2"
+            },
+            "agent_launch": {
+                "models": {
+                    "claude": { "model": "sonnet", "future_model_opt": "fast" }
+                }
+            },
+            "session_alerts": {
+                "enabled": false,
+                "sound": true,
+                "shell_bell": false,
+                "configure_agents": true,
+                "hook_bridge": true,
+                "future_alert_channel": "slack"
+            },
+            "lappi": {
+                "ask_on_ambiguous_commit_type": true,
+                "future_lappi_opt": 7
+            },
+            "commit_trailers": {
+                "assisted_by": true,
+                "future_trailer_style": "compact"
+            },
+            "host_load": {
+                "enabled": false,
+                "govern_launches": true,
+                "future_load_knob": "adaptive"
+            },
+            "turn_checkpoints": {
+                "enabled": true,
+                "future_checkpoint_mode": "delta"
+            },
+            "review_gate": {
+                "default_on": true,
+                "future_gate_policy": "strict"
+            },
+            "verify_status": {
+                "repositories": ["/tmp/repo-a"],
+                "future_verify_badge": true
+            },
+            "manvi_steward": {
+                "enabled": false,
+                "interval_secs": 300,
+                "repositories": {
+                    "/tmp/repo-a": {
+                        "enabled": true,
+                        "future_repo_steward": "quiet"
+                    }
+                },
+                "future_steward_flag": "beta"
+            },
+            "custom_launchers": [{
+                "id": "opencode",
+                "label": "OpenCode",
+                "binary": "opencode",
+                "future_launcher_meta": "keep"
+            }]
+        });
+
+        let cfg = parse_config(&raw_tools.to_string()).expect("parse_config");
+        assert!(!cfg.review_gate.unreadable);
+        let round_tripped = serde_json::to_value(&cfg).unwrap();
+
+        assert_eq!(
+            round_tripped["agent_defaults"]["permission"]["claude"],
+            "plan"
+        );
+        assert_eq!(round_tripped["agent_defaults"]["future_agent_perm"], "v2");
+        assert_eq!(
+            round_tripped["agent_launch"]["models"]["claude"]["model"],
+            "sonnet"
+        );
+        assert_eq!(
+            round_tripped["agent_launch"]["models"]["claude"]["future_model_opt"],
+            "fast"
+        );
+        assert_eq!(round_tripped["session_alerts"]["enabled"], false);
+        assert_eq!(round_tripped["session_alerts"]["sound"], true);
+        assert_eq!(
+            round_tripped["session_alerts"]["future_alert_channel"],
+            "slack"
+        );
+        assert_eq!(round_tripped["lappi"]["ask_on_ambiguous_commit_type"], true);
+        assert_eq!(round_tripped["lappi"]["future_lappi_opt"], 7);
+        assert_eq!(round_tripped["commit_trailers"]["assisted_by"], true);
+        assert_eq!(
+            round_tripped["commit_trailers"]["future_trailer_style"],
+            "compact"
+        );
+        assert_eq!(round_tripped["host_load"]["enabled"], false);
+        assert_eq!(round_tripped["host_load"]["future_load_knob"], "adaptive");
+        assert_eq!(round_tripped["turn_checkpoints"]["enabled"], true);
+        assert_eq!(
+            round_tripped["turn_checkpoints"]["future_checkpoint_mode"],
+            "delta"
+        );
+        assert_eq!(round_tripped["review_gate"]["default_on"], true);
+        assert_eq!(round_tripped["review_gate"]["future_gate_policy"], "strict");
+        assert_eq!(
+            round_tripped["verify_status"]["repositories"][0],
+            "/tmp/repo-a"
+        );
+        assert_eq!(round_tripped["verify_status"]["future_verify_badge"], true);
+        assert_eq!(round_tripped["manvi_steward"]["enabled"], false);
+        assert_eq!(
+            round_tripped["manvi_steward"]["future_steward_flag"],
+            "beta"
+        );
+        assert_eq!(
+            round_tripped["manvi_steward"]["repositories"]["/tmp/repo-a"]["future_repo_steward"],
+            "quiet"
+        );
+        assert_eq!(
+            round_tripped["custom_launchers"][0]["future_launcher_meta"],
+            "keep"
+        );
+
+        // Strict validation on SessionAlertSettings known fields still rejects invalid quiet hours.
+        let bad_alerts = SessionAlertSettings {
+            quiet_start: Some(1500),
+            quiet_end: Some(100),
+            ..SessionAlertSettings::default()
+        };
+        assert!(bad_alerts.validate().is_err());
     }
 }
 

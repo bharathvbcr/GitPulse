@@ -236,13 +236,13 @@
         "[dev-dependencies]"
       ],
       "rewrites": [
-        "package.version = \"0.2.5\"",
+        "package.version = \"0.2.6\"",
         "package.license = \"MIT OR Apache-2.0\"",
         "dependencies.rusqlite from the workspace",
         "inlined [lints] from the workspace"
       ],
       "files": {
-        "Cargo.toml": "f9d431f0df685b11c19ebbbfc317cb3541a414ab9e19e6d3120948301e6342ff",
+        "Cargo.toml": "4b5b96b37a40047a9efa821151f95375698ae035854913a1e68fe969caf467d5",
         "src/bin/dcstore.rs": "e9e9cb4ffbc1cfbbd3114357860b8a27831df2df3d27412a7dc304472fa95354",
         "src/commit_wire.rs": "895897f5a2f3146bd70a43197ac78891bb50c22f56727403b0a9bf7c3aa6f3d6",
         "src/json.rs": "1592c71d3accb24200c55ac4294d0c832fc0e7b87ab669f71baae7c932489176",

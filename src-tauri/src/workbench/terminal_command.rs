@@ -3195,6 +3195,7 @@ mod model_tests {
             effort: s("high"),
             fallback: Some(vec!["sonnet".into(), "haiku".into()]),
             advisor: s("fable"),
+            ..Default::default()
         }
     }
 
@@ -3792,6 +3793,7 @@ mod model_tests {
                     .contains(&"fallback")
                     .then(|| vec!["probe-fallback".to_owned()]),
                 advisor: fields.contains(&"advisor").then(|| "opus".to_owned()),
+                ..Default::default()
             };
             super::check(
                 &program,
