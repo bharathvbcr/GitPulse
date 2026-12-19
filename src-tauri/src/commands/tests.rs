@@ -188,6 +188,92 @@ fn discard_is_never_shed_under_memory_pressure() {
     );
 }
 
+#[test]
+fn restore_file_from_commit_is_never_shed_under_memory_pressure() {
+    use crate::sysload::{GovernorInput, Level};
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    std::fs::write(dir.path().join("README.md"), "# edited\n").unwrap();
+    let _pressed = crate::sysload::inject_governor(GovernorInput::test_pressure(Level::Critical));
+    let result = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
+        root.clone(),
+        head,
+        "README.md".to_string(),
+        Some(false),
+    ));
+    assert!(
+        result.is_ok(),
+        "restore from commit was refused under pressure: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n",
+        "the file was restored from the commit"
+    );
+}
+
+#[test]
+fn restore_file_from_commit_rejects_invalid_inputs_at_ipc_boundary() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let bad_oid = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
+        root.clone(),
+        "--source=HEAD".to_string(),
+        "README.md".to_string(),
+        Some(false),
+    ));
+    assert!(bad_oid.is_err(), "invalid oid must be rejected");
+
+    let bad_path = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
+        root,
+        head,
+        "../outside.txt".to_string(),
+        Some(false),
+    ));
+    assert!(bad_path.is_err(), "escaping path must be rejected");
+}
+
+#[test]
+fn restore_file_from_commit_latency_ten_runs() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let mut samples_ms: Vec<f64> = Vec::with_capacity(10);
+    for i in 0..10 {
+        std::fs::write(dir.path().join("README.md"), format!("# dirty {i}\n")).unwrap();
+        let start = std::time::Instant::now();
+        let result = tauri::async_runtime::block_on(cmd_restore_file_from_commit(
+            root.clone(),
+            head.clone(),
+            "README.md".to_string(),
+            Some(false),
+        ));
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(result.is_ok(), "run {i} failed: {:?}", result.err());
+        samples_ms.push(elapsed_ms);
+    }
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let median = (samples_ms[4] + samples_ms[5]) / 2.0;
+    let min = samples_ms[0];
+    let max = samples_ms[9];
+    eprintln!(
+        "cmd_restore_file_from_commit latency (10 runs): median={median:.2}ms min={min:.2}ms max={max:.2}ms"
+    );
+}
+
 /// The frontend retries a read the gate deferred, on its kind. This is the real
 /// command, under real injected pressure, so it also proves the producer's text
 /// reaches the seam unwrapped for the read the app makes most.

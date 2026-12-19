@@ -21,8 +21,13 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    Undo2,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import {
+    createBranchAt,
+    resetKeepTo,
+    restoreFileFromCommitAction,
+  } from "../branches/commitActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -635,30 +640,67 @@
         {/if}
         {#each fileList as f (f.path)}
           {@const parts = formatPathParts(f.path)}
-          <button
-            class="gp-row w-full justify-between text-left text-xs"
-            onclick={() => {
-              if (currentCommitId) repoStore.selectCommitFileDiff(currentCommitId, f.path);
-            }}
-          >
-            <div class="flex items-center gap-2 truncate">
-              <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
-              <span class="truncate font-mono text-meta">
-                {#if parts.dir}
-                  <span class="text-textMuted text-micro">{parts.dir}</span>
+          <div class="group/file flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              class="gp-row flex-1 min-w-0 justify-between text-left text-xs"
+              onclick={() => {
+                if (currentCommitId) repoStore.selectCommitFileDiff(currentCommitId, f.path);
+              }}
+            >
+              <div class="flex items-center gap-2 truncate">
+                <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                <span class="truncate font-mono text-meta">
+                  {#if parts.dir}
+                    <span class="text-textMuted text-micro">{parts.dir}</span>
+                  {/if}
+                  <span class="text-textPrimary font-medium">{parts.name}</span>
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 text-micro font-mono shrink-0">
+                {#if f.additions > 0}
+                  <span class="text-ok flex items-center"><Plus size={10} />{f.additions}</span>
                 {/if}
-                <span class="text-textPrimary font-medium">{parts.name}</span>
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5 text-micro font-mono shrink-0">
-              {#if f.additions > 0}
-                <span class="text-ok flex items-center"><Plus size={10} />{f.additions}</span>
-              {/if}
-              {#if f.deletions > 0}
-                <span class="text-danger flex items-center"><Minus size={10} />{f.deletions}</span>
-              {/if}
-            </div>
-          </button>
+                {#if f.deletions > 0}
+                  <span class="text-danger flex items-center"><Minus size={10} />{f.deletions}</span>
+                {/if}
+              </div>
+            </button>
+            {#if currentCommitId}
+              <div class="flex items-center gap-0.5 shrink-0 opacity-0 group-hover/file:opacity-100 group-focus-within/file:opacity-100 transition-opacity">
+                {#if f.status_code !== "D"}
+                  <button
+                    type="button"
+                    class="gp-btn px-1! py-0.5! text-micro text-textMuted hover:text-textPrimary focus-visible:opacity-100"
+                    data-size="sm"
+                    data-testid="restore-file-at-commit"
+                    aria-label="Restore {f.path} at this commit"
+                    title="Restore file at this commit"
+                    onclick={() => {
+                      if (currentCommitId) void restoreFileFromCommitAction(currentCommitId, f.path, false);
+                    }}
+                  >
+                    <RotateCcw size={11} />
+                  </button>
+                {/if}
+                {#if (details?.parent_ids?.length ?? 0) > 0}
+                  <button
+                    type="button"
+                    class="gp-btn px-1! py-0.5! text-micro text-textMuted hover:text-textPrimary focus-visible:opacity-100"
+                    data-size="sm"
+                    data-testid="restore-file-before-commit"
+                    aria-label="Restore {f.path} before this commit"
+                    title="Restore version before this commit"
+                    onclick={() => {
+                      if (currentCommitId) void restoreFileFromCommitAction(currentCommitId, f.path, true);
+                    }}
+                  >
+                    <Undo2 size={11} />
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
         {/each}
         {#if hiddenFileCount > 0}
           <button

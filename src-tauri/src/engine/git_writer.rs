@@ -4149,6 +4149,79 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
+    /// Builds the exact `git restore` argv for restoring `file_path` from
+    /// `commit_id` (or its first parent `<commit_id>^` when `parent` is true).
+    ///
+    /// Shared by `cmd_restore_file_from_commit` (for command-gate judging) and
+    /// [`Self::restore_file_from_commit`] (for execution) so the judged line
+    /// and the spawned line cannot drift.
+    pub fn restore_file_from_commit_argv(
+        commit_id: &str,
+        file_path: &str,
+        parent: bool,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_oid(commit_id)?;
+        if file_path.is_empty() || file_path.contains('\0') {
+            return Err("Invalid file path".into());
+        }
+        let source = if parent {
+            format!("{commit_id}^")
+        } else {
+            commit_id.to_string()
+        };
+        let spec = format!(":(literal){file_path}");
+        Ok(vec![
+            "git".to_string(),
+            "restore".to_string(),
+            "--source".to_string(),
+            source,
+            "--".to_string(),
+            spec,
+        ])
+    }
+
+    /// Restores a single file's working-tree content from `commit_id` (or from
+    /// `<commit_id>^` when `parent` is true, allowing recovery of files deleted
+    /// in `commit_id`).
+    ///
+    /// Leaves the index untouched unless the user stages the restored file.
+    /// Acquires `worktree_mutation_lock` before `repo_mutation_lock` to respect
+    /// the canonical [`LockTier`] order.
+    pub fn restore_file_from_commit(
+        repo_path: &str,
+        commit_id: &str,
+        file_path: &str,
+        parent: bool,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let _dest = sandbox_join(&repo, file_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if parent {
+            let parent_ref = format!("{commit_id}^");
+            if git_text(&repo, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_err() {
+                let commit_ref = format!("{commit_id}^{{commit}}");
+                if git_text(&repo, &["rev-parse", "--verify", "--quiet", &commit_ref]).is_ok() {
+                    return Err(format!(
+                        "Commit '{commit_id}' is a root commit and has no parent version to restore"
+                    )
+                    .into());
+                }
+                return Err(format!("Cannot resolve parent of commit '{commit_id}'").into());
+            }
+        }
+        let argv = Self::restore_file_from_commit_argv(commit_id, file_path, parent)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Ok(())
+    }
+
     pub fn stash_save(repo_path: &str, message: Option<&str>) -> Result<String, CommandError> {
         Self::stash_save_with(repo_path, message, StashSaveOptions::default())
     }
@@ -8320,6 +8393,145 @@ mod tests {
         assert!(
             !dir.path().join("fresh.txt").exists(),
             "untracked file should be gone"
+        );
+    }
+
+    #[test]
+    fn restore_file_from_commit_restores_modified_file_without_touching_index() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let c1 = write_commit(&dir, "tracked.txt", "v1\n", "v1");
+        let _c2 = write_commit(&dir, "tracked.txt", "v2\n", "v2");
+
+        // Stage an unrelated file so we can verify the index is left untouched.
+        std::fs::write(dir.path().join("staged.txt"), "staged\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "--", "staged.txt"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git add");
+        assert!(out.status.success());
+
+        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false)
+            .expect("restoring tracked.txt from c1 should succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "v1\n",
+            "working-tree content must match c1"
+        );
+        // Verify tracked.txt was NOT staged and staged.txt remains staged.
+        let cached = git_text(dir.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(cached.trim(), "staged.txt");
+    }
+
+    #[test]
+    fn restore_file_from_commit_recovers_deleted_file_from_parent() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let _c1 = write_commit(&dir, "doomed.txt", "precious\n", "add doomed");
+
+        // Delete doomed.txt in c2.
+        let rm = std::process::Command::new("git")
+            .args(["rm", "--", "doomed.txt"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git rm");
+        assert!(rm.status.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "delete doomed",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git commit");
+        assert!(commit.status.success());
+        let c2 = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!dir.path().join("doomed.txt").exists());
+
+        // Restoring at c2 fails because doomed.txt is absent there.
+        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false).is_err());
+
+        // Restoring from c2^ (parent: true) recovers doomed.txt.
+        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true)
+            .expect("restoring deleted file with parent=true should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("doomed.txt")).unwrap(),
+            "precious\n"
+        );
+    }
+
+    #[test]
+    fn restore_file_from_commit_rejects_root_commit_parent_restore() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let root_oid = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true)
+            .expect_err("root commit has no parent");
+        assert!(
+            format!("{err:?}").contains("root commit"),
+            "expected clear root-commit error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn restore_file_from_commit_rejects_invalid_oid_and_escaping_paths() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        for bad_oid in ["", "--source=HEAD", "HEAD;rm -rf /", "not-hex!"] {
+            assert!(
+                GitWriter::restore_file_from_commit_argv(bad_oid, "tracked.txt", false).is_err(),
+                "argv builder must reject invalid oid {bad_oid:?}"
+            );
+            assert!(
+                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false).is_err(),
+                "writer must reject invalid oid {bad_oid:?}"
+            );
+        }
+
+        for bad_path in ["../escape.txt", "/etc/passwd", ".git/config", ""] {
+            assert!(
+                GitWriter::restore_file_from_commit(root, &head, bad_path, false).is_err(),
+                "writer must reject escaping/invalid path {bad_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_file_from_commit_treats_glob_metacharacters_literally() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let c1 = write_commit(&dir, "a.txt", "a-v1\n", "a v1");
+        let _c2 = write_commit(&dir, "a.txt", "a-v2\n", "a v2");
+
+        // A wildcard pathspec must NOT expand to match a.txt.
+        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false);
+        assert!(
+            result.is_err(),
+            "wildcard pathspec must be treated literally and fail when no file named '*.txt' exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "a-v2\n",
+            "a.txt must remain untouched"
         );
     }
 
