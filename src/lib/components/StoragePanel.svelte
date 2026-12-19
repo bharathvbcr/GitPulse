@@ -467,7 +467,7 @@
               <span class="inline-flex items-center gap-1.5">
                 <span class="inline-block h-2 w-2 rounded-sm {segment.class}"></span>
                 {segment.label}
-                <span class="font-mono text-textSecondary">{humanBytes(segment.bytes)}</span>
+                <span class="font-mono text-textMuted">{humanBytes(segment.bytes)}</span>
                 <span>({pctOf(segment.bytes, report.totals.grand_bytes).toFixed(0)}%)</span>
               </span>
             {/each}
@@ -538,7 +538,7 @@
             <tbody>
               <tr class="even:bg-surfaceHover/40">
                 <td class="px-3 py-1.5 text-textPrimary">Packfiles</td>
-                <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.pack_bytes)}</td>
+                <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.pack_bytes)}</td>
                 <td class="px-3 py-1.5 font-mono text-textMuted">{report.git.pack_file_count} pack(s)</td>
               </tr>
               <tr class="even:bg-surfaceHover/40">
@@ -548,43 +548,43 @@
                     <span class="gp-chip ml-1" data-tone="warn" data-kind="label">git gc advised</span>
                   {/if}
                 </td>
-                <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.loose_bytes)}</td>
+                <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.loose_bytes)}</td>
                 <td class="px-3 py-1.5 font-mono text-textMuted">{report.git.loose_object_count} object(s)</td>
               </tr>
               <tr class="even:bg-surfaceHover/40">
                 <td class="px-3 py-1.5 text-textPrimary">Reflogs</td>
-                <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.reflog_bytes)}</td>
+                <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.reflog_bytes)}</td>
                 <td class="px-3 py-1.5 font-mono text-textMuted">grows until expired</td>
               </tr>
               {#if report.git.lfs_bytes > 0}
                 <tr class="even:bg-surfaceHover/40">
                   <td class="px-3 py-1.5 text-textPrimary">Git LFS</td>
-                  <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.lfs_bytes)}</td>
+                  <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.lfs_bytes)}</td>
                   <td></td>
                 </tr>
               {/if}
               {#if report.git.modules_bytes > 0}
                 <tr class="even:bg-surfaceHover/40">
                   <td class="px-3 py-1.5 text-textPrimary">Submodules (.git/modules)</td>
-                  <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.modules_bytes)}</td>
+                  <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.modules_bytes)}</td>
                   <td></td>
                 </tr>
               {/if}
               {#if report.git.worktrees_admin_bytes > 0}
                 <tr class="even:bg-surfaceHover/40">
                   <td class="px-3 py-1.5 text-textPrimary">Linked-worktree admin</td>
-                  <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.worktrees_admin_bytes)}</td>
+                  <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.worktrees_admin_bytes)}</td>
                   <td></td>
                 </tr>
               {/if}
               <tr class="even:bg-surfaceHover/40">
                 <td class="px-3 py-1.5 text-textPrimary">Index</td>
-                <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.index_bytes)}</td>
+                <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.index_bytes)}</td>
                 <td></td>
               </tr>
               <tr class="even:bg-surfaceHover/40">
                 <td class="px-3 py-1.5 text-textPrimary">Other (.git)</td>
-                <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.other_bytes)}</td>
+                <td class="px-3 py-1.5 font-mono text-textMuted">{humanBytes(report.git.other_bytes)}</td>
                 <td class="px-3 py-1.5 font-mono text-textMuted">hooks, info, temp objects</td>
               </tr>
             </tbody>
@@ -597,7 +597,7 @@
             data-testid="commit-graph-hint"
             data-tone={commitGraph.tone}
           >
-            <div class="text-meta font-semibold {commitGraph.tone === 'advice' ? 'text-warn' : 'text-textSecondary'}">
+            <div class="text-meta font-semibold {commitGraph.tone === 'advice' ? 'text-warn' : 'text-textMuted'}">
               {commitGraph.title}
             </div>
             <p class="text-meta text-textMuted">{commitGraph.detail}</p>
@@ -711,7 +711,7 @@
                     style="width: {artifactBar(artifact.bytes).toFixed(1)}%"
                   ></div>
                 </div>
-                <span class="font-mono text-textSecondary w-20 text-right">{humanBytes(artifact.bytes)}</span>
+                <span class="font-mono text-textMuted w-20 text-right">{humanBytes(artifact.bytes)}</span>
                 {#if artifact.checks_unexamined}<span title="Git did not answer whether this directory is ignored or tracked"><AlertTriangle size={12} class="text-warn" /></span>{:else if !artifact.scan_complete}<span title="The walk did not reach the end of this directory, so its size is a floor"><AlertTriangle size={12} class="text-warn" /></span>{:else if artifact.unignored}<span title="Not covered by .gitignore"><AlertTriangle size={12} class="text-warn" /></span>{/if}
                 {#if artifact.tracked_files > 0}
                   <span class="text-micro font-mono text-danger" title="Committed files inside an artifact directory">
@@ -737,7 +737,7 @@
                 {#each previewSlice(report.largest_files, expandedLists.largest, LIST_PREVIEW_ROWS) as file (file.path)}
                   <tr class="even:bg-surfaceHover/40">
                     <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md" data-width-cap="a truncating path cell in a table, wider than a column but not the pane" title={file.path}>{file.path}</td>
-                    <td class="px-3 py-1.5 font-mono text-textSecondary text-right whitespace-nowrap">{humanBytes(file.bytes)}</td>
+                    <td class="px-3 py-1.5 font-mono text-textMuted text-right whitespace-nowrap">{humanBytes(file.bytes)}</td>
                   </tr>
                 {/each}
               </tbody>
@@ -759,8 +759,8 @@
                 {#each previewSlice(report.worktrees, expandedLists.worktrees, LIST_PREVIEW_ROWS) as worktree (worktree.path)}
                   <tr class="even:bg-surfaceHover/40">
                     <td class="px-3 py-1.5 font-mono text-textPrimary truncate" title={worktree.path}>{worktree.name}</td>
-                    <td class="px-3 py-1.5 text-textSecondary">{worktree.branch ?? "detached"}</td>
-                    <td class="px-3 py-1.5 font-mono text-textSecondary text-right whitespace-nowrap">
+                    <td class="px-3 py-1.5 text-textMuted">{worktree.branch ?? "detached"}</td>
+                    <td class="px-3 py-1.5 font-mono text-textMuted text-right whitespace-nowrap">
                       {worktreeSizeText(worktree)}
                     </td>
                   </tr>

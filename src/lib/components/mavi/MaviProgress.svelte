@@ -45,7 +45,7 @@
           {:else}
             <SquareTerminal size={12} class="text-textMuted shrink-0" aria-hidden="true" />
           {/if}
-          <span class="truncate text-textSecondary" title={item.label}>{item.label}</span>
+          <span class="truncate text-textMuted" title={item.label}>{item.label}</span>
           {#if item.since !== null}
             <span class="ml-auto shrink-0 tabular-nums text-textMuted">{elapsed(item.since, now)}</span>
           {/if}

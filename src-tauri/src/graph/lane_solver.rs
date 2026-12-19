@@ -62,6 +62,11 @@ pub struct VisualCommitRow {
     /// existed deserializable.
     #[serde(default)]
     pub is_mainline: bool,
+    /// Present when this row is a coarsened supernode representing multiple
+    /// collapsed commits. Omitted when `None` so uncoarsened rows stay
+    /// byte-for-byte compatible with older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supernode: Option<super::SupernodeMetadata>,
 }
 
 /// The column the mainline is pinned to for the whole window.
@@ -751,6 +756,7 @@ impl LaneSolver {
                 is_merge,
                 is_root,
                 is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                supernode: None,
             });
         }
 

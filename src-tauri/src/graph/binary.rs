@@ -13,7 +13,7 @@
 //!
 //! Compiles in both `gui` and `--no-default-features` headless builds.
 
-use crate::graph::{LaneConnection, RefDecoration, VisualCommitRow};
+use crate::graph::{LaneConnection, RefDecoration, SupernodeMetadata, VisualCommitRow};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -65,6 +65,8 @@ struct MetaTail<'a> {
     mainline_id: Option<&'a str>,
     mainline_name: Option<&'a str>,
     graph_token: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supernodes: Vec<(u32, &'a SupernodeMetadata)>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -83,6 +85,8 @@ struct OwnedMetaTail {
     mainline_name: Option<String>,
     #[serde(default)]
     graph_token: Option<String>,
+    #[serde(default)]
+    supernodes: Vec<(u32, SupernodeMetadata)>,
 }
 
 /// One lane-lifecycle segment replacing per-row `active_lanes` / `active_lane_colors`.
@@ -148,6 +152,7 @@ pub struct DecodedCommitGraph {
     pub override_parent_idx: Vec<u32>,
     pub override_parent_offsets: Vec<u32>,
     pub override_parent_bytes: Vec<u8>,
+    pub supernodes: Vec<(u32, SupernodeMetadata)>,
 }
 
 impl DecodedCommitGraph {
@@ -175,6 +180,11 @@ impl DecodedCommitGraph {
 
         let ids: Vec<String> = (0..n).map(|i| self.row_id(i)).collect::<Result<_, _>>()?;
         let parent_starts = self.parent_starts.as_deref().unwrap_or(&self.conn_starts);
+        let mut supernode_by_row: FxHashMap<usize, SupernodeMetadata> =
+            FxHashMap::with_capacity_and_hasher(self.supernodes.len(), Default::default());
+        for (row_idx, meta) in &self.supernodes {
+            supernode_by_row.insert(*row_idx as usize, meta.clone());
+        }
 
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
@@ -259,6 +269,7 @@ impl DecodedCommitGraph {
                 is_merge: (flags & ROW_FLAG_IS_MERGE) != 0,
                 is_root: (flags & ROW_FLAG_IS_ROOT) != 0,
                 is_mainline: (flags & ROW_FLAG_IS_MAINLINE) != 0,
+                supernode: supernode_by_row.remove(&i),
             });
         }
 
@@ -549,6 +560,11 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         rows.iter().map(|r| r.id.len()).sum()
     };
 
+    let supernodes: Vec<(u32, &SupernodeMetadata)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.supernode.as_ref().map(|meta| (i as u32, meta)))
+        .collect();
     let meta_tail = MetaTail {
         head_id: meta.head_id.as_deref(),
         refs: &meta.refs,
@@ -557,6 +573,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         mainline_id: meta.mainline_id.as_deref(),
         mainline_name: meta.mainline_name.as_deref(),
         graph_token: meta.graph_token.as_deref(),
+        supernodes,
     };
     let meta_json = serde_json::to_vec(&meta_tail).expect("serialize graph metadata tail");
 
@@ -1188,6 +1205,14 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
         OwnedMetaTail::default()
     };
 
+    for &(row_idx, _) in &tail.supernodes {
+        if row_idx as usize >= row_count {
+            return Err(BinaryGraphError::new(format!(
+                "supernode row index out of bounds: {row_idx} >= {row_count}"
+            )));
+        }
+    }
+
     Ok(DecodedCommitGraph {
         meta: GraphPayloadMeta {
             head_id: tail.head_id,
@@ -1230,6 +1255,7 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
         override_parent_idx,
         override_parent_offsets,
         override_parent_bytes,
+        supernodes: tail.supernodes,
     })
 }
 
@@ -1484,5 +1510,42 @@ mod tests {
             on_disk, fixture,
             "Rust binary encoder output drifted from TypeScript wire-parity fixture"
         );
+    }
+
+    #[test]
+    fn roundtrip_preserves_supernode_metadata_and_rejects_oob_index() {
+        let mut rows = LaneSolver::new(12).solve(vec![
+            commit(sha(2), vec![sha(1)], "tip", "Ada"),
+            commit(
+                "span:lin:0123456789abcdef".to_string(),
+                vec![sha(0)],
+                "5 commits",
+                "Ada",
+            ),
+            commit(sha(0), vec![], "root", "Grace"),
+        ]);
+        rows[1].supernode = Some(SupernodeMetadata {
+            span_id: "span:lin:0123456789abcdef".to_string(),
+            commit_count: 5,
+            head_commit_id: sha(10),
+            tail_commit_id: sha(14),
+            kind: crate::graph::SupernodeKind::LinearRun,
+        });
+        let meta = GraphPayloadMeta {
+            head_id: Some(sha(2)),
+            notices: vec!["Coarsened 5 commits into 1 expandable span".to_string()],
+            ..Default::default()
+        };
+
+        let bytes = encode_graph_binary(&rows, &meta);
+        let decoded = decode_graph_binary(&bytes).expect("decode coarsened binary graph");
+        assert_eq!(decoded.supernodes.len(), 1);
+        let materialized = decoded
+            .materialize_rows()
+            .expect("materialize coarsened rows");
+        assert_eq!(materialized, rows);
+        assert!(materialized[0].supernode.is_none());
+        assert_eq!(materialized[1].supernode, rows[1].supernode);
+        assert!(materialized[2].supernode.is_none());
     }
 }

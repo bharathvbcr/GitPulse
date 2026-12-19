@@ -44,10 +44,10 @@ use common::{interleave, Case, Report, Sample};
 use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{
-    assemble_commit_graph, decode_commit_graph_payload, encode_commit_graph_payload,
-    CommitGraphPayload, GraphNotes,
+    assemble_commit_graph_with_coarsening, decode_commit_graph_payload,
+    encode_commit_graph_payload, CommitGraphPayload, GraphNotes,
 };
-use waylode_lib::graph::{decode_graph_binary, RawCommitNode};
+use waylode_lib::graph::{decode_graph_binary, CoarsenMode, CoarsenOptions, RawCommitNode};
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
 
@@ -94,10 +94,14 @@ fn history(count: usize) -> Vec<RawCommitNode> {
     commits
 }
 
-fn assemble_owned(commits: Vec<RawCommitNode>) -> CommitGraphPayload {
+fn assemble_owned(commits: Vec<RawCommitNode>, mode: CoarsenMode) -> CommitGraphPayload {
     let max_commits = commits.len();
     let head_id = commits.first().map(|c| c.id.clone());
-    assemble_commit_graph(
+    let options = CoarsenOptions {
+        mode,
+        ..CoarsenOptions::default()
+    };
+    assemble_commit_graph_with_coarsening(
         commits,
         max_commits,
         &CommitFilter::default(),
@@ -105,11 +109,12 @@ fn assemble_owned(commits: Vec<RawCommitNode>) -> CommitGraphPayload {
         Some("main"),
         head_id,
         GraphNotes::default(),
+        &options,
     )
 }
 
-fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
-    assemble_owned(commits.to_vec())
+fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload {
+    assemble_owned(commits.to_vec(), mode)
 }
 
 fn main() {
@@ -120,12 +125,24 @@ fn main() {
         .iter()
         .map(|(label, count)| (*label, history(*count)))
         .collect();
-    let payloads: Vec<CommitGraphPayload> = fixtures.iter().map(|(_, c)| assemble(c)).collect();
+    let payloads: Vec<CommitGraphPayload> = fixtures
+        .iter()
+        .map(|(_, c)| assemble(c, CoarsenMode::Off))
+        .collect();
     let encoded: Vec<Vec<u8>> = payloads.iter().map(encode_commit_graph_payload).collect();
     // Sanity-check full wire parity once before timing.
     let decoded_check = decode_commit_graph_payload(&encoded[0]).expect("decode parity");
     assert_eq!(decoded_check.rows.len(), payloads[0].rows.len());
 
+    let coarsened_100k_commits = &fixtures[2].1;
+    let coarsened_100k_payload = assemble(coarsened_100k_commits, CoarsenMode::Auto);
+    let coarsened_100k_bytes = encode_commit_graph_payload(&coarsened_100k_payload);
+    let decoded_coarsened_check =
+        decode_commit_graph_payload(&coarsened_100k_bytes).expect("decode coarsened parity");
+    assert_eq!(
+        decoded_coarsened_check.rows.len(),
+        coarsened_100k_payload.rows.len()
+    );
     let unchanged = CommitGraphPayload {
         rows: Vec::new(),
         head_id: fixtures[0].1.first().map(|c| c.id.clone()),
@@ -147,7 +164,7 @@ fn main() {
         cases.push(Case::new(format!("assemble {label}"), move || {
             let owned = commits.to_vec();
             let started = Instant::now();
-            let payload = assemble_owned(owned);
+            let payload = assemble_owned(owned, CoarsenMode::Off);
             let elapsed = started.elapsed();
             let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
             std::hint::black_box(&payload);
@@ -169,6 +186,30 @@ fn main() {
             Sample::default().counter("payload_bytes", bytes.len() as u64)
         }));
     }
+    cases.push(Case::new("assemble 100k coarsened", || {
+        let owned = coarsened_100k_commits.to_vec();
+        let started = Instant::now();
+        let payload = assemble_owned(owned, CoarsenMode::Auto);
+        let elapsed = started.elapsed();
+        let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&payload);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", payload.rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+    cases.push(Case::new("serialize 100k coarsened", || {
+        let out = encode_commit_graph_payload(&coarsened_100k_payload);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", coarsened_100k_payload.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+    }));
+    cases.push(Case::new("decode 100k coarsened", || {
+        let decoded = decode_graph_binary(&coarsened_100k_bytes).expect("decode");
+        std::hint::black_box(&decoded);
+        Sample::default().counter("payload_bytes", coarsened_100k_bytes.len() as u64)
+    }));
     cases.push(Case::new("unchanged payload serialize", || {
         let out = encode_commit_graph_payload(&unchanged);
         std::hint::black_box(&out);

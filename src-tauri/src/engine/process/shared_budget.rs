@@ -73,7 +73,7 @@ const FILE_NAME: &str = "spawn-budget.v2";
 /// the processes they start a private `TMPDIR`, which would silently split
 /// the app and its agents onto separate budgets again.
 pub(super) fn default_path() -> Result<PathBuf, String> {
-    crate::tool_config::default_config_dir()
+    crate::path_layout::runtime_dir()
         .map(|dir| dir.join(FILE_NAME))
         .ok_or_else(|| "no per-user config directory (HOME / APPDATA unset)".to_string())
 }

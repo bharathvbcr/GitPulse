@@ -11,7 +11,11 @@
  * sole owner of lane placement, mainline pinning, and color assignment.
  */
 
-import type { LaneConnection, VisualCommitRow } from "../canvas/GraphRenderer";
+import type {
+  LaneConnection,
+  SupernodeMetadata,
+  VisualCommitRow,
+} from "../canvas/GraphRenderer";
 import type { CommitGraphPayload, RefDecoration } from "../stores/graphStore";
 
 const MAGIC = 0x47425047; // "GPBG" in little-endian
@@ -311,6 +315,7 @@ interface BinaryMetaTail {
   mainline_id?: string | null;
   mainline_name?: string | null;
   graph_token?: string | null;
+  supernodes?: Array<[number, SupernodeMetadata]>;
 }
 
 /**
@@ -502,6 +507,19 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
   const meta: BinaryMetaTail =
     metaJsonLen > 0 ? (JSON.parse(textDecoder.decode(metaBytes)) as BinaryMetaTail) : {};
 
+  let supernodesByRow: Map<number, SupernodeMetadata> | null = null;
+  if (meta.supernodes && meta.supernodes.length > 0) {
+    supernodesByRow = new Map<number, SupernodeMetadata>();
+    for (const [rowIdx, supernode] of meta.supernodes) {
+      if (!Number.isInteger(rowIdx) || rowIdx < 0 || rowIdx >= rowCount) {
+        throw new Error(
+          `GPBG supernode row index out of bounds: ${rowIdx} (rowCount ${rowCount})`,
+        );
+      }
+      supernodesByRow.set(rowIdx, supernode);
+    }
+  }
+
   const laneOfRow = (i: number): number =>
     rowPacked !== null ? rowPacked[i] & 0xffff : rowLaneWide![i];
   const colorOfRow = (i: number): number =>
@@ -684,6 +702,10 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
 
     get is_mainline(): boolean {
       return (flagsOfRow(this._i) & ROW_FLAG_IS_MAINLINE) !== 0;
+    }
+
+    get supernode(): SupernodeMetadata | undefined {
+      return supernodesByRow?.get(this._i);
     }
   }
 
