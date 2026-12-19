@@ -3,7 +3,7 @@ name: merge-train
 description: Verify multiple branches together in one full gate run on an isolated integration worktree. Compares per-test failures against the default branch with failset, re-runs suspected regressions to filter load flakes, and bisects culprits. Produces a verified train branch and report; never lands, pushes, or deletes branches.
 argument-hint: "[<branch1> <branch2> ...]"
 license: MIT
-compatibility: git 2.38+ (merge-tree --write-tree), Go 1.27.4+ (or failset/go.mod version) to build the failset tool, and the repository's own gate toolchain.
+compatibility: git 2.38+ (merge-tree --write-tree), Go 1.27.5+ (or failset/go.mod version) to build the failset tool, and the repository's own gate toolchain.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"

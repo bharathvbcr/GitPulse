@@ -1,0 +1,156 @@
+name: Sync Go Patch Pin
+
+# Fail closed: top-level permissions are read-only. Only the sync job requests
+# write access to open a reviewable pull request (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      go_version:
+        description: "Target Go patch version (e.g. 1.27.6)"
+        required: true
+        type: string
+      devcouncil_commit:
+        description: "Optional DevCouncil commit SHA to advance DEVCOUNCIL_PIN"
+        required: false
+        type: string
+  repository_dispatch:
+    types:
+      - devcouncil-go-pin-bump
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-go-pin:
+    name: Sync Go patch pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Apply Go patch pin update
+        id: sync
+        shell: bash
+        env:
+          INPUT_GO_VERSION: ${{ inputs.go_version || github.event.client_payload.go_version }}
+          INPUT_DEVCOUNCIL_COMMIT: ${{ inputs.devcouncil_commit || github.event.client_payload.commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_GO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'ERROR: invalid Go patch version: %s\n' "$INPUT_GO_VERSION" >&2
+            exit 1
+          fi
+          args=(--go-version "$INPUT_GO_VERSION")
+          if [[ -n "$INPUT_DEVCOUNCIL_COMMIT" ]]; then
+            if [[ ! "$INPUT_DEVCOUNCIL_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              printf 'ERROR: invalid DevCouncil commit SHA: %s\n' "$INPUT_DEVCOUNCIL_COMMIT" >&2
+              exit 1
+            fi
+            args+=(--devcouncil-commit "$INPUT_DEVCOUNCIL_COMMIT")
+          fi
+          summary="$(node scripts/sync-go-pin.mjs "${args[@]}")"
+          printf '%s\n' "$summary"
+          devcouncil_pin="$(awk '/DEVCOUNCIL_PIN:/{print $2; exit}' .github/workflows/ci.yml)"
+          gusset_pin="$(awk '/GUSSET_PIN:/{print $2; exit}' .github/workflows/ci.yml)"
+          {
+            echo "go_version=${INPUT_GO_VERSION}"
+            echo "devcouncil_commit=${INPUT_DEVCOUNCIL_COMMIT}"
+            echo "devcouncil_pin=${devcouncil_pin}"
+            echo "gusset_pin=${gusset_pin}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: ${{ steps.sync.outputs.devcouncil_pin }}
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Checkout Gusset
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ steps.sync.outputs.gusset_pin }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link siblings where go.mod looks
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent="$(dirname "$GITHUB_WORKSPACE")"
+          for name in DevCouncil gusset; do
+            if [[ -e "$parent/$name" || -L "$parent/$name" ]]; then
+              echo "::error::$parent/$name already exists; refusing to replace it"
+              exit 1
+            fi
+            ln -s "$GITHUB_WORKSPACE/third_party/$name" "$parent/$name"
+          done
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - name: Verify Go parity and tests
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          node scripts/check-go-parity.mjs --require-devcouncil
+          cd go
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Open or update Go pin-sync pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GO_VERSION: ${{ steps.sync.outputs.go_version }}
+          DEVCOUNCIL_COMMIT: ${{ steps.sync.outputs.devcouncil_commit }}
+        run: |
+          set -euo pipefail
+          rm -rf third_party/DevCouncil third_party/gusset
+          branch="chore/sync-go-${GO_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add go/go.mod plugins/waylode/skills/merge-train/failset/go.mod Containerfile.linux-test .github/workflows/ci.yml
+          if git diff --cached --quiet; then
+            echo "Go pins already match ${GO_VERSION}; nothing to open."
+            exit 0
+          fi
+          git commit -s -m "chore(toolchain): sync Go patch pin to ${GO_VERSION}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body=$(cat <<EOF
+          Automated Go patch pin sync to **go ${GO_VERSION}**${DEVCOUNCIL_COMMIT:+ (DevCouncil \`${DEVCOUNCIL_COMMIT}\`)}.
+
+          - Updated \`go/go.mod\` and \`plugins/waylode/skills/merge-train/failset/go.mod\` to \`go ${GO_VERSION}\`
+          - Updated \`ARG GO_VERSION\` in \`Containerfile.linux-test\`
+          - Verified cross-repository Go version parity and \`go vet\` / \`go test\` under \`GOTOOLCHAIN=local\`
+          EOF
+          )
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(toolchain): sync Go patch pin to ${GO_VERSION}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(toolchain): sync Go patch pin to ${GO_VERSION}" --body "$body"
+          fi
