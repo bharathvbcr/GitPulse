@@ -680,7 +680,7 @@
         {#if terminated}
           <div class="flex flex-col items-center gap-2" role="alert" data-testid="browser-session-terminated">
             <AlertCircle size={18} class="text-danger" />
-            <span class="text-text">The browser page stopped unexpectedly.</span>
+            <span class="text-textPrimary">The browser page stopped unexpectedly.</span>
             <div class="flex items-center gap-2">
               <button type="button" class="gp-btn" data-size="sm" onclick={() => submit()}>
                 <RotateCw size={12} />

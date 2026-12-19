@@ -187,6 +187,13 @@ export const GATES = [
     covers: ["bun run check:brand-assets"],
   },
   {
+    id: "docs-parity",
+    name: "Stack docs parity check",
+    program: "bun",
+    args: ["run", "check:docs"],
+    covers: ["bun run check:docs"],
+  },
+  {
     id: "edition-parity",
     name: "Edition parity check (Primary)",
     program: "bun",
