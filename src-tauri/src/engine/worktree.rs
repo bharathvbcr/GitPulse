@@ -646,10 +646,11 @@ pub(crate) fn head_branch_from_metadata(checkout: &Path) -> Option<String> {
     Some(branch.to_string())
 }
 
-/// How many worktrees get a dirty-file scan when listing. Worktrees number in
-/// the several dozens under heavy multi-agent use; this cap matches the
-/// snapshot/collision scan ceilings while keeping pathological repos bounded.
-const MAX_DIRTY_SCANS: usize = 128;
+/// How many worktrees get a dirty-file scan when listing by default
+/// (configurable via `fleet_limits.max_dirty_scans`). Matches the
+/// snapshot/collision scan ceilings so 50- and 100-branch fleets scan
+/// completely while keeping pathological repos bounded.
+pub(crate) const MAX_DIRTY_SCANS: usize = 128;
 
 /// Worktrees one listing scans at a time. A full scan is one to three git
 /// children (status; a diff when status found changes; a `rev-list` when the
@@ -2120,6 +2121,15 @@ pub enum ScanDepth {
 
 /// Measures uncommitted line insertions/deletions in a worktree.
 pub fn measure_diff_stat(dir: &Path) -> Option<WorktreeDiffStat> {
+    match crate::engine::gix_diff_stat::measure_diff_stat_inprocess(dir) {
+        Ok(crate::engine::gix_diff_stat::GixShortstat::Measured(stat)) => return Some(stat),
+        Ok(crate::engine::gix_diff_stat::GixShortstat::Unborn) => return None,
+        Ok(crate::engine::gix_diff_stat::GixShortstat::Fallback(_)) => {}
+        Err(err) => {
+            crate::engine::process::note_process_failure(&err);
+            return None;
+        }
+    }
     let stdout = git_text(dir, &["diff", "HEAD", "--shortstat"]).ok()?;
     parse_shortstat(&stdout)
 }
@@ -2229,6 +2239,19 @@ fn batch_divergence(
     }
     let patterns: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
     let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    if let Ok(crate::engine::gix_refs::GixRead::Value(counts_by_ref)) =
+        crate::engine::gix_refs::batch_ahead_behind(repo, base_oid, &patterns, false)
+    {
+        let mut out = HashMap::with_capacity(counts_by_ref.len());
+        for (refname, (ahead, behind)) in counts_by_ref {
+            if let Some(branch) = refname.strip_prefix("refs/heads/") {
+                if branches.contains(&branch) {
+                    out.insert(branch.to_string(), WorktreeDivergence { ahead, behind });
+                }
+            }
+        }
+        return Some(out);
+    }
     let query = crate::engine::git_reader::RefQuery {
         namespaces: &["refs/heads"],
         command: &["for-each-ref"],
@@ -2662,9 +2685,8 @@ fn batch_head_divergence(
     branches: &[&str],
     timeout: Duration,
 ) -> Result<HashMap<String, HeadDivergence>, CommandError> {
-    let format_arg = format!("--format=%(objectname)%00%(ahead-behind:{base_oid})");
     let patterns: Vec<String> = if branches.is_empty() {
-        vec!["refs/heads".to_string()]
+        Vec::new()
     } else {
         let mut seen = std::collections::HashSet::new();
         branches
@@ -2673,10 +2695,34 @@ fn batch_head_divergence(
             .map(|b| format!("refs/heads/{b}"))
             .collect()
     };
-    let mut args: Vec<&str> = Vec::with_capacity(2 + patterns.len());
+    let pattern_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
+    if let Ok(crate::engine::gix_refs::GixRead::Value(counts_by_oid)) =
+        crate::engine::gix_refs::batch_ahead_behind(repo, base_oid, &pattern_refs, true)
+    {
+        let mut out = HashMap::with_capacity(counts_by_oid.len());
+        for (oid, (ahead, behind)) in counts_by_oid {
+            if is_full_oid(&oid) {
+                out.insert(
+                    oid,
+                    HeadDivergence {
+                        ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
+                        behind: u32::try_from(behind).unwrap_or(u32::MAX),
+                    },
+                );
+            }
+        }
+        return Ok(out);
+    }
+    let format_arg = format!("--format=%(objectname)%00%(ahead-behind:{base_oid})");
+    let cli_patterns: Vec<String> = if patterns.is_empty() {
+        vec!["refs/heads".to_string()]
+    } else {
+        patterns
+    };
+    let mut args: Vec<&str> = Vec::with_capacity(2 + cli_patterns.len());
     args.push("for-each-ref");
     args.push(&format_arg);
-    for pat in &patterns {
+    for pat in &cli_patterns {
         args.push(pat.as_str());
     }
     let stdout = git_text_with_timeout(repo, &args, timeout)?;
@@ -2982,6 +3028,8 @@ fn scan_listing(
         .into_iter()
         .filter(|entry| !is_internal_verify_scratch(entry))
         .collect();
+    crate::engine::gix_pool::note_active_worktrees(parsed.len());
+    diff_stamp::note_active_worktrees(parsed.len());
     let member_paths: Vec<&str> = parsed
         .iter()
         .filter(|entry| !entry.is_bare)
@@ -3013,12 +3061,13 @@ fn scan_listing(
             .collect());
     }
 
+    let max_dirty_scans = crate::tool_config::fleet_limits().max_dirty_scans;
     let scan_targets: Vec<usize> = parsed
         .iter()
         .enumerate()
         .filter(|(_, entry)| !entry.is_bare)
         .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .take(max_dirty_scans)
         .collect();
 
     let caller = crate::engine::process::read_cancel::CallerScope::capture();
@@ -3065,7 +3114,7 @@ fn scan_listing(
                 note: Some(if entry.is_bare {
                     "bare entry: no working tree to scan".to_string()
                 } else {
-                    format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit")
+                    format!("not scanned: past the {max_dirty_scans}-worktree scan limit")
                 }),
                 ..WorktreeScan::default()
             });
@@ -3219,12 +3268,13 @@ pub fn scan_dirty(info: &mut WorktreeInfo) {
 /// the deadline. Returns how many were cut off that way, so a caller can say
 /// the pass was cut short instead of inferring it from a clock it read later.
 pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
+    let max_dirty_scans = crate::tool_config::fleet_limits().max_dirty_scans;
     let targets: Vec<usize> = list
         .iter()
         .enumerate()
         .filter(|(_, info)| !info.is_bare)
         .map(|(idx, _)| idx)
-        .take(MAX_DIRTY_SCANS)
+        .take(max_dirty_scans)
         .collect();
     let entries: Vec<ParsedWorktree> = list
         .iter()
@@ -3259,7 +3309,7 @@ pub fn read_dirty(list: &mut [WorktreeInfo], deadline: &ScanDeadline) -> usize {
                 note: Some(if info.is_bare {
                     "bare entry: no working tree to scan".to_string()
                 } else {
-                    format!("not scanned: past the {MAX_DIRTY_SCANS}-worktree scan limit")
+                    format!("not scanned: past the {max_dirty_scans}-worktree scan limit")
                 }),
                 ..WorktreeScan::default()
             },
@@ -3368,6 +3418,18 @@ impl ScanPass {
     }
 }
 
+/// Evicts cached diff_stamp entries across all sibling worktrees sharing
+/// `common_dir` (called on repository trust revocation).
+pub(crate) fn evict_diff_stamps_for_repository(common_dir: &Path) {
+    diff_stamp::evict_repository_family(common_dir);
+}
+
+/// Evicts cached diff_stamp entries for every worktree under `folder` (called
+/// on trusted-folder revocation).
+pub(crate) fn evict_diff_stamps_under_folder(folder: &Path) {
+    diff_stamp::evict_under_folder(folder);
+}
+
 /// `git diff HEAD --shortstat` of a worktree, skipped when everything it is a
 /// function of is provably what it was the last time it ran.
 ///
@@ -3394,7 +3456,7 @@ impl ScanPass {
 ///   a file system without a change time, any platform that is not unix.
 /// - An entry lives [`DIFF_STAMP_TTL`] whatever the stamp says, which bounds
 ///   the inputs no stamp sees (files a config `include`s). Only measured
-///   successes are kept, and at most [`MAX_DIFF_STAMPS`] at once.
+///   successes are kept, and at most [`diff_stamp::effective_capacity`] at once.
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
     #[cfg(unix)]
@@ -3406,9 +3468,26 @@ mod diff_stamp {
     use std::time::{Duration, Instant};
 
     pub(super) const DIFF_STAMP_TTL: Duration = Duration::from_secs(60);
-    pub(super) const MAX_DIFF_STAMPS: usize = 64;
+    pub(super) const DIFF_STAMP_FLOOR: usize = 128;
+    pub(super) const DIFF_STAMP_CEILING: usize = 512;
     #[cfg(unix)]
     const MAX_STAMPED_PATHS: usize = 1024;
+
+    static ACTIVE_WORKTREES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(DIFF_STAMP_FLOOR);
+
+    pub(super) fn effective_capacity() -> usize {
+        ACTIVE_WORKTREES
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(DIFF_STAMP_FLOOR, DIFF_STAMP_CEILING)
+    }
+
+    pub(super) fn note_active_worktrees(count: usize) {
+        let target = count
+            .saturating_mul(2)
+            .clamp(DIFF_STAMP_FLOOR, DIFF_STAMP_CEILING);
+        ACTIVE_WORKTREES.fetch_max(target, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // Built only by the unix `capture`; elsewhere `capture` yields `None`.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -3424,12 +3503,21 @@ mod diff_stamp {
     struct Kept {
         stamp: DiffStamp,
         stat: WorktreeDiffStat,
+        common_dir: Option<PathBuf>,
         stored: Instant,
     }
 
-    fn table() -> &'static Mutex<HashMap<PathBuf, Kept>> {
-        static TABLE: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    #[derive(Default)]
+    struct TableState {
+        entries: HashMap<PathBuf, Kept>,
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+    }
+
+    fn table() -> &'static Mutex<TableState> {
+        static TABLE: OnceLock<Mutex<TableState>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(TableState::default()))
     }
 
     fn key(dir: &Path) -> PathBuf {
@@ -3450,35 +3538,47 @@ mod diff_stamp {
             return measure();
         };
         {
-            let table = table().lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(kept) = table.get(&key) {
+            let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kept) = state.entries.get(&key) {
                 let young = pass
                     .mono_now()
                     .checked_duration_since(kept.stored)
                     .is_some_and(|age| age < DIFF_STAMP_TTL);
                 if young && kept.stamp == before {
-                    return Some(kept.stat.clone());
+                    let stat = kept.stat.clone();
+                    state.hits = state.hits.saturating_add(1);
+                    return Some(stat);
                 }
             }
+            state.misses = state.misses.saturating_add(1);
         }
         let measured = measure();
         match &measured {
             Some(stat) if DiffStamp::capture(dir, status, pass).as_ref() == Some(&before) => {
-                let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
-                if table.len() >= MAX_DIFF_STAMPS && !table.contains_key(&key) {
-                    let oldest = table
+                let common_dir = super::resolve_git_common_dir(dir)
+                    .ok()
+                    .map(|p| p.canonicalize().unwrap_or(p));
+                let cap = effective_capacity();
+                let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+                while state.entries.len() >= cap && !state.entries.contains_key(&key) {
+                    let oldest = state
+                        .entries
                         .iter()
                         .min_by_key(|(_, kept)| kept.stored)
                         .map(|(key, _)| key.clone());
                     if let Some(oldest) = oldest {
-                        table.remove(&oldest);
+                        state.entries.remove(&oldest);
+                        state.evictions = state.evictions.saturating_add(1);
+                    } else {
+                        break;
                     }
                 }
-                table.insert(
+                state.entries.insert(
                     key,
                     Kept {
                         stamp: before,
                         stat: stat.clone(),
+                        common_dir,
                         stored: pass.mono_now(),
                     },
                 );
@@ -3492,7 +3592,70 @@ mod diff_stamp {
         table()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .remove(key);
+    }
+
+    pub(super) fn evict_repository_family(common_dir: &Path) {
+        let target = key(common_dir);
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        state.entries.retain(|worktree_key, kept| {
+            kept.common_dir.as_deref() != Some(target.as_path()) && worktree_key != &target
+        });
+    }
+
+    pub(super) fn evict_under_folder(folder: &Path) {
+        let target = key(folder);
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        state.entries.retain(|worktree_key, kept| {
+            !worktree_key.starts_with(&target)
+                && !kept
+                    .common_dir
+                    .as_ref()
+                    .is_some_and(|cd| cd.starts_with(&target))
+        });
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct DiffStampStats {
+        pub len: usize,
+        pub capacity: usize,
+        pub hits: u64,
+        pub misses: u64,
+        pub evictions: u64,
+    }
+
+    #[cfg(test)]
+    pub(super) fn stats() -> DiffStampStats {
+        let state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        DiffStampStats {
+            len: state.entries.len(),
+            capacity: effective_capacity(),
+            hits: state.hits,
+            misses: state.misses,
+            evictions: state.evictions,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_for_tests() {
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        state.entries.clear();
+        state.hits = 0;
+        state.misses = 0;
+        state.evictions = 0;
+        ACTIVE_WORKTREES.store(DIFF_STAMP_FLOOR, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_worktree(dir: &Path) -> bool {
+        let k = key(dir);
+        table()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .contains_key(&k)
     }
 
     impl DiffStamp {
@@ -10937,8 +11100,8 @@ some-future-field whatever
         assert_eq!(changed.dirty_files, Some(1));
         assert_eq!(
             diff_spawns_in(&linked[1]),
-            1,
-            "a changed worktree is diffed once"
+            0,
+            "a changed worktree is diffed in-process via gix without spawning git diff"
         );
         let stat = changed.diff_stat.expect("measured");
         assert_eq!((stat.files_changed, stat.insertions), (1, 3), "{stat:?}");
@@ -11025,7 +11188,12 @@ some-future-field whatever
             &ScanPass::now(),
         );
         assert_eq!(scan.dirty, Some(0));
-        assert_eq!(diff_spawns_in(&repo), before + 1);
+        assert_eq!(scan.diff_stat, Some(WorktreeDiffStat::default()));
+        assert_eq!(
+            diff_spawns_in(&repo),
+            before,
+            "diff stat is measured in-process without spawning git diff"
+        );
     }
 
     /// Every absent count says why, and a scanned one says nothing.
@@ -11113,9 +11281,43 @@ some-future-field whatever
     }
 
     #[test]
-    fn dirty_scan_cap_covers_100_worktrees_without_silent_drops() {
-        assert_eq!(MAX_DIRTY_SCANS, 128);
-        assert!(MAX_DIRTY_SCANS >= 100);
+    fn hundred_worktrees_are_not_skipped_by_dirty_scan_cap() {
+        const { assert!(MAX_DIRTY_SCANS >= 100) };
+        let main = crate::test_support::git_repo();
+        let root = main.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let mut list: Vec<WorktreeInfo> = (0..100)
+            .map(|i| WorktreeInfo {
+                path: root_str.clone(),
+                name: format!("wt-{i:03}"),
+                head: String::new(),
+                branch: Some(format!("feat/lane-{i:03}")),
+                is_bare: false,
+                is_detached: false,
+                is_main: i == 0,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: None,
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: StatusRead::NotRead,
+            })
+            .collect();
+        let deadline = ScanDeadline::after(Instant::now(), Duration::from_secs(30));
+        let cut = read_dirty(&mut list, &deadline);
+        assert_eq!(cut, 0);
+        let skipped = list
+            .iter()
+            .filter(|w| {
+                w.scan_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("scan limit"))
+            })
+            .count();
+        assert_eq!(skipped, 0, "all 100 worktrees must fit within 128 cap");
+        assert_eq!(list.iter().filter(|w| w.dirty_files.is_some()).count(), 100);
     }
 
     /// The scans run in the class the listing was asked for. Under rayon they
@@ -11181,9 +11383,9 @@ some-future-field whatever
             gix_reads >= linked.len(),
             "only {gix_reads} in-process status reads recorded"
         );
-        assert!(
-            checked >= linked.len(),
-            "only {checked} diff scan spawns recorded"
+        assert_eq!(
+            checked, 0,
+            "happy path must use in-process gix shortstat instead of spawning git diff"
         );
     }
 
@@ -13783,11 +13985,17 @@ some-future-field whatever
             0,
             "per-worktree divergence walks"
         );
-        // The one lookup is the default base's: the remote HEAD symref is
-        // what every computation of it starts with (git_reader's marker).
-        assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
+        // Default-base computation runs once (and its symref runs in-process
+        // via gix_refs with 0 subprocess spawns).
+        assert_eq!(
+            crate::engine::git_reader::default_base_computations_in(&root),
+            1,
             "expected exactly one default-base lookup"
+        );
+        assert_eq!(
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD"),
+            0,
+            "default-base symref runs in-process"
         );
         // And what it measures is what git measures.
         for info in &listed[1..] {
@@ -17472,12 +17680,22 @@ some-future-field whatever
                 .count()
         };
         crate::engine::ref_cache::eager(|| {
+            let before_comp = crate::engine::git_reader::default_base_computations_in(&root);
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");
             assert_eq!(cold.len(), 51);
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "cold lookups");
+            assert_eq!(
+                crate::engine::git_reader::default_base_computations_in(&root) - before_comp,
+                1,
+                "cold lookups"
+            );
+            assert_eq!(count("refs/remotes/origin/HEAD"), 0, "symref in-process");
             let spawned = crate::engine::process::spawn_log::spawns_in(&root).len();
             let _ = list_worktrees(root.to_str().unwrap()).expect("list");
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "warm lookups");
+            assert_eq!(
+                crate::engine::git_reader::default_base_computations_in(&root) - before_comp,
+                1,
+                "warm lookups"
+            );
             let again = crate::engine::process::spawn_log::spawns_in(&root).len();
             eprintln!("root spawns cold={spawned} warm-extra={}", again - spawned);
         });
@@ -19967,6 +20185,183 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seventy_two_worktree_sweep_has_zero_evictions_in_gix_pool_and_diff_stamp() {
+        let clock = ManualClock::install();
+        crate::engine::gix_pool::reset_for_tests();
+        diff_stamp::reset_for_tests();
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut worktrees: Vec<PathBuf> = Vec::with_capacity(72);
+
+        // 24 repositories x 3 worktrees (1 main + 2 linked) = 72 worktrees.
+        for r in 0..24usize {
+            let main_dir = root.path().join(format!("repo-{r:02}"));
+            std::fs::create_dir_all(&main_dir).unwrap();
+            git_in(&main_dir, &["init", "-q", "-b", "main"]);
+            git_in(&main_dir, &["config", "commit.gpgsign", "false"]);
+            git_in(&main_dir, &["config", "user.name", "Test"]);
+            git_in(&main_dir, &["config", "user.email", "test@example.com"]);
+            std::fs::write(main_dir.join("f.txt"), "seed\n").unwrap();
+            git_in(&main_dir, &["add", "-A"]);
+            git_in(&main_dir, &["commit", "-q", "-m", "init"]);
+            let main_str = main_dir.to_str().unwrap();
+            let preview = crate::repository_trust::inspect(main_str).expect("inspect");
+            crate::repository_trust::grant(main_str, &preview.identity, false).expect("trust");
+            std::fs::write(main_dir.join("f.txt"), format!("seed\nmain-{r}\n")).unwrap();
+            worktrees.push(main_dir.clone());
+
+            for w in 0..2usize {
+                let wt_dir = root.path().join(format!("repo-{r:02}-wt-{w}"));
+                let branch = format!("wt-{r}-{w}");
+                git_in(
+                    &main_dir,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &branch,
+                        wt_dir.to_str().unwrap(),
+                    ],
+                );
+                std::fs::write(wt_dir.join("f.txt"), format!("seed\nwt-{r}-{w}\n")).unwrap();
+                worktrees.push(wt_dir);
+            }
+        }
+        assert_eq!(worktrees.len(), 72);
+        clock.advance(crate::engine::ref_cache::racy_window() + Duration::from_secs(1));
+
+        let status: Arc<str> = Arc::from(" M f.txt\0");
+        let pass = ScanPass::now();
+
+        // Sweep 1: warm both caches.
+        for wt in &worktrees {
+            let repo = crate::engine::gix_pool::open_repo(wt, "test sweep 1").expect("open");
+            assert!(repo.is_some());
+            let stat = diff_stamp::through(wt, &status, &pass, || measure_diff_stat(wt));
+            assert_eq!(
+                stat,
+                Some(WorktreeDiffStat {
+                    files_changed: 1,
+                    insertions: 1,
+                    deletions: 0,
+                })
+            );
+        }
+
+        let pool_after_1 = crate::engine::gix_pool::pool_stats();
+        let stamp_after_1 = diff_stamp::stats();
+        assert_eq!(pool_after_1.evictions, 0, "gix_pool evicted during sweep 1");
+        assert_eq!(
+            stamp_after_1.evictions, 0,
+            "diff_stamp evicted during sweep 1"
+        );
+
+        // Sweep 2: every single worktree must hit both caches with 0 evictions.
+        let mut measure_calls = 0usize;
+        for wt in &worktrees {
+            let repo = crate::engine::gix_pool::open_repo(wt, "test sweep 2").expect("open");
+            assert!(repo.is_some());
+            let stat = diff_stamp::through(wt, &status, &pass, || {
+                measure_calls += 1;
+                measure_diff_stat(wt)
+            });
+            assert!(stat.is_some());
+        }
+
+        let pool_after_2 = crate::engine::gix_pool::pool_stats();
+        let stamp_after_2 = diff_stamp::stats();
+        assert_eq!(pool_after_2.evictions, 0, "gix_pool evicted during sweep 2");
+        assert_eq!(
+            stamp_after_2.evictions, 0,
+            "diff_stamp evicted during sweep 2"
+        );
+        assert_eq!(measure_calls, 0, "diff_stamp missed on unchanged sweep 2");
+        assert!(
+            pool_after_2.hits >= 72,
+            "expected >= 72 gix_pool hits, got {}",
+            pool_after_2.hits
+        );
+        assert!(
+            stamp_after_2.hits >= 72,
+            "expected >= 72 diff_stamp hits, got {}",
+            stamp_after_2.hits
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_revocation_evicts_gix_pool_and_diff_stamp_across_sibling_worktrees() {
+        let clock = ManualClock::install();
+        let root = tempfile::tempdir().expect("tempdir");
+        let main_dir = root.path().join("main");
+        let linked_dir = root.path().join("linked");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        git_in(&main_dir, &["init", "-q", "-b", "main"]);
+        git_in(&main_dir, &["config", "commit.gpgsign", "false"]);
+        git_in(&main_dir, &["config", "user.name", "Test"]);
+        git_in(&main_dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_dir.join("f.txt"), "seed\n").unwrap();
+        git_in(&main_dir, &["add", "-A"]);
+        git_in(&main_dir, &["commit", "-q", "-m", "init"]);
+        git_in(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                linked_dir.to_str().unwrap(),
+            ],
+        );
+        let main_str = main_dir.to_str().unwrap();
+        let preview = crate::repository_trust::inspect(main_str).expect("inspect");
+        crate::repository_trust::grant(main_str, &preview.identity, false).expect("trust");
+
+        std::fs::write(main_dir.join("f.txt"), "seed\nmain\n").unwrap();
+        std::fs::write(linked_dir.join("f.txt"), "seed\nlinked\n").unwrap();
+        clock.advance(crate::engine::ref_cache::racy_window() + Duration::from_secs(1));
+
+        let status: Arc<str> = Arc::from(" M f.txt\0");
+        let pass = ScanPass::now();
+        assert!(
+            diff_stamp::through(&main_dir, &status, &pass, || measure_diff_stat(&main_dir))
+                .is_some()
+        );
+        assert!(
+            diff_stamp::through(&linked_dir, &status, &pass, || measure_diff_stat(
+                &linked_dir
+            ))
+            .is_some()
+        );
+        assert!(crate::engine::gix_pool::contains_worktree(&main_dir));
+        assert!(crate::engine::gix_pool::contains_worktree(&linked_dir));
+        assert!(diff_stamp::contains_worktree(&main_dir));
+        assert!(diff_stamp::contains_worktree(&linked_dir));
+
+        crate::repository_trust::revoke(main_dir.to_str().unwrap()).expect("revoke");
+
+        assert!(
+            !crate::engine::gix_pool::contains_worktree(&main_dir),
+            "main worktree must be evicted from gix_pool"
+        );
+        assert!(
+            !crate::engine::gix_pool::contains_worktree(&linked_dir),
+            "linked sibling worktree must be evicted from gix_pool"
+        );
+        assert!(
+            !diff_stamp::contains_worktree(&main_dir),
+            "main worktree must be evicted from diff_stamp"
+        );
+        assert!(
+            !diff_stamp::contains_worktree(&linked_dir),
+            "linked sibling worktree must be evicted from diff_stamp"
         );
     }
 }

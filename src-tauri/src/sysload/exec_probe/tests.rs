@@ -214,3 +214,69 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn parked_exec_probe_executes_zero_spawns_until_escalated_and_returns_not_yet() {
+    use std::sync::atomic::AtomicUsize;
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_in_probe = spawns.clone();
+    let probe = start_with(Duration::from_millis(15), move || {
+        spawns_in_probe.fetch_add(1, Ordering::SeqCst);
+        ms(12)
+    })
+    .expect("probe starts");
+    let reader = probe.reader();
+    let escalate = probe.escalator();
+
+    // Yield a few times while parked: zero spawns must occur and reader must
+    // report Why::NotYet (never Why::Failed).
+    for _ in 0..16 {
+        std::thread::yield_now();
+        assert_eq!(reader(), Reading::Unavailable(Why::NotYet));
+    }
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        0,
+        "parked ExecProbe must execute 0 spawns before escalation"
+    );
+
+    // Escalate: probe wakes immediately and collects MIN_SAMPLES readings.
+    escalate(true);
+    let reached = crate::test_support::wait_until(
+        Duration::from_secs(5),
+        || matches!(reader(), Reading::Value(lat) if lat.n >= MIN_SAMPLES as u32 && lat.median_ms == 12),
+    );
+    assert!(
+        reached,
+        "escalated ExecProbe should produce a value reading, got {:?} (spawns={})",
+        reader(),
+        spawns.load(Ordering::SeqCst)
+    );
+    assert!(spawns.load(Ordering::SeqCst) >= MIN_SAMPLES);
+
+    // De-escalate: probe parks immediately and reader returns Why::NotYet.
+    escalate(false);
+    assert_eq!(reader(), Reading::Unavailable(Why::NotYet));
+
+    probe.stop();
+}
+
+#[test]
+fn window_reset_clears_stale_outcomes_so_resume_returns_not_yet_never_failed() {
+    let (mut window, now) = window_of(&[ENTER_MS + 100; MIN_SAMPLES]);
+    let stale_at = now + STALE_AFTER + Duration::from_secs(10);
+    assert_eq!(
+        window.reading(stale_at),
+        Reading::Unavailable(Why::Failed),
+        "stale unreset window would report Why::Failed"
+    );
+    window.reset();
+    assert_eq!(
+        window.reading(stale_at),
+        Reading::Unavailable(Why::NotYet),
+        "resetting on park/resume must report Why::NotYet until MIN_SAMPLES fresh probes land"
+    );
+    window.push(stale_at, ms(10));
+    assert_eq!(window.reading(stale_at), Reading::Unavailable(Why::NotYet));
+}

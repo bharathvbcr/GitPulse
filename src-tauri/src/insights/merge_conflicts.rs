@@ -23,14 +23,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Most candidate pairs one call merges. After the changed-file inverted-index
+/// Most candidate pairs one call merges by default (configurable via
+/// `fleet_limits.max_merge_pairs`). After the changed-file inverted-index
 /// pre-filter removes provably path-disjoint pairs relative to a verified common
 /// base, only overlapping or unfilterable pairs consume this budget; past this
 /// the call says so (`ok: false`, `truncated: true`) and reports the totals.
 pub const MAX_MERGE_PAIRS: usize = 1024;
 
-/// Most worktrees one call considers, the snapshot's own cap.
-const MAX_MERGE_WORKTREES: usize = 128;
+/// Most worktrees one call considers by default (configurable via
+/// `fleet_limits.max_merge_worktrees`), aligned with the snapshot cap.
+pub(crate) const MAX_MERGE_WORKTREES: usize = 128;
 
 /// Wall-clock for the whole call, and for one pair's merge inside it.
 const TOTAL_BUDGET: Duration = Duration::from_secs(25);
@@ -114,7 +116,11 @@ impl MergeConflicts {
 
 /// Every pair of the repository's checkouts, merged in a quarantine.
 pub fn merge_conflicts(repo_path: &str) -> MergeConflicts {
-    merge_conflicts_within(repo_path, MAX_MERGE_PAIRS, TOTAL_BUDGET)
+    merge_conflicts_within(
+        repo_path,
+        crate::tool_config::fleet_limits().max_merge_pairs,
+        TOTAL_BUDGET,
+    )
 }
 
 /// [`merge_conflicts`] with the pair cap and the wall-clock as arguments, so
@@ -143,12 +149,15 @@ pub(crate) fn merge_conflicts_within(
 /// Builds a changed-file inverted index from one batched `git diff-tree`
 /// relative to a verified common base commit (`git rev-list --parents`),
 /// skipping only pairs proven path-disjoint (counted in `disjoint_skipped`).
+/// Prioritizes pairs with the highest changed-file overlap ahead of
+/// `(default_base, lane_i)` pairs and active/dirty lanes, with deterministic
+/// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first.
 /// Lanes that exceed `MAX_DIFF_PATHS_PER_LANE`, do not share the verified
 /// common base (for example, stacked or rebased branches), or whose `diff-tree`
 /// fails/times out are conservatively marked unfilterable and checked via ODB
 /// `git merge-tree`. Skipped-due-to-cap pairs are never marked `Clean`;
 /// `truncated` is set when `pairs_checked + disjoint_skipped < pairs_total` or
-/// `lanes.len() > MAX_MERGE_WORKTREES`.
+/// `lanes.len() > max_merge_worktrees`.
 pub fn merge_conflicts_from_lanes(
     repo: &Path,
     lanes: &[&WorktreeInfo],
@@ -163,11 +172,12 @@ pub fn merge_conflicts_from_lanes(
     if let Err(reason) = refuse_partial_clone(repo) {
         return MergeConflicts::failed(reason.into_message());
     }
-    let cut_listing = lanes.len() > MAX_MERGE_WORKTREES;
+    let max_merge_worktrees = crate::tool_config::fleet_limits().max_merge_worktrees;
+    let cut_listing = lanes.len() > max_merge_worktrees;
     let valid_lanes: Vec<&WorktreeInfo> = lanes
         .iter()
         .copied()
-        .take(MAX_MERGE_WORKTREES)
+        .take(max_merge_worktrees)
         .filter(|info| !info.is_bare && crate::engine::git_writer::is_full_oid(&info.head))
         .collect();
 
@@ -257,7 +267,7 @@ pub fn merge_conflicts_from_lanes(
     } else if cut_listing {
         out.ok = false;
         out.error = format!(
-            "the repository has {} worktrees and only the first {MAX_MERGE_WORKTREES} were considered",
+            "the repository has {} worktrees and only the first {max_merge_worktrees} were considered",
             lanes.len()
         );
     } else if out.unknown > 0 {
@@ -596,9 +606,9 @@ fn prioritize_pairs(
             _ => 0,
         };
         (
+            usize::MAX - overlap,
             u8::from(!involves_default),
             2u8.saturating_sub(active_count),
-            usize::MAX - overlap,
             i,
             j,
         )
@@ -1127,5 +1137,170 @@ mod stream_tests {
             report.conflict, 1,
             "D/F conflict must be emitted by inverted index and caught by ODB: {report:?}"
         );
+    }
+
+    #[test]
+    fn prioritize_pairs_ranks_overlapping_feature_pair_ahead_of_disjoint_default_pair() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "shared.txt", "base\n");
+        write(&root, "other.txt", "base\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let make_lane = |name: &str, file: &str, content: &str| {
+            git_in(&root, &["checkout", "-q", "-b", name, &base_oid]);
+            write(&root, file, content);
+            git_in(&root, &["add", "."]);
+            git_in(&root, &["commit", "-q", "-m", name]);
+            let tip = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            git_in(&root, &["checkout", "-q", "main"]);
+            WorktreeInfo {
+                path: PathBuf::from(&root)
+                    .join(format!(".lanes/{name}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                name: name.into(),
+                head: tip,
+                branch: Some(name.into()),
+                is_bare: false,
+                is_detached: false,
+                is_main: false,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: Some(0),
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: worktree::StatusRead::NotRead,
+            }
+        };
+
+        let main_info = WorktreeInfo {
+            path: root.to_string_lossy().into_owned(),
+            name: "main".into(),
+            head: base_oid.clone(),
+            branch: Some("main".into()),
+            is_bare: false,
+            is_detached: false,
+            is_main: true,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: worktree::StatusRead::NotRead,
+        };
+        let lane_a = make_lane("lane-a", "shared.txt", "from a\n");
+        let lane_b = make_lane("lane-b", "shared.txt", "from b\n");
+        let lane_c = make_lane("lane-c", "other.txt", "from c\n");
+        // Include `main` (default branch) alongside overlapping feature lanes `lane-a` & `lane-b`.
+        // Under the old sort key, non-overlapping `(main, lane-a)` displaced `(lane-a, lane-b)` at max_pairs=1.
+        let refs = [&main_info, &lane_a, &lane_b, &lane_c];
+        let report = merge_conflicts_from_lanes(&root, &refs, None, 1, TOTAL_BUDGET);
+        assert!(!report.truncated, "{report:?}");
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.pairs_checked, 1);
+        assert_eq!(report.disjoint_skipped, 5);
+        assert_eq!(
+            report.conflict, 1,
+            "overlapping feature pair must beat disjoint default-branch pair: {report:?}"
+        );
+        assert_eq!(report.items[0].a_path, lane_a.path);
+        assert_eq!(report.items[0].b_path, lane_b.path);
+    }
+
+    #[test]
+    fn hundred_worktrees_are_all_considered_and_truncated_at_pair_cap() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "seed.txt", "base\n");
+        git_in(&root, &["add", "seed.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "seed"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let base_tree = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD^{tree}"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut storage = vec![WorktreeInfo {
+            path: root.to_string_lossy().into_owned(),
+            name: "main".into(),
+            head: base_oid.clone(),
+            branch: Some("main".into()),
+            is_bare: false,
+            is_detached: false,
+            is_main: true,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: worktree::StatusRead::NotRead,
+        }];
+        for i in 0..99 {
+            let branch = format!("lane-{i:03}");
+            let tip = crate::engine::git_cli::git_text(
+                &root,
+                &[
+                    "commit-tree",
+                    &base_tree,
+                    "-p",
+                    &base_oid,
+                    "-m",
+                    &format!("commit {branch}"),
+                ],
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+            git_in(
+                &root,
+                &["update-ref", &format!("refs/heads/{branch}"), &tip],
+            );
+            storage.push(WorktreeInfo {
+                path: PathBuf::from(&root)
+                    .join(format!(".lanes/{branch}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                name: branch.clone(),
+                head: tip,
+                branch: Some(branch),
+                is_bare: false,
+                is_detached: false,
+                is_main: false,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: Some(0),
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: worktree::StatusRead::NotRead,
+            });
+        }
+        let refs: Vec<&WorktreeInfo> = storage.iter().collect();
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert_eq!(report.worktrees, 100);
+        assert_eq!(report.pairs_total, 100 * 99 / 2);
+        assert_eq!(report.disjoint_skipped, 100 * 99 / 2);
+        assert_eq!(report.pairs_checked, 0);
+        assert!(!report.truncated, "{report:?}");
+        assert!(report.ok, "{report:?}");
     }
 }

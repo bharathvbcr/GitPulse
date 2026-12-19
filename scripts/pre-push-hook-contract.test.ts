@@ -1,5 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -136,4 +138,56 @@ describe("pre-push release hook", () => {
     });
     expect(result).toBe("");
   });
+
+  it.skipIf(!hasBash || process.platform === "win32")(
+    "blocks colliding branch pushes via WAYLODE_WORKTREE_BIN and honors WAYLODE_SKIP_RADAR_HOOK=1",
+    () => {
+      const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+      const dir = mkdtempSync(join(tmpdir(), "waylode-pre-push-radar-"));
+      try {
+        const fakeBin = join(dir, "waylode-worktree");
+        writeFileSync(
+          fakeBin,
+          `#!/usr/bin/env bash
+echo 'waylode-worktree: ODB merge collision (1): feat/a <-> feat/b [src/lib.rs]' >&2
+echo '{"ok":false,"collision":true,"error":"ODB merge collision"}'
+exit 10
+`,
+          "utf8",
+        );
+        chmodSync(fakeBin, 0o755);
+
+        const blocked = spawnSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
+          cwd: REPO_ROOT,
+          input: `refs/heads/feat/a ${head} refs/heads/feat/a ${head}\n`,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            WAYLODE_WORKTREE_BIN: fakeBin,
+            WAYLODE_SKIP_RADAR_HOOK: "0",
+          },
+        });
+        expect(blocked.status).not.toBe(0);
+        expect(blocked.stderr).toContain("active collisions on branch 'feat/a'");
+        expect(blocked.stderr).toContain("src/lib.rs");
+        expect(blocked.stderr).toContain("--no-verify");
+        expect(blocked.stderr).toContain("WAYLODE_SKIP_RADAR_HOOK=1");
+
+        const skipped = spawnSync("bash", [".githooks/pre-push", "origin", "unused-url"], {
+          cwd: REPO_ROOT,
+          input: `refs/heads/feat/a ${head} refs/heads/feat/a ${head}\n`,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            WAYLODE_WORKTREE_BIN: fakeBin,
+            WAYLODE_SKIP_RADAR_HOOK: "1",
+          },
+        });
+        expect(skipped.status).toBe(0);
+        expect(skipped.stdout).toBe("");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

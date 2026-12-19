@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::engine::object_quarantine::{merge_tree_candidate, MergeCandidate};
+use crate::insights::merge_conflicts::merge_conflicts_from_lanes;
 use crate::test_support::{git_in, trust_repo};
 use std::time::Instant;
 
@@ -268,6 +269,260 @@ fn bench_fleet_prefilter_10_50_100() {
              cpu_min_ms={:.2} n={}",
             c[0],
             w.len()
+        );
+    }
+}
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_bytes(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+fn proc_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn proc_cpu_ticks() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rparen = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+    // utime is field 14 (index 11 after state), stime is field 15 (index 12)
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    Some((utime, stime))
+}
+
+/// Emulates the pre-change baseline: 64-worktree cap, 64-pair cap, and
+/// default-branch-first pair ordering (before overlap became the primary key).
+fn run_baseline_64_default_first(
+    repo: &std::path::Path,
+    lanes: &[&crate::engine::worktree::WorktreeInfo],
+) -> (u32, u32, u32, u32) {
+    use crate::engine::object_quarantine::ObjectQuarantine;
+    let valid: Vec<&crate::engine::worktree::WorktreeInfo> = lanes
+        .iter()
+        .copied()
+        .take(64)
+        .filter(|w| !w.is_bare && crate::engine::git_writer::is_full_oid(&w.head))
+        .collect();
+    let mut pairs = Vec::new();
+    for (i, a) in valid.iter().enumerate() {
+        for (off, b) in valid[i + 1..].iter().enumerate() {
+            if a.head != b.head {
+                pairs.push((i, i + 1 + off));
+            }
+        }
+    }
+    let pairs_total = pairs.len() as u32;
+    // Old sort order: involves_default first, then active_count (0 here), then (i, j).
+    pairs.sort_by_key(|&(i, j)| {
+        let involves_default = valid[i].is_main || valid[j].is_main;
+        (u8::from(!involves_default), i, j)
+    });
+    let selected: Vec<(usize, usize)> = pairs.into_iter().take(64).collect();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut conflicts = 0u32;
+    if let Ok(mut stream) = ObjectQuarantine::open_stream(repo, deadline) {
+        for (ai, bi) in &selected {
+            let verdict =
+                stream.merge_candidate_until(&valid[*ai].head, &valid[*bi].head, deadline);
+            if matches!(verdict, MergeCandidate::Conflict { .. }) {
+                conflicts += 1;
+            }
+        }
+    }
+    (
+        valid.len() as u32,
+        pairs_total,
+        selected.len() as u32,
+        conflicts,
+    )
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly"]
+fn bench_fleet_10_50_100_caps_and_priority_sampling() {
+    use crate::engine::worktree::{StatusRead, WorktreeInfo};
+    use std::path::PathBuf;
+
+    let rounds = 5usize;
+    let warmups = 1usize;
+
+    for &branch_count in &[10usize, 50, 100] {
+        let dir = tempfile::tempdir().expect("repo");
+        let root = dir.path().canonicalize().expect("canonical");
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        trust_repo(&root);
+        crate::test_support::write(&root, "seed.txt", "base\n");
+        for k in 0..10 {
+            crate::test_support::write(&root, &format!("shared_{k}.txt"), "base line\n");
+        }
+        git_in(&root, &["add", "-A"]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = head(&root);
+
+        let mut storage = vec![WorktreeInfo {
+            path: root.to_string_lossy().into_owned(),
+            name: "main".into(),
+            head: base_oid.clone(),
+            branch: Some("main".into()),
+            is_bare: false,
+            is_detached: false,
+            is_main: true,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: StatusRead::NotRead,
+        }];
+
+        // Plant conflicting feature pairs spread across the fleet (including >64 for 100-branch).
+        let conflict_groups: usize = match branch_count {
+            10 => 2,
+            50 => 6,
+            _ => 10,
+        };
+        for i in 1..branch_count {
+            let name = format!("lane-{i:03}");
+            // Place conflict pairs near the end of the branch list so the old 64-branch cap
+            // and default-first ordering miss them.
+            let pair_idx = if i >= branch_count.saturating_sub(conflict_groups * 2) {
+                Some((i - (branch_count - conflict_groups * 2)) / 2)
+            } else {
+                None
+            };
+            let (file, content) = match pair_idx {
+                Some(g) => (format!("shared_{g}.txt"), format!("edit from {name}\n")),
+                None => (format!("disjoint_{i:03}.txt"), format!("work {name}\n")),
+            };
+            let tip = lane(&root, &name, &file, &content);
+            storage.push(WorktreeInfo {
+                path: PathBuf::from(&root)
+                    .join(format!(".lanes/{name}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                name: name.clone(),
+                head: tip,
+                branch: Some(name),
+                is_bare: false,
+                is_detached: false,
+                is_main: false,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: Some(0),
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: StatusRead::NotRead,
+            });
+        }
+        let refs: Vec<&WorktreeInfo> = storage.iter().collect();
+        let disk_kib = dir_bytes(&root.join(".git")) / 1024;
+
+        let mut base_ms = Vec::new();
+        let mut post_ms = Vec::new();
+        let mut base_stats = (0u32, 0u32, 0u32, 0u32);
+        let mut post_stats = (0u32, 0u32, 0u32, 0u32);
+
+        let cpu_before = proc_cpu_ticks();
+        for round in 0..(rounds + warmups) {
+            // Interleaved: baseline then post-change on even rounds, reversed on odd rounds.
+            if round % 2 == 0 {
+                let t0 = Instant::now();
+                let bs = run_baseline_64_default_first(&root, &refs);
+                let dt_b = t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = Instant::now();
+                let pr = merge_conflicts_from_lanes(
+                    &root,
+                    &refs,
+                    None,
+                    crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+                    Duration::from_secs(25),
+                );
+                let dt_p = t1.elapsed().as_secs_f64() * 1000.0;
+
+                if round >= warmups {
+                    base_ms.push(dt_b);
+                    post_ms.push(dt_p);
+                    base_stats = bs;
+                    post_stats = (pr.worktrees, pr.pairs_total, pr.pairs_checked, pr.conflict);
+                }
+            } else {
+                let t1 = Instant::now();
+                let pr = merge_conflicts_from_lanes(
+                    &root,
+                    &refs,
+                    None,
+                    crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+                    Duration::from_secs(25),
+                );
+                let dt_p = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let t0 = Instant::now();
+                let bs = run_baseline_64_default_first(&root, &refs);
+                let dt_b = t0.elapsed().as_secs_f64() * 1000.0;
+
+                if round >= warmups {
+                    base_ms.push(dt_b);
+                    post_ms.push(dt_p);
+                    base_stats = bs;
+                    post_stats = (pr.worktrees, pr.pairs_total, pr.pairs_checked, pr.conflict);
+                }
+            }
+        }
+        let cpu_after = proc_cpu_ticks();
+        let cpu_delta = match (cpu_before, cpu_after) {
+            (Some((u0, s0)), Some((u1, s1))) => {
+                format!(
+                    "user={}t sys={}t",
+                    u1.saturating_sub(u0),
+                    s1.saturating_sub(s0)
+                )
+            }
+            _ => "n/a".to_string(),
+        };
+        base_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        post_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let base_noise = base_ms[base_ms.len() - 1] - base_ms[0];
+        let post_noise = post_ms[post_ms.len() - 1] - post_ms[0];
+        println!(
+            "BENCH fleet={branch_count} planted_conflicts={conflict_groups} disk_kib={disk_kib} rss_kib={:?} cpu=({cpu_delta})",
+            proc_rss_kib()
+        );
+        println!(
+            "  BASELINE (64wt/64pairs/default-first): wt={} pairs={}/{} conflicts_caught={} min_ms={:.2} median_ms={:.2} max_ms={:.2} noise_floor_ms={:.2}",
+            base_stats.0, base_stats.2, base_stats.1, base_stats.3,
+            base_ms[0], base_ms[base_ms.len() / 2], base_ms[base_ms.len() - 1], base_noise
+        );
+        println!(
+            "  POST     (128wt/1024pairs/prefilter+overlap): wt={} pairs={}/{} conflicts_caught={} min_ms={:.2} median_ms={:.2} max_ms={:.2} noise_floor_ms={:.2}",
+            post_stats.0, post_stats.2, post_stats.1, post_stats.3,
+            post_ms[0], post_ms[post_ms.len() / 2], post_ms[post_ms.len() - 1], post_noise
+        );
+        assert_eq!(
+            post_stats.3, conflict_groups as u32,
+            "post-change must catch all {conflict_groups} planted conflicts at {branch_count} branches"
         );
     }
 }
