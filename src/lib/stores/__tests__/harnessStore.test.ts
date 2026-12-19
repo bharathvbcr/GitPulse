@@ -17,6 +17,7 @@ import {
   ledgerStatus,
   type LedgerEvent,
   type LedgerStatus,
+  type LedgerSync,
 } from "../../ledger/types";
 
 function verdict(overrides: Partial<PolicyVerdict>): PolicyVerdict {
@@ -117,6 +118,18 @@ function ledgerInvoke(
         ? after.slice(-limit)
         : after.slice(0, limit);
     }
+    if (cmd === "cmd_ledger_sync") {
+      const cursor = Number(args?.cursor ?? 0);
+      const limit = Number(args?.limit ?? 200);
+      tailCalls.push({ repoPath, cursor });
+      const after = (ledgers.get(repoPath) ?? []).filter(
+        (event) => event.id > cursor,
+      );
+      return {
+        status: recording(repoPath),
+        events: after.slice(-limit),
+      } satisfies LedgerSync;
+    }
     throw new Error(`unexpected ${cmd}`);
   }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
@@ -162,15 +175,20 @@ describe("ledger sync cost", () => {
     const rows = [ledgerEvent(repo, 1, `01B${"1".padStart(23, "0")}`, "row 1")];
     const calls: Array<{ repoPath: string; cursor: number }> = [];
     const backend = ledgerInvoke(new Map([[repo, rows]]), calls);
-    // Both ledger commands authenticate the repository in the backend.
+    // Each combined ledger sync authenticates the repository once in the backend.
     let authenticated = 0;
     const invoke = (<T>(cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "cmd_ledger_status" || cmd === "cmd_ledger_tail")
+      if (
+        cmd === "cmd_ledger_sync" ||
+        cmd === "cmd_ledger_status" ||
+        cmd === "cmd_ledger_tail"
+      )
         authenticated += 1;
       return backend<T>(cmd, args);
     }) as typeof backend;
     const store = createHarnessStore({ invoke });
-    store.activateRepository(repo);
+    await store.catchUp(repo);
+    authenticated = 0;
 
     const first = store.syncLedger(repo);
     for (let id = 2; id <= 11; id += 1) {
@@ -187,14 +205,119 @@ describe("ledger sync cost", () => {
     const last = store.syncLedger(repo);
     await Promise.all([first, last]);
 
-    expect(authenticated).toBe(4); // two syncs, a status and a tail each
+    expect(authenticated).toBe(1); // burst within debounce window folds into 1 combined sync
     expect(get(store).ledgerCursor).toBe(11);
     expect(get(store).actions.map((action) => action.label)).toContain(
       "row 11",
     );
 
     await store.syncLedger(repo);
-    expect(authenticated).toBe(6); // a later request, after the burst, still runs
+    expect(authenticated).toBe(2); // a later request, after the burst, still runs
+  });
+
+  it("filters rapid ledger-appended bursts to the active repo, debounces active syncs, and lazily syncs inactive repos on focus", async () => {
+    const activeRepo = "/repos/active";
+    const inactiveRepos = [
+      "/repos/bg-1",
+      "/repos/bg-2",
+      "/repos/bg-3",
+      "/repos/bg-4",
+    ];
+    const ledgers = new Map<string, LedgerEvent[]>([
+      [activeRepo, []],
+      ...inactiveRepos.map((repo) => [repo, []] as [string, LedgerEvent[]]),
+    ]);
+    const rpcLog: Array<{ cmd: string; repoPath: string; cursor: number }> = [];
+    const store = createHarnessStore({
+      invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+        const repoPath = String(args?.repoPath ?? "");
+        const cursor = Number(args?.cursor ?? 0);
+        const limit = Number(args?.limit ?? 200);
+        if (cmd === "cmd_catch_up") return caughtUp();
+        rpcLog.push({ cmd, repoPath, cursor });
+        if (cmd === "cmd_ledger_sync") {
+          const after = (ledgers.get(repoPath) ?? []).filter(
+            (event) => event.id > cursor,
+          );
+          return {
+            status: recording(repoPath),
+            events: after.slice(-limit),
+          } satisfies LedgerSync;
+        }
+        throw new Error(`unexpected ${cmd}`);
+      }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+    });
+
+    // Focus and initially sync the active repository.
+    await store.catchUp(activeRepo);
+    rpcLog.length = 0;
+
+    // Emit 20 rapid ledger-appended events for the active repo and for each of
+    // the 4 inactive background repos (100 total events).
+    const pending: Array<Promise<void>> = [];
+    for (let i = 1; i <= 20; i += 1) {
+      ledgers
+        .get(activeRepo)!
+        .push(
+          ledgerEvent(
+            activeRepo,
+            i,
+            `01A${String(i).padStart(23, "0")}`,
+            `active ${i}`,
+          ),
+        );
+      pending.push(store.handleLedgerAppended(activeRepo));
+
+      for (let r = 0; r < inactiveRepos.length; r += 1) {
+        const bgRepo = inactiveRepos[r];
+        ledgers
+          .get(bgRepo)!
+          .push(
+            ledgerEvent(
+              bgRepo,
+              i,
+              `01${r}${String(i).padStart(23, "0")}`,
+              `bg-${r + 1} ${i}`,
+            ),
+          );
+        pending.push(store.handleLedgerAppended(bgRepo));
+      }
+    }
+    await Promise.all(pending);
+
+    // Zero RPCs for inactive repositories during the burst.
+    const inactiveBurstRpcs = rpcLog.filter((call) =>
+      inactiveRepos.includes(call.repoPath),
+    );
+    expect(inactiveBurstRpcs).toEqual([]);
+
+    // At most 2 debounced sync runs for the active repo, using 1 cmd_ledger_sync each.
+    const activeBurstRpcs = rpcLog.filter(
+      (call) => call.repoPath === activeRepo,
+    );
+    expect(activeBurstRpcs.length).toBeGreaterThanOrEqual(1);
+    expect(activeBurstRpcs.length).toBeLessThanOrEqual(2);
+    expect(activeBurstRpcs.every((call) => call.cmd === "cmd_ledger_sync")).toBe(
+      true,
+    );
+    expect(get(store).ledgerCursor).toBe(20);
+    expect(get(store).actions.at(-1)?.label).toBe("active 20");
+
+    // Focusing a dirty inactive repository triggers 1 lazy combined cmd_ledger_sync.
+    store.activateRepository(inactiveRepos[0]);
+    await vi.waitFor(() => {
+      expect(get(store).ledgerCursor).toBe(20);
+    });
+    const bg0Rpcs = rpcLog.filter(
+      (call) => call.repoPath === inactiveRepos[0],
+    );
+    expect(bg0Rpcs).toHaveLength(1);
+    expect(bg0Rpcs[0]).toEqual({
+      cmd: "cmd_ledger_sync",
+      repoPath: inactiveRepos[0],
+      cursor: 0,
+    });
+    expect(get(store).actions.at(-1)?.label).toBe("bg-1 20");
   });
 });
 
@@ -454,19 +577,25 @@ describe("repository-scoped ledger projection", () => {
   });
 
   it("updates an inactive repository bucket without leaking a late event into the active journal", async () => {
-    const aStatus = deferred<LedgerStatus>();
-    const aTail = deferred<LedgerEvent[]>();
+    const aSync = deferred<LedgerSync>();
     const store = createHarnessStore({
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         const path = String(args?.repoPath ?? "");
         if (cmd === "cmd_catch_up") return caughtUp();
-        if (cmd === "cmd_ledger_status") {
-          return path === repoA ? aStatus.promise : recording(path);
-        }
-        if (cmd === "cmd_ledger_tail") {
+        if (cmd === "cmd_ledger_sync") {
           return path === repoA
-            ? aTail.promise
-            : [ledgerEvent(repoB, 5, "01B00000000000000000000005", "B active")];
+            ? aSync.promise
+            : {
+                status: recording(path),
+                events: [
+                  ledgerEvent(
+                    repoB,
+                    5,
+                    "01B00000000000000000000005",
+                    "B active",
+                  ),
+                ],
+              };
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -474,11 +603,12 @@ describe("repository-scoped ledger projection", () => {
 
     await store.catchUp(repoB);
     const lateA = store.syncLedger(repoA);
-    aStatus.resolve(recording(repoA));
-    await Promise.resolve();
-    aTail.resolve([
-      ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late"),
-    ]);
+    aSync.resolve({
+      status: recording(repoA),
+      events: [
+        ledgerEvent(repoA, 7, "01A00000000000000000000007", "A late"),
+      ],
+    });
     await lateA;
 
     expect(get(store).actions.map((action) => action.label)).toEqual([
@@ -510,12 +640,14 @@ describe("repository-scoped ledger projection", () => {
           pending.push({ repoPath, response });
           return response.promise;
         }
-        if (cmd === "cmd_ledger_status") return recording(repoPath);
-        if (cmd === "cmd_ledger_tail") {
+        if (cmd === "cmd_ledger_sync") {
           const cursor = Number(args?.cursor ?? 0);
-          return (ledgers.get(repoPath) ?? []).filter(
-            (event) => event.id > cursor,
-          );
+          return {
+            status: recording(repoPath),
+            events: (ledgers.get(repoPath) ?? []).filter(
+              (event) => event.id > cursor,
+            ),
+          };
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -649,19 +781,22 @@ describe("repository-scoped ledger projection", () => {
     const store = createHarnessStore({
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         if (cmd === "cmd_catch_up") return caughtUp();
-        if (cmd === "cmd_ledger_status") return recording(canonical);
-        if (cmd === "cmd_ledger_tail") {
+        if (cmd === "cmd_ledger_sync") {
           const cursor = Number(args?.cursor ?? 0);
-          return exposeEvent && cursor < 8
-            ? [
-                ledgerEvent(
-                  canonical,
-                  8,
-                  "01C00000000000000000000008",
-                  "canonical event",
-                ),
-              ]
-            : [];
+          return {
+            status: recording(canonical),
+            events:
+              exposeEvent && cursor < 8
+                ? [
+                    ledgerEvent(
+                      canonical,
+                      8,
+                      "01C00000000000000000000008",
+                      "canonical event",
+                    ),
+                  ]
+                : [],
+          };
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -692,11 +827,13 @@ describe("repository-scoped ledger projection", () => {
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         const repoPath = String(args?.repoPath ?? "");
         if (cmd === "cmd_catch_up") return caughtUp();
-        if (cmd === "cmd_ledger_status") return recording(main);
-        if (cmd === "cmd_ledger_tail") {
+        if (cmd === "cmd_ledger_sync") {
           const cursor = Number(args?.cursor ?? 0);
           tailCalls.push({ repoPath, cursor });
-          return cursor < row.id ? [row] : [];
+          return {
+            status: recording(main),
+            events: cursor < row.id ? [row] : [],
+          };
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
@@ -725,39 +862,39 @@ describe("repository-scoped ledger projection", () => {
   it("does not let an older alias sync invalidate a newer canonical sync", async () => {
     const canonical = "/real/repository";
     const alias = "/linked/repository";
-    const aliasStatus = deferred<LedgerStatus>();
-    const canonicalStatus = deferred<LedgerStatus>();
-    const newestTail = deferred<LedgerEvent[]>();
-    let tailCalls = 0;
+    const aliasSync = deferred<LedgerSync>();
+    const canonicalSync = deferred<LedgerSync>();
+    let syncCalls = 0;
     const store = createHarnessStore({
       invoke: (async (cmd: string, args?: Record<string, unknown>) => {
         const repoPath = String(args?.repoPath ?? "");
-        if (cmd === "cmd_ledger_status") {
-          return repoPath === alias
-            ? aliasStatus.promise
-            : canonicalStatus.promise;
-        }
-        if (cmd === "cmd_ledger_tail") {
-          tailCalls += 1;
-          return tailCalls === 1 ? newestTail.promise : [];
+        if (cmd === "cmd_ledger_sync") {
+          syncCalls += 1;
+          return repoPath === alias ? aliasSync.promise : canonicalSync.promise;
         }
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });
-    store.activateRepository(canonical);
 
     const olderAlias = store.syncLedger(alias);
     const newerCanonical = store.syncLedger(canonical);
-    canonicalStatus.resolve(recording(canonical));
-    await Promise.resolve();
-    aliasStatus.resolve(recording(canonical));
-    await Promise.resolve();
-    newestTail.resolve([
-      ledgerEvent(canonical, 9, "01C00000000000000000000009", "newest event"),
-    ]);
-    await Promise.all([olderAlias, newerCanonical]);
+    canonicalSync.resolve({
+      status: recording(canonical),
+      events: [
+        ledgerEvent(canonical, 9, "01C00000000000000000000009", "newest event"),
+      ],
+    });
+    await newerCanonical;
+    aliasSync.resolve({
+      status: recording(canonical),
+      events: [
+        ledgerEvent(canonical, 5, "01C00000000000000000000005", "older event"),
+      ],
+    });
+    await olderAlias;
+    store.activateRepository(canonical);
 
-    expect(tailCalls).toBe(1);
+    expect(syncCalls).toBe(2);
     expect(get(store).ledgerCursor).toBe(9);
     expect(get(store).actions.map((action) => action.label)).toEqual([
       "newest event",
@@ -771,8 +908,8 @@ describe("repository-scoped ledger projection", () => {
     const store = createHarnessStore({
       invoke: (async (cmd: string) => {
         if (cmd === "cmd_catch_up") return catchUpResponse.promise;
-        if (cmd === "cmd_ledger_status") return recording(canonical);
-        if (cmd === "cmd_ledger_tail") return [];
+        if (cmd === "cmd_ledger_sync")
+          return { status: recording(canonical), events: [] };
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });
@@ -801,8 +938,8 @@ describe("repository-scoped ledger projection", () => {
           pending.set(repoPath, response);
           return response.promise;
         }
-        if (cmd === "cmd_ledger_status") return recording(canonical);
-        if (cmd === "cmd_ledger_tail") return [];
+        if (cmd === "cmd_ledger_sync")
+          return { status: recording(canonical), events: [] };
         throw new Error(`unexpected ${cmd}`);
       }) as never,
     });

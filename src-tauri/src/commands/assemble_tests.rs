@@ -355,6 +355,11 @@ fn ledger_commands_refuse_a_missing_repo_without_creating_it() {
         None,
         None,
     ));
+    let sync_result = tauri::async_runtime::block_on(cmd_ledger_sync(
+        missing.to_string_lossy().into_owned(),
+        0,
+        100,
+    ));
     let catch_up_result =
         tauri::async_runtime::block_on(cmd_catch_up(missing.to_string_lossy().into_owned()));
     let snapshot_result = tauri::async_runtime::block_on(cmd_record_pulse_snapshot(
@@ -375,6 +380,7 @@ fn ledger_commands_refuse_a_missing_repo_without_creating_it() {
 
     assert!(status_result.is_err(), "ledger status must reject it");
     assert!(tail_result.is_err(), "ledger tail must reject it");
+    assert!(sync_result.is_err(), "ledger sync must reject it");
     assert!(catch_up_result.is_err(), "catch-up must reject it");
     assert!(snapshot_result.is_err(), "snapshot writes must reject it");
     assert!(snapshots_result.is_err(), "snapshot reads must reject it");
@@ -463,6 +469,17 @@ fn ledger_commands_resolve_a_linked_worktree_to_the_family_anchor() {
         events[0].worktree_path.as_deref(),
         Some(linked_path.to_string_lossy().as_ref())
     );
+
+    let synced = tauri::async_runtime::block_on(cmd_ledger_sync(
+        linked_path.to_string_lossy().into_owned(),
+        0,
+        100,
+    ))
+    .expect("combined sync from linked worktree");
+    assert_eq!(synced.status.path, status.path);
+    assert_eq!(synced.events.len(), 1);
+    assert_eq!(synced.events[0].id, events[0].id);
+    assert_eq!(synced.events[0].repo_path, main_path.to_string_lossy());
 
     tauri::async_runtime::block_on(cmd_record_pulse_snapshot(
         linked_path.to_string_lossy().into_owned(),

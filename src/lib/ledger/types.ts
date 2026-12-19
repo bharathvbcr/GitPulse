@@ -129,6 +129,12 @@ export interface LedgerAppended {
   cursor: number;
 }
 
+/** Combined status and newest events returned by `cmd_ledger_sync`. */
+export interface LedgerSync {
+  status: LedgerStatus;
+  events: LedgerEvent[];
+}
+
 /**
  * The three outcomes the schema's CHECK constraint permits.
  *
