@@ -54,7 +54,66 @@ impl std::error::Error for StoreRefusal {}
 /// the first sets it up and the rest find it ready. Other processes still
 /// coordinate through SQLite's own locks, and everything after the open runs
 /// concurrently.
-static CONNECTION_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// There is one such lock per database file ([`connection_setup_for`]), not
+/// one per process: the livelock is between connections setting up the same
+/// file, and a setup can wait out [`Store::BUSY_TIMEOUT`] for another
+/// process's lock on its file. Under a single process-wide lock that wait held
+/// up every open of every other store in the process too, so a hook read
+/// bounded to 400 ms on one lane took five seconds because an unrelated
+/// store was busy. This map only hands the per-file locks out; it is held for
+/// the lookup, never across a setup.
+static CONNECTION_SETUP: std::sync::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::Mutex::new(None);
+
+/// The setup lock for the database file at `path` (see [`CONNECTION_SETUP`]).
+/// Every spelling of one file maps to one lock.
+pub(crate) fn connection_setup_for(path: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let key = connection_setup_key(path);
+    let mut locks = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let locks = locks.get_or_insert_with(std::collections::HashMap::new);
+    // Drop the locks no connection holds or waits for, so the map stays the
+    // size of the opens in flight rather than of every store ever opened.
+    locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    std::sync::Arc::clone(locks.entry(key).or_default())
+}
+
+/// The file's canonical path; for a file not yet created (a store being
+/// created), its canonical directory and its name.
+fn connection_setup_key(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()
+                .map(|dir| dir.join(name))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether some connection is inside its setup of the file at `path` now.
+#[cfg(test)]
+fn connection_setup_is_held_for(path: &std::path::Path) -> bool {
+    let key = connection_setup_key(path);
+    let lock = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .and_then(|locks| locks.get(&key).cloned());
+    lock.is_some_and(|lock| matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+}
 
 /// The writer locks this process holds, by lock-file path, and the thread that
 /// took each. An `flock` taken on a second descriptor conflicts with the
@@ -1351,6 +1410,31 @@ pub struct WriterLockWait<'a> {
     pub waited: std::time::Duration,
     pub bound: std::time::Duration,
 }
+
+/// The refusal a bounded writer-lock wait ends with when another holder kept
+/// the lock for the whole bound. A type of its own so a caller that treats
+/// contention as "try later" (a best-effort sweep) can tell it apart from a
+/// lock that could not be taken at all, which says nothing about ownership.
+/// Its message is the one this refusal has always carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterLockHeld {
+    pub lock_path: std::path::PathBuf,
+    /// The pid the holder recorded, or `"unknown"`.
+    pub holder_pid: String,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for WriterLockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another devmap writer holds {:?} (pid {}); waited {:?}. Wait for it to finish, or stop that process.",
+            self.lock_path, self.holder_pid, self.waited
+        )
+    }
+}
+
+impl std::error::Error for WriterLockHeld {}
 
 impl WriterLockWait<'_> {
     /// The pid the holder recorded, or `"unknown"`. Reads the lock file, so a

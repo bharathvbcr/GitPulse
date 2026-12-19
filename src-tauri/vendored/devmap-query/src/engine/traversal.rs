@@ -942,6 +942,7 @@ pub(super) struct BlastWalk {
     /// "nothing is impacted" that nothing actually looked for.
     pub(super) unresolved_seeds: bool,
     pub(super) coverage_gap: Option<String>,
+    pub(super) attribution_gap: Option<String>,
 }
 
 /// Reason attached to `ResolutionAvailability::Unavailable` when no target
@@ -949,21 +950,47 @@ pub(super) struct BlastWalk {
 pub(super) const NO_TARGET_MATCHED_REASON: &str = "no target matched an indexed traversal start";
 
 impl BlastWalk {
-    /// Why the walk is a lower bound, or `None` when it ran to completion.
+    /// Typed honesty caveats for this walk, distinguishing depth-only stops,
+    /// walk caps, corpus/unmatched coverage gaps, and radius attribution gaps.
+    pub(super) fn honesty_summary(&self) -> crate::honesty::HonestySummary {
+        let mut summary = crate::honesty::HonestySummary::from_traversal_stop(
+            &self.stop,
+            self.depth_cap,
+            TRAVERSAL_MAX_NODES,
+        );
+        if !self.unresolved_seeds && !self.unmatched.is_empty() {
+            summary.push_coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                Some(self.unmatched.len()),
+                format!(
+                    "{} target(s) matched no indexed traversal start and were skipped",
+                    self.unmatched.len()
+                ),
+            );
+        }
+        if let Some(gap) = &self.coverage_gap {
+            summary.push_coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                gap.clone(),
+            );
+        }
+        if let Some(gap) = &self.attribution_gap {
+            summary.push_coverage_gap(
+                crate::honesty::HonestyCategory::UnresolvedAttribution,
+                None,
+                gap.clone(),
+            );
+        }
+        summary
+    }
+
+    /// Why the walk is a lower bound, or `None` when it ran to completion:
+    /// the legacy string form of [`Self::honesty_summary`]. Production code
+    /// reads the typed summary; tests keep this view.
+    #[cfg(test)]
     pub(super) fn incomplete_reason(&self) -> Option<String> {
-        let unmatched = (!self.unresolved_seeds && !self.unmatched.is_empty()).then(|| {
-            format!(
-                "{} target(s) matched no indexed traversal start and were skipped",
-                self.unmatched.len()
-            )
-        });
-        devmap_analyze::combine_reasons(
-            devmap_analyze::combine_reasons(
-                self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
-                unmatched,
-            ),
-            self.coverage_gap.clone(),
-        )
+        self.honesty_summary().legacy_walk_incomplete()
     }
 
     /// Sample each band and pack the bands into `token_budget`.
@@ -971,7 +998,7 @@ impl BlastWalk {
     /// The two trims are reported separately and neither touches a count:
     /// `nodes_omitted` per band, `hidden`/`truncated` for the band list.
     pub(super) fn into_radius(self, token_budget: u32) -> BlastRadius {
-        let incomplete = self.incomplete_reason();
+        let honesty = self.honesty_summary();
         let layers: Vec<BlastLayer> = self
             .bands
             .into_iter()
@@ -1018,7 +1045,7 @@ impl BlastWalk {
                 reason: NO_TARGET_MATCHED_REASON.to_string(),
             };
         }
-        radius.layers.walk_incomplete = incomplete;
+        radius.layers.merge_honesty(honesty);
         radius
     }
 
@@ -1035,7 +1062,7 @@ impl BlastWalk {
         cursor: Option<&BlastBandCursor>,
         generation_id: Option<u32>,
     ) -> BlastRadius {
-        let incomplete = self.incomplete_reason();
+        let honesty = self.honesty_summary();
         let effective_page_limit = cursor
             .and_then(|c| c.page_limit)
             .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
@@ -1188,7 +1215,7 @@ impl BlastWalk {
                 reason: NO_TARGET_MATCHED_REASON.to_string(),
             };
         }
-        radius.layers.walk_incomplete = incomplete;
+        radius.layers.merge_honesty(honesty);
         radius
     }
 }
@@ -1683,6 +1710,260 @@ mod tests {
         fit_bands(&mut untrimmed, 10_000);
         assert_eq!(untrimmed[0].nodes.len(), 3);
         assert_eq!(untrimmed[0].node_confidences, confs);
+    }
+
+    #[test]
+    fn blast_walk_into_radius_populates_typed_honesty_for_depth_stop_and_walk_cap() {
+        use super::{BlastWalk, TraversalStop};
+        use crate::honesty::{HonestyCategory, HonestyCaveat};
+
+        let depth_walk = BlastWalk {
+            seeds: vec![("src/a.rs::leaf".to_string(), "src/a.rs".to_string())],
+            unmatched: Vec::new(),
+            bands: Vec::new(),
+            total_impacted: 0,
+            stop: TraversalStop {
+                depth_capped: true,
+                ..TraversalStop::default()
+            },
+            depth_cap: 2,
+            unresolved_seeds: false,
+            coverage_gap: None,
+            attribution_gap: None,
+        };
+        let depth_radius = depth_walk.into_radius(10_000);
+        assert_eq!(depth_radius.layers.honesty.depth_only(), Some(2));
+        assert!(matches!(
+            depth_radius.layers.honesty.caveats.as_slice(),
+            [HonestyCaveat::DepthStop { depth: 2, .. }]
+        ));
+        assert_eq!(
+            depth_radius.layers.walk_incomplete,
+            depth_radius.layers.honesty.legacy_walk_incomplete()
+        );
+
+        let capped_walk = BlastWalk {
+            seeds: vec![("src/a.rs::leaf".to_string(), "src/a.rs".to_string())],
+            unmatched: vec!["src/missing.rs::nope".to_string()],
+            bands: Vec::new(),
+            total_impacted: 0,
+            stop: TraversalStop {
+                node_capped: true,
+                ..TraversalStop::default()
+            },
+            depth_cap: 3,
+            unresolved_seeds: false,
+            coverage_gap: Some("corpus had a partial file".to_string()),
+            attribution_gap: Some("3 unresolved call site(s)".to_string()),
+        };
+        let capped_radius = capped_walk.into_radius(10_000);
+        assert!(
+            capped_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HonestyCaveat::WalkCap {
+                        category: HonestyCategory::NodeLimit,
+                        ..
+                    }
+                )),
+            "expected NodeLimit WalkCap caveat: {:?}",
+            capped_radius.layers.honesty
+        );
+        assert!(
+            capped_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HonestyCaveat::CoverageGap {
+                        category: HonestyCategory::CoverageGap,
+                        count: Some(1),
+                        ..
+                    }
+                )),
+            "expected unmatched CoverageGap caveat: {:?}",
+            capped_radius.layers.honesty
+        );
+        assert!(
+            capped_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HonestyCaveat::CoverageGap {
+                        category: HonestyCategory::UnresolvedAttribution,
+                        ..
+                    }
+                )),
+            "expected UnresolvedAttribution caveat: {:?}",
+            capped_radius.layers.honesty
+        );
+        assert_eq!(
+            capped_radius.layers.walk_incomplete,
+            capped_radius.layers.honesty.legacy_walk_incomplete()
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn impact_layered_many_and_affected_tests_populate_typed_honesty_caveats() {
+        use crate::honesty::{HonestyCategory, HonestyCaveat};
+        use crate::StoreQueryEngine;
+        use devmap_store::Store;
+
+        // 1. Depth-only stop on a 2-hop chain with a test at depth 2.
+        let store = Store::open_in_memory().unwrap();
+        let extractions = vec![
+            devmap_extract::extract_file("src/leaf.rs", "pub fn leaf(x: i32) -> i32 { x + 1 }\n"),
+            devmap_extract::extract_file(
+                "src/mid.rs",
+                "use crate::leaf::leaf;\npub fn mid(x: i32) -> i32 { leaf(x) }\n",
+            ),
+            devmap_extract::extract_file(
+                "tests/entry_test.rs",
+                "use crate::mid::mid;\n#[test]\nfn test_entry() { assert_eq!(mid(1), 2); }\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+
+        let engine = StoreQueryEngine::new(&store);
+        let seeds = vec!["src/leaf.rs::leaf".to_string()];
+
+        let layered = engine.impact_layered_many(&seeds, 60_000, 0.0, 1).unwrap();
+        assert!(
+            layered
+                .blast_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(c, HonestyCaveat::DepthStop { depth: 1, .. })),
+            "expected DepthStop on blast_radius.layers: {:?}",
+            layered.blast_radius.layers.honesty
+        );
+        assert_eq!(
+            layered.blast_radius.layers.walk_incomplete,
+            layered.blast_radius.layers.honesty.legacy_walk_incomplete()
+        );
+        assert!(
+            layered
+                .edges
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(c, HonestyCaveat::DepthStop { depth: 1, .. })),
+            "expected DepthStop on edges: {:?}",
+            layered.edges.honesty
+        );
+
+        let test_syms = engine.latest_test_entry_symbols().unwrap();
+        let affected = engine
+            .affected_tests_with_symbols(&seeds, 60_000, 0.0, 1, &test_syms)
+            .unwrap();
+        assert!(
+            affected
+                .tests
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(c, HonestyCaveat::DepthStop { depth: 1, .. })),
+            "expected DepthStop on affected.tests: {:?}",
+            affected.tests.honesty
+        );
+        assert!(
+            affected
+                .blast_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(c, HonestyCaveat::DepthStop { depth: 1, .. })),
+            "expected DepthStop on affected.blast_radius.layers: {:?}",
+            affected.blast_radius.layers.honesty
+        );
+        assert_eq!(
+            affected.tests.walk_incomplete,
+            affected.tests.honesty.legacy_walk_incomplete()
+        );
+
+        // 2. Parse failure + unresolved attribution emit distinct typed CoverageGap categories.
+        let store_gap = Store::open_in_memory().unwrap();
+        let gap_extractions = vec![
+            devmap_extract::extract_file("src/lib.rs", "pub fn target(x: i32) -> i32 { x + 1 }\n"),
+            devmap_extract::extract_file(
+                "src/caller.rs",
+                "use crate::lib::target;\npub fn caller(dyn_obj: Unknown) -> i32 {\n    dyn_obj.target();\n    target(1)\n}\n",
+            ),
+            devmap_extract::extract_file("src/broken.rs", "pub fn broken( {\n    let = ;\n"),
+        ];
+        let mut gap_resolver = devmap_resolve::Resolver::new();
+        gap_resolver.index_extractions(&gap_extractions);
+        let gap_resolution = gap_resolver.resolve_all(&gap_extractions).unwrap();
+        let gap_analysis = devmap_analyze::analyze(&gap_extractions, &gap_resolution);
+        store_gap
+            .save_generation(&gap_extractions, &gap_resolution, &gap_analysis)
+            .unwrap();
+
+        let gap_engine = StoreQueryEngine::new(&store_gap);
+        let gap_layered = gap_engine
+            .impact_layered_many(&["src/lib.rs::target".to_string()], 60_000, 0.0, 3)
+            .unwrap();
+        assert!(
+            gap_layered
+                .blast_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HonestyCaveat::CoverageGap {
+                        category: HonestyCategory::CoverageGap | HonestyCategory::ParseFailure,
+                        ..
+                    }
+                )),
+            "expected CoverageGap/ParseFailure on blast_radius.layers: {:?}",
+            gap_layered.blast_radius.layers.honesty
+        );
+        assert!(
+            gap_layered
+                .blast_radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HonestyCaveat::CoverageGap {
+                        category: HonestyCategory::UnresolvedAttribution,
+                        ..
+                    }
+                )),
+            "expected UnresolvedAttribution on blast_radius.layers: {:?}",
+            gap_layered.blast_radius.layers.honesty
+        );
+        assert_eq!(
+            gap_layered.blast_radius.layers.walk_incomplete,
+            gap_layered
+                .blast_radius
+                .layers
+                .honesty
+                .legacy_walk_incomplete()
+        );
     }
 
     #[test]
