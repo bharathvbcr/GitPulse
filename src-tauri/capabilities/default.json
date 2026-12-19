@@ -249,6 +249,7 @@
     "allow-cmd-isolation-get-policy",
     "allow-cmd-isolation-probe-backends",
     "allow-cmd-isolation-reconcile-lanes",
+    "allow-cmd-isolation-resign-and-push-lane",
     "allow-cmd-isolation-set-policy",
     "allow-cmd-last-fetch-at",
     "allow-cmd-ledger-status",

@@ -5313,6 +5313,24 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 egress_proxy_addr = Some(proxy.addr);
                 proxy_shutdown = Some(proxy.shutdown);
             }
+            let (git_user_name, git_user_email) =
+                crate::isolation::git_boundary::read_host_git_identity(&repo);
+            if let Some(name) = git_user_name {
+                container_env
+                    .entry("GIT_AUTHOR_NAME".to_owned())
+                    .or_insert_with(|| name.clone());
+                container_env
+                    .entry("GIT_COMMITTER_NAME".to_owned())
+                    .or_insert(name);
+            }
+            if let Some(email) = git_user_email {
+                container_env
+                    .entry("GIT_AUTHOR_EMAIL".to_owned())
+                    .or_insert_with(|| email.clone());
+                container_env
+                    .entry("GIT_COMMITTER_EMAIL".to_owned())
+                    .or_insert(email);
+            }
 
             if let Err(err) =
                 backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {

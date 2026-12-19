@@ -381,6 +381,30 @@ pub async fn cmd_isolation_egress_log(
     off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_isolation_resign_and_push_lane(
+    repo_path: String,
+    lane_branch: String,
+    base_commit: Option<String>,
+    remote: Option<String>,
+    remote_branch: Option<String>,
+    sign_commits: Option<bool>,
+) -> Result<crate::isolation::HostResignPushResult, IpcError> {
+    off_thread(move || {
+        let host_repo_root = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let req = crate::isolation::HostResignPushRequest {
+            host_repo_root,
+            lane_branch,
+            base_commit,
+            remote,
+            remote_branch,
+            sign_commits: sign_commits.unwrap_or(true),
+        };
+        crate::isolation::resign_and_push_lane_on_host(&req).map_err(CommandError::plain)
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "isolation_tests.rs"]
 mod tests;

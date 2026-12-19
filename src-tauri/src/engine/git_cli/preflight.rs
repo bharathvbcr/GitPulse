@@ -265,6 +265,12 @@ pub(crate) const COMMIT_GRAPH_CHANGED_PATHS: (u32, u32, u32) = (2, 27, 0);
 /// [`MIN_GIT_VERSION`], which is still the hard `git worktree list -z` floor.
 pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
+/// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
+/// pointers so linked worktrees survive moving a workspace volume to a new
+/// mount path without mutating shared `.git/config`. An optional row: below
+/// 2.48, worktree creation omits the flag and falls back cleanly.
+pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
+
 /// `git hook list <event>`: what git would run for a hook event, config-defined
 /// hooks (`hook.<name>.event`) included. Both arrived in git 2.54.0: the
 /// v2.53.0 tag's `builtin/hook.c` has only `run`, v2.54.0's has `list`, and the
@@ -309,6 +315,11 @@ pub(crate) const GIT_FEATURES: &[GitFeature] = &[
     GitFeature {
         name: "merge-tree --write-tree",
         min: MERGE_TREE_WRITE_TREE,
+        hard: false,
+    },
+    GitFeature {
+        name: "git worktree --relative-paths",
+        min: WORKTREE_RELATIVE_PATHS,
         hard: false,
     },
     GitFeature {

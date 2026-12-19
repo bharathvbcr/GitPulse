@@ -105,13 +105,25 @@ fn admit_pair(
     admit: fn(&str) -> Result<PathBuf, CommandError>,
 ) -> Result<AdmittedPair, CommandError> {
     let repo = admit(repo_path)?;
+    let repo_common = resolve_git_common_dir(&repo)?;
     let worktree = if Path::new(worktree_path) == repo {
         repo.clone()
     } else {
-        admit(worktree_path)?
+        match admit(worktree_path) {
+            Ok(wt) => wt,
+            Err(first_err) => {
+                if crate::repository_trust::try_repair_relocated_worktree_for_repo(
+                    Path::new(worktree_path),
+                    &repo_common,
+                ) {
+                    admit(worktree_path)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
     };
 
-    let repo_common = resolve_git_common_dir(&repo)?;
     let worktree_common = if worktree == repo {
         repo_common.clone()
     } else {
@@ -3858,6 +3870,9 @@ pub fn add_worktree(
     }
 
     let mut args: Vec<&str> = vec!["worktree", "add"];
+    if worktree_add_supports_relative_paths() {
+        args.push("--relative-paths");
+    }
     if let Some(branch) = new_branch {
         args.push("-b");
         args.push(branch);
@@ -4430,7 +4445,11 @@ fn try_add_worktree_cow_macos(
     }
     let _ = std::fs::remove_file(&probe_dst);
 
-    let mut no_checkout_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
+    let mut no_checkout_args: Vec<&str> = vec!["worktree", "add"];
+    if worktree_add_supports_relative_paths() {
+        no_checkout_args.push("--relative-paths");
+    }
+    no_checkout_args.push("--no-checkout");
     if let Some(branch) = new_branch {
         no_checkout_args.push("-b");
         no_checkout_args.push(branch);
@@ -7949,16 +7968,27 @@ pub fn add_worktree_argv(
     add_worktree_argv_configured(target_path, new_branch, start_point, detach, false)
 }
 
-/// Exact `git worktree add` argv for both full checkouts and `--no-checkout`
-/// sparse-cone checkouts, so the policy gate judges the exact line executed.
-pub fn add_worktree_argv_configured(
+/// Whether the host Git binary supports `git worktree add --relative-paths`
+/// (Git 2.48+, probed once per process via [`crate::engine::git_cli::git_supports`]).
+pub(crate) fn worktree_add_supports_relative_paths() -> bool {
+    crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS)
+}
+
+/// Pure argv builder for [`add_worktree_argv_configured`], parameterized on
+/// `relative_paths` so both `< 2.48` and `>= 2.48` command lines can be tested
+/// deterministically.
+pub(crate) fn add_worktree_argv_with_relative(
     target_path: &str,
     new_branch: Option<&str>,
     start_point: Option<&str>,
     detach: bool,
     sparse_no_checkout: bool,
+    relative_paths: bool,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "add".into()];
+    if relative_paths {
+        argv.push("--relative-paths".into());
+    }
     if sparse_no_checkout {
         argv.push("--no-checkout".into());
     }
@@ -7973,6 +8003,25 @@ pub fn add_worktree_argv_configured(
         argv.push(start.into());
     }
     argv
+}
+
+/// Exact `git worktree add` argv for both full checkouts and `--no-checkout`
+/// sparse-cone checkouts, so the policy gate judges the exact line executed.
+pub fn add_worktree_argv_configured(
+    target_path: &str,
+    new_branch: Option<&str>,
+    start_point: Option<&str>,
+    detach: bool,
+    sparse_no_checkout: bool,
+) -> Vec<String> {
+    add_worktree_argv_with_relative(
+        target_path,
+        new_branch,
+        start_point,
+        detach,
+        sparse_no_checkout,
+        worktree_add_supports_relative_paths(),
+    )
 }
 
 pub fn remove_worktree_argv(target_path: &str, force: bool) -> Vec<String> {
@@ -9449,7 +9498,11 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut add_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
+        let mut add_args: Vec<&str> = vec!["worktree", "add"];
+        if worktree_add_supports_relative_paths() {
+            add_args.push("--relative-paths");
+        }
+        add_args.push("--no-checkout");
         if let Some(branch) = new_branch {
             add_args.push("-b");
             add_args.push(branch);
@@ -19962,5 +20015,204 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[test]
+    fn add_worktree_argv_with_relative_matches_git_version_capability() {
+        let with_rel = add_worktree_argv_with_relative(
+            "/tmp/wt-1",
+            Some("feat-1"),
+            Some("main"),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            with_rel,
+            vec![
+                "git",
+                "worktree",
+                "add",
+                "--relative-paths",
+                "-b",
+                "feat-1",
+                "/tmp/wt-1",
+                "main"
+            ]
+        );
+
+        let without_rel = add_worktree_argv_with_relative(
+            "/tmp/wt-1",
+            Some("feat-1"),
+            Some("main"),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            without_rel,
+            vec![
+                "git",
+                "worktree",
+                "add",
+                "--no-checkout",
+                "-b",
+                "feat-1",
+                "/tmp/wt-1",
+                "main"
+            ]
+        );
+    }
+
+    #[test]
+    fn add_worktree_writes_relative_pointer_and_survives_parent_relocation() {
+        if !worktree_add_supports_relative_paths() {
+            return;
+        }
+        let outer = tempfile::tempdir().unwrap();
+        let old_parent = outer.path().join("mount-a");
+        let new_parent = outer.path().join("mount-b");
+        let old_repo = old_parent.join("repo");
+        std::fs::create_dir_all(&old_repo).unwrap();
+        crate::test_support::git_in(&old_repo, &["init", "-b", "main"]);
+        std::fs::write(old_repo.join("README.md"), "hi\n").unwrap();
+        crate::test_support::git_in(&old_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&old_repo, &["commit", "-m", "init"]);
+
+        let old_wt = old_parent.join("wt-rel");
+        add_worktree(
+            old_repo.to_str().unwrap(),
+            old_wt.to_str().unwrap(),
+            Some("feat-rel"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let dotgit = std::fs::read_to_string(old_wt.join(".git")).unwrap();
+        let target = dotgit
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("gitdir pointer");
+        assert!(
+            !Path::new(target).is_absolute(),
+            "expected relative gitdir pointer on Git >= 2.48, got {target:?}"
+        );
+
+        // Shared .git/config must never be mutated with worktree.useRelativePaths.
+        let cfg = std::fs::read_to_string(old_repo.join(".git/config")).unwrap();
+        assert!(
+            !cfg.contains("useRelativePaths"),
+            "shared .git/config must not be mutated:\n{cfg}"
+        );
+
+        // Relocate parent directory, trust the relocated primary repo, and verify
+        // admission + git status pass immediately for the relative-pointer worktree.
+        std::fs::rename(&old_parent, &new_parent).unwrap();
+        let new_repo = new_parent.join("repo");
+        let new_wt = new_parent.join("wt-rel");
+        let preview = crate::repository_trust::inspect(new_repo.to_str().unwrap()).unwrap();
+        crate::repository_trust::grant(new_repo.to_str().unwrap(), &preview.identity, false)
+            .unwrap();
+        let pair = admit_worktree_pair(new_repo.to_str().unwrap(), new_wt.to_str().unwrap())
+            .expect("relocated relative worktree must pass admission");
+        assert_eq!(pair.worktree, new_wt.canonicalize().unwrap());
+        assert!(git_text(&new_wt, &["status", "--short"]).is_ok());
+    }
+
+    #[test]
+    fn relocated_legacy_worktree_repairs_bounded_and_rejects_forged_pointers() {
+        let outer = tempfile::tempdir().unwrap();
+        let old_parent = outer.path().join("legacy-a");
+        let new_parent = outer.path().join("legacy-b");
+        let old_repo = old_parent.join("repo");
+        let old_wt = old_parent.join("wt-legacy");
+        std::fs::create_dir_all(&old_repo).unwrap();
+        crate::test_support::git_in(&old_repo, &["init", "-b", "main"]);
+        std::fs::write(old_repo.join("README.md"), "hi\n").unwrap();
+        crate::test_support::git_in(&old_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&old_repo, &["commit", "-m", "init"]);
+
+        // Simulate a legacy pre-2.48 linked worktree with an absolute gitdir pointer.
+        if worktree_add_supports_relative_paths() {
+            crate::test_support::git_in(
+                &old_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-relative-paths",
+                    "-b",
+                    "feat-legacy",
+                    old_wt.to_str().unwrap(),
+                ],
+            );
+        } else {
+            crate::test_support::git_in(
+                &old_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feat-legacy",
+                    old_wt.to_str().unwrap(),
+                ],
+            );
+        }
+
+        let stale_dotgit = std::fs::read_to_string(old_wt.join(".git")).unwrap();
+        assert!(
+            stale_dotgit.contains(old_parent.to_str().unwrap()),
+            "expected absolute stale pointer, got {stale_dotgit:?}"
+        );
+
+        std::fs::rename(&old_parent, &new_parent).unwrap();
+        let new_repo = new_parent.join("repo");
+        let new_wt = new_parent.join("wt-legacy");
+        let preview = crate::repository_trust::inspect(new_repo.to_str().unwrap()).unwrap();
+        crate::repository_trust::grant(new_repo.to_str().unwrap(), &preview.identity, false)
+            .unwrap();
+
+        // 1. Forged outside worktree copying the stale pointer MUST be rejected.
+        let forged = outer.path().join("forged-outside");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(forged.join(".git"), &stale_dotgit).unwrap();
+        assert!(
+            admit_worktree_pair(new_repo.to_str().unwrap(), forged.to_str().unwrap()).is_err(),
+            "forged outside worktree must be rejected"
+        );
+
+        // 2. Symlinked .git MUST be rejected.
+        #[cfg(unix)]
+        {
+            let sym_wt = new_parent.join("symlink-wt");
+            std::fs::create_dir_all(&sym_wt).unwrap();
+            std::os::unix::fs::symlink(new_wt.join(".git"), sym_wt.join(".git")).unwrap();
+            assert!(
+                admit_worktree_pair(new_repo.to_str().unwrap(), sym_wt.to_str().unwrap()).is_err(),
+                "symlinked .git worktree must be rejected"
+            );
+        }
+
+        // 3. Genuine relocated legacy worktree succeeds via bounded repair.
+        let pair = admit_worktree_pair(new_repo.to_str().unwrap(), new_wt.to_str().unwrap())
+            .expect("genuine relocated legacy worktree must repair and pass admission");
+        assert_eq!(pair.worktree, new_wt.canonicalize().unwrap());
+
+        let repaired_dotgit = std::fs::read_to_string(new_wt.join(".git")).unwrap();
+        assert!(
+            !repaired_dotgit.contains(old_parent.to_str().unwrap()),
+            "stale pointer should be rewritten: {repaired_dotgit:?}"
+        );
+        if worktree_add_supports_relative_paths() {
+            let target = repaired_dotgit
+                .trim()
+                .strip_prefix("gitdir: ")
+                .expect("gitdir pointer");
+            assert!(
+                !Path::new(target).is_absolute(),
+                "expected relative pointer after repair on Git >= 2.48, got {target:?}"
+            );
+        }
+        assert!(git_text(&new_wt, &["status", "--short"]).is_ok());
     }
 }

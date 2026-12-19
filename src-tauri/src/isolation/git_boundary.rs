@@ -15,7 +15,10 @@
 
 use crate::engine::git_cli;
 use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
+use crate::env_compat;
 use crate::ipc_error::CommandError;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,9 +32,24 @@ pub struct IsolatedGitLane {
     pub base_commit: String,
 }
 
-/// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
-/// container workspace clones do not sit inside sandboxed temp paths.
-pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
+/// Pure resolver for [`default_container_lane_root`] so precedence and
+/// relative-path rejection can be tested without mutating global env.
+///
+/// Precedence:
+/// 1. Explicit lane-root override (`WAYLODE_CONTAINER_LANE_ROOT` / `GITPULSE_CONTAINER_LANE_ROOT`) -> `<override>/<leaf>`
+/// 2. `WAYLODE_CONFIG_DIR` / `GITPULSE_CONFIG_DIR` -> `<config_dir>/container-lanes/<leaf>`
+/// 3. `XDG_STATE_HOME` -> `<xdg_state>/waylode/container-lanes/<leaf>`
+/// 4. `XDG_DATA_HOME` -> `<xdg_data>/waylode/container-lanes/<leaf>`
+/// 5. `$HOME` (via `env_compat::xdg_base`) -> `<home>/.waylode/container-lanes/<leaf>`
+/// 6. Fallback -> `/tmp/waylode-container-lanes/<leaf>`
+pub(crate) fn resolve_container_lane_root(
+    lane_id: &str,
+    explicit_override: Option<OsString>,
+    waylode_config_dir: Option<OsString>,
+    xdg_state_home: Option<OsString>,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+) -> PathBuf {
     let clean: String = lane_id
         .chars()
         .map(|c| {
@@ -48,13 +66,40 @@ pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
     } else {
         clean
     };
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home)
-            .join(".waylode")
-            .join("container-lanes")
-            .join(leaf);
+
+    if let Some(root) = env_compat::absolute_base(explicit_override) {
+        return root.join(leaf);
+    }
+    if let Some(cfg) = env_compat::absolute_base(waylode_config_dir) {
+        return cfg.join("container-lanes").join(leaf);
+    }
+    if let Some(state) = env_compat::absolute_base(xdg_state_home) {
+        return state.join("waylode").join("container-lanes").join(leaf);
+    }
+    if let Some(data) = env_compat::absolute_base(xdg_data_home) {
+        return data.join("waylode").join("container-lanes").join(leaf);
+    }
+    if let Some(base) = env_compat::xdg_base(None, home, ".waylode") {
+        return base.join("container-lanes").join(leaf);
     }
     PathBuf::from("/tmp/waylode-container-lanes").join(leaf)
+}
+
+/// Returns a container lane directory outside `$TMPDIR` (`/private/var/folders`) so
+/// container workspace clones do not sit inside sandboxed temp paths, respecting
+/// Waylode and XDG base directory overrides.
+pub fn default_container_lane_root(lane_id: &str) -> PathBuf {
+    resolve_container_lane_root(
+        lane_id,
+        env_compat::var_os_compat(
+            "WAYLODE_CONTAINER_LANE_ROOT",
+            "GITPULSE_CONTAINER_LANE_ROOT",
+        ),
+        env_compat::var_os_compat("WAYLODE_CONFIG_DIR", "GITPULSE_CONFIG_DIR"),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// Validates container bind mounts, explicitly refusing any RW bind mount that
@@ -165,8 +210,31 @@ pub fn is_safe_lane_branch(name: &str) -> bool {
 }
 
 /// Environment every boundary git command runs with, on top of what the git seam
-/// pins (`GIT_TERMINAL_PROMPT=0` among it): no system-wide config is read.
-const BOUNDARY_ENV: &[(&str, &str)] = &[("GIT_CONFIG_NOSYSTEM", "1")];
+/// pins (`GIT_TERMINAL_PROMPT=0` among it): no system or global config is read
+/// and partial-clone lazy fetches are disabled.
+const BOUNDARY_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
+
+/// Reads ONLY non-secret `user.name` and `user.email` from the host repository
+/// context (including the user's host Git config). Never reads signing keys,
+/// credentials, or tokens; rejects values containing control characters.
+pub fn read_host_git_identity(host_repo_root: &Path) -> (Option<String>, Option<String>) {
+    let read_key = |key: &str| -> Option<String> {
+        let run = git_cli::git_captured(host_repo_root, &["config", "--get", key]).ok()?;
+        if !run.success || run.cancelled {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return None;
+        }
+        Some(text)
+    };
+    (read_key("user.name"), read_key("user.email"))
+}
 
 /// One finished boundary git command as text, or why it is not an answer: a
 /// spawn the seam refused, output cut at a cap, a cancel, or a non-zero exit.
@@ -342,6 +410,53 @@ pub fn prepare_isolated_shallow_clone(
         |err| format!("failed to create lane branch '{lane_branch}': {err}"),
     )?;
 
+    // Block direct remote pushes from inside the isolated container lane.
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["config", "--local", "remote.origin.pushurl", "no_push"],
+            DEFAULT_TIMEOUT,
+        ),
+        "git config remote.origin.pushurl",
+        |err| format!("failed to set remote.origin.pushurl=no_push: {err}"),
+    )?;
+
+    // Allow unsigned local commits inside the isolated lane without host signing keys.
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["config", "--local", "commit.gpgsign", "false"],
+            DEFAULT_TIMEOUT,
+        ),
+        "git config commit.gpgsign",
+        |err| format!("failed to set commit.gpgsign=false: {err}"),
+    )?;
+
+    // Propagate ONLY non-secret user.name and user.email from the host repo context.
+    let (user_name, user_email) = read_host_git_identity(&host_canon);
+    if let Some(name) = user_name {
+        finished(
+            git_in_clone(
+                clone_dir,
+                &["config", "--local", "user.name", &name],
+                DEFAULT_TIMEOUT,
+            ),
+            "git config user.name",
+            |err| format!("failed to write isolated lane user.name: {err}"),
+        )?;
+    }
+    if let Some(email) = user_email {
+        finished(
+            git_in_clone(
+                clone_dir,
+                &["config", "--local", "user.email", &email],
+                DEFAULT_TIMEOUT,
+            ),
+            "git config user.email",
+            |err| format!("failed to write isolated lane user.email: {err}"),
+        )?;
+    }
+
     Ok(IsolatedGitLane {
         host_repo_root: host_canon,
         clone_dir: clone_dir.to_path_buf(),
@@ -399,6 +514,241 @@ pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String>
         |_| "failed to resolve fetched lane branch SHA".to_owned(),
     )?;
     Ok(sha.trim().to_owned())
+}
+
+/// Request for host-side post-fetch re-signing and optional remote push of a
+/// lane branch. Executed strictly on the host using the user's host Git
+/// environment (SSH agent / GPG agent never enter the sandbox).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostResignPushRequest {
+    pub host_repo_root: PathBuf,
+    pub lane_branch: String,
+    /// Optional base commit/revision bounding the commits to re-sign. When
+    /// `None`, re-signs commits in `HEAD..refs/heads/<lane_branch>`.
+    pub base_commit: Option<String>,
+    /// Optional remote name to push the re-signed lane branch to (e.g. `origin`).
+    /// When `None`, re-signs locally on the host without pushing.
+    pub remote: Option<String>,
+    /// Optional destination branch name on the remote (defaults to `lane_branch`).
+    pub remote_branch: Option<String>,
+    /// When true, re-signs commits on the host with `git rebase --force-rebase --gpg-sign`.
+    pub sign_commits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostResignPushResult {
+    pub lane_branch: String,
+    pub previous_sha: String,
+    pub resigned_sha: String,
+    pub commits_resigned: u64,
+    pub pushed_remote: Option<String>,
+    pub pushed_ref: Option<String>,
+}
+
+fn is_safe_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, ':' | '?' | '*' | '[' | '\\')
+        })
+}
+
+fn is_safe_revision(rev: &str) -> bool {
+    !rev.is_empty()
+        && rev.len() <= 256
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '*' | '[' | '\\'))
+}
+
+/// Re-signs commits on `request.lane_branch` (after `fetch_lane_back_to_host`
+/// or OS-sandboxed local commits) strictly on the host using the user's host
+/// Git environment, and optionally pushes to a remote.
+///
+/// Uses a temporary detached worktree so the user's active working tree is
+/// never disturbed, and updates `refs/heads/<lane_branch>` with an atomic
+/// compare-and-swap (`git update-ref`).
+pub fn resign_and_push_lane_on_host(
+    request: &HostResignPushRequest,
+) -> Result<HostResignPushResult, String> {
+    if !is_safe_lane_branch(&request.lane_branch) {
+        return Err(format!(
+            "invalid lane branch name: '{}'",
+            request.lane_branch
+        ));
+    }
+    if let Some(ref base) = request.base_commit {
+        if !is_safe_revision(base) {
+            return Err(format!("invalid base revision: '{base}'"));
+        }
+    }
+    if let Some(ref remote) = request.remote {
+        if !is_safe_remote_name(remote) {
+            return Err(format!("invalid remote name: '{remote}'"));
+        }
+    }
+    let target_remote_branch = match request.remote_branch.as_deref() {
+        Some(branch) => {
+            if !is_safe_lane_branch(branch) {
+                return Err(format!("invalid remote branch name: '{branch}'"));
+            }
+            branch.to_owned()
+        }
+        None => request.lane_branch.clone(),
+    };
+
+    let host_canon = crate::engine::process::canonicalize_plain(&request.host_repo_root)
+        .map_err(|e| format!("failed to canonicalize host repo: {e}"))?;
+    let lane_ref = format!("refs/heads/{}", request.lane_branch);
+
+    let previous_sha = finished(
+        git_cli::git_captured(&host_canon, &["rev-parse", "--verify", &lane_ref]),
+        "git rev-parse lane branch",
+        |err| {
+            format!(
+                "lane branch '{}' not found on host: {err}",
+                request.lane_branch
+            )
+        },
+    )?
+    .trim()
+    .to_owned();
+
+    let base_rev = match request.base_commit.as_deref() {
+        Some(base) => finished(
+            git_cli::git_captured(&host_canon, &["rev-parse", "--verify", base]),
+            "git rev-parse base",
+            |err| format!("invalid base commit '{base}': {err}"),
+        )?
+        .trim()
+        .to_owned(),
+        None => finished(
+            git_cli::git_captured(&host_canon, &["merge-base", "HEAD", &lane_ref]),
+            "git merge-base",
+            |err| {
+                format!(
+                    "could not determine base commit for '{}': {err}",
+                    request.lane_branch
+                )
+            },
+        )?
+        .trim()
+        .to_owned(),
+    };
+
+    let range = format!("{base_rev}..{previous_sha}");
+    let commit_count: u64 = finished(
+        git_cli::git_captured(&host_canon, &["rev-list", "--count", &range]),
+        "git rev-list --count",
+        |err| {
+            format!(
+                "failed to count commits on '{}': {err}",
+                request.lane_branch
+            )
+        },
+    )?
+    .trim()
+    .parse::<u64>()
+    .unwrap_or(0);
+
+    let mut resigned_sha = previous_sha.clone();
+    let mut commits_resigned = 0u64;
+
+    if request.sign_commits && commit_count > 0 {
+        let temp_holder = HostStatusGitDir::create()?;
+        let temp_wt = temp_holder.0.join("resign-wt");
+        let temp_wt_arg = path_arg(&temp_wt)?;
+
+        let mut add_args: Vec<&str> = vec!["worktree", "add"];
+        if git_cli::git_supports(git_cli::WORKTREE_RELATIVE_PATHS) {
+            add_args.push("--relative-paths");
+        }
+        add_args.extend_from_slice(&["--detach", &temp_wt_arg, &previous_sha]);
+        finished(
+            git_cli::git_captured(&host_canon, &add_args),
+            "git worktree add (host resign)",
+            |err| format!("failed to create temporary host worktree for re-signing: {err}"),
+        )?;
+
+        let rebase_result = (|| -> Result<String, String> {
+            finished(
+                git_cli::git_captured(
+                    &temp_wt,
+                    &[
+                        "-c",
+                        "commit.gpgsign=true",
+                        "rebase",
+                        "--force-rebase",
+                        "--gpg-sign",
+                        &base_rev,
+                    ],
+                ),
+                "host git rebase --gpg-sign",
+                |err| format!("host commit re-signing failed: {err}"),
+            )?;
+            let tip = finished(
+                git_cli::git_captured(&temp_wt, &["rev-parse", "--verify", "HEAD"]),
+                "git rev-parse HEAD",
+                |err| format!("failed to read re-signed tip SHA: {err}"),
+            )?;
+            Ok(tip.trim().to_owned())
+        })();
+
+        // Always remove the temporary worktree cleanly before returning.
+        let _ = git_cli::git_captured(
+            &host_canon,
+            &["worktree", "remove", "--force", &temp_wt_arg],
+        );
+
+        let new_tip = rebase_result?;
+        finished(
+            git_cli::git_captured(
+                &host_canon,
+                &["update-ref", &lane_ref, &new_tip, &previous_sha],
+            ),
+            "git update-ref",
+            |err| {
+                format!(
+                    "failed to update '{}' to re-signed commit: {err}",
+                    request.lane_branch
+                )
+            },
+        )?;
+        resigned_sha = new_tip;
+        commits_resigned = commit_count;
+    }
+
+    let (pushed_remote, pushed_ref) = if let Some(ref remote) = request.remote {
+        let push_refspec = format!("{lane_ref}:refs/heads/{target_remote_branch}");
+        finished(
+            git_cli::git_captured_with_env(
+                &host_canon,
+                &["push", "--", remote, &push_refspec],
+                NETWORK_TIMEOUT,
+                &[],
+            ),
+            "host git push",
+            |err| format!("host git push to '{remote}' failed: {err}"),
+        )?;
+        (
+            Some(remote.clone()),
+            Some(format!("refs/heads/{target_remote_branch}")),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(HostResignPushResult {
+        lane_branch: request.lane_branch.clone(),
+        previous_sha,
+        resigned_sha,
+        commits_resigned,
+        pushed_remote,
+        pushed_ref,
+    })
 }
 
 /// Report produced by [`verify_lane_clone_clean`] before deleting a container lane checkout.
@@ -1150,5 +1500,238 @@ mod tests {
         .unwrap();
         let err = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap_err();
         assert!(err.contains("not a plain directory"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_container_lane_root_respects_override_waylode_and_xdg_precedence() {
+        let os = |s: &str| Some(OsString::from(s));
+        // 1. Explicit override wins over everything.
+        assert_eq!(
+            resolve_container_lane_root(
+                "lane-1",
+                os("/custom/lanes"),
+                os("/cfg/waylode"),
+                os("/xdg/state"),
+                os("/xdg/data"),
+                os("/home/u"),
+            ),
+            PathBuf::from("/custom/lanes/lane-1")
+        );
+        // 2. WAYLODE_CONFIG_DIR wins over XDG and HOME.
+        assert_eq!(
+            resolve_container_lane_root(
+                "lane-1",
+                os("relative/ignored"),
+                os("/cfg/waylode"),
+                os("/xdg/state"),
+                os("/xdg/data"),
+                os("/home/u"),
+            ),
+            PathBuf::from("/cfg/waylode/container-lanes/lane-1")
+        );
+        // 3. XDG_STATE_HOME wins over XDG_DATA_HOME and HOME.
+        assert_eq!(
+            resolve_container_lane_root(
+                "lane-1",
+                None,
+                os("rel-cfg"),
+                os("/xdg/state"),
+                os("/xdg/data"),
+                os("/home/u"),
+            ),
+            PathBuf::from("/xdg/state/waylode/container-lanes/lane-1")
+        );
+        // 4. XDG_DATA_HOME wins over HOME.
+        assert_eq!(
+            resolve_container_lane_root(
+                "lane-1",
+                None,
+                None,
+                os("rel-state"),
+                os("/xdg/data"),
+                os("/home/u"),
+            ),
+            PathBuf::from("/xdg/data/waylode/container-lanes/lane-1")
+        );
+        // 5. HOME fallback.
+        assert_eq!(
+            resolve_container_lane_root("lane-1", None, None, None, None, os("/home/u")),
+            PathBuf::from("/home/u/.waylode/container-lanes/lane-1")
+        );
+        // 6. Relative/empty HOME falls back to /tmp/waylode-container-lanes.
+        assert_eq!(
+            resolve_container_lane_root("lane-1", None, None, None, None, os("rel-home")),
+            PathBuf::from("/tmp/waylode-container-lanes/lane-1")
+        );
+    }
+
+    #[test]
+    fn prepare_isolated_shallow_clone_propagates_identity_disables_gpgsign_and_blocks_push() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        git_in(&host_repo, &["init"]);
+        git_in(&host_repo, &["config", "user.name", "Ada Lovelace"]);
+        git_in(&host_repo, &["config", "user.email", "ada@example.com"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let _lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/id-1").unwrap();
+
+        // Verify local config inside the isolated clone.
+        let cfg = std::fs::read_to_string(clone_dir.join(".git/config")).unwrap();
+        assert!(cfg.contains("pushurl = no_push"), "missing no_push:\n{cfg}");
+        assert!(
+            cfg.contains("gpgsign = false"),
+            "missing gpgsign=false:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("name = Ada Lovelace"),
+            "missing user.name:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("email = ada@example.com"),
+            "missing user.email:\n{cfg}"
+        );
+
+        // Commit inside isolated clone WITHOUT passing GIT_AUTHOR_*/GIT_COMMITTER_* env.
+        std::fs::write(clone_dir.join("work.txt"), "hello\n").unwrap();
+        let add = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["add", "work.txt"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+
+        let commit = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["commit", "-m", "isolated commit"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .output()
+            .unwrap();
+        assert!(
+            commit.status.success(),
+            "isolated commit should succeed with propagated identity: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+
+        let log_out = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["log", "-1", "--format=%an <%ae>"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log_out.stdout).trim(),
+            "Ada Lovelace <ada@example.com>"
+        );
+
+        // Direct git push MUST fail because remote.origin.pushurl=no_push.
+        let push = std::process::Command::new("git")
+            .current_dir(&clone_dir)
+            .args(["push", "origin", "HEAD"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
+            .output()
+            .unwrap();
+        assert!(
+            !push.status.success(),
+            "direct git push from isolated clone must be blocked by no_push"
+        );
+    }
+
+    #[test]
+    fn host_resign_and_push_roundtrip_pushes_fetched_lane_and_rejects_unsafe_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_bare = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&remote_bare).unwrap();
+        git_in(&remote_bare, &["init", "--bare"]);
+
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+        git_in(&host_repo, &["init", "-b", "main"]);
+        git_in(&host_repo, &["config", "user.name", "Host User"]);
+        git_in(&host_repo, &["config", "user.email", "host@example.com"]);
+        git_in(
+            &host_repo,
+            &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+        );
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane =
+            prepare_isolated_shallow_clone(&host_repo, &clone_dir, "waylode-lane/sign-1").unwrap();
+        std::fs::write(clone_dir.join("feat.txt"), "unsigned sandbox work\n").unwrap();
+        git_in(&clone_dir, &["add", "feat.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "unsigned local commit"]);
+
+        let fetched_sha = fetch_lane_back_to_host(&lane).unwrap();
+        assert_ne!(fetched_sha, lane.base_commit);
+
+        // Protected branch names and option-like remotes must be rejected.
+        for bad_branch in ["main", "master", "HEAD", "-evil"] {
+            let err = resign_and_push_lane_on_host(&HostResignPushRequest {
+                host_repo_root: host_repo.clone(),
+                lane_branch: bad_branch.into(),
+                base_commit: Some(lane.base_commit.clone()),
+                remote: Some("origin".into()),
+                remote_branch: None,
+                sign_commits: false,
+            })
+            .unwrap_err();
+            assert!(err.contains("invalid lane branch"), "{bad_branch}: {err}");
+        }
+        let bad_remote_err = resign_and_push_lane_on_host(&HostResignPushRequest {
+            host_repo_root: host_repo.clone(),
+            lane_branch: lane.lane_branch.clone(),
+            base_commit: Some(lane.base_commit.clone()),
+            remote: Some("--upload-pack=evil".into()),
+            remote_branch: None,
+            sign_commits: false,
+        })
+        .unwrap_err();
+        assert!(
+            bad_remote_err.contains("invalid remote"),
+            "{bad_remote_err}"
+        );
+
+        // Host-side push to local bare remote succeeds strictly on the host.
+        let res = resign_and_push_lane_on_host(&HostResignPushRequest {
+            host_repo_root: host_repo.clone(),
+            lane_branch: lane.lane_branch.clone(),
+            base_commit: Some(lane.base_commit.clone()),
+            remote: Some("origin".into()),
+            remote_branch: None,
+            sign_commits: false,
+        })
+        .unwrap();
+        assert_eq!(res.previous_sha, fetched_sha);
+        assert_eq!(res.pushed_remote.as_deref(), Some("origin"));
+        assert_eq!(
+            res.pushed_ref.as_deref(),
+            Some("refs/heads/waylode-lane/sign-1")
+        );
+
+        let remote_sha = std::process::Command::new("git")
+            .current_dir(&remote_bare)
+            .args(["rev-parse", "--verify", "refs/heads/waylode-lane/sign-1"])
+            .output()
+            .unwrap();
+        assert!(remote_sha.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&remote_sha.stdout).trim(),
+            res.resigned_sha
+        );
     }
 }
