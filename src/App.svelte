@@ -99,7 +99,6 @@
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -190,6 +189,11 @@
     runBootSequence,
     type NativeShellHandlers,
   } from "./lib/boot/bootSequence";
+  import {
+    ensureHarnessProbed,
+    ensureToolsStatusProbed,
+    schedulePostReadyIdle,
+  } from "./lib/boot/postReady";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import {
     REPOSITORY_URL,
@@ -289,6 +293,7 @@
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
   async function openSettingsSection(section: SettingsSectionId) {
+    ensureToolsStatusProbed();
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
@@ -849,10 +854,12 @@
     track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
     window.addEventListener("gitpulse:rebase", openRebaseDialog);
     track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
-    const openToolsSetup = () => openSetupWizard("devmap", "explain");
+    const openToolsSetup = () => {
+      ensureToolsStatusProbed();
+      openSetupWizard("devmap", "explain");
+    };
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
     void refreshToolConfig();
 
     let appBracketPrefix: "[" | "]" | null = null;
@@ -1461,6 +1468,18 @@
       (err) => diagnostics.warn("boot:awake-open-settings", err),
     );
 
+    const schedulePostReadyWork = () => {
+      if (listeners.disposed) return;
+      void repoStore.hydrateBackgroundTabs();
+      track(
+        schedulePostReadyIdle(() => {
+          if (listeners.disposed) return;
+          ensureHarnessProbed();
+          ensureToolsStatusProbed();
+        }),
+      );
+    };
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1481,13 +1500,18 @@
         })
         .then(() => {
           clearWakeSkeletonHint();
+          schedulePostReadyWork();
         })
         .catch((error) => {
           clearWakeSkeletonHint();
           diagnostics.warn("boot:main-ready", error);
+          schedulePostReadyWork();
         });
     } else {
       clearWakeSkeletonHint();
+      void bootPromise.finally(() => {
+        schedulePostReadyWork();
+      });
     }
 
     // GitHub Dependabot / code scanning at repository open. Detached from

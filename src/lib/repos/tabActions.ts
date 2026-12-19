@@ -1,4 +1,5 @@
 import { get } from "svelte/store";
+import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -169,6 +170,8 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
 
   let shortcutLocked = false;
+  const deferredBackgroundQueue = new Set<string>();
+  let deferredHydrationRun = 0;
 
   function familyOfTab(id: string) {
     return familyFromCommonDir(deps.getInternal().sessions[id]?.commonDir, options);
@@ -257,6 +260,7 @@ export function createTabActions(deps: TabActionsDeps) {
   }
 
   async function releaseSession(id: string, path: string | null): Promise<void> {
+    deferredBackgroundQueue.delete(id);
     hydration.cancelStatus?.(id);
     sessionBook.forget(id, path);
     if (path === null) return;
@@ -557,6 +561,7 @@ export function createTabActions(deps: TabActionsDeps) {
   }
 
   async function activateTab(id: string, extras: { force?: boolean } = {}): Promise<void> {
+    deferredBackgroundQueue.delete(id);
     deps.bumpOpenEpoch();
     const current = deps.getInternal().sessions[id];
     if (!extras.force && current?.trustRequired) {
@@ -966,6 +971,8 @@ export function createTabActions(deps: TabActionsDeps) {
     },
     restoreWorkspace: async () => {
       statusPoller.stop();
+      deferredBackgroundQueue.clear();
+      deferredHydrationRun += 1;
       const resumePersist = deps.suspendPersist();
       try {
         const persisted = loadPersistedWorkspace(storage, options);
@@ -1058,7 +1065,6 @@ export function createTabActions(deps: TabActionsDeps) {
             deps.publish();
           }
         }
-        const toRead: string[] = [];
         const releaseParking = deps.holdPublish();
         try {
           for (const tab of deps.getInternal().workspace.tabs) {
@@ -1072,7 +1078,10 @@ export function createTabActions(deps: TabActionsDeps) {
               continue;
             }
             if (watchCoordinator.admitWatch(tab.id, false).admitted) {
-              toRead.push(tab.id);
+              deferredBackgroundQueue.add(tab.id);
+              deps.applyToSession(tab.id, session.generation, {
+                isLoading: false,
+              });
             } else {
               deps.applyToSession(tab.id, session.generation, {
                 watch: WATCH_PARKED,
@@ -1083,27 +1092,55 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
-          const session = deps.getInternal().sessions[id];
-          if (
-            !session ||
-            session.hasHydrated ||
-            session.error ||
-            session.trustRequired
-          ) {
-            continue;
-          }
-          await watchCoordinator.acquireWatch(id, session.path, false);
-          if (watchCoordinator.hasWatch(id)) {
-            await hydration.hydrate(id, session.path, session.generation);
-          } else {
-            deps.applyToSession(id, session.generation, { isLoading: false });
-          }
-        }
         statusPoller.ensure();
       } finally {
         resumePersist();
       }
+    },
+    /**
+     * Hydrates non-active tabs queued by `restoreWorkspace` after `cmd_main_ready`
+     * resolves, using bounded concurrency (`DEFAULT_FAN_OUT`). Each entry checks
+     * for tab close, active-tab promotion, or a newer workspace restore before
+     * acquiring a watch or hydrating so promoted/closed tabs never issue duplicate
+     * IPCs.
+     */
+    hydrateBackgroundTabs: async () => {
+      const run = deferredHydrationRun;
+      const ids = [...deferredBackgroundQueue];
+      deferredBackgroundQueue.clear();
+      if (ids.length === 0) return;
+      await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
+        if (run !== deferredHydrationRun) return;
+        const session = deps.getInternal().sessions[id];
+        if (
+          !session ||
+          deps.getInternal().workspace.activeId === id ||
+          session.hasHydrated ||
+          session.error ||
+          session.trustRequired
+        ) {
+          return;
+        }
+        const { path, generation } = session;
+        await watchCoordinator.acquireWatch(id, path, false);
+        if (run !== deferredHydrationRun) return;
+        const live = deps.getInternal().sessions[id];
+        if (
+          !live ||
+          deps.getInternal().workspace.activeId === id ||
+          live.generation !== generation ||
+          live.hasHydrated ||
+          live.error ||
+          live.trustRequired
+        ) {
+          return;
+        }
+        if (watchCoordinator.hasWatch(id)) {
+          await hydration.hydrate(id, path, generation);
+        } else {
+          deps.applyToSession(id, generation, { isLoading: false });
+        }
+      });
     },
     targetForPath: async (
       rawPath: string,

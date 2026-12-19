@@ -573,3 +573,35 @@ describe("title-bar overflow", () => {
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
 });
+
+describe("post-cmd_main_ready probe gating", () => {
+  const { script } = scriptAndTemplate(source);
+  const harnessBadgeSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib/components/HarnessBadge.svelte"),
+    "utf8",
+  );
+  const commitComposerSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "lib/components/CommitComposer.svelte"),
+    "utf8",
+  );
+
+  it("does not invoke refreshToolsStatus, cmd_harness_status, or cmd_ai_status eagerly before cmd_main_ready resolves", () => {
+    // App.svelte must not call refreshToolsStatus() directly in onMount.
+    expect(script).not.toMatch(/void\s+refreshToolsStatus\s*\(/);
+    // HarnessBadge.svelte must not invoke harnessStore.refresh() in onMount.
+    expect(harnessBadgeSource).not.toMatch(/onMount\s*\([^)]*harnessStore\.refresh/s);
+    expect(harnessBadgeSource).not.toContain("void harnessStore.refresh()");
+    // Both probes are triggered after cmd_main_ready resolves via schedulePostReadyIdle.
+    const mainReadyPos = script.indexOf('invoke<WakePayload>("cmd_main_ready")');
+    const postReadyPos = script.indexOf("schedulePostReadyWork()", mainReadyPos);
+    expect(mainReadyPos).toBeGreaterThan(-1);
+    expect(postReadyPos).toBeGreaterThan(mainReadyPos);
+    expect(script).toContain("schedulePostReadyIdle(");
+    expect(script).toContain("ensureHarnessProbed()");
+    expect(script).toContain("ensureToolsStatusProbed()");
+    expect(script).toContain("repoStore.hydrateBackgroundTabs()");
+    // First user interaction with the Manvi badge or commit box triggers the probe immediately.
+    expect(harnessBadgeSource).toContain("ensureHarnessProbed()");
+    expect(commitComposerSource).toContain("ensureHarnessProbed()");
+  });
+});
