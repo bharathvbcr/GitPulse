@@ -62,7 +62,6 @@
   import { squashesByDefault } from "../workbench/attemptBranch";
   import { MERGE_MODES } from "../branches/mergeSelection";
   import { runStateLabel } from "../workbench/taskHandoff";
-  import { openTaskForRun } from "../workbench/taskOpen";
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -371,6 +370,7 @@
 
   async function showLaneTask(run: TaskRun) {
     try {
+      const { openTaskForRun } = await import("../workbench/taskOpen");
       await openTaskForRun(run.id);
     } catch (err: unknown) {
       error = `That worktree's task couldn't be opened: ${reportPanelError("worktrees", err)}`;
