@@ -21,7 +21,9 @@ across all your repositories. An agent can get its own worktree (a task attempt 
 agents also get Manvi's command gate and the collision hook. A host-load scheduler keeps the machine responsive. A full Git client sits in the same window. It is a
 native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed under `MIT OR Apache-2.0`.
 
-[Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2) ·
+<!-- BEGIN GENERATED: gitpulse-readme-download-link -->
+[Download v0.2.0-beta.1](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
+<!-- END GENERATED: gitpulse-readme-download-link -->
 [Getting started](docs/GETTING_STARTED.md) ·
 [Onboarding & permissions](docs/ONBOARDING.md) ·
 [Why Waylode](docs/WHY_WAYLODE.md) ·
@@ -78,8 +80,10 @@ they are stronger. The [agents guide](docs/AGENTS_GUIDE.md) covers running agent
 
 ## Waylode 0.2.0 (beta) and `main`
 
-Waylode 0.2.0 is out in beta as [`v0.2.0-beta.2`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.2),
-a GitHub pre-release for macOS, Windows and Linux; the stable 0.2.0 release follows. The first beta (`v0.2.0-beta.1`, macOS only) shipped under the pre-rename names (`GitPulse.app`, `gitpulse-mcp`, `gitpulse-hook`, `gitpulse_*` tools); beta.2 uses the Waylode names. `StackedStore` DevMap overlays shipped in the beta. `main` ahead of the beta adds `git replay` stack restacking, the Land Queue engine with its `waylode-worktree land-batch` CLI, pressure relief, crash and reboot recovery, and Manvi System Steward; a batch UI button and MCP tool are planned. Versions restart at 0.x because
+<!-- BEGIN GENERATED: gitpulse-readme-release-status -->
+The latest published GitHub pre-release is [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only). `v0.2.0-beta.2` (adding macos, windows, linux installers) is not yet published on GitHub Releases; see [Releases](https://github.com/bharathvbcr/GitPulse/releases) for current downloads.
+<!-- END GENERATED: gitpulse-readme-release-status -->
+The first beta (`v0.2.0-beta.1`, macOS only) shipped under the pre-rename names (`GitPulse.app`, `gitpulse-mcp`, `gitpulse-hook`, `gitpulse_*` tools); beta.2 uses the Waylode names. `StackedStore` DevMap overlays shipped in the beta. `main` ahead of the beta adds `git replay` stack restacking, the Land Queue engine with its `waylode-worktree land-batch` CLI, pressure relief, crash and reboot recovery, and Manvi System Steward; a batch UI button and MCP tool are planned. Versions restart at 0.x because
 only macOS is tested so far, and 1.0.0 is kept for the first release tested on all three systems.
 Releases come on two channels: betas are tagged `vX.Y.Z-beta.N`, stable releases `vX.Y.Z`. See the
 [0.2.0 release notes](docs/RELEASE_NOTES_v0.2.0.md) and [versioning](docs/INSTALLATION.md#versions-and-channels).
@@ -167,11 +171,13 @@ Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain o
      go -C DevCouncil/backend/go_orchestrator install ./cmd/devcouncil
      ```
 
+<!-- BEGIN GENERATED: gitpulse-readme-manvi-install -->
 4. Install Manvi (`manvi` policy harness, workbench host, and managed agent runner):
-   - From the side-by-side `Manvi` checkout (it needs the `DevCouncil` and `gusset` checkouts next to it, and `go install …@latest` fails for the same `replace` reason):
+   - Manvi/manvi/go.mod uses pinned pseudo-versions with zero replace directives. Install directly or from a local `Manvi` checkout:
      ```sh
      go -C Manvi/manvi install ./cmd/manvi
      ```
+<!-- END GENERATED: gitpulse-readme-manvi-install -->
 
 5. Configure MCP servers and agent plugins cleanly (preview before writing; preserve existing user-owned configs):
    - Register **either** the unified Waylode plugin (`plugins/waylode/` for Claude Code, Codex, Cursor, and Antigravity; for Antigravity, let the desktop app sync its plugin, which needs the configure-agents option on and Unix) **or** a direct `waylode` MCP registration (`waylode-mcp`), **never both** — the plugin already registers the `waylode` server (repo insights, worktree coordination, A2A messaging, collision radar, task board, and in-process `devmap_*`). Only Claude Code runs the `PreToolUse` guards.

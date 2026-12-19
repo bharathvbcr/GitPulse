@@ -125,6 +125,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Stack Docs Parity Check
+        if: ${{ !cancelled() }}
+        run: |
+          bun run check:docs
+          node --test scripts/gen-docs.test.mjs
+
       - name: Edition Parity Check (Primary)
         if: ${{ !cancelled() }}
         run: bun run check:edition-parity -- --mode primary
