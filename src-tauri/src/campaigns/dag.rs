@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 /// Maximum concurrency cap accepted for a Campaign DAG.
-pub const MAX_CAMPAIGN_CONCURRENCY: usize = 64;
+pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
 
 /// Execution role of a node in a Campaign DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -837,4 +837,46 @@ pub fn list_supervisors(repo_path: &str) -> Result<Vec<CampaignDagSummary>, Camp
         .into_iter()
         .map(|sup| sup.summary())
         .collect())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn campaign_dag_accepts_100_max_concurrency_and_enforces_128_cap() {
+        assert_eq!(MAX_CAMPAIGN_CONCURRENCY, 128);
+        let nodes: Vec<CampaignNode> = (0..100)
+            .map(|i| {
+                CampaignNode::new(
+                    format!("node-{i:03}"),
+                    format!("task-{i:03}"),
+                    Vec::new(),
+                    "claude",
+                    NodeRole::Author,
+                )
+            })
+            .collect();
+        let dag = CampaignDag {
+            id: "fleet-100".to_string(),
+            title: "100-branch fleet".to_string(),
+            repo_path: "/tmp/repo".to_string(),
+            base_oid: "a".repeat(40),
+            max_concurrency: 100,
+            nodes,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let order = dag
+            .validate()
+            .expect("100-branch campaign DAG must pass validation");
+        assert_eq!(order.len(), 100);
+
+        let mut over_cap = dag.clone();
+        over_cap.max_concurrency = MAX_CAMPAIGN_CONCURRENCY + 1;
+        assert_eq!(
+            over_cap.validate().unwrap_err(),
+            CampaignDagError::InvalidConcurrency(MAX_CAMPAIGN_CONCURRENCY + 1)
+        );
+    }
 }

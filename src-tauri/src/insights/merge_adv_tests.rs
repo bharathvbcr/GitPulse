@@ -156,8 +156,10 @@ fn a_deepened_shallow_clone_remeasures_instead_of_serving_the_shallow_counts() {
 fn an_answer_in_which_no_pair_was_merged_is_not_ok() {
     let (main, _parent, linked) = repo_with_worktrees(2);
     let root = main.path().canonicalize().unwrap();
-    commit_in(&linked[0], "a.txt", "a\n");
-    commit_in(&linked[1], "b.txt", "b\n");
+    // Both lanes touch `seed.txt` so the pre-filter emits their pair and
+    // forces ODB `git merge-tree` to run (and fail under forced spawn failure).
+    commit_in(&linked[0], "seed.txt", "a\n");
+    commit_in(&linked[1], "seed.txt", "b\n");
 
     let read = with_forced_spawn_failure_of("merge-tree", || {
         merge_conflicts::merge_conflicts(root.to_str().unwrap())
