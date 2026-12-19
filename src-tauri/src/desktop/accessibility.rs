@@ -100,6 +100,13 @@ fn read_now(observed: &Result<(), String>) -> AccessibilityDisplay {
     display
 }
 
+/// The current value without installing a Tauri event observer.
+///
+/// Used by pure snapshot builders and benchmarks that have no `AppHandle`.
+pub fn current_without_observer() -> AccessibilityDisplay {
+    read_now(&Ok(()))
+}
+
 /// The current value, installing the change observer on first use.
 pub fn current<R: Runtime>(app: &AppHandle<R>) -> AccessibilityDisplay {
     let observed = platform::observe(app);

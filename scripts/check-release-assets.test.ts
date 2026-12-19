@@ -22,7 +22,9 @@ import {
   expectedAssetNames,
   expectedGpgSignatureNames,
   expectedHeadlessBundleNames,
+  expectedHeadlessCliNames,
   expectedInstallerNames,
+  expectedPublishedArtifactNames,
   expectedSignatureNames,
   expectedStagedNames,
   expectedUploadNames,
@@ -153,11 +155,13 @@ describe("release asset completeness contract", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
+    const headless = expectedHeadlessCliNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     const pkg = "Waylode_0.0.3_universal.pkg";
     expect(arm).toHaveLength(5);
+    expect(headless).toHaveLength(6);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
+      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && name !== pkg));
     // Signatures arrived with the updater: 7 for a stable release (macOS app
     // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
@@ -279,7 +283,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(30); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 updater sigs + 4 Linux GPG .asc + update-meta + 3 supplements + 3 Sigstore bundles
+    expect(betaDraft).toHaveLength(36); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 3 supplements + 3 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -429,15 +433,15 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the five executables this crate builds, so a sixth would be required automatically", () => {
+  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
   });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
@@ -1478,6 +1482,7 @@ describe("signed updater assets and the nightly installer set", () => {
     for (const version of [stable, beta, nightly]) {
       expect(expectedUploadNames(version)).toEqual([
         ...expectedStagedNames(version),
+        ...(version === nightly ? [] : expectedHeadlessCliNames(version)),
         updateMetaName(version),
         ...expectedSignatureNames(version),
         ...expectedGpgSignatureNames(version),
