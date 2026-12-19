@@ -1035,31 +1035,230 @@ pub struct LedgerAppended {
     pub cursor: i64,
 }
 
+/// Combined status and newest event tail returned by `cmd_ledger_sync`.
+///
+/// Replaces the two sequential `cmd_ledger_status` + `cmd_ledger_tail` RPCs on
+/// the hot UI sync path so each debounced refresh validates the repository and
+/// resolves its worktree family once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerSync {
+    pub status: LedgerStatus,
+    pub events: Vec<LedgerEvent>,
+}
+
+/// Point-in-time counters for ledger WAL commits, inode stat checks, and
+/// coalesced IPC emissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    pub wal_transactions: u64,
+    pub inode_stats: u64,
+    pub ipc_emits: u64,
+}
+
+static WAL_TX_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INODE_STAT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IPC_EMIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns process-wide ledger write/stat/IPC counters.
+pub fn metrics_snapshot() -> MetricsSnapshot {
+    use std::sync::atomic::Ordering;
+    MetricsSnapshot {
+        wal_transactions: WAL_TX_COUNT.load(Ordering::Relaxed),
+        inode_stats: INODE_STAT_COUNT.load(Ordering::Relaxed),
+        ipc_emits: IPC_EMIT_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+/// Returns per-repository WAL transaction and inode stat counters for
+/// `repo_path` (isolated from concurrent repositories in the same process).
+pub fn repo_metrics(repo_path: &str) -> MetricsSnapshot {
+    use std::sync::atomic::Ordering;
+    let db_path = ledger_path(repo_path);
+    let slot = registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.get(&db_path).cloned());
+    let (wal_transactions, inode_stats) = match slot {
+        Some(slot) => (
+            slot.wal_transactions.load(Ordering::Relaxed),
+            slot.inode_stats.load(Ordering::Relaxed),
+        ),
+        None => (0, 0),
+    };
+    MetricsSnapshot {
+        wal_transactions,
+        inode_stats,
+        ipc_emits: IPC_EMIT_COUNT.load(Ordering::Relaxed),
+    }
+}
+
 /// Installs the handle used to announce appends. Called once, from setup.
 #[cfg(feature = "gui")]
 pub fn set_app_handle(handle: tauri::AppHandle) {
     let _ = APP.set(handle);
 }
 
-#[cfg(feature = "gui")]
-fn announce(repo_path: &str, cursor: i64) {
-    use tauri::Emitter;
-    if let Some(app) = APP.get() {
-        if let Err(e) = app.emit(
-            "ledger-appended",
-            LedgerAppended {
-                repo_path: repo_path.to_string(),
-                cursor,
-            },
-        ) {
-            // A failed announcement is a stale UI, not a lost event: the row is
-            // already durable, and the next tail picks it up.
-            log::warn!("ledger-appended emit failed: {e}");
+/// Coalescing window for `ledger-appended` notifications per repository.
+///
+/// Bounding emissions to at most one per repository per 200 ms (~5 emits/sec)
+/// eliminates IPC storms under multi-agent bursts while keeping UI updates
+/// responsive.
+const ANNOUNCE_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
+
+type AnnounceObserver = std::sync::Arc<dyn Fn(&str, i64) + Send + Sync + 'static>;
+
+struct AnnounceCoalescer {
+    state: Mutex<AnnounceState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct AnnounceState {
+    pending: HashMap<String, i64>,
+    flush_waiters: Vec<std::sync::mpsc::SyncSender<()>>,
+    observer: Option<AnnounceObserver>,
+}
+
+fn announce_coalescer() -> &'static AnnounceCoalescer {
+    static COALESCER: OnceLock<AnnounceCoalescer> = OnceLock::new();
+    COALESCER.get_or_init(|| {
+        let coalescer = AnnounceCoalescer {
+            state: Mutex::new(AnnounceState::default()),
+            cv: std::sync::Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("ledger-announce".into())
+            .spawn(run_announce_coalescer);
+        coalescer
+    })
+}
+
+fn emit_coalesced(repo_path: &str, cursor: i64, observer: Option<&AnnounceObserver>) {
+    IPC_EMIT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(obs) = observer {
+        obs(repo_path, cursor);
+    }
+    #[cfg(feature = "gui")]
+    {
+        use tauri::Emitter;
+        if let Some(app) = APP.get() {
+            if let Err(e) = app.emit(
+                "ledger-appended",
+                LedgerAppended {
+                    repo_path: repo_path.to_string(),
+                    cursor,
+                },
+            ) {
+                // A failed announcement is a stale UI, not a lost event: the row is
+                // already durable, and the next tail picks it up.
+                log::warn!("ledger-appended emit failed: {e}");
+            }
         }
     }
 }
 
-#[cfg(not(feature = "gui"))]
+fn run_announce_coalescer() {
+    let coalescer = announce_coalescer();
+    let mut guard = coalescer
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        while guard.pending.is_empty() && guard.flush_waiters.is_empty() {
+            guard = coalescer
+                .cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if !guard.pending.is_empty() && guard.flush_waiters.is_empty() {
+            let deadline = std::time::Instant::now() + ANNOUNCE_COALESCE_WINDOW;
+            while guard.flush_waiters.is_empty() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, timeout) = coalescer
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+        let batch = std::mem::take(&mut guard.pending);
+        let waiters = std::mem::take(&mut guard.flush_waiters);
+        let observer = guard.observer.clone();
+        drop(guard);
+
+        for (repo_path, cursor) in batch {
+            emit_coalesced(&repo_path, cursor, observer.as_ref());
+        }
+        for waiter in waiters {
+            let _ = waiter.send(());
+        }
+
+        guard = coalescer
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Flushes any pending coalesced `ledger-appended` notifications immediately.
+pub fn flush_announcements() {
+    let coalescer = announce_coalescer();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut guard = coalescer
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pending.is_empty() {
+            return;
+        }
+        guard.flush_waiters.push(tx);
+        coalescer.cv.notify_one();
+    }
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+}
+
+#[cfg(test)]
+fn set_announce_observer(observer: Option<AnnounceObserver>) {
+    let coalescer = announce_coalescer();
+    let mut guard = coalescer
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.observer = observer;
+}
+
+/// Records an append for coalesced `ledger-appended` delivery, keeping only
+/// the highest committed cursor per repository within each coalescing window.
+#[cfg(any(feature = "gui", test))]
+fn announce(repo_path: &str, cursor: i64) {
+    let coalescer = announce_coalescer();
+    let mut guard = coalescer
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let was_empty = guard.pending.is_empty();
+    guard
+        .pending
+        .entry(repo_path.to_string())
+        .and_modify(|existing| {
+            if cursor > *existing {
+                *existing = cursor;
+            }
+        })
+        .or_insert(cursor);
+    if was_empty {
+        coalescer.cv.notify_one();
+    }
+}
+
+#[cfg(not(any(feature = "gui", test)))]
 fn announce(_repo_path: &str, _cursor: i64) {}
 
 /// One segment of an event action name: lowercase ASCII letters and digits,
@@ -1110,6 +1309,10 @@ pub(crate) struct Slot {
     /// When the connection was last handed to a caller, in milliseconds on
     /// [`idle_clock_ms`]'s clock. Read by [`close_idle`].
     last_used_ms: std::sync::atomic::AtomicU64,
+    /// Number of SQLite WAL write transactions committed on this repository.
+    wal_transactions: std::sync::atomic::AtomicU64,
+    /// Number of `file_id` inode stat checks performed for this repository.
+    inode_stats: std::sync::atomic::AtomicU64,
 }
 
 /// How long a ledger connection may sit unused before it is closed.
@@ -1222,6 +1425,7 @@ struct FileId(u64, u128);
 
 #[cfg(unix)]
 fn file_id(path: &Path) -> Option<FileId> {
+    INODE_STAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path)
         .ok()
@@ -1233,6 +1437,7 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// for a known anchor file, and without an identity there never was one.
 #[cfg(windows)]
 fn file_id(path: &Path) -> Option<FileId> {
+    INODE_STAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     use std::os::windows::fs::OpenOptionsExt;
     // FILE_READ_ATTRIBUTES, every share mode so SQLite's own handles are never
     // refused, and the reparse point itself rather than its target, as
@@ -1965,14 +2170,20 @@ fn with_conn<T>(
         .lock()
         .map_err(|_| LedgerError::new("conn_poisoned", "ledger connection mutex was poisoned"))?;
 
-    if guard
-        .as_ref()
-        .is_some_and(|live| live.file.is_some() && file_id(&db_path) != live.file)
-    {
+    if guard.as_ref().is_some_and(|live| {
+        if live.file.is_none() {
+            return false;
+        }
+        slot.inode_stats
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        file_id(&db_path) != live.file
+    }) {
         *guard = None;
     }
     if guard.is_none() {
         let conn = open(&db_path)?;
+        slot.inode_stats
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *guard = Some(Live {
             conn,
             file: file_id(&db_path),
@@ -1982,6 +2193,11 @@ fn with_conn<T>(
         Some(live) => f(&live.conn),
         None => Err(LedgerError::new("open_failed", "ledger connection missing")),
     };
+    if matches!(&result, Err(e) if e.code == "db_moved") {
+        // SQLITE_READONLY_DBMOVED: drop the stale handle immediately so the
+        // next operation reopens the replacement file on disk.
+        *guard = None;
+    }
     // Stamped after `f`, so a long call does not look idle the moment it ends.
     slot.last_used_ms
         .store(idle_clock_ms(), std::sync::atomic::Ordering::Release);
@@ -2071,6 +2287,269 @@ fn open_readonly_initialised(db_path: &Path) -> Result<Connection, LedgerError> 
     Ok(conn)
 }
 
+/// Maximum rows committed in a single batched `IMMEDIATE` WAL transaction.
+const BATCH_MAX_ROWS: usize = 128;
+
+/// Maximum durability lag before a non-empty per-repo batch is committed.
+const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// Per-repository bounded queue capacity with backpressure so memory cannot
+/// grow without limit under sustained agent bursts.
+const BATCH_QUEUE_CAPACITY: usize = 2_048;
+
+static WRITE_BATCHING_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BATCHERS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables per-repository async WAL write batching for long-lived processes
+/// (`waylode` GUI and `wayloded`). Short-lived CLI processes such as
+/// `waylode-hook` leave this disabled to keep direct synchronous commits.
+pub fn enable_write_batching() {
+    WRITE_BATCHING_ENABLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Disables per-repository async WAL write batching for subsequent `append`
+/// calls (used by short-lived CLI processes and A/B benchmarks).
+pub fn disable_write_batching() {
+    WRITE_BATCHING_ENABLED.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Reports whether per-repository async WAL write batching is currently enabled.
+pub fn is_write_batching_enabled() -> bool {
+    WRITE_BATCHING_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Handle to a queued ledger append.
+///
+/// Callers that do not need the assigned cursor may drop this handle without
+/// waiting; the background flusher still commits and announces the row.
+pub struct PendingAppend {
+    rx: std::sync::mpsc::Receiver<Result<i64, LedgerError>>,
+}
+
+impl PendingAppend {
+    /// Blocks until the queued batch containing this event has committed and
+    /// returns the assigned cursor id (or per-row error).
+    pub fn wait(self) -> Result<i64, LedgerError> {
+        self.rx.recv().unwrap_or_else(|_| {
+            Err(LedgerError::new(
+                "batch_flusher_stopped",
+                "ledger batch flusher exited before committing the event",
+            ))
+        })
+    }
+}
+
+struct QueuedInsert {
+    event: Prepared,
+    reply: Option<std::sync::mpsc::SyncSender<Result<i64, LedgerError>>>,
+}
+
+enum BatchOp {
+    Insert(Box<QueuedInsert>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+type BatchRegistry = Mutex<HashMap<PathBuf, std::sync::mpsc::SyncSender<BatchOp>>>;
+
+fn batch_registry() -> &'static BatchRegistry {
+    static BATCHERS: OnceLock<BatchRegistry> = OnceLock::new();
+    BATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_wal_transaction(repo_path: &str) {
+    WAL_TX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let db_path = ledger_path(repo_path);
+    if let Ok(reg) = registry().lock() {
+        if let Some(slot) = reg.get(&db_path) {
+            slot.wal_transactions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn batch_sender_for(repo_path: &str) -> Result<std::sync::mpsc::SyncSender<BatchOp>, LedgerError> {
+    let db_path = ledger_path(repo_path);
+    let mut reg = batch_registry().lock().map_err(|_| {
+        LedgerError::new(
+            "batch_registry_poisoned",
+            "ledger batch registry mutex was poisoned",
+        )
+    })?;
+    if let Some(sender) = reg.get(&db_path) {
+        return Ok(sender.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BatchOp>(BATCH_QUEUE_CAPACITY);
+    let repo_owned = repo_path.to_string();
+    std::thread::Builder::new()
+        .name("ledger-batch-flusher".into())
+        .spawn(move || run_repo_flusher(repo_owned, rx))
+        .map_err(|e| {
+            LedgerError::new(
+                "batch_flusher_spawn_failed",
+                format!("could not spawn ledger batch flusher: {e}"),
+            )
+        })?;
+    reg.insert(db_path, tx.clone());
+    BATCHERS_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(tx)
+}
+
+fn run_repo_flusher(repo_path: String, rx: std::sync::mpsc::Receiver<BatchOp>) {
+    let mut batch: Vec<QueuedInsert> = Vec::with_capacity(BATCH_MAX_ROWS);
+    let mut flush_waiters: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
+    loop {
+        let first = match rx.recv() {
+            Ok(op) => op,
+            Err(_) => break,
+        };
+        match first {
+            BatchOp::Flush(ack) => {
+                let _ = ack.send(());
+                continue;
+            }
+            BatchOp::Insert(item) => {
+                batch.push(*item);
+            }
+        }
+
+        let deadline = std::time::Instant::now() + BATCH_WINDOW;
+        let mut disconnected = false;
+        while batch.len() < BATCH_MAX_ROWS {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(BatchOp::Insert(item)) => batch.push(*item),
+                Ok(BatchOp::Flush(ack)) => {
+                    flush_waiters.push(ack);
+                    // Drain any already-buffered inserts before committing this flush.
+                    while batch.len() < BATCH_MAX_ROWS {
+                        match rx.try_recv() {
+                            Ok(BatchOp::Insert(item)) => batch.push(*item),
+                            Ok(BatchOp::Flush(extra)) => flush_waiters.push(extra),
+                            Err(_) => break,
+                        }
+                    }
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        commit_batch(&repo_path, &mut batch);
+
+        for ack in flush_waiters.drain(..) {
+            let _ = ack.send(());
+        }
+        if disconnected {
+            break;
+        }
+    }
+}
+
+fn commit_batch(repo_path: &str, batch: &mut Vec<QueuedInsert>) {
+    if batch.is_empty() {
+        return;
+    }
+    let items: Vec<QueuedInsert> = std::mem::take(batch);
+    let tx_result: Result<Vec<Result<i64, LedgerError>>, LedgerError> =
+        with_conn(repo_path, |conn| {
+            let tx =
+                write_tx(conn).map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+            let mut outcomes = Vec::with_capacity(items.len());
+            for item in &items {
+                outcomes.push(insert(&tx, &item.event));
+            }
+            tx.commit()
+                .map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+            Ok(outcomes)
+        });
+
+    match tx_result {
+        Ok(outcomes) => {
+            record_wal_transaction(repo_path);
+            let mut max_cursor: Option<i64> = None;
+            for (item, outcome) in items.into_iter().zip(outcomes) {
+                match &outcome {
+                    Ok(cursor) => {
+                        max_cursor = Some(max_cursor.map_or(*cursor, |m| m.max(*cursor)));
+                    }
+                    Err(e) if e.code == "duplicate_reflog" => {}
+                    Err(_) => {
+                        record_dropped_append(repo_path);
+                    }
+                }
+                if let Some(reply) = item.reply {
+                    let _ = reply.send(outcome);
+                }
+            }
+            if let Some(cursor) = max_cursor {
+                announce(repo_path, cursor);
+            }
+        }
+        Err(err) => {
+            for item in items {
+                record_dropped_append(repo_path);
+                if let Some(reply) = item.reply {
+                    let _ = reply.send(Err(err.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// Flushes all queued ledger writes for `repo_path` and blocks until they are
+/// committed to SQLite WAL.
+pub fn flush(repo_path: &str) {
+    if !BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let db_path = ledger_path(repo_path);
+    let sender = batch_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.get(&db_path).cloned());
+    if let Some(sender) = sender {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if sender.send(BatchOp::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+}
+
+/// Flushes queued writes for `repo_path` when a per-repo batcher exists.
+#[inline]
+fn flush_if_queued(repo_path: &str) {
+    if BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        flush(repo_path);
+    }
+}
+
+/// Flushes every repository's queued ledger writes and pending `ledger-appended`
+/// announcements. Invoked on clean shutdown so no buffered events are lost.
+pub fn flush_all() {
+    if BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        let senders: Vec<std::sync::mpsc::SyncSender<BatchOp>> = batch_registry()
+            .lock()
+            .ok()
+            .map(|reg| reg.values().cloned().collect())
+            .unwrap_or_default();
+        for sender in senders {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if sender.send(BatchOp::Flush(tx)).is_ok() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        }
+    }
+    flush_announcements();
+}
+
 /// Appends one event and returns its cursor id.
 ///
 /// Redaction happens in [`prepare`] rather than at any call site, so a caller
@@ -2081,12 +2560,44 @@ pub fn append(draft: Draft) -> Result<i64, LedgerError> {
     append_numbered(draft, 0)
 }
 
+/// Enqueues one event onto the repository's bounded write-batching queue after
+/// preparing and redacting it outside any lock.
+pub fn append_queued(draft: Draft) -> Result<PendingAppend, LedgerError> {
+    append_numbered_queued(draft, 0)
+}
+
+/// [`append_queued`] with an explicit reflog ordinal.
+pub fn append_numbered_queued(draft: Draft, ordinal: i64) -> Result<PendingAppend, LedgerError> {
+    let mut event = prepare(&draft)?;
+    if event.reflog_ordinal.is_some() {
+        event.reflog_ordinal = Some(ordinal);
+    }
+    let sender = batch_sender_for(&draft.repo_path)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    sender
+        .send(BatchOp::Insert(Box::new(QueuedInsert {
+            event,
+            reply: Some(tx),
+        })))
+        .map_err(|_| {
+            record_dropped_append(&draft.repo_path);
+            LedgerError::new(
+                "batch_flusher_stopped",
+                "ledger batch flusher channel closed",
+            )
+        })?;
+    Ok(PendingAppend { rx })
+}
+
 /// [`append`] for a `reflog.*` row that is one of several identical entries of
 /// a replay pass: `ordinal` counts them from 0. Two processes replaying one
 /// pass number its entries the same way, so the unique reflog identity index
 /// refuses the second copy of each (`duplicate_reflog`). The ordinal means
 /// nothing to any other action.
 pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
+    if is_write_batching_enabled() {
+        return append_numbered_queued(draft, ordinal)?.wait();
+    }
     let mut event = prepare(&draft)?;
     if event.reflog_ordinal.is_some() {
         event.reflog_ordinal = Some(ordinal);
@@ -2094,7 +2605,10 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
     let result = with_conn(&draft.repo_path, |conn| insert(conn, &event));
 
     match &result {
-        Ok(cursor) => announce(&draft.repo_path, *cursor),
+        Ok(cursor) => {
+            record_wal_transaction(&draft.repo_path);
+            announce(&draft.repo_path, *cursor);
+        }
         // The entry is already in the ledger: nothing was lost.
         Err(e) if e.code == "duplicate_reflog" => {}
         Err(_) => {
@@ -2387,6 +2901,14 @@ fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<
                     && message.contains(REFLOG_IDENTITY_INDEX) =>
             {
                 LedgerError::new("duplicate_reflog", message)
+            }
+            rusqlite::Error::SqliteFailure(code, message)
+                if code.extended_code == rusqlite::ffi::SQLITE_READONLY_DBMOVED =>
+            {
+                LedgerError::new(
+                    "db_moved",
+                    message.unwrap_or_else(|| "ledger database file was moved".to_string()),
+                )
             }
             other => LedgerError::new("insert_failed", other.to_string()),
         })?;
@@ -2914,6 +3436,7 @@ pub fn record_outcome(draft: Draft, ordinal: i64) -> Recorded {
 /// asks for what followed, and the answer is the same whether it has been
 /// listening for an hour or has just opened the app.
 pub fn tail(repo_path: &str, cursor: i64, limit: u32) -> Result<Vec<LedgerEvent>, LedgerError> {
+    flush_if_queued(repo_path);
     read_after(repo_path, cursor, limit, false, Access::Writable, None).map(|(events, _)| events)
 }
 
@@ -2930,6 +3453,7 @@ pub fn tail_newest(
     cursor: i64,
     limit: u32,
 ) -> Result<Vec<LedgerEvent>, LedgerError> {
+    flush_if_queued(repo_path);
     read_after(repo_path, cursor, limit, true, Access::Writable, None).map(|(events, _)| events)
 }
 
@@ -3503,6 +4027,7 @@ pub fn query_readonly_page(
     query: &EventQuery,
     max_bytes: usize,
 ) -> Result<Option<EventPage>, LedgerError> {
+    flush_if_queued(repo_path);
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -5216,6 +5741,7 @@ pub fn status_readonly(repo_path: &str) -> LedgerStatus {
 /// process is recording. What the open did prove is `recording_state`
 /// (`readable`, or `unknown` when there is no ledger or it could not be opened).
 pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
+    flush_if_queued(repo_path);
     let path = ledger_path(repo_path);
     let (readable, error, error_code) = if !is_initialised(repo_path) {
         (
@@ -5268,6 +5794,7 @@ pub fn tail_readonly(
     cursor: i64,
     limit: u32,
 ) -> Result<Option<Vec<LedgerEvent>>, LedgerError> {
+    flush_if_queued(repo_path);
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -5290,6 +5817,7 @@ pub fn tail_readonly_page(
     limit: u32,
     max_bytes: usize,
 ) -> Result<Option<(Vec<LedgerEvent>, bool)>, LedgerError> {
+    flush_if_queued(repo_path);
     if !is_initialised(repo_path) {
         return Ok(None);
     }
@@ -5318,6 +5846,7 @@ pub fn stored_object(raw: &str) -> String {
 }
 
 pub fn status(repo_path: &str) -> LedgerStatus {
+    flush_if_queued(repo_path);
     let path = ledger_path(repo_path);
     let dropped = dropped_appends(repo_path);
     let catch_up_failures = catch_up_failures(repo_path);
@@ -8663,6 +9192,177 @@ mod identity_tests {
         assert!(
             !raw.contains("opaque-repo-secret"),
             "secret-shaped repository path reached the snapshot row"
+        );
+    }
+
+    /// 10 concurrent threads appending 100 events each (1,000 total) must
+    /// group-commit into at most 40 WAL transactions and at most 40 inode
+    /// stats, leave all 1,000 rows durable with strictly monotonic cursors
+    /// after `flush()`, and skip `duplicate_reflog` rows without rolling back
+    /// valid sibling events in the same batch.
+    #[test]
+    fn ten_concurrent_writers_batch_wal_commits_and_skip_duplicate_reflog() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+
+        // Seed one reflog row so duplicate_reflog conflicts can be injected
+        // inside a concurrent batch without rolling back sibling rows.
+        let dup_draft = Draft {
+            repo_path: repo.clone(),
+            action: "reflog.commit".into(),
+            object: Some("dup-reflog-entry".into()),
+            before_ref: Some("0000000000000000000000000000000000000000".into()),
+            after_ref: Some("1111111111111111111111111111111111111111".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        };
+        let seed_id = append_queued(dup_draft.clone())
+            .expect("enqueue seed")
+            .wait()
+            .expect("commit seed");
+        assert_eq!(seed_id, 1);
+
+        let before = repo_metrics(&repo);
+        let dropped_before = dropped_appends(&repo);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for agent in 0..10usize {
+            let repo_clone = repo.clone();
+            let barrier_clone = std::sync::Arc::clone(&barrier);
+            let dup = dup_draft.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier_clone.wait();
+                let mut pending = Vec::with_capacity(100);
+                let mut dup_pending = None;
+                for seq in 0..100usize {
+                    if agent == 0 && seq == 50 {
+                        // Inject a duplicate reflog row mid-burst.
+                        dup_pending =
+                            Some(append_numbered_queued(dup.clone(), 0).expect("enqueue dup"));
+                    }
+                    let handle = append_queued(Draft {
+                        repo_path: repo_clone.clone(),
+                        actor_kind: Some(ActorKind::Agent),
+                        actor_id: Some(format!("agent-{agent}")),
+                        action: "git.commit".into(),
+                        object: Some(format!("agent-{agent}-seq-{seq}")),
+                        outcome: Some(Outcome::Ok),
+                        ..Default::default()
+                    })
+                    .expect("enqueue event");
+                    pending.push(handle);
+                }
+                (pending, dup_pending)
+            }));
+        }
+
+        let mut all_pending = Vec::with_capacity(1_000);
+        let mut dup_handle = None;
+        for h in handles {
+            let (pending, dup) = h.join().expect("writer thread");
+            all_pending.extend(pending);
+            if dup.is_some() {
+                dup_handle = dup;
+            }
+        }
+
+        flush(&repo);
+        let after = repo_metrics(&repo);
+
+        let dup_err = dup_handle
+            .expect("duplicate handle")
+            .wait()
+            .expect_err("duplicate reflog must return Err(duplicate_reflog)");
+        assert_eq!(dup_err.code, "duplicate_reflog");
+
+        let mut cursors = Vec::with_capacity(1_000);
+        for pending in all_pending {
+            cursors.push(pending.wait().expect("sibling row must commit cleanly"));
+        }
+        cursors.sort_unstable();
+        assert_eq!(cursors.len(), 1_000);
+        for pair in cursors.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "cursors must be strictly monotonic: {} vs {}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let wal_txs = after.wal_transactions - before.wal_transactions;
+        let inode_stats = after.inode_stats - before.inode_stats;
+        assert!(
+            wal_txs <= 40,
+            "expected <= 40 WAL transactions for 1,000 batched appends, got {wal_txs}"
+        );
+        assert!(
+            inode_stats <= 40,
+            "expected <= 40 inode stats for 1,000 batched appends, got {inode_stats}"
+        );
+        assert_eq!(
+            dropped_appends(&repo),
+            dropped_before,
+            "duplicate_reflog must not increment dropped_appends"
+        );
+
+        let durable = tail(&repo, seed_id, 1_000).expect("tail durable rows");
+        assert_eq!(durable.len(), 1_000);
+        for pair in durable.windows(2) {
+            assert!(pair[0].id < pair[1].id);
+        }
+    }
+
+    /// 200 rapid appends must emit at most 2 coalesced `ledger-appended`
+    /// notifications, with the final notification carrying the final cursor.
+    #[test]
+    fn rapid_appends_coalesce_ipc_announcements_to_final_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let target_repo = repo.clone();
+        let captured: std::sync::Arc<Mutex<Vec<i64>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = std::sync::Arc::clone(&captured);
+
+        set_announce_observer(Some(std::sync::Arc::new(move |announced_repo, cursor| {
+            if announced_repo == target_repo {
+                captured_clone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(cursor);
+            }
+        })));
+
+        let mut last_handle = None;
+        for seq in 0..200usize {
+            let handle = append_queued(Draft {
+                repo_path: repo.clone(),
+                action: "git.commit".into(),
+                object: Some(format!("burst-{seq}")),
+                outcome: Some(Outcome::Ok),
+                ..Default::default()
+            })
+            .expect("enqueue");
+            last_handle = Some(handle);
+        }
+
+        flush(&repo);
+        let final_cursor = last_handle.expect("last handle").wait().expect("commit");
+        flush_announcements();
+        set_announce_observer(None);
+
+        let emits = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !emits.is_empty() && emits.len() <= 2,
+            "expected 1..=2 coalesced ledger-appended notifications for 200 rapid appends, got {} ({emits:?})",
+            emits.len()
+        );
+        assert_eq!(
+            *emits.last().unwrap(),
+            final_cursor,
+            "last coalesced notification must carry the final cursor"
         );
     }
 }

@@ -2,9 +2,13 @@
 #[path = "build_support/app_commands.rs"]
 mod app_commands;
 
+#[path = "build_support/sidecar_pins.rs"]
+mod sidecar_pins;
+
 fn main() {
     emit_engine_label();
     emit_contract_metadata();
+    emit_sidecar_pins();
     emit_build_id();
     embed_test_manifest();
     compile_apple_intelligence();
@@ -110,6 +114,37 @@ fn emit_engine_label() {
         "cargo:rustc-env=WAYLODE_DC_REDACT_ENGINE=dc-redact {version} (devcouncil@{})",
         &commit[..8]
     );
+}
+
+/// Derives the Rung 3 remote-install commit pins at compile time so
+/// `src/tool_install/mod.rs` never carries hand-copied SHAs that drift from
+/// the vendored crates or CI workflows.
+///
+/// - `WAYLODE_DEVMAP_REV` comes from the vendored `devmap-*` crates in
+///   `vendored/VENDOR.json` (updated automatically by `scripts/vendor-crates.mjs`).
+/// - `WAYLODE_MANVI_REV` and `WAYLODE_MANVI_GO_INSTALL` come from the shared
+///   `../sidecar-pins.json` manifest.
+///
+/// Runs in every build (headless included). Missing manifests, malformed JSON,
+/// mismatched `devmap-*` commits, or non-40-hex SHAs fail the build immediately.
+fn emit_sidecar_pins() {
+    println!("cargo:rerun-if-changed=vendored/VENDOR.json");
+    println!("cargo:rerun-if-changed=../sidecar-pins.json");
+
+    let vendor = std::fs::read_to_string("vendored/VENDOR.json")
+        .unwrap_or_else(|error| panic!("cannot read vendored/VENDOR.json: {error}"));
+    let devmap_rev = sidecar_pins::extract_devmap_rev(&vendor)
+        .unwrap_or_else(|error| panic!("invalid DevCouncil pin in vendored/VENDOR.json: {error}"));
+
+    let sidecar_pins_json = std::fs::read_to_string("../sidecar-pins.json")
+        .unwrap_or_else(|error| panic!("cannot read ../sidecar-pins.json: {error}"));
+    let manvi_rev = sidecar_pins::extract_manvi_rev(&sidecar_pins_json)
+        .unwrap_or_else(|error| panic!("invalid MANVI pin in ../sidecar-pins.json: {error}"));
+    let manvi_go_install = sidecar_pins::manvi_go_install_spec(&manvi_rev);
+
+    println!("cargo:rustc-env=WAYLODE_DEVMAP_REV={devmap_rev}");
+    println!("cargo:rustc-env=WAYLODE_MANVI_REV={manvi_rev}");
+    println!("cargo:rustc-env=WAYLODE_MANVI_GO_INSTALL={manvi_go_install}");
 }
 
 /// Tauri codegen is the desktop shell's, so a headless build (`--no-default-features`,

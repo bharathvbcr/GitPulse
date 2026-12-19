@@ -61,6 +61,13 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import { DEFAULT_TIMEOUT_MS, SERVER_BIN, probeServer, resolveOnPath } from "./check-mcp-install.mjs";
 import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
 import { readDevmapTools, readSchemaVersions, verifyManifest } from "../packages/shared-contracts/index.mjs";
+import {
+  LOCKFILE_REL,
+  ensureExtractedPackage,
+  readContractLock,
+  sha256File,
+  verifyLocalChecksums,
+} from "./contracts-package.mjs";
 
 const LEGACY_SERVER_BIN = "gitpulse-mcp";
 const DEFAULT_LEGACY_APP = "/Applications/GitPulse.app";
@@ -642,6 +649,178 @@ export function sharedContractRows(checkouts, ownership = CONTRACT_OWNERSHIP) {
 }
 
 /**
+ * Verify one pinned contract file in a consumer repository against its
+ * canonical producer file.
+ *
+ * Fails with `stale` when:
+ * - the consumer has no `contracts/packages/contracts.lock.json` or does not
+ *   pin the contract package/file,
+ * - the locked package tarball or extracted file fails SHA-256 verification,
+ * - the consumer's materialized file on disk differs from the pinned package,
+ * - or the pinned package digest lags behind the canonical producer file.
+ *
+ * @param {{
+ *   reader: string,
+ *   consumerRoot: string | null,
+ *   consumerLabel: string,
+ *   pkgName: string,
+ *   pkgFile: string,
+ *   consumerPath: string,
+ *   producerRoot: string | null,
+ *   producerPath: string,
+ * }} spec
+ * @returns {Row}
+ */
+export function pinnedContractRow(spec) {
+  const { reader, consumerRoot, consumerLabel, pkgName, pkgFile, consumerPath, producerRoot, producerPath } = spec;
+  if (consumerRoot === null) return { reader, verdict: "absent", detail: `no ${consumerLabel} checkout found` };
+  if (producerRoot === null) return { reader, verdict: "absent", detail: "no owner checkout found" };
+
+  const canonicalAbs = path.join(producerRoot, producerPath);
+  if (!existsSync(canonicalAbs)) return { reader, verdict: "unverifiable", detail: `${canonicalAbs} is missing` };
+  const canonicalSha = sha256File(canonicalAbs);
+
+  const consumerAbs = path.join(consumerRoot, consumerPath);
+  const consumerSha = existsSync(consumerAbs) ? sha256File(consumerAbs) : null;
+
+  /** @type {ReturnType<typeof readContractLock> | null} */
+  let lock = null;
+  try {
+    lock = readContractLock(consumerRoot);
+  } catch {
+    // Missing or invalid lockfile -> report stale with drift context.
+  }
+
+  const pkgEntry = lock?.packages?.[pkgName];
+  const fileSpec = pkgEntry?.files?.[pkgFile];
+  if (!pkgEntry || !fileSpec) {
+    const driftNote =
+      consumerSha === null
+        ? `${consumerPath} is missing`
+        : consumerSha === canonicalSha
+          ? `${consumerPath} matches producer bytes but is unpinned`
+          : `${consumerPath} (${consumerSha.slice(0, 12)}) drifted from canonical ${producerPath} (${canonicalSha.slice(0, 12)})`;
+    return {
+      reader,
+      verdict: "stale",
+      detail: `not pinned in ${consumerLabel}/${LOCKFILE_REL} (${pkgName}:${pkgFile}); ${driftNote}`,
+    };
+  }
+
+  try {
+    ensureExtractedPackage(pkgName, consumerRoot);
+  } catch (err) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `pinned package ${pkgName} failed integrity check: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (consumerSha === null) {
+    return { reader, verdict: "stale", detail: `${consumerPath} is missing on disk` };
+  }
+  if (consumerSha !== fileSpec.sha256) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `${consumerPath} (${consumerSha.slice(0, 12)}) was manually altered vs pinned ${pkgName}@${pkgEntry.version} (${fileSpec.sha256.slice(0, 12)})`,
+    };
+  }
+  if (fileSpec.sha256 !== canonicalSha) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `pinned ${pkgName}@${pkgEntry.version} has ${fileSpec.sha256.slice(0, 12)}, canonical ${producerPath} is ${canonicalSha.slice(0, 12)}`,
+    };
+  }
+
+  return {
+    reader,
+    verdict: "match",
+    detail: `${pkgName}@${pkgEntry.version} sha256 ${canonicalSha.slice(0, 12)} matches ${producerPath}`,
+  };
+}
+
+/**
+ * Verify all five cross-repo pinned contracts across GitPulse and Manvi
+ * against their canonical producers in Manvi and DevCouncil.
+ *
+ * @param {{ gitpulseRoot: string, devcouncilRoot: string | null, manviRoot: string | null }} roots
+ * @returns {Row[]}
+ */
+export function pinnedContractRows({ gitpulseRoot, devcouncilRoot, manviRoot }) {
+  return [
+    pinnedContractRow({
+      reader: "GitPulse pinned @bharathvbcr/manvi-contracts (serve.ops.schema.json)",
+      consumerRoot: gitpulseRoot,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: path.join("contracts", "serve.ops.schema.json"),
+      producerRoot: manviRoot,
+      producerPath: path.join("contracts", "serve.ops.schema.json"),
+    }),
+    pinnedContractRow({
+      reader: "GitPulse pinned @bharathvbcr/devcouncil-contracts (devmap.mcp.schema.json)",
+      consumerRoot: gitpulseRoot,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/devcouncil-contracts",
+      pkgFile: "contracts/devmap.mcp.schema.json",
+      consumerPath: path.join("contracts", "devmap.mcp.schema.json"),
+      producerRoot: devcouncilRoot,
+      producerPath: path.join("backend", "contracts", "devmap.mcp.schema.json"),
+    }),
+    pinnedContractRow({
+      reader: "Manvi pinned @bharathvbcr/devcouncil-contracts (devmap.mcp.schema.json)",
+      consumerRoot: manviRoot,
+      consumerLabel: "Manvi",
+      pkgName: "@bharathvbcr/devcouncil-contracts",
+      pkgFile: "contracts/devmap.mcp.schema.json",
+      consumerPath: path.join("contracts", "devmap.mcp.schema.json"),
+      producerRoot: devcouncilRoot,
+      producerPath: path.join("backend", "contracts", "devmap.mcp.schema.json"),
+    }),
+    pinnedContractRow({
+      reader: "GitPulse pinned @bharathvbcr/devcouncil-contracts (protocols/isolation/v1.schema.json)",
+      consumerRoot: gitpulseRoot,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/devcouncil-contracts",
+      pkgFile: "protocols/isolation/v1.schema.json",
+      consumerPath: path.join("src-tauri", "src", "isolation", "v1.schema.json"),
+      producerRoot: devcouncilRoot,
+      producerPath: path.join("protocols", "isolation", "v1.schema.json"),
+    }),
+    pinnedContractRow({
+      reader: "GitPulse pinned @bharathvbcr/devcouncil-contracts (protocols/test-paths/v1.json)",
+      consumerRoot: gitpulseRoot,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/devcouncil-contracts",
+      pkgFile: "protocols/test-paths/v1.json",
+      consumerPath: path.join("protocols", "test-paths", "v1.json"),
+      producerRoot: devcouncilRoot,
+      producerPath: path.join("protocols", "test-paths", "v1.json"),
+    }),
+  ];
+}
+
+/**
+ * Verify every regular contract file in `contracts/` is tracked and matches
+ * `contracts/CHECKSUMS` (preventing untracked files like `serve.ops.schema.json`).
+ *
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function localChecksumsRow(repoRoot = REPO_ROOT) {
+  const reader = "GitPulse contracts/CHECKSUMS coverage";
+  const result = verifyLocalChecksums(repoRoot);
+  if (!result.ok) {
+    return { reader, verdict: "stale", detail: result.errors.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `${result.count} contract files verified in contracts/CHECKSUMS` };
+}
+
+/**
  * Reads DevCouncil's `protocols/schema-versions/v1.json` manifest (including
  * `devmap_formats.extraction_schema_version` and `stack_lease_format`) so drift
  * between the Rust source constants and the shared protocol JSON is caught.
@@ -864,6 +1043,8 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   rows.push(sharedContractsManifestRow());
   rows.push(sharedContractsToolsRow());
   rows.push(...sharedContractRows({ DevCouncil: devcouncil, Manvi: manvi, GitPulse: REPO_ROOT }));
+  rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi }));
+  rows.push(localChecksumsRow(REPO_ROOT));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

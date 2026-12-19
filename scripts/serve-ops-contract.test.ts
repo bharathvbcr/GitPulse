@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { verifyLocalChecksums, verifyPinnedConsumer } from "./contracts-package.mjs";
 
 /**
  * GitPulse is a *consumer* of Manvi's serve seam; Manvi owns it.
@@ -232,6 +233,15 @@ describe("the serve contract", () => {
   it("has a valid @bharathvbcr/shared-contracts manifest.json digest", () => {
     const verified = verifyManifest(path.join(REPO, "packages", "shared-contracts"));
     expect(verified.ok, verified.errors.join("\n")).toBe(true);
+  });
+
+  it("verifies pinned contract packages and contracts/CHECKSUMS", () => {
+    const consumer = verifyPinnedConsumer(REPO);
+    expect(consumer.errors).toEqual([]);
+    expect(consumer.ok).toBe(true);
+    const checksums = verifyLocalChecksums(REPO);
+    expect(checksums.errors).toEqual([]);
+    expect(checksums.ok).toBe(true);
   });
 
   it("matches Manvi's copy when Manvi is checked out beside this repo", () => {
