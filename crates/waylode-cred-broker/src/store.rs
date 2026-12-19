@@ -29,20 +29,23 @@ pub struct SecretBundle {
 
 impl SecretBundle {
     /// Validates and seals a deserialized JSON bundle into [`Zeroizing`] buffers.
-    pub fn from_payload(payload: BundlePayload) -> Result<Self, String> {
+    ///
+    /// Returns only static error messages so bundle identifiers (such as account
+    /// names or keys) and secret bytes can never flow into stderr or log sinks.
+    pub fn from_payload(payload: BundlePayload) -> Result<Self, &'static str> {
         let mut bundle = Self::default();
 
         for (account, raw) in payload.trust_anchors {
-            validate_key_name(&account, "trust_anchor")?;
-            let bytes = decode_32_bytes(&raw, &account)?;
+            validate_key_name(&account, "invalid trust_anchor key name")?;
+            let bytes = decode_32_bytes(&raw)?;
             bundle.trust_anchors.insert(account, bytes);
         }
 
         for (key, raw) in payload.claude_keys {
-            validate_key_name(&key, "claude_key")?;
+            validate_key_name(&key, "invalid claude_key key name")?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(format!("claude_key '{key}' must not be empty"));
+                return Err("claude_key entry must not be empty");
             }
             bundle
                 .claude_keys
@@ -50,10 +53,10 @@ impl SecretBundle {
         }
 
         for (key, raw) in payload.forge_tokens {
-            validate_key_name(&key, "forge_token")?;
+            validate_key_name(&key, "invalid forge_token key name")?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(format!("forge_token '{key}' must not be empty"));
+                return Err("forge_token entry must not be empty");
             }
             bundle
                 .forge_tokens
@@ -61,15 +64,13 @@ impl SecretBundle {
         }
 
         for (provider, vars) in payload.manvi_providers {
-            validate_key_name(&provider, "manvi_provider")?;
+            validate_key_name(&provider, "invalid manvi_provider key name")?;
             let mut sealed_vars = BTreeMap::new();
             for (var_name, raw) in vars {
-                validate_key_name(&var_name, "manvi_provider_var")?;
+                validate_key_name(&var_name, "invalid manvi_provider_var key name")?;
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
-                    return Err(format!(
-                        "manvi_provider '{provider}.{var_name}' must not be empty"
-                    ));
+                    return Err("manvi_provider entry must not be empty");
                 }
                 sealed_vars.insert(var_name, Zeroizing::new(trimmed.to_string()));
             }
@@ -79,7 +80,7 @@ impl SecretBundle {
         }
 
         for (scope_name, token) in payload.role_tokens {
-            validate_key_name(&scope_name, "role_token")?;
+            validate_key_name(&scope_name, "invalid role_token key name")?;
             let trimmed = token.trim();
             if !trimmed.is_empty() {
                 bundle
@@ -93,22 +94,20 @@ impl SecretBundle {
 
     /// Reads and parses a bounded JSON bundle once from any reader (stdin or inherited FD).
     /// Zeroizes the raw JSON buffer immediately after parsing.
-    pub fn read_once<R: Read>(reader: &mut R) -> Result<Self, String> {
+    pub fn read_once<R: Read>(reader: &mut R) -> Result<Self, &'static str> {
         let mut raw = Zeroizing::new(Vec::new());
         let mut limited = reader.take((MAX_BUNDLE_BYTES + 1) as u64);
         limited
             .read_to_end(&mut raw)
-            .map_err(|e| format!("failed reading credential bundle: {e}"))?;
+            .map_err(|_| "failed reading credential bundle")?;
         if raw.len() > MAX_BUNDLE_BYTES {
-            return Err(format!(
-                "credential bundle exceeds maximum size of {MAX_BUNDLE_BYTES} bytes"
-            ));
+            return Err("credential bundle exceeds maximum allowed size");
         }
         if raw.is_empty() {
-            return Err("credential bundle input is empty".into());
+            return Err("credential bundle input is empty");
         }
-        let payload: BundlePayload = serde_json::from_slice(&raw)
-            .map_err(|_| "credential bundle is not valid JSON".to_string())?;
+        let payload: BundlePayload =
+            serde_json::from_slice(&raw).map_err(|_| "credential bundle is not valid JSON")?;
         Self::from_payload(payload)
     }
 
@@ -136,7 +135,7 @@ impl SecretBundle {
     pub fn get_trust_anchor_b64(&self, account: &str) -> Option<String> {
         self.trust_anchors
             .get(account)
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(&**bytes))
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(**bytes))
     }
 
     pub fn exists_trust_anchor(&self, account: &str) -> bool {
@@ -236,31 +235,28 @@ pub fn try_lock_memory() -> Result<(), String> {
     Ok(())
 }
 
-fn validate_key_name(name: &str, kind: &str) -> Result<(), String> {
+fn validate_key_name(name: &str, err: &'static str) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > 256 || name.chars().any(|c| c.is_control() || c == '\0') {
-        return Err(format!("invalid {kind} key name"));
+        return Err(err);
     }
     Ok(())
 }
 
-fn decode_32_bytes(raw: &str, account: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+fn decode_32_bytes(raw: &str) -> Result<Zeroizing<[u8; 32]>, &'static str> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = Zeroizing::new([0u8; 32]);
         for i in 0..32 {
             out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
-                .map_err(|_| format!("trust_anchor '{account}' has invalid hex"))?;
+                .map_err(|_| "trust_anchor entry has invalid hex")?;
         }
         return Ok(out);
     }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
-        .map_err(|_| format!("trust_anchor '{account}' must be 64-char hex or base64 32 bytes"))?;
+        .map_err(|_| "trust_anchor entry must be 64-char hex or base64 32 bytes")?;
     if decoded.len() != 32 {
-        return Err(format!(
-            "trust_anchor '{account}' expected 32 bytes, got {}",
-            decoded.len()
-        ));
+        return Err("trust_anchor entry must decode to 32 bytes");
     }
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&decoded);

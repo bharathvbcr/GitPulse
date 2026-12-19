@@ -340,3 +340,69 @@ fn socketpair_inherited_fd_serves_manvi_provider_scope() {
     drop(client_end);
     srv.join().unwrap();
 }
+
+#[test]
+fn bundle_validation_errors_never_leak_account_or_key_identifiers() {
+    let cases = [
+        (
+            r#"{"trust_anchors":{"sentinel-acct-bad-b64":"not-base64!!!"}}"#,
+            "sentinel-acct-bad-b64",
+        ),
+        (
+            r#"{"trust_anchors":{"sentinel-acct-short":"AAAA"}}"#,
+            "sentinel-acct-short",
+        ),
+        (
+            r#"{"claude_keys":{"sentinel-claude-key":"   "}}"#,
+            "sentinel-claude-key",
+        ),
+        (
+            r#"{"forge_tokens":{"dev.vbcr.waylode.github/sentinel-forge-acct":""}}"#,
+            "sentinel-forge-acct",
+        ),
+        (
+            r#"{"manvi_providers":{"sentinel-provider":{"SENTINEL_VAR":""}}}"#,
+            "sentinel-provider",
+        ),
+    ];
+
+    for (json, sentinel) in cases {
+        let err = match SecretBundle::read_once(&mut Cursor::new(json)) {
+            Ok(_) => panic!("malformed bundle must fail for {sentinel}"),
+            Err(err) => err,
+        };
+        assert!(
+            !err.contains(sentinel),
+            "error message leaked sensitive identifier '{sentinel}': {err}"
+        );
+    }
+
+    // Verify the compiled broker binary's stderr also never logs the account name.
+    let dir = TestTempDir::new();
+    let sock_path = dir.path().join("broker.sock");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_waylode-cred-broker"))
+        .args(["--socket", sock_path.to_str().unwrap(), "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn waylode-cred-broker");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(br#"{"trust_anchors":{"sensitive-cli-account":"not-base64!!!"}}"#)
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("sensitive-cli-account"),
+        "broker stderr leaked account name: {stderr}"
+    );
+    assert!(
+        !stderr.contains("not-base64"),
+        "broker stderr leaked raw value: {stderr}"
+    );
+}
