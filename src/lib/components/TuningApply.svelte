@@ -112,7 +112,7 @@
         {#each current.plan.steps as step (step.change)}
           <li class="space-y-1" data-testid="tuning-step" data-skipped={step.skipped !== null}>
             {#if step.skipped !== null}
-              <p class="text-meta text-textSecondary" data-testid="tuning-step-skipped">
+              <p class="text-meta text-textMuted" data-testid="tuning-step-skipped">
                 Skipped: {step.skipped}.
               </p>
             {:else}
@@ -182,7 +182,7 @@
         Stop
       </button>
     {:else if current.phase === "done"}
-      <p class="text-meta text-textSecondary" role="status" data-testid="tuning-apply-result">
+      <p class="text-meta text-textMuted" role="status" data-testid="tuning-apply-result">
         {#if current.outcome.cancelled}Stopped.{:else if current.outcome.joined}Joined an apply
           already running here.{:else}Finished in {current.outcome.elapsed_ms} ms.{/if}
       </p>

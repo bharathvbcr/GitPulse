@@ -2200,7 +2200,7 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">{aiGeneration.text}</div>
+            <div class="whitespace-pre-wrap select-all leading-relaxed text-textMuted">{aiGeneration.text}</div>
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

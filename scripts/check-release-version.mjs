@@ -115,7 +115,7 @@ const MSI_MAJOR_MINOR_MAX = 255;
 const MSI_FIELD_MAX = 65535;
 
 /**
- * Parses a release version into its parts, or null when it is neither shape.
+ * Parses a release version into its parts, or null when it is none of the four channel shapes.
  *
  * @param {string} version
  * @returns {{ major: number, minor: number, patch: number, beta: number | null, labs: number | null, nightly: string | null, channel: "stable" | "beta" | "labs" | "nightly" } | null}
@@ -884,7 +884,7 @@ export function runVersionCheck({ sources, tag }) {
       }
       tagVersion = distinct.length === 1 && typeof distinct[0] === "string" ? distinct[0] : null;
     } else {
-      // Not a nightly tag, so parsed came from parseTag and carries the version.
+      // Not a nightly tag, so parsed came from parseTag or parseLabsTag and carries the version.
       tagVersion = "version" in parsed ? parsed.version : null;
       for (const entry of readable) {
         if (entry.version !== tagVersion) {

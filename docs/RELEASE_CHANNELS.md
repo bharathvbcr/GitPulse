@@ -137,7 +137,7 @@ this payload.
    `nightly-*` that restricts creation to the owner. The environment rule admits
    those tag patterns, so anyone who can push such a tag could otherwise run the
    signing job on a workflow of their choosing.
-5. Supply the updater public key in `plugins.updater.pubkey` (see below).
+5. Supply the updater public key in `plugins.updater.pubkey` (see below), and configure Apple Developer ID and notarization secrets replacing ad-hoc `"signingIdentity": "-"`.
 
 *Unverified:* that an environment secret reaches a job in a *called* reusable
 workflow. The job declares the environment itself, which is the documented

@@ -200,4 +200,13 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain("nextOperationId");
     expect(source).toContain("formatTransferBytes");
   });
+
+  it("renders merge parent switcher, includes selectedCommitParentIndex in viewSelectionKey, and resolves image previousRev from selected parent", () => {
+    expect(source).toContain('data-testid="diff-merge-parents"');
+    expect(source).toContain("repoStore.setCommitParentIndex(parentNum)");
+    expect(source).toContain("$repoStore.selectedCommitParentIndex ?? 1");
+    expect(source).toContain("...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {})");
+    expect(source).toContain("request.parentOid ??");
+    expect(source).toContain("`${request.commitId}^${request.parentIndex}`");
+  });
 });

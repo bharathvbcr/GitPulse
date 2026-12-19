@@ -332,7 +332,7 @@ describe("no rollback", () => {
     expect(g.asset("beta.json.next")).toBeDefined();
     g.state.hook = undefined;
     publish(g, "v0.2.6");
-    for (const channel of ["stable", "beta", "nightly"]) expect(g.channelVersion(channel)).toBe("0.2.6");
+    for (const channel of ["stable", "beta", "labs", "nightly"]) expect(g.channelVersion(channel)).toBe("0.2.6");
     expect(g.releases.get(ROLLING_TAG)!.assets.some((a) => a.name.endsWith(".next"))).toBe(false);
   });
 
@@ -430,7 +430,7 @@ describe("withdraw", () => {
     return g;
   };
 
-  it("recomputes all three channels to the highest valid non-withdrawn release, lowering them", () => {
+  it("recomputes all four channels to the highest valid non-withdrawn release, lowering them", () => {
     const g = twoReleases();
     const result = run(g, { action: "withdraw", tag: "v0.2.6", reason: "data loss" });
     for (const channel of ["stable", "beta", "labs", "nightly"]) expect(g.channelVersion(channel), channel).toBe("0.2.5");

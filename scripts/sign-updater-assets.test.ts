@@ -162,7 +162,7 @@ describe("the signed update metadata", () => {
     expect(meta.notes_sha256).toBe(createHash("sha256").update(notes).digest("hex"));
     const installer = `Waylode_${version}_x64-setup.exe`;
     expect(meta.platforms["windows-x86_64-nsis"]).toEqual({ file: installer, sha256: createHash("sha256").update("installer").digest("hex") });
-    const kind = version.includes("nightly") ? "nightly" : version.includes("beta") ? "beta" : "stable";
+    const kind = version.includes("nightly") ? "nightly" : version.includes("labs") ? "labs" : version.includes("beta") ? "beta" : "stable";
     expect(meta.channels).toEqual({ stable: ["stable", "beta", "labs", "nightly"], beta: ["beta", "labs", "nightly"], labs: ["labs", "nightly"], nightly: ["nightly"] }[kind]);
     // A nightly can never be critical or raise the floor; the inputs are ignored there.
     expect(meta.critical).toBe(kind !== "nightly");

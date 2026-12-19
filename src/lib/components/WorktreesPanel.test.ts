@@ -455,4 +455,13 @@ describe("WorktreesPanel fork lane flow", () => {
       expect(block).toContain("forkingPath = null;");
     }
   });
+
+  it("reveals the task unbind button on keyboard focus-within and focus-visible", () => {
+    const unbindIdx = source.indexOf("onclick={() => void unbindTask(wt)}");
+    expect(unbindIdx).toBeGreaterThan(-1);
+    const buttonMarkup = source.slice(unbindIdx, source.indexOf("</button>", unbindIdx));
+    expect(buttonMarkup).toContain("group-hover:opacity-100");
+    expect(buttonMarkup).toContain("group-focus-within:opacity-100");
+    expect(buttonMarkup).toContain("focus-visible:opacity-100");
+  });
 });

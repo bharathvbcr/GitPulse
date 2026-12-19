@@ -179,6 +179,7 @@ describe("components never send a mutating command themselves", () => {
       "cmd_deadbranch_clean",
       "cmd_deadbranch_restore",
       "cmd_discard_changes",
+      "cmd_restore_file_from_commit",
       "cmd_push",
     ]) {
       expect(commands.has(routed), routed).toBe(true);

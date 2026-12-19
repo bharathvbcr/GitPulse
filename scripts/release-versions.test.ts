@@ -196,4 +196,20 @@ describe("nightly bump", () => {
     writeFileSync(conf, JSON.stringify({ ...confJson, bundle: { ...confJson.bundle, targets: ["app", "dmg", "deb", "appimage", "nsis", "msi"] } }));
     expect(checkBundleTargets("0.9.0-nightly.20270101", conf).join()).toMatch(/nightly/);
   });
+
+  it("supports labs channel version and labs-* tag grammar", () => {
+    expect(parseReleaseVersion("0.2.6-labs.1")).toMatchObject({
+      major: 0,
+      minor: 2,
+      patch: 6,
+      labs: 1,
+      channel: "labs",
+    });
+    expect(channelOf("0.2.6-labs.1")).toBe("labs");
+    expect(isPrerelease("0.2.6-labs.1")).toBe(true);
+    expect(tagForVersion("0.2.6-labs.1")).toBe("labs-0.2.6-labs.1");
+    expect(compareReleaseVersions("0.2.6-beta.2", "0.2.6-labs.1")).toBeLessThan(0);
+    expect(compareReleaseVersions("0.2.6-labs.1", "0.2.6-nightly.20261202")).toBeLessThan(0);
+    expect(compareReleaseVersions("0.2.6-labs.1", "0.2.6")).toBeLessThan(0);
+  });
 });

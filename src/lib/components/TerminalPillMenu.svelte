@@ -543,7 +543,7 @@
       </span>
       <span class="flex w-full min-w-0 items-center gap-1 text-micro text-textMuted">
         <RepoLogo path={session.logoPath} name={session.repository} size={12} />
-        <span class="shrink-0 max-w-[8rem] truncate font-medium text-textSecondary" data-testid="terminal-pill-session-repo">{@render highlightedText(session.repository)}</span>
+        <span class="shrink-0 max-w-[8rem] truncate font-medium text-textMuted" data-testid="terminal-pill-session-repo">{@render highlightedText(session.repository)}</span>
         {#if session.checkoutName}
           <span class="min-w-0 truncate font-mono text-textMuted" data-testid="terminal-pill-session-checkout">/{@render highlightedText(session.checkoutName)}</span>
         {:else if session.where && (session.where.includes("/") || session.where !== session.repository)}
@@ -560,7 +560,7 @@
   {/snippet}
 
   <div class="flex items-center justify-between gap-2 px-2 py-1">
-    <span class="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-textSecondary" data-testid="terminal-pill-detail">
+    <span class="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-textMuted" data-testid="terminal-pill-detail">
       {#if terminalPill.highlightedLauncher}
         <LauncherIcon kind={terminalPill.highlightedLauncher} size={12} class="shrink-0" />
       {:else}
@@ -727,7 +727,7 @@
             </span>
             <span class="flex w-full min-w-0 items-center gap-1 text-micro text-textMuted">
               <RepoLogo path={launch.logoPath} name={launch.repository} size={12} />
-              <span class="shrink-0 max-w-[9rem] truncate font-medium text-textSecondary" data-testid="terminal-pill-launch-repo">{@render highlightedText(launch.repository)}</span>
+              <span class="shrink-0 max-w-[9rem] truncate font-medium text-textMuted" data-testid="terminal-pill-launch-repo">{@render highlightedText(launch.repository)}</span>
               {#if launch.checkoutName}
                 <span class="min-w-0 truncate font-mono text-textMuted">/{@render highlightedText(launch.checkoutName)}</span>
               {/if}

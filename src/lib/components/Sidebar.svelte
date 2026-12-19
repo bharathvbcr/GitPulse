@@ -52,14 +52,14 @@
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
-  import BranchList from "./BranchList.svelte";
   import CommitComposer from "./CommitComposer.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
-  import WorktreesPanel from "./WorktreesPanel.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
+  import { loadBranchList, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -94,12 +94,14 @@
     FolderTree,
     GitBranch,
     GitGraph,
+    Loader2,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
     Pin,
     PinOff,
     Plus,
+    RefreshCw,
     Search,
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
@@ -724,11 +726,11 @@
       <TrustExtensionBanner />
 
       <div class="gp-sidebar-branches">
-        <BranchList />
+        <LazyMount load={loadBranchList} name="Branches" />
       </div>
 
       <div bind:this={worktreesSection}>
-        <WorktreesPanel />
+        <LazyMount load={loadWorktreesPanel} name="Worktrees" />
       </div>
 
       <!-- Shared file filter -->
@@ -781,9 +783,50 @@
         </div>
         {#if !sections.staged}
           {#if filteredStaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
-            </div>
+            <!-- Keep precedence identical across repository views (error, isLoading,
+                 statusUnavailableSince !== null, then empty list). Any new repository
+                 view must replicate these three guards because no single canonical
+                 store selector enforces them. -->
+            {#if $repoStore.error}
+              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="alert" data-testid="sidebar-staged-error">
+                <span class="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span class="break-words">Couldn't load staged changes: {$repoStore.error}</span>
+                </span>
+                <button
+                  type="button"
+                  onclick={() => void repoStore.refresh()}
+                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            {:else if $repoStore.isLoading}
+              <div class="flex items-center gap-1.5 px-2 py-1.5 text-meta text-textMuted" role="status" data-testid="sidebar-staged-loading">
+                <Loader2 size={12} class="animate-spin shrink-0" aria-hidden="true" />
+                <span>Loading staged changes…</span>
+              </div>
+            {:else if $repoStore.statusUnavailableSince !== null}
+              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-staged-stale">
+                <span class="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span>Status unavailable — may be out of date</span>
+                </span>
+                <button
+                  type="button"
+                  onclick={() => void repoStore.refresh()}
+                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            {:else}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
+              </div>
+            {/if}
           {:else}
             <div style="height: {listHeight(filteredStaged.length)}px">
               <VirtualList
@@ -869,9 +912,50 @@
         </div>
         {#if !sections.unstaged}
           {#if filteredUnstaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
-            </div>
+            <!-- Keep precedence identical across repository views (error, isLoading,
+                 statusUnavailableSince !== null, then empty list). Any new repository
+                 view must replicate these three guards because no single canonical
+                 store selector enforces them. -->
+            {#if $repoStore.error}
+              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="alert" data-testid="sidebar-changes-error">
+                <span class="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span class="break-words">Couldn't load changes: {$repoStore.error}</span>
+                </span>
+                <button
+                  type="button"
+                  onclick={() => void repoStore.refresh()}
+                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            {:else if $repoStore.isLoading}
+              <div class="flex items-center gap-1.5 px-2 py-1.5 text-meta text-textMuted" role="status" data-testid="sidebar-changes-loading">
+                <Loader2 size={12} class="animate-spin shrink-0" aria-hidden="true" />
+                <span>Loading changes…</span>
+              </div>
+            {:else if $repoStore.statusUnavailableSince !== null}
+              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-changes-stale">
+                <span class="flex items-start gap-1.5 min-w-0">
+                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
+                  <span>Status unavailable — may be out of date</span>
+                </span>
+                <button
+                  type="button"
+                  onclick={() => void repoStore.refresh()}
+                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            {:else}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
+              </div>
+            {/if}
           {:else}
             <div style="height: {listHeight(filteredUnstaged.length)}px">
               <VirtualList
