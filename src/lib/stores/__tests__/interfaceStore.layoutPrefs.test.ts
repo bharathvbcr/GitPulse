@@ -76,17 +76,39 @@ describe("interfaceStore layout, section and profile preferences", () => {
     expect(get(interfaceStore).statusBarWidgets).toEqual({ ...before, palette: false });
   });
 
-  it("records a key override, clears it with null or an empty chord, and resets every override", () => {
-    interfaceStore.setKeymapOverride("palette.open", "Mod+K");
-    interfaceStore.setKeymapOverride("agent.next", "Mod+]");
-    expect(get(interfaceStore).keymapOverrides).toEqual({ "palette.open": "Mod+K", "agent.next": "Mod+]" });
-    interfaceStore.setKeymapOverride("palette.open", null);
-    expect(get(interfaceStore).keymapOverrides).toEqual({ "agent.next": "Mod+]" });
-    interfaceStore.setKeymapOverride("agent.next", "");
-    expect(get(interfaceStore).keymapOverrides).toEqual({});
-    interfaceStore.setKeymapOverride("agent.next", "Mod+]");
-    interfaceStore.resetKeymapOverrides();
-    expect(get(interfaceStore).keymapOverrides).toEqual({});
+  it("retires legacy keymapOverrides from interfaceStore and migrates them into keymapStore on load", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({
+          zenMode: false,
+          keymapOverrides: {
+            "palette.open": "CmdOrCtrl+J",
+            "dock.toggle": "CmdOrCtrl+Shift+`",
+            "surface.fleet": "CmdOrCtrl+Shift+O",
+          },
+        }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          localStorage: storage,
+          addEventListener: () => {},
+        },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const { keymapStore: freshKeymap } = await import("../keymapStore");
+      const { interfaceStore: freshIface } = await import("../interfaceStore");
+      expect("keymapOverrides" in get(freshIface)).toBe(false);
+      expect(freshKeymap.chordForAction("palette.open")).toBe("CmdOrCtrl+J");
+      expect(freshKeymap.chordForAction("terminal.dock")).toBe("CmdOrCtrl+Shift+`");
+      expect(freshKeymap.chordForAction("fleet.open")).toBe("CmdOrCtrl+Shift+O");
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
   });
 
   it("saves profiles newest first with one copy per id, activates the saved one, and deactivates a deleted active profile", () => {

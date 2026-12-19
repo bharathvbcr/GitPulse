@@ -1,16 +1,17 @@
 //! Git-native provenance notes under `refs/notes/gitpulse/*`, and the session a
 //! commit is attributed to.
 //!
-//! Verification records live directly in git notes, surviving machine
-//! re-installs and syncing with git remotes. GitPulse writes no session notes:
-//! `refs/notes/gitpulse/sessions` is read (a note another tool or an older build
-//! left is shown as `attribution: recorded`), but the session a commit carries
-//! is otherwise *inferred* from the ledger by [`crate::ledger::attribution`],
-//! which matches a transcript's `git commit` command to the reflog entry that
-//! followed it. That answer is an inference from time, says so
-//! (`attribution: inferred`, `window_ms`), and when it has no session it says
-//! why (`session_basis`), so a commit with no session is not read as one no
-//! agent touched.
+//! Verification and session records live directly in git notes, surviving
+//! machine re-installs and syncing with git remotes. When an agent commits
+//! through Waylode with a verified session context, [`write_session_note`]
+//! records a deterministic [`SessionEpisodeNote`] under
+//! `refs/notes/gitpulse/sessions` (`attribution: recorded`). Commits without a
+//! session note fall back to ledger inference in
+//! [`crate::ledger::attribution`], which matches a transcript's `git commit`
+//! command to the reflog entry that followed it. That answer is an inference
+//! from time, says so (`attribution: inferred`, `window_ms`), and when it has
+//! no session it says why (`session_basis`), so a commit with no session is
+//! not read as one no agent touched.
 //!
 //! A note is keyed to the commit's sha, so **a verification does not survive a
 //! rewrite**: a rebased, amended or cherry-picked commit is a new commit with no
@@ -331,6 +332,26 @@ pub fn write_verification_note(
     let repo = validate_repo(repo_path)?;
     let payload = serde_json::to_string(note).map_err(|e| e.to_string())?;
     write_note(&repo, VERIFICATION_NOTES_REF, commit_sha, &payload)
+}
+
+/// Appends or replaces a deterministic session episode note for a commit under
+/// [`SESSION_NOTES_REF`].
+///
+/// Always records `attribution: Some("recorded")` and `window_ms: None` so
+/// read-time provenance resolves immediately as `recorded_note` without
+/// falling back to the 120-second ledger heuristic. Notes are keyed to the
+/// commit SHA and are never carried across rewrites by patch ID.
+pub fn write_session_note(
+    repo_path: &str,
+    commit_sha: &str,
+    note: &SessionEpisodeNote,
+) -> Result<(), CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mut recorded = note.clone();
+    recorded.attribution = Some("recorded".to_string());
+    recorded.window_ms = None;
+    let payload = serde_json::to_string(&recorded).map_err(|e| e.to_string())?;
+    write_note(&repo, SESSION_NOTES_REF, commit_sha, &payload)
 }
 
 /// Reads a verification note for a commit. See [`read_note`] for what each
@@ -2511,7 +2532,11 @@ fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<Prove
         .filter(|row| row.session.is_none() && is_object_id(&row.commit_sha))
         .map(|row| row.commit_sha.to_ascii_lowercase())
         .collect();
-    let links = crate::ledger::attribution::link_commits(&repo.to_string_lossy(), &asked);
+    let links = if asked.is_empty() {
+        HashMap::new()
+    } else {
+        crate::ledger::attribution::link_commits(&repo.to_string_lossy(), &asked)
+    };
     for row in &mut rows {
         if let Some(note) = row.session.as_mut() {
             note.attribution.get_or_insert_with(|| "recorded".into());
@@ -3293,6 +3318,127 @@ mod batch_tests {
             "a note from before the field existed still reads, as recorded"
         );
         assert_eq!(f.session_basis, "recorded_note");
+    }
+
+    /// Regression test: without a session note, concurrent agent commits within
+    /// the 120-second window fail closed as `ambiguous_sessions`. Recording a
+    /// deterministic note via `write_session_note` resolves the commit
+    /// immediately as `recorded_note` with `attribution == Some("recorded")`.
+    #[test]
+    fn parallel_commits_within_120s_are_ambiguous_without_notes_and_recorded_with_write_session_note(
+    ) {
+        let repo = Repo::new(2);
+        let sha = repo.rev("HEAD");
+        let at = whole_second_now();
+        record_run(
+            &repo,
+            &sha,
+            &[
+                ("S1", "git commit -m parallel-a", at - 1_000),
+                ("S2", "git commit -m parallel-b", at - 2_000),
+            ],
+            at,
+        );
+
+        let before = freshness_batch(repo.as_str(), std::slice::from_ref(&sha), Some("main"))
+            .pop()
+            .expect("one row before note");
+        assert_eq!(before.session_basis, "ambiguous_sessions");
+        assert!(before.session_ambiguous);
+        assert!(before.session.is_none());
+
+        let note = SessionEpisodeNote {
+            session_id: "S1".into(),
+            actor_kind: "agent".into(),
+            transcript_path: Some("/tmp/s1.jsonl".into()),
+            created_at: 1_788_000_123,
+            summary: Some("parallel agent commit".into()),
+            attribution: None,
+            window_ms: Some(120_000),
+        };
+        write_session_note(repo.as_str(), &sha, &note).expect("write deterministic session note");
+
+        let after = freshness_batch(repo.as_str(), &[sha], Some("main"))
+            .pop()
+            .expect("one row after note");
+        assert_eq!(after.session_basis, "recorded_note");
+        assert!(!after.session_ambiguous);
+        let session = after.session.expect("recorded session");
+        assert_eq!(session.session_id, "S1");
+        assert_eq!(session.attribution.as_deref(), Some("recorded"));
+        assert_eq!(session.window_ms, None);
+    }
+
+    /// Commits created through `GitWriter` (`commit`, `quick_commit`, and
+    /// `commit_files`) with a verified session context resolve as
+    /// `recorded_note` with `attribution == Some("recorded")` across 100
+    /// concurrent branches even when all commits land within the same second.
+    #[test]
+    fn git_writer_with_session_context_resolves_100_branches_as_recorded_note() {
+        use crate::engine::git_writer::{CommitSessionContext, GitWriter, SecretPolicy};
+
+        let repo = Repo::new(1);
+        let base_sha = repo.rev("HEAD");
+        let mut shas = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let branch = format!("fleet/branch-{i:03}");
+            repo.git(&["checkout", "-q", "-B", &branch, &base_sha]);
+            let file_name = format!("fleet_{i:03}.txt");
+            std::fs::write(repo.path().join(&file_name), format!("branch {i}\n"))
+                .expect("write branch file");
+            let session = CommitSessionContext {
+                session_id: format!("fleet-session-{i:03}"),
+                actor_kind: "agent".into(),
+                transcript_path: None,
+                summary: Some(format!("commit on {branch}")),
+            };
+            match i % 3 {
+                0 => {
+                    repo.git(&["add", &file_name]);
+                    GitWriter::commit_with_session(
+                        repo.as_str(),
+                        &format!("feat: branch {i:03}"),
+                        false,
+                        SecretPolicy::Enforce,
+                        Some(&session),
+                    )
+                    .expect("commit_with_session");
+                }
+                1 => {
+                    GitWriter::quick_commit_with_session(
+                        repo.as_str(),
+                        &format!("feat: quick branch {i:03}"),
+                        SecretPolicy::Enforce,
+                        Some(&session),
+                    )
+                    .expect("quick_commit_with_session");
+                }
+                _ => {
+                    GitWriter::commit_files_with_session(
+                        repo.as_str(),
+                        &format!("feat: files branch {i:03}"),
+                        &[file_name],
+                        Some(&session),
+                    )
+                    .expect("commit_files_with_session");
+                }
+            }
+            shas.push(repo.rev("HEAD"));
+        }
+
+        let rows = freshness_batch(repo.as_str(), &shas, Some("main"));
+        assert_eq!(rows.len(), 100);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.session_basis, "recorded_note",
+                "branch {i} should resolve from recorded_note"
+            );
+            assert!(!row.session_ambiguous);
+            let session = row.session.as_ref().expect("recorded session note");
+            assert_eq!(session.session_id, format!("fleet-session-{i:03}"));
+            assert_eq!(session.attribution.as_deref(), Some("recorded"));
+            assert_eq!(session.window_ms, None);
+        }
     }
 
     #[test]

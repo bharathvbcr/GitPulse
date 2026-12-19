@@ -6,8 +6,9 @@
 //! across worktrees via:
 //! - `<git-common-dir>/gitpulse/lanes/{peers.json, messages.json}` (under `.bus.lock`),
 //! - `<config>/agent-mailbox/<provider_session_uuid>/` (under `0600` `flock`),
-//! - `desktop::instance::Request::AgentDeliver` (`#[cfg(target_os = "macos")]` when
-//!   a live GitPulse GUI owner is running).
+//! - `desktop::instance::Request::AgentDeliver` (`#[cfg(unix)]` when
+//!   a live GitPulse GUI owner is running; falls back to `agent-mailbox` on
+//!   non-Unix hosts or when no desktop owner is reachable).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
 use crate::engine::agent_bus::split_groups::{self, SplitLookup};
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
@@ -44,8 +45,8 @@ pub const MAX_WAIT_CALLS: usize = 8;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-// Only the macOS branch of `reach_desktop_agent_deliver` mints a request id.
-#[cfg(target_os = "macos")]
+// Only the Unix branch of `reach_desktop_agent_deliver` mints a request id.
+#[cfg(unix)]
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
@@ -367,7 +368,7 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn next_rpc_id(prefix: &str) -> String {
     let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = SystemTime::now()
@@ -387,7 +388,7 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let profile = crate::browser::profile_dir()?;
         let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
@@ -404,12 +405,104 @@ pub(crate) fn reach_desktop_agent_deliver(
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     {
+        // Non-Unix hosts have no local Unix-domain socket for `desktop::instance`;
+        // callers fall back explicitly to the atomic `agent_mailbox` deposit path.
         let _ = (
             repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
         );
         None
+    }
+}
+
+/// Outcome of attempting live desktop wake delivery with explicit mailbox fallback.
+#[cfg(any(feature = "research-push-watchdog", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentDeliverFallbackOutcome {
+    pub(crate) channel: &'static str,
+    pub(crate) delivery_outcome: String,
+    pub(crate) desktop_attempted: bool,
+    pub(crate) mailbox_deposited: bool,
+}
+
+/// Attempts live desktop wake via [`reach_desktop_agent_deliver`] on Unix hosts,
+/// falling back explicitly to atomic [`Mailbox::deposit_peer_or_overflow`] when
+/// running on non-Unix hosts or when no desktop instance is reachable.
+#[cfg(any(feature = "research-push-watchdog", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_agent_or_mailbox_fallback(
+    repo_root: &str,
+    peer_id: &str,
+    msg_id: &str,
+    session_id: Option<&str>,
+    body: &str,
+    provenance: EnvelopeProvenance,
+    mailbox_override: Option<&Path>,
+) -> AgentDeliverFallbackOutcome {
+    let mailbox_deposited = match session_id.filter(|s| !s.trim().is_empty()) {
+        Some(sid) => {
+            let mb_res = match mailbox_override {
+                Some(root) => Ok(Mailbox::new(root.to_path_buf())),
+                None => Mailbox::at_default(),
+            };
+            mb_res
+                .and_then(|mb| {
+                    mb.deposit_peer_or_overflow(
+                        sid,
+                        msg_id,
+                        body,
+                        provenance,
+                        SystemTime::now(),
+                    )
+                })
+                .is_ok()
+        }
+        None => false,
+    };
+
+    let desktop_attempted = cfg!(unix);
+    if let Some(Ok(reply)) = reach_desktop_agent_deliver(
+        repo_root,
+        peer_id,
+        msg_id,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        let outcome = reply["delivery_outcome"]
+            .as_str()
+            .unwrap_or("queued_for_hook_boundary")
+            .to_string();
+        let channel = match reply["channel"].as_str() {
+            Some("managed") => "managed",
+            Some("banner") => "banner",
+            Some("mailbox") => "mailbox",
+            _ => "desktop_socket",
+        };
+        return AgentDeliverFallbackOutcome {
+            channel,
+            delivery_outcome: outcome,
+            desktop_attempted,
+            mailbox_deposited,
+        };
+    }
+
+    AgentDeliverFallbackOutcome {
+        channel: if mailbox_deposited {
+            "mailbox_fallback"
+        } else {
+            "bus_only"
+        },
+        delivery_outcome: if mailbox_deposited {
+            "queued_for_hook_boundary".to_string()
+        } else {
+            "bus_only".to_string()
+        },
+        desktop_attempted,
+        mailbox_deposited,
     }
 }
 
