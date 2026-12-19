@@ -7203,6 +7203,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "rusqlite",
+ "rustc-hash",
  "rustls",
  "rustls-native-certs",
  "serde",

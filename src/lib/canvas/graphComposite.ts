@@ -1,4 +1,5 @@
 import type { GraphRenderer, GraphTheme, VisualCommitRow } from "./GraphRenderer";
+import type { CrossingEdge } from "../stores/graphStore";
 import { themeSignatureOf, type GraphStaticCache } from "./graphCache";
 import { resetGraphSurface, syncCanvasBackingStore } from "./gpuContext";
 
@@ -41,6 +42,12 @@ export interface GraphFrameRequest {
   avatarX?: number | null;
   /** Forwarded to the renderer; see RenderOptions.avatarImageFor. */
   avatarImageFor?: (row: VisualCommitRow) => CanvasImageSource | null;
+  /** Crossing edges supplied by server-side viewport slicing. */
+  crossingEdges?: readonly CrossingEdge[];
+  /** Absolute row index corresponding to `rows[0]` (default 0). */
+  rowOffset?: number;
+  /** Total solved rows in the backend window (defaults to `rowOffset + rows.length`). */
+  totalRows?: number;
 }
 
 /**
@@ -69,7 +76,7 @@ export function paintGraphFrame(
       backgroundCssColor: req.theme.background,
       showAvatars: req.showAvatars === true,
     },
-    { rowHeight, totalRows: req.rows.length },
+    { rowHeight, totalRows: req.totalRows ?? req.rows.length },
   );
 
   const staticBlitted = cache.paint(ctx, {
@@ -88,6 +95,7 @@ export function paintGraphFrame(
     req.endIndex,
     req.scrollTop,
     req.heightCss,
+    req.rowOffset ?? 0,
   );
 
   // Long connectors are likewise overlay-owned: a span beyond LOOKBACK_ROWS
@@ -102,7 +110,12 @@ export function paintGraphFrame(
       req.endIndex,
       req.scrollTop,
       req.heightCss,
-      { theme: req.theme },
+      {
+        theme: req.theme,
+        crossingEdges: req.crossingEdges,
+        rowOffset: req.rowOffset,
+        totalRows: req.totalRows,
+      },
     );
   }
 
@@ -124,6 +137,9 @@ export function paintGraphFrame(
       showAvatars: req.showAvatars === true,
       avatarX: req.showAvatars ? (req.avatarX ?? null) : null,
       avatarImageFor: req.avatarImageFor,
+      crossingEdges: req.crossingEdges,
+      rowOffset: req.rowOffset,
+      totalRows: req.totalRows,
     },
   );
 

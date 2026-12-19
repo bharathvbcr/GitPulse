@@ -23,11 +23,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Most pairs one call merges by default (configurable via
-/// `fleet_limits.max_merge_pairs`). Pairs grow with the square of the worktrees
-/// (128 worktrees are 8,128), and each costs a process or more: past this the
-/// call says so (`ok: false`, `truncated: true`) and reports the totals.
-pub const MAX_MERGE_PAIRS: usize = 128;
+/// Most candidate pairs one call merges by default (configurable via
+/// `fleet_limits.max_merge_pairs`). After the changed-file inverted-index
+/// pre-filter removes provably path-disjoint pairs relative to a verified common
+/// base, only overlapping or unfilterable pairs consume this budget; past this
+/// the call says so (`ok: false`, `truncated: true`) and reports the totals.
+pub const MAX_MERGE_PAIRS: usize = 1024;
 
 /// Most worktrees one call considers by default (configurable via
 /// `fleet_limits.max_merge_worktrees`), aligned with the snapshot cap.
@@ -37,10 +38,17 @@ pub(crate) const MAX_MERGE_WORKTREES: usize = 128;
 const TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const PAIR_BUDGET: Duration = Duration::from_secs(5);
 
-/// Cap per lane for `diff-tree --name-only` path sets used to rank likely conflicts.
+/// Cap per lane for `diff-tree --name-only` path sets used to pre-filter and
+/// rank likely conflicts. Any lane exceeding this cap is marked unfilterable
+/// and verified explicitly via ODB `git merge-tree`.
 const MAX_DIFF_PATHS_PER_LANE: usize = 2048;
 
-/// Cap on time spent computing the `diff-tree` prioritization heuristic.
+/// Cap on commits inspected by the batched `rev-list --parents` common-base
+/// verification walk. If reached, the walk falls back fail-closed to explicit
+/// ODB verification.
+const MAX_REV_LIST_COMMITS: usize = 4096;
+
+/// Cap on time spent computing the `diff-tree` / `rev-list` pre-filter.
 const DIFF_TREE_HEURISTIC_BUDGET: Duration = Duration::from_secs(2);
 
 /// One pair of checkouts and what merging their HEADs would do.
@@ -61,7 +69,8 @@ pub struct PairVerdict {
 pub struct MergeConflicts {
     /// False when the answer is incomplete or unavailable: past the pair cap,
     /// a partial clone, a listing that failed. `error` says why. A true `ok`
-    /// means every pair counted in `pairs_total` was merged.
+    /// means every pair counted in `pairs_total` was either merged or proven
+    /// path-disjoint relative to a verified common base (`disjoint_skipped`).
     pub ok: bool,
     pub error: String,
     /// Checkouts with a HEAD that were considered.
@@ -69,15 +78,19 @@ pub struct MergeConflicts {
     /// Pairs of those whose HEADs differ: the pairs a merge can say anything
     /// about.
     pub pairs_total: u32,
-    /// How many of those were merged (and are in `items`).
+    /// How many of those were merged via ODB `git merge-tree` (and are in `items`).
     pub pairs_checked: u32,
+    /// Distinct-HEAD pairs proven path-disjoint relative to a verified common
+    /// base commit and therefore skipped before ODB `git merge-tree`.
+    pub disjoint_skipped: u32,
     /// Pairs of checkouts on the very same commit, which need no merge.
     pub same_head_pairs: u32,
     pub clean: u32,
     pub conflict: u32,
     pub unknown: u32,
-    /// True when `pairs_checked < pairs_total`, or the listing was cut at the
-    /// worktree cap: `items` and the counts are a floor, not the whole.
+    /// True when `pairs_checked + disjoint_skipped < pairs_total`, or the
+    /// listing was cut at the worktree cap: `items` and the counts are a floor,
+    /// not the whole.
     pub truncated: bool,
     pub items: Vec<PairVerdict>,
 }
@@ -90,6 +103,7 @@ impl MergeConflicts {
             worktrees: 0,
             pairs_total: 0,
             pairs_checked: 0,
+            disjoint_skipped: 0,
             same_head_pairs: 0,
             clean: 0,
             conflict: 0,
@@ -132,11 +146,18 @@ pub(crate) fn merge_conflicts_within(
 /// Computes pairwise committed merge conflicts across `lanes` inside `repo`
 /// using one [`ObjectQuarantine::open_stream`].
 ///
-/// Prioritizes pairs with overlapping changed files (via `git diff-tree -r --name-only`)
-/// ahead of `(default_base, lane_i)` pairs and active/dirty lanes, with deterministic
-/// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first. Skipped
-/// pairs are never marked `Clean`; `truncated` is set when `pairs_checked < pairs_total`
-/// or `lanes.len() > max_merge_worktrees`.
+/// Builds a changed-file inverted index from one batched `git diff-tree`
+/// relative to a verified common base commit (`git rev-list --parents`),
+/// skipping only pairs proven path-disjoint (counted in `disjoint_skipped`).
+/// Prioritizes pairs with the highest changed-file overlap ahead of
+/// `(default_base, lane_i)` pairs and active/dirty lanes, with deterministic
+/// `(i, j)` tie-breaking, so likely-conflicting pairs consume `max_pairs` first.
+/// Lanes that exceed `MAX_DIFF_PATHS_PER_LANE`, do not share the verified
+/// common base (for example, stacked or rebased branches), or whose `diff-tree`
+/// fails/times out are conservatively marked unfilterable and checked via ODB
+/// `git merge-tree`. Skipped-due-to-cap pairs are never marked `Clean`;
+/// `truncated` is set when `pairs_checked + disjoint_skipped < pairs_total` or
+/// `lanes.len() > max_merge_worktrees`.
 pub fn merge_conflicts_from_lanes(
     repo: &Path,
     lanes: &[&WorktreeInfo],
@@ -163,25 +184,40 @@ pub fn merge_conflicts_from_lanes(
     let mut out = MergeConflicts::failed(String::new());
     out.ok = true;
     out.worktrees = valid_lanes.len() as u32;
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut pairs_total: u32 = 0;
     for (index, a) in valid_lanes.iter().enumerate() {
-        for (offset, b) in valid_lanes[index + 1..].iter().enumerate() {
+        for b in &valid_lanes[index + 1..] {
             if a.head == b.head {
                 out.same_head_pairs += 1;
             } else {
-                pairs.push((index, index + 1 + offset));
+                pairs_total += 1;
             }
         }
     }
-    out.pairs_total = pairs.len() as u32;
+    out.pairs_total = pairs_total;
+
+    let base = default_base(repo).base;
+    let base_oid = base.as_ref().map(|(_, oid)| oid.as_str()).or_else(|| {
+        valid_lanes
+            .iter()
+            .find(|w| w.is_main)
+            .map(|w| w.head.as_str())
+    });
+
+    let (mut pairs, changed_by_head) = if pairs_total > 0 {
+        build_candidate_pairs(repo, &valid_lanes, base_oid, overall)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
+    let candidate_total = pairs.len();
+    out.disjoint_skipped = out.pairs_total.saturating_sub(candidate_total as u32);
 
     if !pairs.is_empty() && max_pairs > 0 && Instant::now() < overall {
         prioritize_pairs(
-            repo,
             &valid_lanes,
+            base.as_ref(),
             active_paths,
-            max_pairs,
-            overall,
+            &changed_by_head,
             &mut pairs,
         );
     }
@@ -219,14 +255,14 @@ pub fn merge_conflicts_from_lanes(
         }
     }
     out.pairs_checked = out.items.len() as u32;
-    let capped = out.pairs_checked < out.pairs_total;
+    let capped = (out.pairs_checked as usize) < candidate_total;
     out.truncated = capped || cut_listing;
     if capped {
         out.ok = false;
         out.error = format!(
-            "{} pairs of checkouts exceed the cap of {max_pairs}: only the first {} were \
-             merged, so the counts are a floor",
-            out.pairs_total, out.pairs_checked
+            "{candidate_total} candidate pairs (of {} total, {} disjoint skipped) exceed the cap of \
+             {max_pairs}: only the first {} were merged, so the counts are a floor",
+            out.pairs_total, out.disjoint_skipped, out.pairs_checked
         );
     } else if cut_listing {
         out.ok = false;
@@ -291,18 +327,257 @@ fn record_verdict(
     });
 }
 
-fn prioritize_pairs(
+#[derive(Default)]
+struct DiffTreePaths {
+    paths: HashSet<String>,
+    hit_cap: bool,
+}
+
+/// Builds the ODB candidate pair list using a changed-file inverted index over
+/// a verified common base commit.
+///
+/// Only pairs where BOTH lanes are verified to descend exclusively from
+/// `base_oid` (no shared intermediate commits with any other distinct lane),
+/// where `collect_diff_tree_paths` succeeded and neither lane hit
+/// `MAX_DIFF_PATHS_PER_LANE`, and where neither exact changed paths nor
+/// file/directory prefixes collide may be skipped as provably disjoint.
+fn build_candidate_pairs(
     repo: &Path,
     lanes: &[&WorktreeInfo],
-    active_paths: Option<&HashSet<String>>,
-    max_pairs: usize,
+    base_oid: Option<&str>,
     overall: Instant,
+) -> (Vec<(usize, usize)>, HashMap<String, DiffTreePaths>) {
+    let all_distinct_pairs = || -> Vec<(usize, usize)> {
+        let mut pairs = Vec::new();
+        for (i, a) in lanes.iter().enumerate() {
+            for (offset, b) in lanes[i + 1..].iter().enumerate() {
+                if a.head != b.head {
+                    pairs.push((i, i + 1 + offset));
+                }
+            }
+        }
+        pairs
+    };
+
+    let Some(base_oid) = base_oid else {
+        return (all_distinct_pairs(), HashMap::new());
+    };
+
+    let Some(verified_heads) = verify_common_base_lanes(repo, lanes, base_oid, overall) else {
+        return (all_distinct_pairs(), HashMap::new());
+    };
+
+    let Some(changed_by_head) = collect_diff_tree_paths(repo, lanes, Some(base_oid), overall)
+    else {
+        return (all_distinct_pairs(), HashMap::new());
+    };
+
+    let mut unfilterable: Vec<usize> = Vec::new();
+    let mut file_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut ancestor_dir_to_lanes: HashMap<&str, Vec<usize>> = HashMap::new();
+
+    for (idx, lane) in lanes.iter().enumerate() {
+        if !verified_heads.contains(lane.head.as_str()) {
+            unfilterable.push(idx);
+            continue;
+        }
+        if lane.head == base_oid {
+            // Verified common base has an empty diff relative to itself.
+            continue;
+        }
+        if let Some(entry) = changed_by_head.get(lane.head.as_str()) {
+            if entry.hit_cap {
+                unfilterable.push(idx);
+                continue;
+            }
+            for path in &entry.paths {
+                file_to_lanes.entry(path.as_str()).or_default().push(idx);
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    let list = ancestor_dir_to_lanes.entry(parent).or_default();
+                    if list.last().copied() != Some(idx) {
+                        list.push(idx);
+                    }
+                    prefix = parent;
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut emit = |i: usize, j: usize| {
+        if i == j {
+            return;
+        }
+        let pair = if i < j { (i, j) } else { (j, i) };
+        if lanes[pair.0].head != lanes[pair.1].head {
+            seen.insert(pair);
+        }
+    };
+
+    // Unfilterable lanes conservatively pair with every other distinct-HEAD lane.
+    for &u in &unfilterable {
+        for v in 0..lanes.len() {
+            emit(u, v);
+        }
+    }
+
+    // Exact path overlaps and file-vs-parent-directory (D/F) conflict candidates.
+    for (path, file_lanes) in &file_to_lanes {
+        for (pos, &i) in file_lanes.iter().enumerate() {
+            for &j in &file_lanes[pos + 1..] {
+                emit(i, j);
+            }
+        }
+        if let Some(dir_lanes) = ancestor_dir_to_lanes.get(path) {
+            for &i in file_lanes {
+                for &j in dir_lanes {
+                    emit(i, j);
+                }
+            }
+        }
+    }
+
+    let mut pairs: Vec<(usize, usize)> = seen.into_iter().collect();
+    pairs.sort_unstable();
+    (pairs, changed_by_head)
+}
+
+/// Verifies in one batched `git rev-list --parents` call which distinct lane
+/// HEADs descend exclusively from `base_oid` without sharing any intermediate
+/// commit with another distinct lane HEAD.
+///
+/// Any lane that is stacked on another lane, rebased onto a different base,
+/// has unrelated history, or exceeds `MAX_REV_LIST_COMMITS` is omitted from
+/// the returned set so the caller marks it unfilterable.
+fn verify_common_base_lanes(
+    repo: &Path,
+    lanes: &[&WorktreeInfo],
+    base_oid: &str,
+    overall: Instant,
+) -> Option<HashSet<String>> {
+    let remaining = overall
+        .saturating_duration_since(Instant::now())
+        .min(DIFF_TREE_HEURISTIC_BUDGET);
+    if remaining.is_zero() {
+        return None;
+    }
+
+    let mut unique_heads: Vec<&str> = Vec::new();
+    let mut head_seen: HashSet<&str> = HashSet::new();
+    for lane in lanes {
+        if lane.head != base_oid && head_seen.insert(lane.head.as_str()) {
+            unique_heads.push(lane.head.as_str());
+        }
+    }
+    let mut verified: HashSet<String> = HashSet::new();
+    verified.insert(base_oid.to_string());
+    if unique_heads.is_empty() {
+        return Some(verified);
+    }
+
+    let mut stdin = String::new();
+    for head in &unique_heads {
+        stdin.push_str(head);
+        stdin.push('\n');
+    }
+    stdin.push('^');
+    stdin.push_str(base_oid);
+    stdin.push('\n');
+
+    let max_count_arg = format!("--max-count={MAX_REV_LIST_COMMITS}");
+    let args = ["rev-list", "--parents", max_count_arg.as_str(), "--stdin"];
+    let run = git_captured_with_stdin_timeout(repo, &args, stdin.as_bytes(), remaining).ok()?;
+    if !run.success || run.incomplete.is_some() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&run.stdout);
+    let mut parents_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(commit) = parts.next() else {
+            continue;
+        };
+        let parents: Vec<&str> = parts.collect();
+        parents_map.insert(commit, parents);
+    }
+    if parents_map.len() >= MAX_REV_LIST_COMMITS {
+        return None;
+    }
+
+    let mut ancestors_by_head: Vec<(&str, HashSet<&str>)> = Vec::new();
+    let mut commit_visit_count: HashMap<&str, usize> = HashMap::new();
+
+    for &head in &unique_heads {
+        if !parents_map.contains_key(head) {
+            // Either an ancestor of `base_oid` or unreachable: cannot prove common base.
+            continue;
+        }
+        let mut stack = vec![head];
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut clean = true;
+        while let Some(commit) = stack.pop() {
+            if !visited.insert(commit) {
+                continue;
+            }
+            let Some(parents) = parents_map.get(commit) else {
+                clean = false;
+                break;
+            };
+            if parents.is_empty() {
+                // Reached a root commit without passing through `base_oid`.
+                clean = false;
+                break;
+            }
+            for &parent in parents {
+                if parent == base_oid {
+                    continue;
+                }
+                if parents_map.contains_key(parent) {
+                    stack.push(parent);
+                } else {
+                    // Parent lies outside `^base_oid` (rebased / different base).
+                    clean = false;
+                    break;
+                }
+            }
+            if !clean {
+                break;
+            }
+        }
+        if clean {
+            for &commit in &visited {
+                *commit_visit_count.entry(commit).or_insert(0) += 1;
+            }
+            ancestors_by_head.push((head, visited));
+        }
+    }
+
+    for (head, ancestors) in ancestors_by_head {
+        // Every commit between `head` and `base_oid` must belong exclusively to
+        // this distinct HEAD; any shared commit means a stacked relationship.
+        if ancestors
+            .iter()
+            .all(|commit| commit_visit_count.get(commit).copied() == Some(1))
+        {
+            verified.insert(head.to_string());
+        }
+    }
+
+    Some(verified)
+}
+
+fn prioritize_pairs(
+    lanes: &[&WorktreeInfo],
+    base: Option<&(String, String)>,
+    active_paths: Option<&HashSet<String>>,
+    changed_by_head: &HashMap<String, DiffTreePaths>,
     pairs: &mut [(usize, usize)],
 ) {
-    let base = default_base(repo).base;
     let is_default: Vec<bool> = lanes
         .iter()
-        .map(|w| match &base {
+        .map(|w| match base {
             Some((name, oid)) => w.branch.as_deref() == Some(name.as_str()) || w.head == *oid,
             None => w.is_main,
         })
@@ -315,18 +590,10 @@ fn prioritize_pairs(
         })
         .collect();
 
-    let changed_by_head = if pairs.len() > max_pairs {
-        let base_oid = base
-            .as_ref()
-            .map(|(_, oid)| oid.as_str())
-            .or_else(|| lanes.iter().find(|w| w.is_main).map(|w| w.head.as_str()));
-        collect_diff_tree_paths(repo, lanes, base_oid, overall)
-    } else {
-        HashMap::new()
-    };
-
-    let lane_paths: Vec<Option<&HashSet<String>>> =
-        lanes.iter().map(|w| changed_by_head.get(&w.head)).collect();
+    let lane_paths: Vec<Option<&HashSet<String>>> = lanes
+        .iter()
+        .map(|w| changed_by_head.get(&w.head).map(|d| &d.paths))
+        .collect();
 
     pairs.sort_by_key(|&(i, j)| {
         let involves_default = is_default[i] || is_default[j];
@@ -349,19 +616,22 @@ fn prioritize_pairs(
 }
 
 /// Runs one `git diff-tree --stdin -r --name-only -z` to map each lane's HEAD
-/// OID to the paths it changed relative to `base_oid` (best-effort ordering
-/// heuristic; any failure returns an empty map).
+/// OID to the paths it changed relative to `base_oid`.
+///
+/// Returns `None` if the command fails, times out, or produces incomplete
+/// output so callers fail closed and verify pairs explicitly. When a single
+/// lane exceeds [`MAX_DIFF_PATHS_PER_LANE`], its entry is marked `hit_cap = true`.
 fn collect_diff_tree_paths(
     repo: &Path,
     lanes: &[&WorktreeInfo],
     base_oid: Option<&str>,
     overall: Instant,
-) -> HashMap<String, HashSet<String>> {
+) -> Option<HashMap<String, DiffTreePaths>> {
     let remaining = overall
         .saturating_duration_since(Instant::now())
         .min(DIFF_TREE_HEURISTIC_BUDGET);
     if remaining.is_zero() {
-        return HashMap::new();
+        return None;
     }
     let mut asked = HashSet::new();
     let mut stdin = String::new();
@@ -387,20 +657,18 @@ fn collect_diff_tree_paths(
         }
     }
     if asked.is_empty() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
     let args: &[&str] = if base_oid.is_some() {
         &["diff-tree", "--stdin", "-r", "--name-only", "-z"]
     } else {
         &["diff-tree", "--stdin", "--root", "-r", "--name-only", "-z"]
     };
-    let Ok(run) = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), remaining) else {
-        return HashMap::new();
-    };
+    let run = git_captured_with_stdin_timeout(repo, args, stdin.as_bytes(), remaining).ok()?;
     if !run.success || run.incomplete.is_some() {
-        return HashMap::new();
+        return None;
     }
-    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut out: HashMap<String, DiffTreePaths> = HashMap::new();
     let mut current: Option<String> = None;
     for token in run.stdout.split(|&b| b == 0) {
         if token.is_empty() {
@@ -412,13 +680,15 @@ fn collect_diff_tree_paths(
             continue;
         }
         if let Some(head) = &current {
-            let set = out.entry(head.clone()).or_default();
-            if set.len() < MAX_DIFF_PATHS_PER_LANE {
-                set.insert(text.into_owned());
+            let entry = out.entry(head.clone()).or_default();
+            if entry.paths.len() < MAX_DIFF_PATHS_PER_LANE {
+                entry.paths.insert(text.into_owned());
+            } else {
+                entry.hit_cap = true;
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Cap on sibling worktrees checked during a single-path committed-divergence scan.
@@ -980,19 +1250,17 @@ mod stream_tests {
             took < Duration::from_secs(5),
             "50-worktree conflict check took {took:?} (>= 5s)"
         );
-        assert!(report.truncated, "expected truncated: true, got {report:?}");
-        assert!(!report.ok, "truncated call must report ok: false");
+        // All 49 lanes are empty commits directly on `base_oid`: provably
+        // path-disjoint, so the pre-filter skips all 1,225 pairs cleanly.
+        assert!(
+            !report.truncated,
+            "expected truncated: false, got {report:?}"
+        );
+        assert!(report.ok, "disjoint pre-filtered call must report ok: true");
         assert_eq!(report.worktrees, 50);
         assert_eq!(report.pairs_total, 50 * 49 / 2);
-        assert_eq!(report.pairs_checked, MAX_MERGE_PAIRS as u32);
-        // All 49 `(default_base, lane_i)` pairs MUST appear first in `items`.
-        let main_path = storage[0].path.as_str();
-        for (idx, item) in report.items[..49].iter().enumerate() {
-            assert!(
-                item.a_path == main_path || item.b_path == main_path,
-                "item {idx} was not a default_base pair: {item:?}"
-            );
-        }
+        assert_eq!(report.pairs_checked, 0);
+        assert_eq!(report.disjoint_skipped, 50 * 49 / 2);
     }
 
     #[test]
@@ -1040,20 +1308,302 @@ mod stream_tests {
             }
         };
 
-        // 4 non-default lanes: lane-a and lane-c both touch `shared.txt` (conflict!),
-        // while lane-b touches `other.txt`. With max_pairs=1 and no active/dirty flag,
-        // `diff-tree` intersection must prioritize `(lane-a, lane-c)` into the 1-pair cap.
+        // 3 non-default lanes: lane-a and lane-c both touch `shared.txt` (conflict!),
+        // while lane-b touches `other.txt`. The inverted-index pre-filter skips the
+        // 2 disjoint pairs and checks `(lane-a, lane-c)` with zero truncation.
         let lane_a = make_lane("lane-a", "shared.txt", "from a\n");
         let lane_b = make_lane("lane-b", "other.txt", "from b\n");
         let lane_c = make_lane("lane-c", "shared.txt", "from c\n");
         let refs = [&lane_a, &lane_b, &lane_c];
 
         let report = merge_conflicts_from_lanes(&root, &refs, None, 1, TOTAL_BUDGET);
-        assert!(report.truncated);
+        assert!(!report.truncated, "{report:?}");
+        assert!(report.ok, "{report:?}");
         assert_eq!(report.pairs_checked, 1);
+        assert_eq!(report.disjoint_skipped, 2);
         assert_eq!(
             report.conflict, 1,
-            "expected conflict pair first: {report:?}"
+            "expected conflict pair checked: {report:?}"
+        );
+    }
+
+    fn make_synthetic_wt(root: &Path, name: &str, head: String, is_main: bool) -> WorktreeInfo {
+        WorktreeInfo {
+            path: root
+                .join(format!(".lanes/{name}"))
+                .to_string_lossy()
+                .into_owned(),
+            name: name.into(),
+            head,
+            branch: Some(name.into()),
+            is_bare: false,
+            is_detached: false,
+            is_main,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: worktree::StatusRead::NotRead,
+        }
+    }
+
+    fn commit_single_file_on_parent(
+        root: &Path,
+        parent: &str,
+        file: &str,
+        content: &str,
+        msg: &str,
+    ) -> String {
+        let blob = git_captured_with_stdin_timeout(
+            root,
+            &["hash-object", "-w", "--stdin"],
+            content.as_bytes(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let blob_oid = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+        let ls = crate::engine::git_cli::git_text(root, &["ls-tree", parent]).unwrap();
+        let mut tree_input = String::new();
+        let mut replaced = false;
+        for line in ls.lines() {
+            if line.ends_with(&format!("\t{file}")) {
+                tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+                replaced = true;
+            } else {
+                tree_input.push_str(line);
+                tree_input.push('\n');
+            }
+        }
+        if !replaced {
+            tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+        }
+        let tree = git_captured_with_stdin_timeout(
+            root,
+            &["mktree"],
+            tree_input.as_bytes(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tree_oid = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        crate::engine::git_cli::git_text(root, &["commit-tree", &tree_oid, "-p", parent, "-m", msg])
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn fifty_and_hundred_branches_prefilter_disjoint_and_check_all_overlapping_pairs() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "hot_a.txt", "base\n");
+        write(&root, "hot_b.txt", "base\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        for total_branches in [50usize, 100usize] {
+            let mut storage = vec![make_synthetic_wt(&root, "main", base_oid.clone(), true)];
+            // 4 lanes modify hot_a.txt (C(4,2) = 6 pairs) and 4 lanes modify hot_b.txt
+            // (C(4,2) = 6 pairs) -> 12 overlapping conflicting pairs; all other lanes
+            // modify distinct files.
+            for i in 0..(total_branches - 1) {
+                let (file, content) = if i < 4 {
+                    ("hot_a.txt".to_string(), format!("hot_a lane {i}\n"))
+                } else if i < 8 {
+                    ("hot_b.txt".to_string(), format!("hot_b lane {i}\n"))
+                } else {
+                    (format!("unique_{i:03}.txt"), format!("unique {i}\n"))
+                };
+                let tip = commit_single_file_on_parent(
+                    &root,
+                    &base_oid,
+                    &file,
+                    &content,
+                    &format!("l{i}"),
+                );
+                storage.push(make_synthetic_wt(
+                    &root,
+                    &format!("lane-{i:03}"),
+                    tip,
+                    false,
+                ));
+            }
+            let refs: Vec<&WorktreeInfo> = storage.iter().collect();
+            let report =
+                merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+
+            let expected_total = (total_branches * (total_branches - 1) / 2) as u32;
+            assert!(report.ok, "{total_branches} branches failed: {report:?}");
+            assert!(
+                !report.truncated,
+                "{total_branches} branches must not truncate: {report:?}"
+            );
+            assert_eq!(report.worktrees, total_branches as u32);
+            assert_eq!(report.pairs_total, expected_total);
+            assert_eq!(report.pairs_checked, 12);
+            assert_eq!(report.conflict, 12);
+            assert_eq!(report.disjoint_skipped, expected_total - 12);
+        }
+    }
+
+    #[test]
+    fn stacked_branches_without_shared_base_oid_fall_back_to_odb_verification() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "foo.txt", "base\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Stacked scenario:
+        //   base -> a1 (edits foo.txt to "intermediate")
+        //            ├── a2 (reverts foo.txt back to "base" -> diff-tree base..a2 is EMPTY!)
+        //            └── b1 (edits foo.txt to "from b1")
+        // Merge-base(a2, b1) is a1, NOT base! Merging a2 and b1 conflicts on foo.txt.
+        // The pre-filter MUST detect that a2 and b1 share a1 and fall back to ODB.
+        let a1 = commit_single_file_on_parent(&root, &base_oid, "foo.txt", "intermediate\n", "a1");
+        let a2 = commit_single_file_on_parent(&root, &a1, "foo.txt", "base\n", "a2 revert");
+        let b1 = commit_single_file_on_parent(&root, &a1, "foo.txt", "from b1\n", "b1");
+
+        let wt_a2 = make_synthetic_wt(&root, "stacked-a2", a2, false);
+        let wt_b1 = make_synthetic_wt(&root, "stacked-b1", b1, false);
+        let refs = [&wt_a2, &wt_b1];
+
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert!(report.ok, "{report:?}");
+        assert!(!report.truncated, "{report:?}");
+        assert_eq!(
+            report.disjoint_skipped, 0,
+            "stacked pair must never be skipped as disjoint: {report:?}"
+        );
+        assert_eq!(report.pairs_checked, 1, "{report:?}");
+        assert_eq!(
+            report.conflict, 1,
+            "ODB merge-tree must catch conflict on stacked revert: {report:?}"
+        );
+    }
+
+    #[test]
+    fn lane_exceeding_max_diff_paths_falls_back_to_odb_verification() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "seed.txt", "base\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Build a commit modifying MAX_DIFF_PATHS_PER_LANE + 5 files (including
+        // `zzz_conflict.txt` which sorts after the first 2048 paths) using mktree.
+        let blob = git_captured_with_stdin_timeout(
+            &root,
+            &["hash-object", "-w", "--stdin"],
+            b"bulk lane content\n",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let blob_oid = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+        let mut tree_input = String::new();
+        for i in 0..(MAX_DIFF_PATHS_PER_LANE + 4) {
+            tree_input.push_str(&format!("100644 blob {blob_oid}\tf_{i:05}.txt\n"));
+        }
+        tree_input.push_str(&format!("100644 blob {blob_oid}\tzzz_conflict.txt\n"));
+        let tree = git_captured_with_stdin_timeout(
+            &root,
+            &["mktree"],
+            tree_input.as_bytes(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tree_oid = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+        let bulk_head = crate::engine::git_cli::git_text(
+            &root,
+            &["commit-tree", &tree_oid, "-p", &base_oid, "-m", "bulk"],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let other_head = commit_single_file_on_parent(
+            &root,
+            &base_oid,
+            "zzz_conflict.txt",
+            "other lane content\n",
+            "other",
+        );
+
+        let wt_bulk = make_synthetic_wt(&root, "bulk", bulk_head, false);
+        let wt_other = make_synthetic_wt(&root, "other", other_head, false);
+        let refs = [&wt_bulk, &wt_other];
+
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert!(report.ok, "{report:?}");
+        assert!(!report.truncated, "{report:?}");
+        assert_eq!(
+            report.disjoint_skipped, 0,
+            "capped lane must fall back to ODB verification: {report:?}"
+        );
+        assert_eq!(report.pairs_checked, 1, "{report:?}");
+        assert_eq!(
+            report.conflict, 1,
+            "ODB must catch conflict on path past MAX_DIFF_PATHS_PER_LANE: {report:?}"
+        );
+    }
+
+    #[test]
+    fn file_directory_conflict_candidate_is_not_skipped_by_prefilter() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "seed.txt", "base\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Lane A creates file `pkg`, Lane B creates file `pkg/mod.rs` -> D/F conflict.
+        git_in(&root, &["checkout", "-q", "-b", "df-file", &base_oid]);
+        write(&root, "pkg", "file at pkg\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "df-file"]);
+        let head_file = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(&root, &["checkout", "-q", "-b", "df-dir", &base_oid]);
+        write(&root, "pkg/mod.rs", "file inside pkg dir\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "df-dir"]);
+        let head_dir = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(&root, &["checkout", "-q", "main"]);
+
+        let wt_a = make_synthetic_wt(&root, "df-file", head_file, false);
+        let wt_b = make_synthetic_wt(&root, "df-dir", head_dir, false);
+        let refs = [&wt_a, &wt_b];
+
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.disjoint_skipped, 0, "{report:?}");
+        assert_eq!(report.pairs_checked, 1, "{report:?}");
+        assert_eq!(
+            report.conflict, 1,
+            "D/F conflict must be emitted by inverted index and caught by ODB: {report:?}"
         );
     }
 
@@ -1126,9 +1676,10 @@ mod stream_tests {
         // Under the old sort key, non-overlapping `(main, lane-a)` displaced `(lane-a, lane-b)` at max_pairs=1.
         let refs = [&main_info, &lane_a, &lane_b, &lane_c];
         let report = merge_conflicts_from_lanes(&root, &refs, None, 1, TOTAL_BUDGET);
-        assert!(report.truncated);
-        assert!(!report.ok);
+        assert!(!report.truncated, "{report:?}");
+        assert!(report.ok, "{report:?}");
         assert_eq!(report.pairs_checked, 1);
+        assert_eq!(report.disjoint_skipped, 5);
         assert_eq!(
             report.conflict, 1,
             "overlapping feature pair must beat disjoint default-branch pair: {report:?}"
@@ -1215,8 +1766,9 @@ mod stream_tests {
         let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
         assert_eq!(report.worktrees, 100);
         assert_eq!(report.pairs_total, 100 * 99 / 2);
-        assert_eq!(report.pairs_checked, MAX_MERGE_PAIRS as u32);
-        assert!(report.truncated);
-        assert!(!report.ok);
+        assert_eq!(report.disjoint_skipped, 100 * 99 / 2);
+        assert_eq!(report.pairs_checked, 0);
+        assert!(!report.truncated, "{report:?}");
+        assert!(report.ok, "{report:?}");
     }
 }

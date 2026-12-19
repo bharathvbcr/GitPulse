@@ -3,7 +3,7 @@ import { repoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore, type InterfacePrefs } from "../stores/interfaceStore";
 import { keymapStore } from "../stores/keymapStore";
 import { themeStore, type ThemePreference } from "../stores/themeStore";
-import { updateCheckInFlight } from "../updates/updateCheck";
+import { updateCheckInFlight } from "../updates/repoUrl";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";

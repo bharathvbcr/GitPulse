@@ -105,17 +105,35 @@ fn admit_pair(
     admit: fn(&str) -> Result<PathBuf, CommandError>,
 ) -> Result<AdmittedPair, CommandError> {
     let repo = admit(repo_path)?;
+    let repo_common = resolve_git_common_dir(&repo)?;
     let worktree = if Path::new(worktree_path) == repo {
         repo.clone()
     } else {
-        admit(worktree_path)?
+        match admit(worktree_path) {
+            Ok(wt) => wt,
+            Err(first_err) => {
+                if try_repair_relocated_worktree(&repo, &repo_common, worktree_path) {
+                    admit(worktree_path)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
     };
 
-    let repo_common = resolve_git_common_dir(&repo)?;
     let worktree_common = if worktree == repo {
         repo_common.clone()
     } else {
-        resolve_git_common_dir(&worktree)?
+        match resolve_git_common_dir(&worktree) {
+            Ok(common) => common,
+            Err(first_err) => {
+                if try_repair_relocated_worktree(&repo, &repo_common, worktree_path) {
+                    resolve_git_common_dir(&worktree)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
     };
     if repo_common != worktree_common {
         return Err(format!(
@@ -130,6 +148,151 @@ fn admit_pair(
         worktree,
         common: repo_common,
     })
+}
+
+/// Bounded, fail-closed `git worktree repair` preflight for a relocated linked
+/// worktree whose `.git` file still holds a stale absolute `gitdir:` pointer to
+/// a worktree admin entry registered under `repo_common/worktrees/<name>`.
+///
+/// Refuses to run repair unless:
+/// - `worktree_path` resolves to an existing directory with a regular
+///   (non-symlink) `.git` file (`<= MAX_GITDIR_POINTER` bytes) starting with
+///   `gitdir: `;
+/// - the recorded `gitdir:` target is an absolute path that no longer exists on
+///   disk and ends in `worktrees/<name>` (a single safe segment);
+/// - `<repo_common>/worktrees/<name>` exists as a non-symlink directory with
+///   regular `HEAD` and `gitdir` files, and its recorded `gitdir` checkout path
+///   is also stale/missing (never hijacking a live sibling worktree).
+fn try_repair_relocated_worktree(repo: &Path, repo_common: &Path, worktree_path: &str) -> bool {
+    let Ok(checkout) = crate::engine::process::canonicalize_plain(Path::new(worktree_path)) else {
+        return false;
+    };
+    if !checkout.is_dir() {
+        return false;
+    }
+    let dotgit = checkout.join(".git");
+    let Ok(dot_meta) = std::fs::symlink_metadata(&dotgit) else {
+        return false;
+    };
+    if dot_meta.file_type().is_symlink()
+        || !dot_meta.is_file()
+        || dot_meta.len() > MAX_GITDIR_POINTER
+    {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&dotgit) else {
+        return false;
+    };
+    let Some(target_raw) = raw.strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let trimmed = target_raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let target_path = Path::new(trimmed);
+    if !target_path.is_absolute() {
+        return false;
+    }
+    // Only repair when the recorded absolute target is actually stale (missing).
+    if target_path.exists() {
+        return false;
+    }
+    let Some(name_os) = target_path.file_name() else {
+        return false;
+    };
+    let Some(name) = name_os.to_str() else {
+        return false;
+    };
+    let parent_is_worktrees = target_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("worktrees");
+    if !parent_is_worktrees
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return false;
+    }
+
+    let admin_dir = repo_common.join("worktrees").join(name);
+    let Ok(admin_meta) = std::fs::symlink_metadata(&admin_dir) else {
+        return false;
+    };
+    if admin_meta.file_type().is_symlink() || !admin_meta.is_dir() {
+        return false;
+    }
+    let Ok(head_meta) = std::fs::symlink_metadata(admin_dir.join("HEAD")) else {
+        return false;
+    };
+    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+        return false;
+    }
+    let reg_gitdir = admin_dir.join("gitdir");
+    let Ok(reg_meta) = std::fs::symlink_metadata(&reg_gitdir) else {
+        return false;
+    };
+    if reg_meta.file_type().is_symlink()
+        || !reg_meta.is_file()
+        || reg_meta.len() > MAX_GITDIR_POINTER
+    {
+        return false;
+    }
+    let Ok(reg_raw) = std::fs::read_to_string(&reg_gitdir) else {
+        return false;
+    };
+    let reg_trimmed = reg_raw.trim_end_matches(['\r', '\n']);
+    if reg_trimmed.is_empty() || reg_trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let reg_path = Path::new(reg_trimmed);
+    let reg_resolved = if reg_path.is_absolute() {
+        reg_path.to_path_buf()
+    } else {
+        admin_dir.join(reg_path)
+    };
+    if reg_resolved.file_name().and_then(|n| n.to_str()) != Some(".git") {
+        return false;
+    }
+    // Never hijack a registered worktree whose existing checkout still exists
+    // at a different location.
+    if let Some(holder_dir) = reg_resolved.parent() {
+        if let Ok(holder_canon) = crate::engine::process::canonicalize_plain(holder_dir) {
+            if holder_canon != checkout {
+                return false;
+            }
+        }
+    }
+
+    let Some(checkout_str) = checkout.to_str() else {
+        return false;
+    };
+    let checkout_plain = plain_path_text(checkout_str);
+    let _repo_lock = repo_mutation_lock(repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::engine::git_cli::git_captured_with_env(
+        repo,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "repair",
+            &checkout_plain,
+        ],
+        std::time::Duration::from_secs(5),
+        &[("GIT_CONFIG_NOSYSTEM", "1")],
+    )
+    .is_ok_and(|run| run.success)
+}
+
+pub(crate) fn worktree_relative_paths_supported() -> bool {
+    crate::engine::git_cli::git_supports(crate::engine::git_cli::WORKTREE_RELATIVE_PATHS)
 }
 
 impl AdmittedPair {
@@ -3457,6 +3620,34 @@ pub(crate) fn evict_diff_stamps_under_folder(folder: &Path) {
 /// - An entry lives [`DIFF_STAMP_TTL`] whatever the stamp says, which bounds
 ///   the inputs no stamp sees (files a config `include`s). Only measured
 ///   successes are kept, and at most [`diff_stamp::effective_capacity`] at once.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn diff_stamp_evict_all() -> usize {
+    diff_stamp::evict_all()
+}
+
+pub(crate) fn diff_stamp_trim_idle() -> usize {
+    diff_stamp::trim_idle()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_stats() -> diff_stamp::DiffStampStats {
+    diff_stamp::stats()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_contains(path: &Path) -> bool {
+    diff_stamp::contains_worktree(path)
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_through_for_test(
+    dir: &Path,
+    status: &Arc<str>,
+    measure: impl FnOnce() -> Option<WorktreeDiffStat>,
+) -> Option<WorktreeDiffStat> {
+    let pass = ScanPass::now();
+    diff_stamp::through(dir, status, &pass, measure)
+}
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
     #[cfg(unix)]
@@ -3477,8 +3668,10 @@ mod diff_stamp {
         std::sync::atomic::AtomicUsize::new(DIFF_STAMP_FLOOR);
 
     pub(super) fn effective_capacity() -> usize {
+        let from_watcher = crate::engine::gix_pool::active_worktrees().saturating_mul(2);
         ACTIVE_WORKTREES
             .load(std::sync::atomic::Ordering::Relaxed)
+            .max(from_watcher)
             .clamp(DIFF_STAMP_FLOOR, DIFF_STAMP_CEILING)
     }
 
@@ -3505,11 +3698,13 @@ mod diff_stamp {
         stat: WorktreeDiffStat,
         common_dir: Option<PathBuf>,
         stored: Instant,
+        last_used_seq: u64,
     }
 
     #[derive(Default)]
     struct TableState {
         entries: HashMap<PathBuf, Kept>,
+        seq: u64,
         hits: u64,
         misses: u64,
         evictions: u64,
@@ -3539,12 +3734,15 @@ mod diff_stamp {
         };
         {
             let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(kept) = state.entries.get(&key) {
+            state.seq = state.seq.wrapping_add(1);
+            let seq = state.seq;
+            if let Some(kept) = state.entries.get_mut(&key) {
                 let young = pass
                     .mono_now()
                     .checked_duration_since(kept.stored)
                     .is_some_and(|age| age < DIFF_STAMP_TTL);
                 if young && kept.stamp == before {
+                    kept.last_used_seq = seq;
                     let stat = kept.stat.clone();
                     state.hits = state.hits.saturating_add(1);
                     return Some(stat);
@@ -3564,7 +3762,7 @@ mod diff_stamp {
                     let oldest = state
                         .entries
                         .iter()
-                        .min_by_key(|(_, kept)| kept.stored)
+                        .min_by_key(|(_, kept)| (kept.last_used_seq, kept.stored))
                         .map(|(key, _)| key.clone());
                     if let Some(oldest) = oldest {
                         state.entries.remove(&oldest);
@@ -3573,6 +3771,8 @@ mod diff_stamp {
                         break;
                     }
                 }
+                state.seq = state.seq.wrapping_add(1);
+                let seq = state.seq;
                 state.entries.insert(
                     key,
                     Kept {
@@ -3580,6 +3780,7 @@ mod diff_stamp {
                         stat: stat.clone(),
                         common_dir,
                         stored: pass.mono_now(),
+                        last_used_seq: seq,
                     },
                 );
             }
@@ -3598,9 +3799,20 @@ mod diff_stamp {
 
     pub(super) fn evict_repository_family(common_dir: &Path) {
         let target = key(common_dir);
+        let resolved_common = super::resolve_git_common_dir(&target)
+            .ok()
+            .map(|p| p.canonicalize().unwrap_or(p));
         let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.retain(|worktree_key, kept| {
-            kept.common_dir.as_deref() != Some(target.as_path()) && worktree_key != &target
+            if worktree_key == &target || kept.common_dir.as_deref() == Some(target.as_path()) {
+                return false;
+            }
+            if let Some(common) = &resolved_common {
+                if kept.common_dir.as_deref() == Some(common.as_path()) {
+                    return false;
+                }
+            }
+            true
         });
     }
 
@@ -3616,9 +3828,23 @@ mod diff_stamp {
         });
     }
 
+    pub(super) fn evict_all() -> usize {
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = state.entries.len();
+        if evicted > 0 {
+            state.entries.clear();
+            state.entries.shrink_to_fit();
+        }
+        evicted
+    }
+
+    pub(super) fn trim_idle() -> usize {
+        evict_all()
+    }
+
     #[cfg(test)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct DiffStampStats {
+    pub(crate) struct DiffStampStats {
         pub len: usize,
         pub capacity: usize,
         pub hits: u64,
@@ -3642,6 +3868,7 @@ mod diff_stamp {
     pub(super) fn reset_for_tests() {
         let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.clear();
+        state.seq = 0;
         state.hits = 0;
         state.misses = 0;
         state.evictions = 0;
@@ -4021,6 +4248,9 @@ pub fn add_worktree(
     }
 
     let mut args: Vec<&str> = vec!["worktree", "add"];
+    if worktree_relative_paths_supported() {
+        args.push("--relative-paths");
+    }
     if let Some(branch) = new_branch {
         args.push("-b");
         args.push(branch);
@@ -4593,7 +4823,11 @@ fn try_add_worktree_cow_macos(
     }
     let _ = std::fs::remove_file(&probe_dst);
 
-    let mut no_checkout_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
+    let mut no_checkout_args: Vec<&str> = vec!["worktree", "add"];
+    if worktree_relative_paths_supported() {
+        no_checkout_args.push("--relative-paths");
+    }
+    no_checkout_args.push("--no-checkout");
     if let Some(branch) = new_branch {
         no_checkout_args.push("-b");
         no_checkout_args.push(branch);
@@ -6753,6 +6987,9 @@ fn recheck_after_verify(
 /// Whether `ancestor` is contained in `descendant` (`merge-base --is-ancestor`).
 /// Exit 0 and 1 are the answer. Any other exit is a failed read.
 fn commit_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, CommandError> {
+    if let Some(result) = crate::engine::gix_pool::is_ancestor(repo, ancestor, descendant)? {
+        return Ok(result);
+    }
     let run = crate::engine::git_cli::git_captured(
         repo,
         &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -8122,6 +8359,9 @@ pub fn add_worktree_argv_configured(
     sparse_no_checkout: bool,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec!["git".into(), "worktree".into(), "add".into()];
+    if worktree_relative_paths_supported() {
+        argv.push("--relative-paths".into());
+    }
     if sparse_no_checkout {
         argv.push("--no-checkout".into());
     }
@@ -9612,7 +9852,11 @@ fn add_sparse_worktree_zero_copy_optional_branch(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut add_args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
+        let mut add_args: Vec<&str> = vec!["worktree", "add"];
+        if worktree_relative_paths_supported() {
+            add_args.push("--relative-paths");
+        }
+        add_args.push("--no-checkout");
         if let Some(branch) = new_branch {
             add_args.push("-b");
             add_args.push(branch);
@@ -10785,9 +11029,14 @@ mod tests {
     fn worktree_argv_never_carries_a_verbatim_path() {
         let verbatim = r"\\?\C:\repo\.gitpulse\worktrees\lane";
         let plain = r"C:\repo\.gitpulse\worktrees\lane";
+        let mut expected = vec!["git", "worktree", "add"];
+        if worktree_relative_paths_supported() {
+            expected.push("--relative-paths");
+        }
+        expected.extend(["-b", "b", plain]);
         assert_eq!(
             add_worktree_argv(verbatim, Some("b"), None, false),
-            ["git", "worktree", "add", "-b", "b", plain]
+            expected
         );
         assert_eq!(
             remove_worktree_argv(verbatim, true),
@@ -10914,26 +11163,20 @@ some-future-field whatever
 
     #[test]
     fn test_add_worktree_argv_matches_writer_shape() {
+        let with_rel = |tail: &[&'static str]| -> Vec<&'static str> {
+            let mut v = vec!["git", "worktree", "add"];
+            if worktree_relative_paths_supported() {
+                v.push("--relative-paths");
+            }
+            v.extend_from_slice(tail);
+            v
+        };
         let argv = add_worktree_argv("/tmp/wt", Some("agent/task"), Some("main"), false);
-        assert_eq!(
-            argv,
-            vec![
-                "git",
-                "worktree",
-                "add",
-                "-b",
-                "agent/task",
-                "/tmp/wt",
-                "main"
-            ]
-        );
+        assert_eq!(argv, with_rel(&["-b", "agent/task", "/tmp/wt", "main"]));
         let detached = add_worktree_argv("/tmp/wt2", None, None, true);
-        assert_eq!(
-            detached,
-            vec!["git", "worktree", "add", "--detach", "/tmp/wt2"]
-        );
+        assert_eq!(detached, with_rel(&["--detach", "/tmp/wt2"]));
         let plain = add_worktree_argv("/tmp/wt3", None, None, false);
-        assert_eq!(plain, vec!["git", "worktree", "add", "/tmp/wt3"]);
+        assert_eq!(plain, with_rel(&["/tmp/wt3"]));
     }
 
     #[test]
@@ -13975,6 +14218,7 @@ some-future-field whatever
     fn a_full_listing_looks_up_main_once_whatever_the_worktree_count() {
         let (main, _parent, linked) = repo_with_worktrees(5);
         let root = plain(main.path());
+        let before_lookups = crate::engine::git_reader::default_base_computations_in(&root);
         let listed = list_worktrees(root.to_str().unwrap()).expect("list");
         assert_eq!(listed.len(), 6);
         let mut cwds = linked.clone();
@@ -13988,7 +14232,7 @@ some-future-field whatever
         // Default-base computation runs once (and its symref runs in-process
         // via gix_refs with 0 subprocess spawns).
         assert_eq!(
-            crate::engine::git_reader::default_base_computations_in(&root),
+            crate::engine::git_reader::default_base_computations_in(&root) - before_lookups,
             1,
             "expected exactly one default-base lookup"
         );
@@ -20185,6 +20429,95 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[test]
+    fn add_worktree_uses_relative_gitdir_on_git_248_plus() {
+        if !worktree_relative_paths_supported() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["commit", "--allow-empty", "-q", "-m", "init"]);
+
+        let wt = tmp.path().join("wt-rel");
+        add_worktree(
+            repo.to_str().unwrap(),
+            wt.to_str().unwrap(),
+            Some("feat/rel"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let dotgit = std::fs::read_to_string(wt.join(".git")).unwrap();
+        let target = dotgit
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("expected gitdir pointer");
+        assert!(
+            !Path::new(target).is_absolute(),
+            "expected relative gitdir pointer on git >= 2.48, got {target:?}"
+        );
+    }
+
+    #[test]
+    fn admit_pair_repairs_relocated_legacy_worktree_and_refuses_forged_hijack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vol_a = tmp.path().join("vol-a");
+        let vol_b = tmp.path().join("vol-b");
+        let repo_a = vol_a.join("repo");
+        let wt_a = vol_a.join("wt-legacy");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo_a, &["commit", "--allow-empty", "-q", "-m", "init"]);
+        crate::test_support::git_in(
+            &repo_a,
+            &[
+                "worktree",
+                "add",
+                "--no-relative-paths",
+                "-b",
+                "legacy",
+                wt_a.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        // Relocate the volume from vol-a to vol-b.
+        std::fs::rename(&vol_a, &vol_b).unwrap();
+        let repo_b = vol_b.join("repo");
+        let wt_b = vol_b.join("wt-legacy");
+
+        // Confirm stale absolute path exists before admission.
+        let before = std::fs::read_to_string(wt_b.join(".git")).unwrap();
+        assert!(before.contains("vol-a"), "expected stale path: {before}");
+
+        let pair = admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), wt_b.to_str().unwrap())
+            .expect("relocated legacy worktree must repair and pass admission");
+        assert_eq!(
+            pair.worktree,
+            crate::engine::process::canonicalize_plain(&wt_b).unwrap()
+        );
+
+        // Forged directory attempting to hijack the now-live worktree must fail closed.
+        let forged = tmp.path().join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!(
+                "gitdir: {}/missing/repo/.git/worktrees/wt-legacy\n",
+                tmp.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            admit_worktree_pair_git_safe(repo_b.to_str().unwrap(), forged.to_str().unwrap())
+                .is_err(),
+            "forged checkout must not hijack an active worktree"
         );
     }
 
