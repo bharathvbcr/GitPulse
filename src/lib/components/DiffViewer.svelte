@@ -1407,6 +1407,16 @@
   }
 
   const details = $derived($graphStore.selectedCommitDetails);
+  const activeParentIndex = $derived($repoStore.selectedCommitParentIndex ?? 1);
+  const mergeParents = $derived(
+    $repoStore.selectionKind === "commit" &&
+      compareBase === null &&
+      details &&
+      details.id === currentCommitId &&
+      details.parent_ids.length > 1
+      ? details.parent_ids
+      : [],
+  );
 
   /**
    * The commit's files, fetched when the graph store does not already hold
@@ -1429,13 +1439,15 @@
   $effect(() => {
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
+    const parentIndex = $repoStore.selectedCommitParentIndex;
+    const fetchKey = commitId ? `${commitId}:${parentIndex ?? 1}` : null;
     void filesRetry;
     // Nothing to fetch when there is no commit, when the graph store's
     // details already cover this one, or when a comparison is on screen (its
     // files are the comparison's, read below, not the target commit's own).
-    if (!repo || !commitId || compareBase !== null || details?.id === commitId) return;
-    if (fetchedFor === commitId) return;
-    fetchedFor = commitId;
+    if (!repo || !commitId || !fetchKey || compareBase !== null || details?.id === commitId) return;
+    if (fetchedFor === fetchKey) return;
+    fetchedFor = fetchKey;
     filesGuard?.cancel();
     const guard = createAsyncGuard();
     filesGuard = guard;
@@ -1444,6 +1456,7 @@
         const files = await invoke<CommitFileChange[]>("cmd_get_commit_files", {
           repoPath: repo,
           commitId,
+          ...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {}),
         });
         if (!guard.isLive()) return;
         fetchedFiles = { commitId, files, error: null };
@@ -2366,6 +2379,7 @@
     [
       $repoStore.selectedFilePath,
       $repoStore.selectedCommitId,
+      $repoStore.selectedCommitParentIndex ?? 1,
       compareBase ?? "",
       $repoStore.selectedIsStaged,
       $repoStore.selectedIgnoreWhitespace,
@@ -2502,6 +2516,10 @@
     repo: string;
     path: string;
     commitId: string | null;
+    /** 1-based merge parent index for commit diffs (default 1). */
+    parentIndex: number;
+    /** Resolved parent OID when commit details are loaded. */
+    parentOid: string | null;
     /** The old side's commit when a comparison is on screen; else the commit's parent. */
     baseId: string | null;
     oldLfsPointer: LfsPointer | null;
@@ -2513,12 +2531,15 @@
     const path = singleSection?.path ?? currentFilePath;
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
+    const parentIndex = activeParentIndex;
+    const parentOid =
+      commitId && details?.id === commitId ? (details.parent_ids[parentIndex - 1] ?? null) : null;
     const baseId = compareBase;
     const pointerDiff = lfsPointerDiff;
     const nonce = lfsPreviewNonce;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
+        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${parentIndex}\u0000${parentOid ?? ""}\u0000${baseId ?? ""}\u0000${pointerDiff?.oldPointer?.oid ?? ""}\u0000${pointerDiff?.newPointer?.oid ?? ""}\u0000${nonce}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -2537,6 +2558,8 @@
       repo,
       path,
       commitId: commitId || null,
+      parentIndex,
+      parentOid,
       baseId,
       oldLfsPointer: pointerDiff?.oldPointer ?? null,
       newLfsPointer: pointerDiff?.newPointer ?? null,
@@ -2612,15 +2635,24 @@
     repo: string;
     path: string;
     commitId: string | null;
+    parentIndex: number;
+    parentOid: string | null;
     baseId: string | null;
     oldLfsPointer: LfsPointer | null;
     newLfsPointer: LfsPointer | null;
     isLfsPointerDiff: boolean;
   }): Promise<void> {
     imageLoading = true;
-    // A comparison's old side is its base; a commit's is its first parent;
-    // the working tree's is HEAD.
-    const previousRev = request.baseId ?? (request.commitId ? `${request.commitId}^` : "HEAD");
+    // A comparison's old side is its base; a commit's is its chosen merge
+    // parent (resolved OID or `commitId^N`); the working tree's is HEAD.
+    const previousRev =
+      request.baseId ??
+      (request.commitId
+        ? (request.parentOid ??
+          (request.parentIndex > 1
+            ? `${request.commitId}^${request.parentIndex}`
+            : `${request.commitId}^`))
+        : "HEAD");
     const [current, previous] = await Promise.all([
       readImageSide(request.repo, request.path, request.commitId, {
         pointer: request.newLfsPointer,
@@ -3024,6 +3056,24 @@
           <WrapText size={13} />
           <span class="hidden md:inline">Wrap</span>
         </button>
+
+        {#if mergeParents.length > 1}
+          <div class="gp-segmented" role="group" aria-label="Merge parent" data-testid="diff-merge-parents">
+            {#each mergeParents as parentId, i (parentId)}
+              {@const parentNum = i + 1}
+              <button
+                type="button"
+                onclick={() => repoStore.setCommitParentIndex(parentNum)}
+                aria-pressed={activeParentIndex === parentNum}
+                data-active={activeParentIndex === parentNum ? "true" : "false"}
+                title={`Diff against Parent ${parentNum} (${shortHash(parentId, 8)})`}
+                class="gp-seg-btn"
+              >
+                Parent {parentNum}
+              </button>
+            {/each}
+          </div>
+        {/if}
 
         <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
           <Checkbox

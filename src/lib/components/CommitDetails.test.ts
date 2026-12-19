@@ -198,4 +198,11 @@ describe("CommitDetails single current commit", () => {
     expect(block).toContain("currentCommitId === null");
     expect(block).toContain("$graphStore.selectedCommit?.id === currentCommitId");
   });
+
+  it("renders merge parent switcher only when details.parent_ids.length > 1 and wires setCommitParentIndex", () => {
+    expect(source).toContain("readDetails.parent_ids.length > 1");
+    expect(source).toContain('data-testid="commit-merge-parents"');
+    expect(source).toContain("repoStore.setCommitParentIndex(parentNum)");
+    expect(source).toContain("Diff against Parent ${parentNum} (${shortHash(parentId, 8)})");
+  });
 });
