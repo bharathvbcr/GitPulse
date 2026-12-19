@@ -2913,6 +2913,310 @@ fn admit_directory(
     Err("Process admission cannot pin a directory on this platform".into())
 }
 
+// ---------------------------------------------------------------------------
+// Offline workspace migration helpers (`workspace::migrate`)
+// ---------------------------------------------------------------------------
+
+/// One staged trust-record update ready for atomic publication.
+#[derive(Clone, Debug)]
+pub(crate) struct StagedTrustRecord {
+    pub old_path: PathBuf,
+    pub new_path: PathBuf,
+    pub payload: Vec<u8>,
+}
+
+/// Complete, validated set of trust-record rewrites produced by
+/// [`stage_rebind_trust_store`] before any live file is modified.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StagedTrustRebind {
+    pub updates: Vec<StagedTrustRecord>,
+    pub repo_grants_restamped: usize,
+    pub legacy_grants_restamped: usize,
+    pub folder_grants_restamped: usize,
+}
+
+/// Component-wise path prefix rewrite: if `path` equals `old_root` or lies
+/// beneath it, returns `new_root` joined with the relative tail.
+fn rewrite_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
+    let tail = path.strip_prefix(old_root).ok()?;
+    if tail.as_os_str().is_empty() {
+        Some(new_root.to_path_buf())
+    } else {
+        Some(new_root.join(tail))
+    }
+}
+
+/// Refuses to re-stamp any directory owned by another user or writable by
+/// other local principals (shared directory).
+fn require_private_rebind_dir(dir: &Path) -> Result<(), String> {
+    if let Some(reason) = folder::ownership_refusal_here(dir) {
+        return Err(format!(
+            "{SHARED_DIRECTORY}: refusing to re-stamp trust for {}: {reason}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a single trust-store record's JSON and schema version during
+/// offline archive import before any live file is touched.
+pub(crate) fn validate_trust_record_bytes(file_name: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err(format!(
+            "trust record {file_name} exceeds maximum size ({MAX_RECORD} bytes)"
+        ));
+    }
+    if file_name.ends_with(".repository.json") {
+        let grant: Grant = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid repository trust record {file_name}: {e}"))?;
+        if grant.version != GRANT_VERSION {
+            return Err(format!(
+                "unsupported repository trust record version {} in {file_name} (expected {GRANT_VERSION})",
+                grant.version
+            ));
+        }
+        Ok(())
+    } else if file_name.ends_with(folder::SUFFIX) {
+        let record: folder::Record = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid trusted-folder record {file_name}: {e}"))?;
+        if record.kind != folder::KIND || record.schema != folder::SCHEMA {
+            return Err(format!(
+                "unsupported trusted-folder record kind={:?} schema={} in {file_name}",
+                record.kind, record.schema
+            ));
+        }
+        Ok(())
+    } else if file_name.ends_with(".json") {
+        let legacy: Identity = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid legacy checkout trust record {file_name}: {e}"))?;
+        if legacy.version != 1 {
+            return Err(format!(
+                "unsupported legacy trust record version {} in {file_name} (expected 1)",
+                legacy.version
+            ));
+        }
+        Ok(())
+    } else if file_name.ends_with(".always-ask") {
+        let _: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid always-ask trust record {file_name}: {e}"))?;
+        Ok(())
+    } else {
+        Err(format!("unrecognized trust record file name {file_name:?}"))
+    }
+}
+
+/// Reads `trust_root`, validates every matching repository, legacy, and folder
+/// trust record, checks destination ownership and private permissions, and
+/// produces staged payloads without mutating any live file on disk.
+pub(crate) fn stage_rebind_trust_store(
+    trust_root: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<StagedTrustRebind, String> {
+    if !trust_root.exists() {
+        return Ok(StagedTrustRebind::default());
+    }
+    let dir_meta = fs::symlink_metadata(trust_root)
+        .map_err(|e| format!("cannot inspect trust store {}: {e}", trust_root.display()))?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "trust store {} is not a regular directory",
+            trust_root.display()
+        ));
+    }
+
+    let same_path_rebuild = old_root == new_root;
+    let mut staged = StagedTrustRebind::default();
+    let entries = fs::read_dir(trust_root)
+        .map_err(|e| format!("cannot read trust store {}: {e}", trust_root.display()))?;
+
+    for (idx, entry_res) in entries.enumerate() {
+        if idx >= MAX_MIGRATION_ENTRIES {
+            return Err(format!(
+                "trust store {} exceeds maximum entry cap ({MAX_MIGRATION_ENTRIES})",
+                trust_root.display()
+            ));
+        }
+        let entry = entry_res.map_err(|e| format!("cannot read trust store entry: {e}"))?;
+        let file_name_os = entry.file_name();
+        let Some(file_name) = file_name_os.to_str() else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot inspect trust record {}: {e}", path.display()))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing non-regular trust record {}",
+                path.display()
+            ));
+        }
+
+        if file_name.ends_with(".repository.json") {
+            let mut grant: Grant = stored(&path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("trust record {} disappeared", path.display()))?;
+            if grant.version != GRANT_VERSION {
+                return Err(format!(
+                    "unsupported repository trust record version {} in {} (expected {GRANT_VERSION})",
+                    grant.version,
+                    path.display()
+                ));
+            }
+            let new_repo = rewrite_path_prefix(&grant.repository.path, old_root, new_root);
+            let new_approved = rewrite_path_prefix(&grant.approved.path, old_root, new_root);
+            if new_repo.is_none() && new_approved.is_none() {
+                continue;
+            }
+            let repo_target = new_repo.unwrap_or_else(|| grant.repository.path.clone());
+            let approved_target = new_approved.unwrap_or_else(|| grant.approved.path.clone());
+            require_private_rebind_dir(&repo_target)?;
+            require_private_rebind_dir(&approved_target)?;
+            grant.repository = directory(&repo_target).map_err(CommandError::into_message)?;
+            grant.approved = directory(&approved_target).map_err(CommandError::into_message)?;
+            let new_path = repository_record(trust_root, &grant.repository.path);
+            let payload = serde_json::to_vec(&grant)
+                .map_err(|e| format!("failed to serialize repository trust grant: {e}"))?;
+            staged.updates.push(StagedTrustRecord {
+                old_path: path,
+                new_path,
+                payload,
+            });
+            staged.repo_grants_restamped += 1;
+        } else if file_name.ends_with(folder::SUFFIX) {
+            let mut record: folder::Record = stored(&path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("trusted-folder record {} disappeared", path.display()))?;
+            if record.kind != folder::KIND || record.schema != folder::SCHEMA {
+                return Err(format!(
+                    "unsupported trusted-folder record kind={:?} schema={} in {}",
+                    record.kind,
+                    record.schema,
+                    path.display()
+                ));
+            }
+            let target_folder = if let Some(rewritten) =
+                rewrite_path_prefix(&record.folder.path, old_root, new_root)
+            {
+                rewritten
+            } else if same_path_rebuild && old_root.starts_with(&record.folder.path) {
+                record.folder.path.clone()
+            } else {
+                continue;
+            };
+            require_private_rebind_dir(&target_folder)?;
+            record.folder = directory(&target_folder).map_err(CommandError::into_message)?;
+            let new_path = folder::record_path(trust_root, &record.folder.path);
+            let payload = serde_json::to_vec(&record)
+                .map_err(|e| format!("failed to serialize trusted-folder record: {e}"))?;
+            staged.updates.push(StagedTrustRecord {
+                old_path: path,
+                new_path,
+                payload,
+            });
+            staged.folder_grants_restamped += 1;
+        } else if file_name.ends_with(".json") {
+            let mut legacy: Identity = stored(&path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("legacy trust record {} disappeared", path.display()))?;
+            if legacy.version != 1 {
+                return Err(format!(
+                    "unsupported legacy trust record version {} in {} (expected 1)",
+                    legacy.version,
+                    path.display()
+                ));
+            }
+            let new_checkout = rewrite_path_prefix(&legacy.checkout.path, old_root, new_root);
+            let new_git = rewrite_path_prefix(&legacy.git_dir.path, old_root, new_root);
+            let new_common = rewrite_path_prefix(&legacy.common_dir.path, old_root, new_root);
+            if new_checkout.is_none() && new_git.is_none() && new_common.is_none() {
+                continue;
+            }
+            let checkout_target = new_checkout.unwrap_or_else(|| legacy.checkout.path.clone());
+            let git_target = new_git.unwrap_or_else(|| legacy.git_dir.path.clone());
+            let common_target = new_common.unwrap_or_else(|| legacy.common_dir.path.clone());
+            require_private_rebind_dir(&checkout_target)?;
+            require_private_rebind_dir(&git_target)?;
+            require_private_rebind_dir(&common_target)?;
+            legacy.checkout = directory(&checkout_target).map_err(CommandError::into_message)?;
+            legacy.git_dir = directory(&git_target).map_err(CommandError::into_message)?;
+            legacy.common_dir = directory(&common_target).map_err(CommandError::into_message)?;
+            let new_path = legacy_record(trust_root, &legacy.checkout.path);
+            let payload = serde_json::to_vec(&legacy)
+                .map_err(|e| format!("failed to serialize legacy trust record: {e}"))?;
+            staged.updates.push(StagedTrustRecord {
+                old_path: path,
+                new_path,
+                payload,
+            });
+            staged.legacy_grants_restamped += 1;
+        }
+    }
+
+    Ok(staged)
+}
+
+/// Atomically publishes every staged trust record under the trust store lock,
+/// removing superseded hash filenames only after the replacement is synced.
+pub(crate) fn commit_staged_trust_rebind(
+    trust_root: &Path,
+    staged: &StagedTrustRebind,
+) -> Result<(), String> {
+    if staged.updates.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(trust_root)
+        .map_err(|e| format!("cannot create trust store {}: {e}", trust_root.display()))?;
+    with_store_lock(trust_root, || {
+        for update in &staged.updates {
+            let value: serde_json::Value = serde_json::from_slice(&update.payload)
+                .map_err(|e| format!("invalid staged trust payload: {e}"))?;
+            publish_locked(trust_root, &update.new_path, &value)?;
+        }
+        for update in &staged.updates {
+            if update.old_path != update.new_path {
+                if let Err(err) = fs::remove_file(&update.old_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!(
+                            "cannot remove superseded trust record {}: {err}",
+                            update.old_path.display()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(CommandError::into_message)
+}
+
+/// Helper for tests and CLI diagnostics to check whether `trust_root` admits
+/// `repo_path` via a repository grant or trusted folder without consulting
+/// process-global session state.
+pub(crate) fn check_persisted_trust_at(
+    trust_root: &Path,
+    repo_path: &Path,
+) -> Result<TrustScope, String> {
+    let repo_str = repo_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 repository path {}", repo_path.display()))?;
+    let current = identity(repo_str).map_err(CommandError::into_message)?;
+    let direct = read_grant(trust_root, &current).map_err(CommandError::into_message)?;
+    if direct.runs_code() {
+        return Ok(direct);
+    }
+    match folder::covering(trust_root, &current, &member_of_repository)
+        .map_err(CommandError::into_message)?
+    {
+        folder::Cover::Folder => Ok(TrustScope::Folder),
+        folder::Cover::Uncovered | folder::Cover::NotMember => Ok(TrustScope::None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

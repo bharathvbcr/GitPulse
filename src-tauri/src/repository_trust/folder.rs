@@ -61,26 +61,26 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SUFFIX: &str = ".trusted-folder";
-const KIND: &str = "trusted_folder";
-const SCHEMA: u32 = 1;
+pub(super) const SUFFIX: &str = ".trusted-folder";
+pub(super) const KIND: &str = "trusted_folder";
+pub(super) const SCHEMA: u32 = 1;
 /// How many trusted folders the store holds. A person has a handful.
 pub(crate) const MAX_FOLDERS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Record {
-    kind: String,
-    schema: u32,
-    folder: DirectoryIdentity,
+pub(super) struct Record {
+    pub(super) kind: String,
+    pub(super) schema: u32,
+    pub(super) folder: DirectoryIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    granted_by: Option<GrantSource>,
+    pub(super) granted_by: Option<GrantSource>,
     /// When the folder was trusted, in Unix seconds. Optional: a record without
     /// it parses and admits exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    granted_at: Option<u64>,
+    pub(super) granted_at: Option<u64>,
 }
 
-fn record_path(root: &Path, folder: &Path) -> PathBuf {
+pub(super) fn record_path(root: &Path, folder: &Path) -> PathBuf {
     root.join(format!(
         "{:016x}{SUFFIX}",
         fnv1a64(folder.as_os_str().as_encoded_bytes())
@@ -290,14 +290,14 @@ pub(crate) fn ownership_refusal(
 }
 
 #[cfg(unix)]
-fn ownership_refusal_here(folder: &Path) -> Option<String> {
+pub(super) fn ownership_refusal_here(folder: &Path) -> Option<String> {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
     ownership_refusal(folder, euid, &crate::fs_entry::user_private_group)
 }
 
 #[cfg(not(unix))]
-fn ownership_refusal_here(_folder: &Path) -> Option<String> {
+pub(super) fn ownership_refusal_here(_folder: &Path) -> Option<String> {
     None
 }
 
