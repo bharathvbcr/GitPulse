@@ -6,6 +6,7 @@ pub mod bench_seam;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod multiplexer;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;

@@ -405,6 +405,7 @@ impl Registration {
         let previous = std::mem::replace(&mut state.plan, plan);
         state.registered = effective_paths;
         if degradation.is_some() {
+            self.forwarder.filter.degrade_non_recursive();
             state.degradation = degradation;
         }
         state.pending = false;
@@ -794,6 +795,9 @@ impl Registration {
     /// Records explicit diagnostic state when an `inotify` watch-limit error
     /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream.
     pub(crate) fn note_inotify_limit(&self, fallback_non_recursive: bool, detail: &str) {
+        if fallback_non_recursive {
+            self.forwarder.filter.degrade_non_recursive();
+        }
         let mut state = lock_or_recover(&self.state);
         if state.degradation.is_none() {
             let message = format!(
