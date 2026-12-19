@@ -1,3 +1,3 @@
 module github.com/bharathvbcr/waylode/plugins/waylode/skills/merge-train/failset
 
-go 1.27.4
+go 1.27.5

@@ -136,7 +136,7 @@ If you installed the packaged desktop app, **Settings → Agents → Connect** s
 <details>
 <summary>Build the complete Waylode + DevCouncil + Manvi stack from source (optional)</summary>
 
-To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.4.2**, **Rust 1.100+**, and **Go 1.27.4+**), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
+To build and wire up **Waylode**, **DevCouncil** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`), **Manvi** (`manvi`), and MCP integrations from source on `main` (requires **Git**, **Bun 1.4.2**, **Rust 1.100+**, and **Go 1.27.5+**), paste this prompt into Claude Code, Codex, Antigravity, or Cursor (or run the fenced commands directly):
 
 ````text
 Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain on this machine, then verify every binary, schema, and host integration without skipping failing checks:
@@ -355,8 +355,8 @@ workbench; this does not imply complete feature parity.
 
 ## Build and contribute
 
-Use Bun 1.4.2, Node.js 22.x (22.12 or newer), Rust 1.100+ (stable), Go 1.27.4 (for `gusset:check`), Git, and your platform's native
-build tools. The [contributor guide](CONTRIBUTING.md) covers setup and platform prerequisites.
+Use Bun 1.4.2, Node.js 22.x (22.12 or newer), Rust 1.100+ (stable), Go 1.27.5 (for `gusset:check`), Git, and your platform's native
+build tools. Developers running with `GOTOOLCHAIN=local` must keep their local Go installation aligned with the latest patch pin in `go/go.mod` across all sibling workspace repositories (`DevCouncil`, `Manvi`, `GitPulse`, `Jarvis`). The [contributor guide](CONTRIBUTING.md) covers setup and platform prerequisites.
 
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
