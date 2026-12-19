@@ -220,8 +220,9 @@ fn serve_agent_deliver_rejects_untrusted_repository_on_unix() {
     };
     let err = waylode_lib::desktop::serve_agent_deliver(app.handle(), &req)
         .expect_err("serve_agent_deliver must refuse untrusted repository");
+    let mentions_trust = err.to_lowercase().contains("trust");
     assert!(
-        err.to_lowercase().contains("trust"),
-        "expected trust refusal error, got: {err}"
+        mentions_trust,
+        "serve_agent_deliver error must explain repository trust refusal"
     );
 }
