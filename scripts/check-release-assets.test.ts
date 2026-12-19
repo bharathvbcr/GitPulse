@@ -10,6 +10,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
   PLATFORM_INSTALLERS,
+  PLATFORM_SUITE_ARCHIVES,
+  SUITE_BINARIES,
   bundleArgs,
   bundleSpecs,
   checkSevenZipListing,
@@ -19,6 +21,8 @@ import {
   extractWithSevenZip,
   expectedAssetNames,
   expectedInstallerNames,
+  expectedStagedNames,
+  expectedSuiteArchiveNames,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
@@ -137,10 +141,12 @@ describe("release asset completeness contract", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
+    const suites = expectedSuiteArchiveNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
+    expect(suites).toHaveLength(6);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
+      .toEqual([...arm, ...suites, ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
   });
 
@@ -256,7 +262,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(19);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -406,15 +412,53 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the five executables this crate builds, so a sixth would be required automatically", () => {
+  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
+  });
+});
+
+describe("headless suite archives", () => {
+  it("pins all 14 suite binaries and 6 cross-platform suite archive targets", () => {
+    expect(SUITE_BINARIES).toEqual([
+      "wl",
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devcouncil",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "dcredact",
+      "manvi",
+      "manvi-desktop",
+      "anthropic-account",
+    ]);
+    expect(Object.keys(PLATFORM_SUITE_ARCHIVES).sort()).toEqual([
+      "aarch64-apple-darwin",
+      "aarch64-pc-windows-msvc",
+      "aarch64-unknown-linux-musl",
+      "x86_64-apple-darwin",
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-musl",
+    ]);
+    expect(expectedSuiteArchiveNames("1.2.3")).toEqual([
+      "waylode-suite-1.2.3-aarch64-apple-darwin.tar.gz",
+      "waylode-suite-1.2.3-aarch64-pc-windows-msvc.zip",
+      "waylode-suite-1.2.3-aarch64-unknown-linux-musl.tar.gz",
+      "waylode-suite-1.2.3-x86_64-apple-darwin.tar.gz",
+      "waylode-suite-1.2.3-x86_64-pc-windows-msvc.zip",
+      "waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+    ]);
+    expect(expectedStagedNames("1.2.3")).toHaveLength(18);
   });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 
