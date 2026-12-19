@@ -36,7 +36,7 @@ pub enum RefKind {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefDecoration {
     /// Short name: `main`, `origin/main`, `v1.2.0`.
     pub name: String,
