@@ -8,15 +8,32 @@
 //! unattributed ranges (preserving lower-bound honesty whenever lines fall
 //! outside indexed symbols or a walk stops at a cap).
 
-use dc_regress::change::{parse_location, ChangeSet, WHOLE_FILE_END_LINE};
-use dc_regress::{BlastReport, TestSignal, UnattributedReason, Unavailable};
+use dc_regress::change::{
+    parse_location, ChangeSet, ChangeStatus, ChangedRange, FileChange, PartialCoverage,
+    WHOLE_FILE_END_LINE,
+};
+use dc_regress::{BlastReport, Budget, TestSignal, UnattributedReason, Unavailable};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-use super::suspects::MAX_CONE_DEPTH;
 use super::{open_repo_map_with_stacked, resolve_repo, CodeintelResponse};
 
-/// Deepest inbound walk this surface permits (matches `suspects::MAX_CONE_DEPTH`).
-pub const MAX_BLAST_DEPTH: u32 = MAX_CONE_DEPTH;
+/// Deepest inbound walk this surface permits (matches `contracts/devmap.mcp.schema.json`).
+pub const MAX_BLAST_DEPTH: u32 = 64;
+
+/// Default inbound traversal depth for the bounded `waylode_change_context` impact probe.
+pub const CHANGE_CONTEXT_IMPACT_DEPTH: u32 = 3;
+
+/// Maximum impacted symbols, affected tests, or unattributed ranges returned
+/// inside `waylode_change_context` so the context envelope stays compact.
+pub const CHANGE_CONTEXT_IMPACT_MAX_ITEMS: usize = 25;
+
+/// Maximum dirty files fed into the `waylode_change_context` impact probe before
+/// marking partial coverage.
+pub const CHANGE_CONTEXT_IMPACT_MAX_FILES: usize = 32;
+
+/// Strict wall-clock budget for the fail-open `waylode_change_context` impact probe.
+pub const CHANGE_CONTEXT_IMPACT_BUDGET: Duration = Duration::from_millis(500);
 
 /// One symbol the change landed inside.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,6 +134,31 @@ pub struct CodeintelBlastPayload {
     pub affected_tests: Vec<CodeintelBlastTest>,
     pub owners: Vec<CodeintelBlastOwner>,
     pub scope: Option<CodeintelBlastScope>,
+}
+
+/// Bounded symbol-level blast impact summary attached to [`crate::insights::ChangeContext`].
+///
+/// Computed from Waylode's `StackedStore`-aware blast layer over dirty working-tree
+/// files (or branch changes ahead of the base branch when the tree is clean),
+/// capped by depth, item count, and a strict wall-clock budget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChangeImpactSummary {
+    pub change: String,
+    pub complete: bool,
+    pub truncated: bool,
+    pub depth: u32,
+    pub seed_count: u32,
+    pub impacted_symbols_total: u32,
+    pub impacted_files_count: u32,
+    pub unattributed_count: u32,
+    pub impacted: Vec<CodeintelBlastImpactedSymbol>,
+    pub affected_tests: Vec<CodeintelBlastTest>,
+    pub unattributed: Vec<CodeintelBlastUnattributed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_head: Option<String>,
+    pub stacked_overlay: bool,
 }
 
 fn unattributed_reason_kind(reason: &UnattributedReason) -> &'static str {
@@ -421,13 +463,321 @@ pub fn blast_since(repo_path: &str, since: &str, depth: Option<u32>) -> Codeinte
     blast_report(repo_path, Some(since), None, depth)
 }
 
+/// Resolves a base commit when a clean worktree is on a feature branch ahead of
+/// `main` or `master`, returning `None` when `until` already sits on that base.
+fn branch_base_commit(repo: &std::path::Path, until: &str, branch: Option<&str>) -> Option<String> {
+    if matches!(branch, Some("main" | "master")) {
+        return None;
+    }
+    for candidate in ["main", "master"] {
+        if let Ok(base) = crate::engine::git_cli::git_text(repo, &["merge-base", until, candidate])
+        {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() && trimmed != until {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Computes a bounded, fail-open [`ChangeImpactSummary`] for `waylode_change_context`
+/// using Waylode's `StackedStore`-aware blast layer over dirty working-tree files
+/// or branch changes ahead of the base branch.
+pub fn change_context_impact(
+    worktree_path: &str,
+    changes: &crate::insights::ActiveChanges,
+    branch: Option<&str>,
+) -> Result<ChangeImpactSummary, String> {
+    if !changes.ok {
+        return Err(if changes.error.is_empty() {
+            "working-tree changes could not be read; skipped impact probe".to_string()
+        } else {
+            format!(
+                "working-tree changes could not be read ({}); skipped impact probe",
+                changes.error
+            )
+        });
+    }
+
+    let repo = resolve_repo(worktree_path).map_err(|reason| reason.into_message())?;
+    let (store, stacked) =
+        open_repo_map_with_stacked(worktree_path).map_err(|reason| reason.into_message())?;
+    let stacked_overlay = stacked.is_some();
+    let graph = dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo)
+        .map_err(|error| format!("Could not read the code graph: {error}"))?;
+
+    let Some(until) = graph.indexed_head().map(str::to_string) else {
+        return Err(
+            "This map records no commit it was built at, so diff lines cannot be matched \
+             to graph spans. Rebuild the index inside a git checkout."
+                .to_string(),
+        );
+    };
+
+    let depth = CHANGE_CONTEXT_IMPACT_DEPTH;
+    let budget = Budget::within(CHANGE_CONTEXT_IMPACT_BUDGET);
+
+    let report = if !changes.files.is_empty() {
+        let included = changes.files.len().min(CHANGE_CONTEXT_IMPACT_MAX_FILES);
+        let mut files = Vec::with_capacity(included);
+        for file in changes.files.iter().take(included) {
+            let (status, ranges) = match file.status_code.as_str() {
+                "D" => (ChangeStatus::Deleted, Vec::new()),
+                "A" | "?" => (
+                    ChangeStatus::Added,
+                    vec![ChangedRange {
+                        start_line: 1,
+                        end_line: WHOLE_FILE_END_LINE,
+                        deletion_only: false,
+                    }],
+                ),
+                _ => (
+                    ChangeStatus::Modified,
+                    vec![ChangedRange {
+                        start_line: 1,
+                        end_line: WHOLE_FILE_END_LINE,
+                        deletion_only: false,
+                    }],
+                ),
+            };
+            files.push(FileChange {
+                path: file.path.clone(),
+                renamed_from: None,
+                status,
+                ranges,
+            });
+        }
+        let capped = changes.files.len() > included || changes.truncated;
+        let partial_coverage = capped.then(|| PartialCoverage {
+            total_files: changes.total.max(changes.files.len() as u32) as usize,
+            included_files: included,
+            excluded_paths: changes
+                .files
+                .iter()
+                .skip(included)
+                .take(CHANGE_CONTEXT_IMPACT_MAX_ITEMS)
+                .map(|f| f.path.clone())
+                .collect(),
+        });
+        let change_set = ChangeSet {
+            files,
+            capped,
+            partial_coverage,
+        };
+        let label = if changes.total == 1 {
+            "working-tree (1 file)".to_string()
+        } else {
+            format!("working-tree ({} files)", changes.total)
+        };
+        dc_regress::blast::blast_change_bounded(
+            std::ffi::OsStr::new("git"),
+            &repo,
+            &graph,
+            &change_set,
+            &label,
+            &until,
+            depth,
+            &budget,
+        )
+    } else if let Some(base) = branch_base_commit(&repo, &until, branch) {
+        dc_regress::blast::blast_bounded(
+            std::ffi::OsStr::new("git"),
+            &repo,
+            &graph,
+            &base,
+            &until,
+            depth,
+            &budget,
+        )
+    } else {
+        return Ok(ChangeImpactSummary {
+            change: "clean".to_string(),
+            complete: true,
+            truncated: false,
+            depth,
+            seed_count: 0,
+            impacted_symbols_total: 0,
+            impacted_files_count: 0,
+            unattributed_count: 0,
+            impacted: Vec::new(),
+            affected_tests: Vec::new(),
+            unattributed: Vec::new(),
+            walk_incomplete: None,
+            indexed_head: Some(until),
+            stacked_overlay,
+        });
+    };
+
+    let payload = to_payload(report, &until);
+    if !payload.response.available {
+        return Err(payload
+            .response
+            .reason
+            .unwrap_or_else(|| "blast analysis unavailable".to_string()));
+    }
+
+    let impacted_symbols_total = payload.impacted.len() as u32;
+    let impacted_files_count = payload.files.len() as u32;
+    let seed_count = payload.seeds.len() as u32;
+    let unattributed_count = payload.unattributed.len() as u32;
+
+    let mut truncated = payload.response.truncated;
+    let mut impacted = payload.impacted;
+    if impacted.len() > CHANGE_CONTEXT_IMPACT_MAX_ITEMS {
+        impacted.truncate(CHANGE_CONTEXT_IMPACT_MAX_ITEMS);
+        truncated = true;
+    }
+    let mut affected_tests = payload.affected_tests;
+    if affected_tests.len() > CHANGE_CONTEXT_IMPACT_MAX_ITEMS {
+        affected_tests.truncate(CHANGE_CONTEXT_IMPACT_MAX_ITEMS);
+        truncated = true;
+    }
+    let mut unattributed = payload.unattributed;
+    if unattributed.len() > CHANGE_CONTEXT_IMPACT_MAX_ITEMS {
+        unattributed.truncate(CHANGE_CONTEXT_IMPACT_MAX_ITEMS);
+        truncated = true;
+    }
+
+    Ok(ChangeImpactSummary {
+        change: payload.change,
+        complete: payload.complete,
+        truncated,
+        depth,
+        seed_count,
+        impacted_symbols_total,
+        impacted_files_count,
+        unattributed_count,
+        impacted,
+        affected_tests,
+        unattributed,
+        walk_incomplete: payload.response.walk_incomplete,
+        indexed_head: Some(until),
+        stacked_overlay,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dc_regress::{
         AffectedTestFile, FileChange, ImpactedFile, ImpactedModule, ImpactedSymbol, Owner,
         SeedSymbol, UnattributedChange,
     };
+
+    /// Hermetic git + DevMap SQLite fixture with two commits (`c1` -> `c2`),
+    /// `src/callee.rs::callee` called by `src/caller.rs::caller`, which is
+    /// called by `tests/caller_test.rs::test_caller`. Needs no external `devmap`
+    /// binary on PATH.
+    pub(crate) fn indexed_blast_fixture() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().into_owned();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(dir.path(), &["config", "user.name", "Test"]);
+        crate::test_support::git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+        crate::test_support::trust_repo(dir.path());
+
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        let callee_v1 = "pub fn callee() -> i32 {\n    1\n}\n";
+        let callee_v2 = "pub fn callee() -> i32 {\n    2\n}\n";
+        let caller_src = "pub fn caller() -> i32 {\n    callee()\n}\n";
+        let test_src = "pub fn test_caller() {\n    assert_eq!(caller(), 2);\n}\n";
+
+        std::fs::write(dir.path().join("src/callee.rs"), callee_v1).unwrap();
+        std::fs::write(dir.path().join("src/caller.rs"), caller_src).unwrap();
+        std::fs::write(dir.path().join("tests/caller_test.rs"), test_src).unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "."]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "initial"]);
+        let c1 = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(dir.path().join("src/callee.rs"), callee_v2).unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "src/callee.rs"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "update callee"]);
+        let c2 = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let db = crate::codeintel::devmap_db_path(&root);
+        if let Some(parent) = db.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let store = devmap_store::Store::open(&db).expect("open store");
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db).expect("open fixture db");
+        let files = [
+            ("src/callee.rs", callee_v2.len() as i64, "callee"),
+            ("src/caller.rs", caller_src.len() as i64, "caller"),
+            ("tests/caller_test.rs", test_src.len() as i64, "test_caller"),
+        ];
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &c2,
+                r#"{"total_files":3,"total_symbols":3,"total_edges":2,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                &root,
+            ),
+        )
+        .unwrap();
+
+        for (idx, (path, len, sym)) in files.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            let qname = format!("{path}::{sym}");
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?1, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', 'v1', 'v1')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, *sym, &qname, *len),
+            )
+            .unwrap();
+            let fts_rowid = id << 24;
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (fts_rowid, *sym, &qname, *path),
+            )
+            .unwrap();
+        }
+
+        // caller -> callee (edge 1) and test_caller -> caller (edge 2).
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES
+               (1, 2, 1, 'src/caller.rs::caller', 'src/callee.rs::callee', 'Calls', 0.9, 1, NULL),
+               (2, 3, 2, 'tests/caller_test.rs::test_caller', 'src/caller.rs::caller', 'Calls', 0.9, 1, NULL)",
+            [],
+        )
+        .unwrap();
+
+        (dir, c1, c2)
+    }
 
     fn empty_report(unavailable: Vec<Unavailable>) -> BlastReport {
         BlastReport::new(

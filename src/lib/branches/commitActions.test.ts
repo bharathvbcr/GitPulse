@@ -7,10 +7,14 @@ import type { ResetPreview } from "./types";
  * happens on each answer.
  */
 
-const state = { currentPath: "/r/a" as string | null };
+const state = {
+  currentPath: "/r/a" as string | null,
+  status: [] as Array<{ path: string }>,
+};
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const restoreFileFromCommit = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
   order.push("capture");
   return { tabId: "tab-a", path: "/r/a" };
@@ -43,6 +47,7 @@ vi.mock("../stores/repoStore", () => ({
     captureTarget: () => captureTarget(),
     createBranch: (...args: unknown[]) => createBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
+    restoreFileFromCommit: (...args: unknown[]) => restoreFileFromCommit(...args),
   },
 }));
 vi.mock("../stores/modalStore", () => ({
@@ -57,13 +62,14 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, resetKeepTo, restoreFileFromCommitAction } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
 
 beforeEach(() => {
   state.currentPath = "/r/a";
+  state.status = [];
   order.length = 0;
   toasts.length = 0;
   textAnswer = "recovered/work";
@@ -78,7 +84,15 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [
+    createBranch,
+    resetTo,
+    restoreFileFromCommit,
+    askText,
+    askConfirm,
+    invoke,
+    captureTarget,
+  ]) fn.mockClear();
 });
 
 describe("createBranchAt", () => {
@@ -171,5 +185,51 @@ describe("resetKeepTo", () => {
   it("never resets hard", async () => {
     await resetKeepTo(OID);
     expect(resetTo.mock.calls.every((call) => call[0] === "keep")).toBe(true);
+  });
+});
+
+describe("restoreFileFromCommitAction", () => {
+  it("restores a clean file immediately without prompting and captures target first", async () => {
+    expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(true);
+    expect(order).toEqual(["capture"]);
+    expect(askConfirm).not.toHaveBeenCalled();
+    expect(restoreFileFromCommit).toHaveBeenCalledWith(OID, "src/app.ts", false, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+    expect(toasts.some((t) => t.startsWith("ok:Restored src/app.ts from "))).toBe(true);
+  });
+
+  it("prompts before overwriting a dirty file and holds the captured target across confirm", async () => {
+    state.status = [{ path: "src/app.ts" }];
+    expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(true);
+    expect(order).toEqual(["capture", "askConfirm"]);
+    const confirm = askConfirm.mock.calls[0]![0] as { message: string; destructive: boolean };
+    expect(confirm.destructive).toBe(true);
+    expect(confirm.message).toContain("src/app.ts");
+    expect(confirm.message).toContain("before");
+    expect(restoreFileFromCommit).toHaveBeenCalledWith(OID, "src/app.ts", true, {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+    expect(toasts.some((t) => t.includes("from before"))).toBe(true);
+  });
+
+  it("aborts without invoking restore when dirty-file confirmation is declined", async () => {
+    state.status = [{ path: "src/app.ts" }];
+    confirmAnswer = false;
+    expect(await restoreFileFromCommitAction(OID, "src/app.ts", false)).toBe(false);
+    expect(askConfirm).toHaveBeenCalledTimes(1);
+    expect(restoreFileFromCommit).not.toHaveBeenCalled();
+  });
+
+  it("surfaces unsurfaced failures through reportFailure", async () => {
+    restoreFileFromCommit.mockResolvedValueOnce({
+      ok: false,
+      surfaced: false,
+      error: "root commit has no parent",
+    } as never);
+    expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(false);
+    expect(toasts.some((t) => t.startsWith("err:Couldn't restore the file"))).toBe(true);
   });
 });

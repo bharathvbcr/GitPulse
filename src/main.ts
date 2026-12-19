@@ -17,7 +17,7 @@ import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads, configureTransportInvoke } from "./lib/ipc/invoke";
 import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
-import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
+import { registerBootListenersPromise } from "./lib/runtime/bootListeners";
 
 applyPlatformClass();
 

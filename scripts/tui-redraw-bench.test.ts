@@ -1,6 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { createFrameProbe, handleFrameProbeCommand } from "../src/lib/diagnostics/frameProbe";
-import { countDsrReplies, frame, MIN_RUNS, parseClock, parseFrameReplies, parseThreads, verdict } from "./tui-redraw-bench.mjs";
+import {
+  ARMS,
+  computeSpread,
+  countDsrReplies,
+  frame,
+  MIN_RUNS,
+  parseArgs,
+  parseClock,
+  parseFrameReplies,
+  parseRssMiB,
+  parseThreads,
+  resolveRendererPid,
+  verdict,
+} from "./tui-redraw-bench.mjs";
 
 // Shaped from a real `ps -M -p <pid>` of a WebContent process on 2026-10-14:
 // only the first row carries USER and COMMAND, and the thread rows end in a
@@ -126,5 +139,165 @@ describe("tui-redraw bench: the win rule", () => {
     expect(verdict(lost).decided).toBe(false);
     const blocked = runs(winning).sort((a, b) => a.arm.localeCompare(b.arm)).map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
     expect(verdict(blocked).reasons.join()).toContain("not interleaved");
+  });
+});
+
+type GpuiRun = Run & { rss_mib?: number | null; frame_p95_ms?: number; frame_intervals?: number };
+
+/** N interleaved runs comparing a configurable arm pair (e.g. webgl vs gpui). */
+function pairRuns(
+  pair: [string, string],
+  figures: Record<string, Partial<GpuiRun>>,
+  n = MIN_RUNS,
+): GpuiRun[] {
+  const out: GpuiRun[] = [];
+  let clock = 0;
+  for (let i = 0; i < n; i += 1) {
+    for (const mode of ["redraw", "flood", "idle"]) {
+      const order = i % 2 ? [pair[1], pair[0]] : [pair[0], pair[1]];
+      for (const arm of order) {
+        out.push({
+          mode,
+          arm,
+          transparency: arm !== "gpui",
+          wall_s: mode === "idle" ? 60 : 30,
+          dsr_n: mode === "idle" ? 0 : 100,
+          dsr_p95_ms: mode === "idle" ? null : 18 + i * 0.25,
+          dsr_lost: 0,
+          main_thread_cpu_s: 8,
+          rss_mib: arm === "gpui" ? 32 + i * 0.5 : 180 + i * 2,
+          mb_per_s: 60 + i,
+          dropped_frame_fraction: 0.01,
+          frame_p95_ms: arm === "gpui" ? 16.5 + i * 0.1 : 17.2 + i * 0.2,
+          frame_intervals: 1800,
+          at: new Date(Date.UTC(2026, 9, 14, 0, 0, clock++)).toISOString(),
+          ...figures[`${mode}/${arm}`],
+        });
+      }
+    }
+  }
+  return out;
+}
+
+describe("tui-redraw bench: gpui arm, RSS, spread, and webgl vs gpui verdict", () => {
+  it("supports gpui alongside dom and webgl arms", () => {
+    expect(ARMS).toEqual(["dom", "webgl", "gpui"]);
+    const parsed = parseArgs(["--mode", "redraw", "--arm", "gpui", "--renderer-pid", "4242", "--out", "tmp/out.jsonl"]);
+    expect(parsed.arm).toBe("gpui");
+    expect(resolveRendererPid(parsed)).toBe(4242);
+  });
+
+  it("resolves --renderer-pid and legacy --webcontent-pid alias, rejecting invalid or conflicting pids", () => {
+    expect(resolveRendererPid({ rendererPid: "9001" })).toBe(9001);
+    expect(resolveRendererPid({ webcontentPid: "9002" })).toBe(9002);
+    expect(resolveRendererPid({ rendererPid: "9003", webcontentPid: "9003" })).toBe(9003);
+    expect(() => resolveRendererPid({ rendererPid: "9001", webcontentPid: "9002" })).toThrow(/must not conflict/);
+    expect(() => resolveRendererPid({})).toThrow(/renderer process id/);
+    expect(() => resolveRendererPid({ rendererPid: "1" })).toThrow(/renderer process id/);
+    expect(() => resolveRendererPid({ rendererPid: "abc" })).toThrow(/renderer process id/);
+  });
+
+  it("parses ps -o rss= KiB output into MiB and rejects invalid values", () => {
+    expect(parseRssMiB("  65536\n")).toBeCloseTo(64);
+    expect(parseRssMiB("12288")).toBeCloseTo(12);
+    expect(parseRssMiB("")).toBeNull();
+    expect(parseRssMiB("0")).toBeNull();
+    expect(parseRssMiB("-1024")).toBeNull();
+    expect(parseRssMiB("RSS\n")).toBeNull();
+  });
+
+  it("computes repeated-run distribution spread (min, p25, median, p75, iqr, p95, max)", () => {
+    const spread = computeSpread([10, 20, 30, 40, 50, 60, 70]);
+    expect(spread).toEqual({
+      n: 7,
+      min: 10,
+      p25: 25,
+      median: 40,
+      p75: 55,
+      iqr: 30,
+      p95: 67,
+      max: 70,
+    });
+    expect(computeSpread([null, undefined, Number.NaN])).toBeNull();
+  });
+
+  const gpuiWinning = {
+    "redraw/webgl": { main_thread_cpu_s: 10, dsr_p95_ms: 18, dropped_frame_fraction: 0.02, frame_p95_ms: 18.5 },
+    "redraw/gpui": { main_thread_cpu_s: 4, dsr_p95_ms: 9, dropped_frame_fraction: 0.005, frame_p95_ms: 16.6 },
+    "flood/webgl": { mb_per_s: 80 },
+    "flood/gpui": { mb_per_s: 110 },
+    "idle/webgl": { main_thread_cpu_s: 0.6 },
+    "idle/gpui": { main_thread_cpu_s: 0.1 },
+  };
+
+  it("evaluates webgl vs gpui with full spread statistics and ignores unrelated dom runs", () => {
+    const records = [
+      ...pairRuns(["webgl", "gpui"], gpuiWinning),
+      // Unrelated third-arm record in the same JSONL file should not affect webgl vs gpui.
+      {
+        mode: "redraw",
+        arm: "dom",
+        transparency: false,
+        wall_s: 30,
+        dsr_n: 0,
+        dsr_p95_ms: null,
+        dsr_lost: 5,
+        main_thread_cpu_s: 99,
+        at: new Date(Date.UTC(2026, 9, 14, 1, 0, 0)).toISOString(),
+      },
+    ];
+    const result = verdict(records, { baseline: "webgl", candidate: "gpui" });
+    expect(result).toMatchObject({
+      decided: true,
+      ships: true,
+      baseline: "webgl",
+      candidate: "gpui",
+      reasons: [],
+    });
+    expect(result.figures.redraw_main_cpu_s).toEqual({ webgl: 10, gpui: 4 });
+    expect(result.spread.redraw_frame_p95_ms.gpui?.median).toBe(16.6);
+    expect(result.spread.redraw_dsr_p95_ms_proxy_for_echo.gpui?.n).toBe(MIN_RUNS);
+    expect(result.spread.redraw_rss_mib.gpui?.min).toBe(32);
+    expect(result.spread.redraw_rss_mib.gpui?.max).toBe(35);
+    expect(result.spread.redraw_rss_mib.webgl?.min).toBe(180);
+    expect(result.spread.flood_mb_per_s.gpui?.median).toBe(110);
+    expect(result.spread.idle_main_cpu_pct_of_core.gpui?.n).toBe(MIN_RUNS);
+  });
+
+  it("rejects webgl vs gpui when CPU does not halve or any guard metric regresses", () => {
+    const missCpu = verdict(
+      pairRuns(["webgl", "gpui"], { ...gpuiWinning, "redraw/gpui": { ...gpuiWinning["redraw/gpui"], main_thread_cpu_s: 6 } }),
+      { baseline: "webgl", candidate: "gpui" },
+    );
+    expect(missCpu.decided).toBe(true);
+    expect(missCpu.ships).toBe(false);
+    expect(missCpu.reasons.join()).toContain("not 2x lower");
+
+    const worseEcho = verdict(
+      pairRuns(["webgl", "gpui"], { ...gpuiWinning, "redraw/gpui": { ...gpuiWinning["redraw/gpui"], dsr_p95_ms: 25 } }),
+      { baseline: "webgl", candidate: "gpui" },
+    );
+    expect(worseEcho.ships).toBe(false);
+    expect(worseEcho.reasons.join()).toContain("echo p95");
+  });
+
+  it("fails closed on missing OSC 7700 intervals, zero frame_intervals, or non-interleaved webgl vs gpui runs", () => {
+    const zeroIntervals = pairRuns(["webgl", "gpui"], gpuiWinning).map((r) =>
+      r.mode === "redraw" && r.arm === "gpui" ? { ...r, frame_intervals: 0 } : r,
+    );
+    const resZero = verdict(zeroIntervals, { baseline: "webgl", candidate: "gpui" });
+    expect(resZero.decided).toBe(false);
+    expect(resZero.ships).toBeNull();
+    expect(resZero.reasons.join()).toContain("OSC 7700");
+
+    const blocked = pairRuns(["webgl", "gpui"], gpuiWinning)
+      .sort((a, b) => a.arm.localeCompare(b.arm))
+      .map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
+    const resBlocked = verdict(blocked, { baseline: "webgl", candidate: "gpui" });
+    expect(resBlocked.decided).toBe(false);
+    expect(resBlocked.reasons.join()).toContain("not interleaved");
+
+    expect(() => verdict([], { baseline: "webgl", candidate: "webgl" })).toThrow(/different arms/);
+    expect(() => verdict([], { baseline: "unknown", candidate: "gpui" })).toThrow(/--baseline/);
   });
 });

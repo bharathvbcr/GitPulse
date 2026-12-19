@@ -221,7 +221,7 @@
               >{new Date(incident.at_ms).toLocaleString()}</time
             >
           </div>
-          <div class="mt-0.5 text-textSecondary">
+          <div class="mt-0.5 text-textMuted">
             Sender:
             <span class="font-mono {incident.sender ? 'text-textPrimary' : 'text-warn'}"
               >{describeSender(incident)}</span

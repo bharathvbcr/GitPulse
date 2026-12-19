@@ -340,14 +340,18 @@ describe("App overlay wiring", () => {
   });
 
   it("scans GitHub alerts when a repository opens and warns on serious findings", () => {
-    const { script } = scriptAndTemplate(source);
-    expect(script).toContain("maybeNotifyGithubAlerts");
-    expect(script).toContain("loadGithubAlerts");
-    expect(script).toContain("autoScanGithubAlerts");
-    expect(script).toContain('setActiveTab("insights", "health")');
-    expect(script).toContain('diagnostics.warn("github-alerts:check"');
-    expect(script).toContain("scanGithubAlerts(path)");
-    expect(script).toContain("interfaceStore.subscribe");
+    const postMountSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "lib/boot/postMountBoot.ts"),
+      "utf8",
+    );
+    expect(source).toContain('import("./lib/boot/postMountBoot")');
+    expect(postMountSource).toContain("maybeNotifyGithubAlerts");
+    expect(postMountSource).toContain("loadGithubAlerts");
+    expect(postMountSource).toContain("autoScanGithubAlerts");
+    expect(postMountSource).toContain('setActiveTab("insights", "health")');
+    expect(postMountSource).toContain('diagnostics.warn("github-alerts:check"');
+    expect(postMountSource).toContain("scanGithubAlerts(path)");
+    expect(postMountSource).toContain("interfaceStore.subscribe");
   });
 
   it("forwards repoStore.error without tracking the diagnostics/toast/setError writes", () => {
@@ -571,5 +575,13 @@ describe("title-bar overflow", () => {
     expect(gate).toContain("!exitRequestPending");
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
+  });
+});
+
+describe("agent settings deep-links", () => {
+  it("routes ProductTour onAgentSettings directly to agents / mcp-plugin", () => {
+    expect(source).toContain('onAgentSettings={() => void openSettingsSection("agents", "mcp-plugin")}');
+    expect(source).toContain("async function openSettingsSection(section: SettingsSectionId, setting?: string)");
+    expect(source).toContain("requestedSetting: requestedSettingsSetting");
   });
 });

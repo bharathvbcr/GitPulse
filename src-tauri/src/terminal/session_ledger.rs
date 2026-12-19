@@ -387,11 +387,11 @@ impl SessionLedger {
         }
     }
 
-    /// Opens the ledger at `crate::tool_config::default_config_dir()/terminal-sessions.v1.jsonl`,
-    /// falling back to in-memory if no home/config directory exists.
+    /// Opens the ledger at `path_layout::resolve_state_entry("terminal-sessions.v1.jsonl")`,
+    /// falling back to in-memory if no home/state directory exists.
     pub fn for_app() -> Self {
-        match crate::tool_config::default_config_dir() {
-            Some(dir) => Self::open(dir.join(SESSION_LEDGER_FILE)),
+        match crate::path_layout::resolve_state_entry(SESSION_LEDGER_FILE) {
+            Some(path) => Self::open(path),
             None => Self::in_memory(),
         }
     }

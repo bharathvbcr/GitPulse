@@ -38,14 +38,12 @@ const ITEM_PREFIX: &str = "ft-";
 
 /// Where the profile database lives when no test overrides it.
 pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
-    crate::tool_config::default_config_dir()
-        .map(|dir| dir.join("workbench.sqlite"))
-        .ok_or_else(|| {
-            WorkbenchError::new(
-                "store_error",
-                "Cannot resolve the Waylode profile directory.",
-            )
-        })
+    crate::path_layout::resolve_state_entry("workbench.sqlite").ok_or_else(|| {
+        WorkbenchError::new(
+            "store_error",
+            "Cannot resolve the Waylode profile directory.",
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------

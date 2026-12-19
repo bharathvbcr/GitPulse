@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MANVI_OWNED_CONTRACTS } from "./vendor-crates.mjs";
 
 /**
  * GitPulse is a *consumer* of the verdict contract; Manvi owns it.
@@ -30,12 +29,11 @@ describe("vendored contracts are unmodified", () => {
   const recorded = readFileSync(contractsUrl("CHECKSUMS"), "utf8").trim().split("\n");
 
   it("records a checksum for every tracked contract file", () => {
-    // Every top-level contract file except CHECKSUMS itself and the ones Manvi
-    // owns (held to Manvi's copy by serve-ops-contract instead). Named rather
-    // than counted: upstream adds contracts (dcgrep, devmap.mcp), and a count
-    // only says how many, not which file went unrecorded.
+    // Every top-level regular non-hidden file in contracts/ except CHECKSUMS
+    // itself (including serve.ops.schema.json and locally owned contracts) must
+    // be listed in CHECKSUMS so an unlisted file fails verification.
     const onDisk = readdirSync(contractsUrl("."))
-      .filter((name) => !name.startsWith(".") && name !== "CHECKSUMS" && !MANVI_OWNED_CONTRACTS.has(name))
+      .filter((name) => !name.startsWith(".") && name !== "CHECKSUMS")
       .filter((name) => statSync(contractsUrl(name)).isFile())
       .sort();
     const named = recorded.map((line) => line.split(/\s{2,}/)[1]).sort();
