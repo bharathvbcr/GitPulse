@@ -24,7 +24,8 @@
 
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -33,6 +34,56 @@ use std::time::Duration;
 pub const SERVER_NAME: &str = "waylode";
 /// Legacy server name from earlier GitPulse installs, detected and cleaned on connect.
 pub const LEGACY_SERVER_NAME: &str = "gitpulse";
+/// Bare command name written to agent configs in [`CommandMode::Portable`].
+pub const BARE_MCP_COMMAND: &str = "waylode-mcp";
+
+/// How agent MCP and hook configs invoke Waylode binaries.
+///
+/// `Portable` (default) writes bare `waylode-mcp` / `waylode-hook` backed by
+/// verified `~/.local/bin` symlinks and a `PATH` probe so synced dotfiles and
+/// ephemeral VMs work across hosts without path rewrites. `Absolute` embeds
+/// the host's full binary path as an explicit opt-in fallback.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandMode {
+    #[default]
+    Portable,
+    Absolute,
+}
+
+/// Outcome of probing whether `~/.local/bin` is reachable on `PATH` without
+/// being shadowed by an earlier binary (for example `~/.cargo/bin`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PathProbeStatus {
+    Ok,
+    Missing,
+    Shadowed,
+}
+
+/// Structured result of probing `~/.local/bin` on `PATH` before writing
+/// portable bare commands.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PathProbeResult {
+    pub status: PathProbeStatus,
+    pub local_bin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+    pub detail: String,
+    pub remediation_commands: Vec<String>,
+}
+
+/// Options shared between the desktop IPC commands and the headless
+/// `waylode-hook install` CLI so both surfaces execute the same plan/apply code.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConnectOptions {
+    pub command_mode: CommandMode,
+    pub allow_missing_path: bool,
+    pub agents: Option<Vec<String>>,
+    pub claude_config_dirs: Option<Vec<String>>,
+    pub all_claude_profiles: bool,
+}
 
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
 const CLI_OUTPUT_CAP: usize = 64 * 1024;
@@ -70,6 +121,10 @@ pub struct ConnectAction {
     /// Lines the user can run themselves for what Connect leaves alone (switch
     /// a registration or a link, remove an older copy). Never run by Connect.
     pub commands: Vec<String>,
+    /// Explicit `CLAUDE_CONFIG_DIR` profile directory this action targets, when
+    /// running against a named Claude Code profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<String>,
 }
 
 /// The agent's own CLI lines, for the paste-into-your-agent prompt. Built here
@@ -95,6 +150,9 @@ pub struct ConnectPlan {
     /// on this machine or not. Empty when the server binary was not found.
     pub agent_commands: Vec<AgentCommand>,
     pub actions: Vec<ConnectAction>,
+    pub command_mode: CommandMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_probe: Option<PathProbeResult>,
 }
 
 impl ConnectPlan {
@@ -129,6 +187,15 @@ pub struct CliRun {
 /// Runs an agent CLI. A trait so tests assert the exact argv without a binary.
 pub trait CliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String>;
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        env_overrides: &[(&str, &OsStr)],
+    ) -> Result<CliRun, String> {
+        let _ = env_overrides;
+        self.run(program, args)
+    }
 }
 
 /// The real runner: bounded by a deadline and an output cap.
@@ -136,8 +203,20 @@ pub struct BoundedCliRunner;
 
 impl CliRunner for BoundedCliRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+        self.run_with_env(program, args, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        env_overrides: &[(&str, &OsStr)],
+    ) -> Result<CliRun, String> {
         let mut cmd = Command::new(program);
         cmd.args(args);
+        for (key, val) in env_overrides {
+            cmd.env(key, val);
+        }
         // Run outside any repository, so a project-scoped `.mcp.json` in the
         // app's working directory cannot change what `mcp get` reports.
         cmd.current_dir(std::env::temp_dir());
@@ -166,6 +245,17 @@ pub struct ConnectEnv<'a> {
     pub hook: Result<PathBuf, String>,
     pub find_tool: &'a dyn Fn(&str) -> Option<String>,
     pub runner: &'a dyn CliRunner,
+    /// Portable bare commands (default) vs absolute host paths (opt-in).
+    pub command_mode: CommandMode,
+    /// `PATH` environment value to probe for `~/.local/bin` reachability.
+    pub path_env: Option<OsString>,
+    /// Bypass `PathProbeStatus` gating in `Portable` mode when explicitly requested.
+    pub allow_missing_path: bool,
+    /// Optional subset of agents to plan/apply (`None` means all supported agents).
+    pub agents_filter: Option<Vec<IntegrationHost>>,
+    /// Claude Code config directories to target. Empty means the single default
+    /// profile (no `CLAUDE_CONFIG_DIR` override).
+    pub claude_profiles: Vec<Option<PathBuf>>,
 }
 
 type Agent = IntegrationHost;
@@ -312,8 +402,146 @@ fn cap(text: &str) -> String {
 /// Why a link can be in place and still not be found. The app cannot read the
 /// PATH of the shell an agent starts from (a GUI app's own PATH differs), so
 /// it says what depends on it instead of guessing.
-const PATH_NOTE: &str = "The MCP registration uses the full path and works either way; \
-     Claude Code hooks call waylode-hook by name, so ~/.local/bin must be on your shell's PATH.";
+const PATH_NOTE: &str = "Portable MCP and Claude Code hook entries invoke waylode-mcp and \
+     waylode-hook by name, so ~/.local/bin must be on your shell's PATH (or opt into \
+     --path-mode absolute).";
+
+/// Shell lines the user can add to their own profile to put `~/.local/bin` on
+/// `PATH`. Waylode never edits `.zshrc`, `.bashrc`, or other shell profiles
+/// automatically.
+pub fn path_remediation_commands(local_bin: &Path) -> Vec<String> {
+    let dir = local_bin.display();
+    vec![
+        format!("export PATH=\"{dir}:$PATH\""),
+        format!("echo 'export PATH=\"{dir}:$PATH\"' >> ~/.zshrc"),
+        format!("echo 'export PATH=\"{dir}:$PATH\"' >> ~/.bashrc"),
+    ]
+}
+
+/// Probes whether `~/.local/bin` is present on `path_env` and not shadowed by
+/// an earlier directory (such as `~/.cargo/bin`) containing a different
+/// `waylode-mcp` or `waylode-hook` binary.
+pub fn probe_local_bin_path(
+    home: &Path,
+    path_env: Option<&OsStr>,
+    cargo_bin: &Path,
+    mcp_source: Option<&Path>,
+    hook_source: Option<&Path>,
+) -> PathProbeResult {
+    let local_bin = home.join(".local").join("bin");
+    let local_bin_str = local_bin.to_string_lossy().into_owned();
+    let mut found_local_bin = false;
+    let mut shadowed_by: Option<PathBuf> = None;
+
+    if let Some(raw_path) = path_env {
+        for entry in std::env::split_paths(raw_path) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            if entry == local_bin || same_file(&entry, &local_bin) {
+                found_local_bin = true;
+                break;
+            }
+            if shadowed_by.is_none() {
+                for (bin_name, expected_source) in
+                    [("waylode-mcp", mcp_source), ("waylode-hook", hook_source)]
+                {
+                    let candidate = entry.join(link_dest_name(bin_name));
+                    if std::fs::symlink_metadata(&candidate).is_ok() {
+                        let matches_source =
+                            expected_source.is_some_and(|src| same_file(&candidate, src));
+                        if !matches_source {
+                            shadowed_by = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_local_bin {
+        let mut remediation = path_remediation_commands(&local_bin);
+        remediation.push("waylode-hook install --with-mcp --path-mode absolute".into());
+        return PathProbeResult {
+            status: PathProbeStatus::Missing,
+            local_bin: local_bin_str.clone(),
+            shadowed_by: None,
+            detail: format!(
+                "{local_bin_str} is not on PATH, so portable `waylode-mcp` / `waylode-hook` \
+                 commands would fail to launch. Add {local_bin_str} to PATH or opt into \
+                 `--path-mode absolute`."
+            ),
+            remediation_commands: remediation,
+        };
+    }
+
+    if let Some(shadow) = shadowed_by {
+        let shadow_str = shadow.to_string_lossy().into_owned();
+        let mut remediation = Vec::new();
+        if shadow
+            .parent()
+            .is_some_and(|p| p == cargo_bin || same_file(p, cargo_bin))
+        {
+            remediation.push("cargo uninstall waylode".into());
+        }
+        remediation.push(format!("export PATH=\"{local_bin_str}:$PATH\""));
+        remediation.push("waylode-hook install --with-mcp --path-mode absolute".into());
+        return PathProbeResult {
+            status: PathProbeStatus::Shadowed,
+            local_bin: local_bin_str.clone(),
+            shadowed_by: Some(shadow_str.clone()),
+            detail: format!(
+                "{local_bin_str} is shadowed on PATH by {shadow_str}. Remove the shadowing \
+                 copy, put {local_bin_str} earlier on PATH, or opt into `--path-mode absolute`."
+            ),
+            remediation_commands: remediation,
+        };
+    }
+
+    PathProbeResult {
+        status: PathProbeStatus::Ok,
+        local_bin: local_bin_str.clone(),
+        shadowed_by: None,
+        detail: format!("{local_bin_str} is on PATH and unshadowed."),
+        remediation_commands: Vec::new(),
+    }
+}
+
+fn is_bare_waylode_mcp(command: &str) -> bool {
+    matches!(command.trim(), "waylode-mcp" | "waylode-mcp.exe")
+}
+
+fn claude_env_overrides(profile: Option<&Path>) -> Vec<(&'static str, &OsStr)> {
+    profile
+        .map(|dir| vec![("CLAUDE_CONFIG_DIR", dir.as_os_str())])
+        .unwrap_or_default()
+}
+
+fn run_for_profile(
+    runner: &dyn CliRunner,
+    program: &str,
+    args: &[String],
+    profile: Option<&Path>,
+) -> Result<CliRun, String> {
+    let envs = claude_env_overrides(profile);
+    if envs.is_empty() {
+        runner.run(program, args)
+    } else {
+        runner.run_with_env(program, args, &envs)
+    }
+}
+
+fn shell_command_for_profile(profile: Option<&Path>, program: &str, args: &[String]) -> String {
+    let base = shell_words(program, args);
+    match profile {
+        Some(dir) => format!(
+            "CLAUDE_CONFIG_DIR={} {base}",
+            shell_quote(&dir.to_string_lossy())
+        ),
+        None => base,
+    }
+}
 
 /// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
 /// Linux AppImage `/tmp/.mount_*` FUSE mount).
@@ -458,12 +686,49 @@ enum Registration {
     Current {
         scope: Option<&'static str>,
     },
+    /// Registered with an absolute path to this app's binary while `Portable`
+    /// mode is requested, so Connect can migrate it cleanly to bare `waylode-mcp`.
+    LegacyAbsolute {
+        command: String,
+        scope: Option<&'static str>,
+    },
     /// Registered with another command; `scope` is Claude Code's, when shown.
     Different {
         command: String,
         scope: Option<&'static str>,
     },
     Unknown(String),
+}
+
+fn classify_registered_command(
+    found: &str,
+    mode: CommandMode,
+    mcp_source: &Path,
+    local_bin_mcp: &Path,
+    scope: Option<&'static str>,
+) -> Registration {
+    if is_bare_waylode_mcp(found) {
+        if same_file(local_bin_mcp, mcp_source) {
+            return Registration::Current { scope };
+        }
+        return Registration::Different {
+            command: found.to_string(),
+            scope,
+        };
+    }
+    if same_file(Path::new(found), mcp_source) {
+        return match mode {
+            CommandMode::Absolute => Registration::Current { scope },
+            CommandMode::Portable => Registration::LegacyAbsolute {
+                command: found.to_string(),
+                scope,
+            },
+        };
+    }
+    Registration::Different {
+        command: found.to_string(),
+        scope,
+    }
 }
 
 /// The scope out of `claude mcp get`'s text (`Scope: User config (…)`), as
@@ -535,13 +800,17 @@ enum PluginServer {
 }
 
 /// Reads `claude plugin list --json` (no server is started, unlike
-/// `claude mcp list`).
+/// `claude mcp list`), honoring an optional `CLAUDE_CONFIG_DIR` override.
 fn claude_plugin_list(
     program: &str,
     runner: &dyn CliRunner,
+    claude_config_dir: Option<&Path>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let args: Vec<String> = vec!["plugin".into(), "list".into(), "--json".into()];
-    let run = runner.run(program, &args).map_err(|e| cap(&e))?;
+    let overrides = claude_env_overrides(claude_config_dir);
+    let run = runner
+        .run_with_env(program, &args, &overrides)
+        .map_err(|e| cap(&e))?;
     if !run.success {
         return Err(cap(&run.output));
     }
@@ -654,6 +923,7 @@ fn has_coinstalled_devmap(
     agent: Agent,
     program: &str,
     claude_plugins: Option<&[serde_json::Value]>,
+    claude_config_dir: Option<&Path>,
 ) -> bool {
     if has_local_devmap_binary(env) {
         return true;
@@ -663,14 +933,19 @@ fn has_coinstalled_devmap(
             if plugin_list_has_devmap(plugins) {
                 return true;
             }
-        } else if let Ok(plugins) = claude_plugin_list(program, env.runner) {
+        } else if let Ok(plugins) = claude_plugin_list(program, env.runner, claude_config_dir) {
             if plugin_list_has_devmap(&plugins) {
                 return true;
             }
         }
     }
+    let overrides = if matches!(agent, IntegrationHost::Claude) {
+        claude_env_overrides(claude_config_dir)
+    } else {
+        Vec::new()
+    };
     env.runner
-        .run(program, &agent.get_args_for("devmap"))
+        .run_with_env(program, &agent.get_args_for("devmap"), &overrides)
         .is_ok_and(|run| run.success)
 }
 
@@ -791,6 +1066,7 @@ fn inspect_antigravity_mcp(env: &ConnectEnv, actions: &mut Vec<ConnectAction>) {
                 state: ConnectActionState::Blocked,
                 detail: format!("Left alone: {why}"),
                 commands: Vec::new(),
+                claude_config_dir: None,
             });
             None
         }
@@ -821,6 +1097,7 @@ fn inspect_antigravity_mcp(env: &ConnectEnv, actions: &mut Vec<ConnectAction>) {
                     state: ConnectActionState::Blocked,
                     detail: format!("Left alone: {why}"),
                     commands: Vec::new(),
+                    claude_config_dir: None,
                 });
                 continue;
             }
@@ -865,6 +1142,7 @@ fn inspect_antigravity_mcp(env: &ConnectEnv, actions: &mut Vec<ConnectAction>) {
             state,
             detail,
             commands: Vec::new(),
+            claude_config_dir: None,
         });
     }
 }
@@ -953,14 +1231,23 @@ fn codex_command(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn registration_for(
     agent: Agent,
     server_name: &str,
     program: &str,
     runner: &dyn CliRunner,
-    command: &str,
+    mode: CommandMode,
+    mcp_source: &Path,
+    local_bin_mcp: &Path,
+    claude_config_dir: Option<&Path>,
 ) -> Registration {
-    let run = match runner.run(program, &agent.get_args_for(server_name)) {
+    let overrides = if matches!(agent, IntegrationHost::Claude) {
+        claude_env_overrides(claude_config_dir)
+    } else {
+        Vec::new()
+    };
+    let run = match runner.run_with_env(program, &agent.get_args_for(server_name), &overrides) {
         Ok(run) => run,
         Err(e) => return Registration::Unknown(e),
     };
@@ -983,13 +1270,7 @@ fn registration_for(
         Agent::Codex | Agent::Cursor | Agent::Antigravity => None,
     };
     match registered {
-        Some(found) if same_file(Path::new(&found), Path::new(command)) => {
-            Registration::Current { scope }
-        }
-        Some(found) => Registration::Different {
-            command: found,
-            scope,
-        },
+        Some(found) => classify_registered_command(&found, mode, mcp_source, local_bin_mcp, scope),
         None => Registration::Different {
             command: "a command Waylode could not read".into(),
             scope,
@@ -1011,7 +1292,9 @@ fn is_legacy_mcp_command(command: &str) -> bool {
 fn inspect_mcp_servers_json(
     path: &Path,
     server_name: &str,
-    expected_command: &str,
+    mode: CommandMode,
+    mcp_source: &Path,
+    local_bin_mcp: &Path,
 ) -> Registration {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Registration::Absent,
@@ -1056,14 +1339,7 @@ fn inspect_mcp_servers_json(
             scope: None,
         };
     };
-    if same_file(Path::new(found), Path::new(expected_command)) {
-        Registration::Current { scope: None }
-    } else {
-        Registration::Different {
-            command: found.to_string(),
-            scope: None,
-        }
-    }
+    classify_registered_command(found, mode, mcp_source, local_bin_mcp, None)
 }
 
 fn ensure_non_symlink_parent(path: &Path) -> Result<(), String> {
@@ -1229,15 +1505,36 @@ fn parse_agy_mcp_list(output: &str, server_name: &str) -> Option<(String, String
     None
 }
 
-fn agy_command_matches(listed_command: &str, expected: &str) -> bool {
-    if same_file(Path::new(listed_command), Path::new(expected)) {
-        return true;
-    }
-    if let Some(rest) = listed_command.strip_prefix(expected) {
-        return rest.is_empty() || rest.starts_with(char::is_whitespace);
-    }
+fn agy_classify_listed_command(
+    listed_command: &str,
+    mode: CommandMode,
+    mcp_source: &Path,
+    local_bin_mcp: &Path,
+) -> Registration {
     let first = listed_command.split_whitespace().next().unwrap_or("");
-    !first.is_empty() && same_file(Path::new(first), Path::new(expected))
+    if first.is_empty() {
+        return Registration::Different {
+            command: listed_command.to_string(),
+            scope: None,
+        };
+    }
+    let direct = classify_registered_command(listed_command, mode, mcp_source, local_bin_mcp, None);
+    if !matches!(direct, Registration::Different { .. }) {
+        return direct;
+    }
+    let mcp_str = mcp_source.to_string_lossy();
+    if let Some(rest) = listed_command.strip_prefix(mcp_str.as_ref()) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return match mode {
+                CommandMode::Absolute => Registration::Current { scope: None },
+                CommandMode::Portable => Registration::LegacyAbsolute {
+                    command: listed_command.to_string(),
+                    scope: None,
+                },
+            };
+        }
+    }
+    classify_registered_command(first, mode, mcp_source, local_bin_mcp, None)
 }
 
 fn agy_registration_for(
@@ -1245,9 +1542,17 @@ fn agy_registration_for(
     mcp_config_path: &Path,
     program: Option<&str>,
     runner: &dyn CliRunner,
-    expected_command: &str,
+    mode: CommandMode,
+    mcp_source: &Path,
+    local_bin_mcp: &Path,
 ) -> Registration {
-    let disk = inspect_mcp_servers_json(mcp_config_path, server_name, expected_command);
+    let disk = inspect_mcp_servers_json(
+        mcp_config_path,
+        server_name,
+        mode,
+        mcp_source,
+        local_bin_mcp,
+    );
     let Some(program) = program else {
         return disk;
     };
@@ -1260,34 +1565,44 @@ fn agy_registration_for(
         return Registration::Unknown(cap(&run.output));
     }
     let listed = parse_agy_mcp_list(&run.output, server_name);
+    let expected_label = match mode {
+        CommandMode::Portable => BARE_MCP_COMMAND.to_string(),
+        CommandMode::Absolute => mcp_source.to_string_lossy().into_owned(),
+    };
     match disk {
         Registration::Current { .. } => {
             if let Some((status, _)) = listed {
                 if status == "disabled" {
                     return Registration::Different {
-                        command: format!("{expected_command} (disabled in agy)"),
+                        command: format!("{expected_label} (disabled in agy)"),
                         scope: None,
                     };
                 }
             }
             Registration::Current { scope: None }
         }
+        Registration::LegacyAbsolute { command, scope } => {
+            if let Some((status, _)) = listed {
+                if status == "disabled" {
+                    return Registration::Different {
+                        command: format!("{command} (disabled in agy)"),
+                        scope: None,
+                    };
+                }
+            }
+            Registration::LegacyAbsolute { command, scope }
+        }
         Registration::Different { command, scope } => Registration::Different { command, scope },
         Registration::Unknown(why) => Registration::Unknown(why),
         Registration::Absent => match listed {
             Some((status, cmd)) => {
-                if status != "disabled" && agy_command_matches(&cmd, expected_command) {
-                    Registration::Current { scope: None }
-                } else if status == "disabled" {
+                if status == "disabled" {
                     Registration::Different {
                         command: format!("{cmd} (disabled in agy)"),
                         scope: None,
                     }
                 } else {
-                    Registration::Different {
-                        command: cmd,
-                        scope: None,
-                    }
+                    agy_classify_listed_command(&cmd, mode, mcp_source, local_bin_mcp)
                 }
             }
             None => Registration::Absent,
@@ -1534,6 +1849,7 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
                     legacy_dir.display()
                 ),
                 commands: Vec::new(),
+                claude_config_dir: None,
             })
         } else {
             Some(ConnectAction {
@@ -1548,6 +1864,7 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
                     legacy_dir.display()
                 ),
                 commands: vec![format!("rm -rf {}", shell_quote(&legacy_dir.to_string_lossy()))],
+                claude_config_dir: None,
             })
         }
     } else {
@@ -1562,6 +1879,29 @@ fn cursor_local_plugin_state(cursor_dir: &Path) -> (PluginServer, Option<Connect
     (plugin, legacy_action)
 }
 
+fn agent_included(env: &ConnectEnv, agent: Agent) -> bool {
+    match &env.agents_filter {
+        None => true,
+        Some(list) if list.is_empty() => true,
+        Some(list) => list.contains(&agent),
+    }
+}
+
+fn claude_target_profiles(env: &ConnectEnv) -> Vec<Option<PathBuf>> {
+    if env.claude_profiles.is_empty() {
+        vec![None]
+    } else {
+        env.claude_profiles.clone()
+    }
+}
+
+fn claude_action_id(prefix: &str, profile: Option<&Path>) -> String {
+    match profile {
+        None => format!("{prefix}:claude"),
+        Some(dir) => format!("{prefix}:claude:{}", dir.display()),
+    }
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
@@ -1573,6 +1913,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         agents_found: Vec::new(),
         agent_commands: Vec::new(),
         actions: Vec::new(),
+        command_mode: env.command_mode,
+        path_probe: None,
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.
@@ -1605,6 +1947,15 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         };
         return plan;
     }
+    let path_probe = probe_local_bin_path(
+        &env.home,
+        env.path_env.as_deref(),
+        &env.cargo_bin,
+        env.mcp.as_deref().ok(),
+        env.hook.as_deref().ok(),
+    );
+    plan.path_probe = Some(path_probe.clone());
+
     let mut notes: Vec<String> = Vec::new();
     for (name, found, legacy_alias) in [
         ("waylode-mcp", &env.mcp, false),
@@ -1647,6 +1998,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     state,
                     detail,
                     commands,
+                    claude_config_dir: None,
                 });
             }
             Err(e) if !legacy_alias => notes.push(format!("{name}: {e}")),
@@ -1660,11 +2012,53 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         );
         return plan;
     }
+
+    let mcp_link_blocked = plan
+        .actions
+        .iter()
+        .any(|a| a.id == "link:waylode-mcp" && a.state == ConnectActionState::Blocked);
+    let portable_gate_block: Option<(String, Vec<String>)> =
+        if env.command_mode == CommandMode::Portable {
+            if mcp_link_blocked {
+                Some((
+                    format!(
+                        "Portable mode blocked: {} could not be linked to this binary. Fix the \
+                         link above or opt into `--path-mode absolute`.",
+                        link_path(&env.home, "waylode-mcp").display()
+                    ),
+                    vec!["waylode-hook install --with-mcp --path-mode absolute".into()],
+                ))
+            } else if !env.allow_missing_path && path_probe.status != PathProbeStatus::Ok {
+                Some((
+                    format!("Portable mode blocked: {}", path_probe.detail),
+                    path_probe.remediation_commands.clone(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     if let Ok(mcp) = &env.mcp {
-        let command = mcp.to_string_lossy().into_owned();
+        let command = match env.command_mode {
+            CommandMode::Portable => BARE_MCP_COMMAND.to_string(),
+            CommandMode::Absolute => mcp.to_string_lossy().into_owned(),
+        };
+        let local_bin_mcp = link_path(&env.home, "waylode-mcp");
         let cli_statuses = probe_host_clis_with(env.find_tool);
-        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
+        struct DevmapCheck {
+            agent: Agent,
+            program: String,
+            claude_plugins: Option<Vec<serde_json::Value>>,
+            profile: Option<PathBuf>,
+            action_id: String,
+        }
+        let mut devmap_checks: Vec<DevmapCheck> = Vec::new();
         for agent in AGENTS {
+            if !agent_included(env, agent) {
+                continue;
+            }
             match agent {
                 IntegrationHost::Claude | IntegrationHost::Codex => {
                     plan.agent_commands.push(AgentCommand {
@@ -1678,179 +2072,247 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         continue;
                     };
                     plan.agents_found.push(agent.key().to_string());
-                    let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
-                    let registered =
-                        registration_for(agent, SERVER_NAME, &program, env.runner, &command);
-                    // The plugin list is read once: it answers both whether a plugin
-                    // already provides the server and whether one serves devmap.
-                    let mut claude_plugins = None;
-                    let plugin = match agent {
-                        IntegrationHost::Claude => match claude_plugin_list(&program, env.runner) {
-                            Ok(plugins) => {
-                                let provided = claude_plugin_server_from_list(&plugins);
-                                claude_plugins = Some(plugins);
-                                provided
+                    let profiles: Vec<Option<PathBuf>> = if matches!(agent, IntegrationHost::Claude)
+                    {
+                        claude_target_profiles(env)
+                    } else {
+                        vec![None]
+                    };
+                    for profile in profiles {
+                        let profile_ref = profile.as_deref();
+                        let add_line = shell_command_for_profile(
+                            profile_ref,
+                            agent.cli_program(),
+                            &agent.add_args(&command),
+                        );
+                        let registered = registration_for(
+                            agent,
+                            SERVER_NAME,
+                            &program,
+                            env.runner,
+                            env.command_mode,
+                            mcp,
+                            &local_bin_mcp,
+                            profile_ref,
+                        );
+                        // The plugin list is read once: it answers both whether a plugin
+                        // already provides the server and whether one serves devmap.
+                        let mut claude_plugins = None;
+                        let plugin = match agent {
+                            IntegrationHost::Claude => {
+                                match claude_plugin_list(&program, env.runner, profile_ref) {
+                                    Ok(plugins) => {
+                                        let provided = claude_plugin_server_from_list(&plugins);
+                                        claude_plugins = Some(plugins);
+                                        provided
+                                    }
+                                    Err(why) => PluginServer::Unknown(why),
+                                }
                             }
-                            Err(why) => PluginServer::Unknown(why),
-                        },
-                        _ => PluginServer::None,
-                    };
-                    devmap_checks.push((agent, program.clone(), claude_plugins));
-                    let label = agent.label();
-                    let (state, mut detail, commands) = match (registered, plugin) {
-                        (Registration::Unknown(why), _) => (
-                            ConnectActionState::Blocked,
-                            format!("Could not check {label}'s registry: {why}"),
-                            Vec::new(),
-                        ),
-                        // Registering anyway could add a second waylode server beside
-                        // the plugin's; not knowing is not "no plugin".
-                        (_, PluginServer::Unknown(why)) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Could not check whether Waylode's {label} plugin already provides the \
-                                 server ({why}), so nothing is registered, to avoid a second {SERVER_NAME} \
-                                 server. If the plugin is not installed, run the line below yourself."
+                            _ => PluginServer::None,
+                        };
+                        let action_id = if matches!(agent, IntegrationHost::Claude) {
+                            claude_action_id("register", profile_ref)
+                        } else {
+                            format!("register:{}", agent.key())
+                        };
+                        devmap_checks.push(DevmapCheck {
+                            agent,
+                            program: program.clone(),
+                            claude_plugins,
+                            profile: profile.clone(),
+                            action_id: action_id.clone(),
+                        });
+                        let label = agent.label();
+                        let (state, mut detail, commands) = match (registered, plugin) {
+                            (Registration::Unknown(why), _) => (
+                                ConnectActionState::Blocked,
+                                format!("Could not check {label}'s registry: {why}"),
+                                Vec::new(),
                             ),
-                            vec![add_line.clone()],
-                        ),
-                        (Registration::Absent, PluginServer::Provided(id)) => (
-                            ConnectActionState::Done,
-                            format!(
-                                "Provided by the {id} plugin, which starts waylode-mcp by name, so it \
-                                 needs ~/.local/bin (the link above) on your shell's PATH. Not registered \
-                                 a second time."
-                            ),
-                            Vec::new(),
-                        ),
-                        (
-                            Registration::Absent,
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: false,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled and serves the \
-                                 old `{LEGACY_SERVER_NAME}` server instead of `{SERVER_NAME}`. Uninstall \
-                                 the legacy plugin, then install `waylode@waylode` (or register directly)."
-                            ),
-                            vec![
-                                format!("claude plugin uninstall {id}"),
-                                "claude plugin install waylode@waylode".into(),
-                                add_line.clone(),
-                            ],
-                        ),
-                        (
-                            _,
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: true,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled alongside \
-                                 `waylode@waylode`, leaving duplicate servers. Uninstall `{id}`."
-                            ),
-                            vec![format!("claude plugin uninstall {id}")],
-                        ),
-                        (
-                            Registration::Current { .. } | Registration::Different { .. },
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: false,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled beside the \
-                                 `{SERVER_NAME}` registration. Uninstall `{id}` to avoid duplicate servers."
-                            ),
-                            vec![format!("claude plugin uninstall {id}")],
-                        ),
-                        (
-                            Registration::Current { scope } | Registration::Different { scope, .. },
-                            PluginServer::Provided(id),
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "{label} has two {SERVER_NAME} servers: the {id} plugin's and a \
-                                 `{SERVER_NAME}` registration. Keep one; to keep the plugin's, remove \
-                                 the registration."
-                            ),
-                            vec![agent.remove_line(scope)],
-                        ),
-                        (Registration::Absent, PluginServer::None) => (
-                            ConnectActionState::Todo,
-                            format!("Registers {SERVER_NAME} through {label}'s own CLI."),
-                            Vec::new(),
-                        ),
-                        (Registration::Current { .. }, PluginServer::None) => (
-                            ConnectActionState::Done,
-                            format!("Already registered with {label}."),
-                            Vec::new(),
-                        ),
-                        (
-                            Registration::Different {
-                                command: found,
-                                scope,
-                            },
-                            PluginServer::None,
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Left alone: {SERVER_NAME} is already registered with {label} as \
-                                 `{found}`. To use this app's copy instead, run the lines below."
-                            ),
-                            vec![agent.remove_line(scope), add_line.clone()],
-                        ),
-                    };
-                    if matches!(agent, IntegrationHost::Claude) {
-                        detail.push(' ');
-                        detail.push_str(CLAUDE_PROFILE_NOTE);
-                    }
-                    plan.actions.push(ConnectAction {
-                        id: format!("register:{}", agent.key()),
-                        kind: ConnectActionKind::Register,
-                        agent: Some(agent.key().to_string()),
-                        title: format!("Register with {}", agent.label()),
-                        target: add_line,
-                        state,
-                        detail,
-                        commands,
-                    });
-                    let legacy =
-                        registration_for(agent, LEGACY_SERVER_NAME, &program, env.runner, &command);
-                    match legacy {
-                        Registration::Current { scope } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
-                            plan.actions.push(ConnectAction {
-                                id: format!("cleanup-legacy:{}", agent.key()),
-                                kind: ConnectActionKind::Register,
-                                agent: Some(agent.key().to_string()),
-                                title: format!(
-                                    "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
-                                    agent.label()
+                            // Registering anyway could add a second waylode server beside
+                            // the plugin's; not knowing is not "no plugin".
+                            (_, PluginServer::Unknown(why)) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Could not check whether Waylode's {label} plugin already provides the \
+                                     server ({why}), so nothing is registered, to avoid a second {SERVER_NAME} \
+                                     server. If the plugin is not installed, run the line below yourself."
                                 ),
-                                target: remove_cmd,
-                                state: ConnectActionState::Todo,
-                                detail: format!(
-                                    "Removes the legacy `{LEGACY_SERVER_NAME}` registration from {label} \
-                                     now that `{SERVER_NAME}` is registered."
+                                vec![add_line.clone()],
+                            ),
+                            (Registration::Absent, PluginServer::Provided(id)) => (
+                                ConnectActionState::Done,
+                                format!(
+                                    "Provided by the {id} plugin, which starts waylode-mcp by name, so it \
+                                     needs ~/.local/bin (the link above) on your shell's PATH. Not registered \
+                                     a second time."
                                 ),
-                                commands: Vec::new(),
-                            });
+                                Vec::new(),
+                            ),
+                            (
+                                Registration::Absent,
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: false,
+                                },
+                            ) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Migration needed: legacy plugin `{id}` is still enabled and serves the \
+                                     old `{LEGACY_SERVER_NAME}` server instead of `{SERVER_NAME}`. Uninstall \
+                                     the legacy plugin, then install `waylode@waylode` (or register directly)."
+                                ),
+                                vec![
+                                    format!("claude plugin uninstall {id}"),
+                                    "claude plugin install waylode@waylode".into(),
+                                    add_line.clone(),
+                                ],
+                            ),
+                            (
+                                _,
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: true,
+                                },
+                            ) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Migration needed: legacy plugin `{id}` is still enabled alongside \
+                                     `waylode@waylode`, leaving duplicate servers. Uninstall `{id}`."
+                                ),
+                                vec![format!("claude plugin uninstall {id}")],
+                            ),
+                            (
+                                Registration::Current { .. }
+                                | Registration::LegacyAbsolute { .. }
+                                | Registration::Different { .. },
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: false,
+                                },
+                            ) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Migration needed: legacy plugin `{id}` is still enabled beside the \
+                                     `{SERVER_NAME}` registration. Uninstall `{id}` to avoid duplicate servers."
+                                ),
+                                vec![format!("claude plugin uninstall {id}")],
+                            ),
+                            (
+                                Registration::Current { scope }
+                                | Registration::LegacyAbsolute { scope, .. }
+                                | Registration::Different { scope, .. },
+                                PluginServer::Provided(id),
+                            ) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "{label} has two {SERVER_NAME} servers: the {id} plugin's and a \
+                                     `{SERVER_NAME}` registration. Keep one; to keep the plugin's, remove \
+                                     the registration."
+                                ),
+                                vec![agent.remove_line(scope)],
+                            ),
+                            (Registration::Absent, PluginServer::None) => {
+                                if let Some((reason, cmds)) = &portable_gate_block {
+                                    (ConnectActionState::Blocked, reason.clone(), cmds.clone())
+                                } else {
+                                    (
+                                        ConnectActionState::Todo,
+                                        format!(
+                                            "Registers {SERVER_NAME} through {label}'s own CLI."
+                                        ),
+                                        Vec::new(),
+                                    )
+                                }
+                            }
+                            (
+                                Registration::LegacyAbsolute { command: found, .. },
+                                PluginServer::None,
+                            ) => {
+                                if let Some((reason, cmds)) = &portable_gate_block {
+                                    (ConnectActionState::Blocked, reason.clone(), cmds.clone())
+                                } else {
+                                    (
+                                        ConnectActionState::Todo,
+                                        format!(
+                                            "Migrates {SERVER_NAME} in {label} from `{found}` to \
+                                             portable `{BARE_MCP_COMMAND}`."
+                                        ),
+                                        Vec::new(),
+                                    )
+                                }
+                            }
+                            (Registration::Current { .. }, PluginServer::None) => (
+                                ConnectActionState::Done,
+                                format!("Already registered with {label}."),
+                                Vec::new(),
+                            ),
+                            (
+                                Registration::Different {
+                                    command: found,
+                                    scope,
+                                },
+                                PluginServer::None,
+                            ) => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Left alone: {SERVER_NAME} is already registered with {label} as \
+                                     `{found}`. To use this app's copy instead, run the lines below."
+                                ),
+                                vec![agent.remove_line(scope), add_line.clone()],
+                            ),
+                        };
+                        if matches!(agent, IntegrationHost::Claude) {
+                            detail.push(' ');
+                            if let Some(dir) = profile_ref {
+                                detail.push_str(&format!(
+                                    "Targets Claude Code profile CLAUDE_CONFIG_DIR={}.",
+                                    dir.display()
+                                ));
+                            } else {
+                                detail.push_str(CLAUDE_PROFILE_NOTE);
+                            }
                         }
-                        Registration::Different {
-                            command: found,
-                            scope,
-                        } => {
-                            let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
-                            if is_legacy_mcp_command(&found) {
+                        let title = match (agent, profile_ref) {
+                            (IntegrationHost::Claude, Some(dir)) => {
+                                format!("Register with {} ({})", agent.label(), dir.display())
+                            }
+                            _ => format!("Register with {}", agent.label()),
+                        };
+                        plan.actions.push(ConnectAction {
+                            id: action_id,
+                            kind: ConnectActionKind::Register,
+                            agent: Some(agent.key().to_string()),
+                            title,
+                            target: add_line,
+                            state,
+                            detail,
+                            commands,
+                            claude_config_dir: profile_ref
+                                .map(|p| p.to_string_lossy().into_owned()),
+                        });
+                        let legacy = registration_for(
+                            agent,
+                            LEGACY_SERVER_NAME,
+                            &program,
+                            env.runner,
+                            env.command_mode,
+                            mcp,
+                            &local_bin_mcp,
+                            profile_ref,
+                        );
+                        let cleanup_id = if matches!(agent, IntegrationHost::Claude) {
+                            claude_action_id("cleanup-legacy", profile_ref)
+                        } else {
+                            format!("cleanup-legacy:{}", agent.key())
+                        };
+                        match legacy {
+                            Registration::Current { scope }
+                            | Registration::LegacyAbsolute { scope, .. } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
                                 plan.actions.push(ConnectAction {
-                                    id: format!("cleanup-legacy:{}", agent.key()),
+                                    id: cleanup_id,
                                     kind: ConnectActionKind::Register,
                                     agent: Some(agent.key().to_string()),
                                     title: format!(
@@ -1860,31 +2322,61 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     target: remove_cmd,
                                     state: ConnectActionState::Todo,
                                     detail: format!(
-                                        "Removes the legacy `{LEGACY_SERVER_NAME}` registration (`{found}`) \
-                                         from {label}."
+                                        "Removes the legacy `{LEGACY_SERVER_NAME}` registration from {label} \
+                                         now that `{SERVER_NAME}` is registered."
                                     ),
                                     commands: Vec::new(),
-                                });
-                            } else {
-                                plan.actions.push(ConnectAction {
-                                    id: format!("cleanup-legacy:{}", agent.key()),
-                                    kind: ConnectActionKind::Register,
-                                    agent: Some(agent.key().to_string()),
-                                    title: format!(
-                                        "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
-                                        agent.label()
-                                    ),
-                                    target: remove_cmd.clone(),
-                                    state: ConnectActionState::Blocked,
-                                    detail: format!(
-                                        "Left alone: {label} has a `{LEGACY_SERVER_NAME}` entry running \
-                                         `{found}`. Remove it yourself if it came from GitPulse."
-                                    ),
-                                    commands: vec![remove_cmd],
+                                    claude_config_dir: profile_ref
+                                        .map(|p| p.to_string_lossy().into_owned()),
                                 });
                             }
+                            Registration::Different {
+                                command: found,
+                                scope,
+                            } => {
+                                let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, scope);
+                                if is_legacy_mcp_command(&found) {
+                                    plan.actions.push(ConnectAction {
+                                        id: cleanup_id,
+                                        kind: ConnectActionKind::Register,
+                                        agent: Some(agent.key().to_string()),
+                                        title: format!(
+                                            "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
+                                            agent.label()
+                                        ),
+                                        target: remove_cmd,
+                                        state: ConnectActionState::Todo,
+                                        detail: format!(
+                                            "Removes the legacy `{LEGACY_SERVER_NAME}` registration (`{found}`) \
+                                             from {label}."
+                                        ),
+                                        commands: Vec::new(),
+                                        claude_config_dir: profile_ref
+                                            .map(|p| p.to_string_lossy().into_owned()),
+                                    });
+                                } else {
+                                    plan.actions.push(ConnectAction {
+                                        id: cleanup_id,
+                                        kind: ConnectActionKind::Register,
+                                        agent: Some(agent.key().to_string()),
+                                        title: format!(
+                                            "Remove legacy '{LEGACY_SERVER_NAME}' server from {}",
+                                            agent.label()
+                                        ),
+                                        target: remove_cmd.clone(),
+                                        state: ConnectActionState::Blocked,
+                                        detail: format!(
+                                            "Left alone: {label} has a `{LEGACY_SERVER_NAME}` entry running \
+                                             `{found}`. Remove it yourself if it came from GitPulse."
+                                        ),
+                                        commands: vec![remove_cmd],
+                                        claude_config_dir: profile_ref
+                                            .map(|p| p.to_string_lossy().into_owned()),
+                                    });
+                                }
+                            }
+                            Registration::Absent | Registration::Unknown(_) => {}
                         }
-                        Registration::Absent | Registration::Unknown(_) => {}
                     }
                 }
                 IntegrationHost::Antigravity => {
@@ -1927,6 +2419,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                 state: ConnectActionState::Blocked,
                                 detail: format!("Invalid ANTIGRAVITY_HOME configuration: {why}"),
                                 commands: Vec::new(),
+                                claude_config_dir: None,
                             });
                             continue;
                         }
@@ -1947,7 +2440,9 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         &mcp_config_path,
                         agy_program.as_deref(),
                         env.runner,
-                        &command,
+                        env.command_mode,
+                        mcp,
+                        &local_bin_mcp,
                     );
                     let target = if agy_program.is_some() {
                         add_line.clone()
@@ -1982,7 +2477,9 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             Vec::new(),
                         ),
                         (
-                            Registration::Current { .. } | Registration::Different { .. },
+                            Registration::Current { .. }
+                            | Registration::LegacyAbsolute { .. }
+                            | Registration::Different { .. },
                             AgyPluginState::Provided(id),
                         ) => (
                             ConnectActionState::Blocked,
@@ -1995,18 +2492,38 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             ),
                             vec![agent.remove_line(None)],
                         ),
-                        (Registration::Absent, AgyPluginState::None) => (
-                            ConnectActionState::Todo,
-                            if agy_program.is_some() {
-                                format!("Registers `{SERVER_NAME}` through `agy mcp add`.")
+                        (Registration::Absent, AgyPluginState::None) => {
+                            if let Some((reason, cmds)) = &portable_gate_block {
+                                (ConnectActionState::Blocked, reason.clone(), cmds.clone())
                             } else {
-                                format!(
-                                    "Registers `{SERVER_NAME}` in {}.",
-                                    mcp_config_path.display()
+                                (
+                                    ConnectActionState::Todo,
+                                    if agy_program.is_some() {
+                                        format!("Registers `{SERVER_NAME}` through `agy mcp add`.")
+                                    } else {
+                                        format!(
+                                            "Registers `{SERVER_NAME}` in {}.",
+                                            mcp_config_path.display()
+                                        )
+                                    },
+                                    Vec::new(),
                                 )
-                            },
-                            Vec::new(),
-                        ),
+                            }
+                        }
+                        (Registration::LegacyAbsolute { command: found, .. }, AgyPluginState::None) => {
+                            if let Some((reason, cmds)) = &portable_gate_block {
+                                (ConnectActionState::Blocked, reason.clone(), cmds.clone())
+                            } else {
+                                (
+                                    ConnectActionState::Todo,
+                                    format!(
+                                        "Migrates `{SERVER_NAME}` in Antigravity from `{found}` to \
+                                         portable `{BARE_MCP_COMMAND}`."
+                                    ),
+                                    Vec::new(),
+                                )
+                            }
+                        }
                         (Registration::Current { .. }, AgyPluginState::None) => (
                             ConnectActionState::Done,
                             "Already registered with Antigravity.".into(),
@@ -2030,6 +2547,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         state,
                         detail,
                         commands,
+                        claude_config_dir: None,
                     });
 
                     if let Some((leg_state, leg_detail, leg_cmds)) = legacy_plugin_action {
@@ -2042,6 +2560,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             state: leg_state,
                             detail: leg_detail,
                             commands: leg_cmds,
+                            claude_config_dir: None,
                         });
                     }
 
@@ -2050,10 +2569,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         &mcp_config_path,
                         agy_program.as_deref(),
                         env.runner,
-                        &command,
+                        env.command_mode,
+                        mcp,
+                        &local_bin_mcp,
                     );
                     match legacy_mcp {
-                        Registration::Current { .. } => {
+                        Registration::Current { .. } | Registration::LegacyAbsolute { .. } => {
                             let remove_cmd = agent.remove_line_for(LEGACY_SERVER_NAME, None);
                             plan.actions.push(ConnectAction {
                                 id: "cleanup-legacy:antigravity".into(),
@@ -2068,6 +2589,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     "Removes the legacy `{LEGACY_SERVER_NAME}` registration from Antigravity."
                                 ),
                                 commands: Vec::new(),
+                                claude_config_dir: None,
                             });
                         }
                         Registration::Different { command: found, .. } => {
@@ -2086,6 +2608,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                         "Removes the legacy `{LEGACY_SERVER_NAME}` registration (`{found}`) from Antigravity."
                                     ),
                                     commands: Vec::new(),
+                                    claude_config_dir: None,
                                 });
                             } else {
                                 plan.actions.push(ConnectAction {
@@ -2101,6 +2624,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                         "Left alone: Antigravity has a `{LEGACY_SERVER_NAME}` entry running `{found}`. Remove it yourself if it came from GitPulse."
                                     ),
                                     commands: vec![remove_cmd],
+                                    claude_config_dir: None,
                                 });
                             }
                         }
@@ -2122,8 +2646,13 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     plan.agents_found.push("cursor".into());
                     let cursor_mcp_path = cursor_dir.join("mcp.json");
                     let (plugin, legacy_plugin_action) = cursor_local_plugin_state(&cursor_dir);
-                    let registered =
-                        inspect_mcp_servers_json(&cursor_mcp_path, SERVER_NAME, &command);
+                    let registered = inspect_mcp_servers_json(
+                        &cursor_mcp_path,
+                        SERVER_NAME,
+                        env.command_mode,
+                        mcp,
+                        &local_bin_mcp,
+                    );
                     // Co-installed standalone devmap mcp: the entry carries
                     // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
                     let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
@@ -2148,7 +2677,9 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             Vec::new(),
                         ),
                         (
-                            Registration::Current { .. } | Registration::Different { .. },
+                            Registration::Current { .. }
+                            | Registration::LegacyAbsolute { .. }
+                            | Registration::Different { .. },
                             PluginServer::Provided(id),
                         ) => (
                             ConnectActionState::Blocked,
@@ -2160,28 +2691,56 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                             ),
                             vec![agent.remove_line(None)],
                         ),
-                        (Registration::Absent, PluginServer::None) => (
-                            ConnectActionState::Todo,
-                            if cursor_no_devmap {
-                                format!(
-                                    "Registers `{SERVER_NAME}` in {} with WAYLODE_MCP_NO_DEVMAP=1 \
-                                     because co-installed devmap mcp was detected.",
-                                    cursor_mcp_path.display()
-                                )
+                        (Registration::Absent, PluginServer::None) => {
+                            if let Some((reason, cmds)) = &portable_gate_block {
+                                (ConnectActionState::Blocked, reason.clone(), cmds.clone())
                             } else {
-                                format!("Registers `{SERVER_NAME}` in {}.", cursor_mcp_path.display())
-                            },
-                            Vec::new(),
-                        ),
-                        (Registration::Current { .. }, PluginServer::None) if cursor_env_missing => (
-                            ConnectActionState::Todo,
-                            format!(
-                                "Sets WAYLODE_MCP_NO_DEVMAP=1 on `{SERVER_NAME}` in {} because \
-                                 co-installed devmap mcp was detected.",
-                                cursor_mcp_path.display()
-                            ),
-                            Vec::new(),
-                        ),
+                                (
+                                    ConnectActionState::Todo,
+                                    if cursor_no_devmap {
+                                        format!(
+                                            "Registers `{SERVER_NAME}` in {} with WAYLODE_MCP_NO_DEVMAP=1 \
+                                             because co-installed devmap mcp was detected.",
+                                            cursor_mcp_path.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Registers `{SERVER_NAME}` in {}.",
+                                            cursor_mcp_path.display()
+                                        )
+                                    },
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                        (Registration::LegacyAbsolute { command: found, .. }, PluginServer::None) => {
+                            if let Some((reason, cmds)) = &portable_gate_block {
+                                (ConnectActionState::Blocked, reason.clone(), cmds.clone())
+                            } else {
+                                (
+                                    ConnectActionState::Todo,
+                                    format!(
+                                        "Migrates `{SERVER_NAME}` in {} from `{found}` to portable \
+                                         `{BARE_MCP_COMMAND}`.",
+                                        cursor_mcp_path.display()
+                                    ),
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                        (Registration::Current { .. }, PluginServer::None)
+                            if cursor_env_missing =>
+                        {
+                            (
+                                ConnectActionState::Todo,
+                                format!(
+                                    "Sets WAYLODE_MCP_NO_DEVMAP=1 on `{SERVER_NAME}` in {} because \
+                                     co-installed devmap mcp was detected.",
+                                    cursor_mcp_path.display()
+                                ),
+                                Vec::new(),
+                            )
+                        }
                         (Registration::Current { .. }, PluginServer::None) => (
                             ConnectActionState::Done,
                             "Already registered with Cursor.".into(),
@@ -2209,12 +2768,19 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         state,
                         detail,
                         commands,
+                        claude_config_dir: None,
                     });
                     if let Some(leg_action) = legacy_plugin_action {
                         plan.actions.push(leg_action);
                     }
-                    match inspect_mcp_servers_json(&cursor_mcp_path, LEGACY_SERVER_NAME, &command) {
-                        Registration::Current { .. } => {
+                    match inspect_mcp_servers_json(
+                        &cursor_mcp_path,
+                        LEGACY_SERVER_NAME,
+                        env.command_mode,
+                        mcp,
+                        &local_bin_mcp,
+                    ) {
+                        Registration::Current { .. } | Registration::LegacyAbsolute { .. } => {
                             plan.actions.push(ConnectAction {
                                 id: "cleanup-legacy:cursor".into(),
                                 kind: ConnectActionKind::Register,
@@ -2229,6 +2795,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                     cursor_mcp_path.display()
                                 ),
                                 commands: Vec::new(),
+                                claude_config_dir: None,
                             });
                         }
                         Registration::Different { command: found, .. } => {
@@ -2247,6 +2814,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                         cursor_mcp_path.display()
                                     ),
                                     commands: Vec::new(),
+                                    claude_config_dir: None,
                                 });
                             } else {
                                 plan.actions.push(ConnectAction {
@@ -2263,6 +2831,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                         cursor_mcp_path.display()
                                     ),
                                     commands: vec![agent.remove_line_for(LEGACY_SERVER_NAME, None)],
+                                    claude_config_dir: None,
                                 });
                             }
                         }
@@ -2271,12 +2840,34 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 }
             }
         }
-        for (agent, program, claude_plugins) in devmap_checks {
-            if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
+        for DevmapCheck {
+            agent,
+            program,
+            claude_plugins,
+            profile,
+            action_id,
+        } in devmap_checks
+        {
+            if !has_coinstalled_devmap(
+                env,
+                agent,
+                &program,
+                claude_plugins.as_deref(),
+                profile.as_deref(),
+            ) {
                 continue;
             }
-            let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
-            let env_add = shell_words(
+            let plain_add = shell_command_for_profile(
+                profile.as_deref(),
+                agent.cli_program(),
+                &agent.add_args(&command),
+            );
+            let env_add = shell_command_for_profile(
+                profile.as_deref(),
+                agent.cli_program(),
+                &agent.add_args_with_env(&command, true),
+            );
+            let unprefixed_env_add = shell_words(
                 agent.cli_program(),
                 &agent.add_args_with_env(&command, true),
             );
@@ -2285,9 +2876,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 .iter_mut()
                 .find(|entry| entry.agent == agent.key())
             {
-                cmd_entry.add = env_add.clone();
+                cmd_entry.add = unprefixed_env_add;
             }
-            let action_id = format!("register:{}", agent.key());
             if let Some(action) = plan.actions.iter_mut().find(|a| a.id == action_id) {
                 action.target = env_add.clone();
                 for cmd in &mut action.commands {
@@ -2300,7 +2890,9 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 );
             }
         }
-        inspect_antigravity_mcp(env, &mut plan.actions);
+        if agent_included(env, IntegrationHost::Antigravity) {
+            inspect_antigravity_mcp(env, &mut plan.actions);
+        }
         // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
         // (`OV-INTEGRATE-01`), keeping a single config-writer owner.
         for (host, label) in DEVMAP_INTEGRATE_HOSTS {
@@ -2464,6 +3056,7 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
         .into_iter()
         .find(|a| a.key() == key)
         .ok_or_else(|| format!("unknown agent {key}"))?;
+    let profile_dir = action.claude_config_dir.as_deref().map(Path::new);
     match agent {
         IntegrationHost::Antigravity => {
             if action.id == "cleanup-legacy:antigravity-plugin" {
@@ -2504,24 +3097,32 @@ fn apply_cleanup_legacy(env: &ConnectEnv, action: &ConnectAction) -> Result<(), 
             let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
                 .program
                 .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
-            let command = env
-                .mcp
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let scope =
-                match registration_for(agent, LEGACY_SERVER_NAME, &program, env.runner, &command) {
-                    Registration::Current { scope } => scope,
-                    Registration::Different { scope, command }
-                        if is_legacy_mcp_command(&command) =>
-                    {
-                        scope
-                    }
-                    _ => return Ok(()),
-                };
-            let run = env
-                .runner
-                .run(&program, &agent.remove_args_for(LEGACY_SERVER_NAME, scope))?;
+            let local_bin_mcp = link_path(&env.home, "waylode-mcp");
+            let mcp_path = env.mcp.as_deref().unwrap_or_else(|_| Path::new(""));
+            let scope = match registration_for(
+                agent,
+                LEGACY_SERVER_NAME,
+                &program,
+                env.runner,
+                env.command_mode,
+                mcp_path,
+                &local_bin_mcp,
+                profile_dir,
+            ) {
+                Registration::Current { scope } | Registration::LegacyAbsolute { scope, .. } => {
+                    scope
+                }
+                Registration::Different { scope, command } if is_legacy_mcp_command(&command) => {
+                    scope
+                }
+                _ => return Ok(()),
+            };
+            let run = run_for_profile(
+                env.runner,
+                &program,
+                &agent.remove_args_for(LEGACY_SERVER_NAME, scope),
+                profile_dir,
+            )?;
             if run.success {
                 Ok(())
             } else {
@@ -2538,12 +3139,66 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
         .find(|a| a.key() == key)
         .ok_or_else(|| format!("unknown agent {key}"))?;
     let mcp = env.mcp.as_ref().map_err(Clone::clone)?;
-    let mcp_str = mcp.to_string_lossy().into_owned();
+    let local_bin_mcp = link_path(&env.home, "waylode-mcp");
+    let command = match env.command_mode {
+        CommandMode::Portable => {
+            if !same_file(&local_bin_mcp, mcp) {
+                return Err(format!(
+                    "Portable mode requires {} to resolve to {}; link failed or points elsewhere.",
+                    local_bin_mcp.display(),
+                    mcp.display()
+                ));
+            }
+            if !env.allow_missing_path {
+                let probe = probe_local_bin_path(
+                    &env.home,
+                    env.path_env.as_deref(),
+                    &env.cargo_bin,
+                    Some(mcp),
+                    env.hook.as_deref().ok(),
+                );
+                if probe.status != PathProbeStatus::Ok {
+                    return Err(format!("Portable mode blocked: {}", probe.detail));
+                }
+            }
+            BARE_MCP_COMMAND.to_string()
+        }
+        CommandMode::Absolute => mcp.to_string_lossy().into_owned(),
+    };
+    let profile_dir = action.claude_config_dir.as_deref().map(Path::new);
     match agent {
         IntegrationHost::Antigravity => {
             if let Some(program) = crate::devmap::probe_host_cli_with(agent, env.find_tool).program
             {
-                let run = env.runner.run(&program, &agent.add_args(&mcp_str))?;
+                let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
+                    Some(&env.home),
+                    env.antigravity_home.as_deref(),
+                )?;
+                let mcp_config = cfg.join("mcp_config.json");
+                if matches!(
+                    agy_registration_for(
+                        SERVER_NAME,
+                        &mcp_config,
+                        Some(&program),
+                        env.runner,
+                        env.command_mode,
+                        mcp,
+                        &local_bin_mcp,
+                    ),
+                    Registration::LegacyAbsolute { .. }
+                ) {
+                    let rm = env
+                        .runner
+                        .run(&program, &agent.remove_args_for(SERVER_NAME, None))?;
+                    if !rm.success {
+                        return Err(format!(
+                            "{} refused to remove legacy entry before migration: {}",
+                            agent.label(),
+                            rm.output.trim()
+                        ));
+                    }
+                }
+                let run = env.runner.run(&program, &agent.add_args(&command))?;
                 return if run.success {
                     Ok(())
                 } else {
@@ -2560,21 +3215,47 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
             let no_devmap = json_file_servers(&mcp_config)
                 .as_ref()
                 .is_some_and(json_servers_have_devmap);
-            upsert_mcp_server_in_json(&mcp_config, SERVER_NAME, &mcp_str, false, no_devmap)
+            upsert_mcp_server_in_json(&mcp_config, SERVER_NAME, &command, false, no_devmap)
         }
         IntegrationHost::Cursor => {
             let cursor_mcp = env.home.join(".cursor/mcp.json");
             let no_devmap = cursor_has_devmap(env, &cursor_mcp);
-            upsert_mcp_server_in_json(&cursor_mcp, SERVER_NAME, &mcp_str, true, no_devmap)
+            upsert_mcp_server_in_json(&cursor_mcp, SERVER_NAME, &command, true, no_devmap)
         }
         IntegrationHost::Claude | IntegrationHost::Codex => {
             let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
                 .program
                 .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
-            let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
-            let run = env.runner.run(
+            if let Registration::LegacyAbsolute { scope, .. } = registration_for(
+                agent,
+                SERVER_NAME,
                 &program,
-                &agent.add_args_with_env(&mcp_str, suppress_devmap),
+                env.runner,
+                env.command_mode,
+                mcp,
+                &local_bin_mcp,
+                profile_dir,
+            ) {
+                let rm = run_for_profile(
+                    env.runner,
+                    &program,
+                    &agent.remove_args_for(SERVER_NAME, scope),
+                    profile_dir,
+                )?;
+                if !rm.success {
+                    return Err(format!(
+                        "{} refused to remove legacy entry before migration: {}",
+                        agent.label(),
+                        rm.output.trim()
+                    ));
+                }
+            }
+            let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None, profile_dir);
+            let run = run_for_profile(
+                env.runner,
+                &program,
+                &agent.add_args_with_env(&command, suppress_devmap),
+                profile_dir,
             )?;
             if run.success {
                 Ok(())
@@ -2585,17 +3266,575 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
     }
 }
 
-/// The plan for this machine and this running app.
+/// Installs or updates a symlink in `~/.local/bin/<name>` pointing to `binary`.
+/// Enforces absolute-home, ephemeral-mount, and non-symlink/foreign-symlink safety.
+pub fn link_local_bin(home: &Path, binary: &Path, name: &str) -> Result<PathBuf, String> {
+    if !home.is_absolute() {
+        return Err("HOME is unset or not an absolute path".into());
+    }
+    if is_ephemeral_mount(binary) {
+        return Err(format!(
+            "refusing to link binary from ephemeral mount {}",
+            binary.display()
+        ));
+    }
+    let dest = link_path(home, name);
+    apply_link(&dest, binary)?;
+    Ok(dest)
+}
+
+/// Removes a Waylode-owned symlink from `~/.local/bin/<name>`.
+/// Never removes regular files or foreign symlinks. Returns `Ok(true)` if removed,
+/// `Ok(false)` if not present.
+pub fn unlink_local_bin(home: &Path, name: &str) -> Result<bool, String> {
+    if !home.is_absolute() {
+        return Err("HOME is unset or not an absolute path".into());
+    }
+    let dest = link_path(home, name);
+    match std::fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&dest)
+                .map_err(|e| format!("could not read link {}: {e}", dest.display()))?;
+            if !is_repointable_symlink(&target) {
+                return Err(format!(
+                    "refusing to remove foreign symlink {} pointing to {}",
+                    dest.display(),
+                    target.display()
+                ));
+            }
+            std::fs::remove_file(&dest)
+                .map_err(|e| format!("could not remove link {}: {e}", dest.display()))?;
+            Ok(true)
+        }
+        Ok(_) => Err(format!(
+            "refusing to remove non-symlink at {}",
+            dest.display()
+        )),
+        Err(e) => Err(format!("could not inspect {}: {e}", dest.display())),
+    }
+}
+
+/// Builds an uninstall plan for Waylode MCP registrations and `~/.local/bin` symlinks.
+/// Foreign MCP servers and foreign symlinks/regular files are never touched.
+pub fn plan_uninstall(env: &ConnectEnv) -> ConnectPlan {
+    let mut plan = ConnectPlan {
+        available: false,
+        reason: String::new(),
+        mcp_path: env
+            .mcp
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        hook_path: env
+            .hook
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        agents_found: Vec::new(),
+        agent_commands: Vec::new(),
+        actions: Vec::new(),
+        command_mode: env.command_mode,
+        path_probe: None,
+    };
+    if !env.home.is_absolute() {
+        plan.reason = "Waylode could not find your home directory (HOME is unset or not an \
+                       absolute path), so it will not modify links or registrations."
+            .into();
+        return plan;
+    }
+    plan.available = true;
+
+    let local_bin_mcp = link_path(&env.home, "waylode-mcp");
+    let mcp_path = env.mcp.as_deref().unwrap_or_else(|_| Path::new(""));
+    let cli_statuses = probe_host_clis_with(env.find_tool);
+
+    for agent in AGENTS {
+        if !agent_included(env, agent) {
+            continue;
+        }
+        match agent {
+            IntegrationHost::Claude | IntegrationHost::Codex => {
+                let Some(program) = host_cli_program(&cli_statuses, agent).map(str::to_string)
+                else {
+                    continue;
+                };
+                plan.agents_found.push(agent.key().to_string());
+                let profiles: Vec<Option<PathBuf>> = if matches!(agent, IntegrationHost::Claude) {
+                    claude_target_profiles(env)
+                } else {
+                    vec![None]
+                };
+                for profile in profiles {
+                    let profile_ref = profile.as_deref();
+                    let action_id = if matches!(agent, IntegrationHost::Claude) {
+                        claude_action_id("uninstall", profile_ref)
+                    } else {
+                        format!("uninstall:{}", agent.key())
+                    };
+                    let title = match (agent, profile_ref) {
+                        (IntegrationHost::Claude, Some(dir)) => {
+                            format!("Unregister from {} ({})", agent.label(), dir.display())
+                        }
+                        _ => format!("Unregister from {}", agent.label()),
+                    };
+                    let registered = registration_for(
+                        agent,
+                        SERVER_NAME,
+                        &program,
+                        env.runner,
+                        env.command_mode,
+                        mcp_path,
+                        &local_bin_mcp,
+                        profile_ref,
+                    );
+                    let (state, detail, target) = match registered {
+                        Registration::Absent => (
+                            ConnectActionState::Done,
+                            format!("`{SERVER_NAME}` is not registered with {}.", agent.label()),
+                            agent.remove_line_for(SERVER_NAME, None),
+                        ),
+                        Registration::Current { scope }
+                        | Registration::LegacyAbsolute { scope, .. } => (
+                            ConnectActionState::Todo,
+                            format!(
+                                "Removes `{SERVER_NAME}` registration from {}.",
+                                agent.label()
+                            ),
+                            shell_command_for_profile(
+                                profile_ref,
+                                agent.cli_program(),
+                                &agent.remove_args_for(SERVER_NAME, scope),
+                            ),
+                        ),
+                        Registration::Different { command, scope }
+                            if command == BARE_MCP_COMMAND
+                                || is_legacy_mcp_command(&command) =>
+                        {
+                            (
+                                ConnectActionState::Todo,
+                                format!(
+                                    "Removes Waylode `{SERVER_NAME}` registration (`{command}`) from {}.",
+                                    agent.label()
+                                ),
+                                shell_command_for_profile(
+                                    profile_ref,
+                                    agent.cli_program(),
+                                    &agent.remove_args_for(SERVER_NAME, scope),
+                                ),
+                            )
+                        }
+                        Registration::Different { command, scope } => (
+                            ConnectActionState::Blocked,
+                            format!(
+                                "Left alone: `{SERVER_NAME}` in {} points to foreign command `{command}`.",
+                                agent.label()
+                            ),
+                            agent.remove_line_for(SERVER_NAME, scope),
+                        ),
+                        Registration::Unknown(why) => (
+                            ConnectActionState::Blocked,
+                            format!("Could not check {}'s registry: {why}", agent.label()),
+                            agent.remove_line_for(SERVER_NAME, None),
+                        ),
+                    };
+                    plan.actions.push(ConnectAction {
+                        id: action_id,
+                        kind: ConnectActionKind::Register,
+                        agent: Some(agent.key().to_string()),
+                        title,
+                        target,
+                        state,
+                        detail,
+                        commands: Vec::new(),
+                        claude_config_dir: profile_ref.map(|p| p.to_string_lossy().into_owned()),
+                    });
+                }
+            }
+            IntegrationHost::Cursor => {
+                let cursor_dir = env.home.join(".cursor");
+                let cursor_mcp_path = cursor_dir.join("mcp.json");
+                if !cursor_mcp_path.exists() {
+                    continue;
+                }
+                plan.agents_found.push("cursor".into());
+                let registered = inspect_mcp_servers_json(
+                    &cursor_mcp_path,
+                    SERVER_NAME,
+                    env.command_mode,
+                    mcp_path,
+                    &local_bin_mcp,
+                );
+                let (state, detail) = match registered {
+                    Registration::Absent => (
+                        ConnectActionState::Done,
+                        format!("`{SERVER_NAME}` is not in {}.", cursor_mcp_path.display()),
+                    ),
+                    Registration::Current { .. } | Registration::LegacyAbsolute { .. } => (
+                        ConnectActionState::Todo,
+                        format!(
+                            "Removes `{SERVER_NAME}` from {}.",
+                            cursor_mcp_path.display()
+                        ),
+                    ),
+                    Registration::Different { command, .. }
+                        if command == BARE_MCP_COMMAND || is_legacy_mcp_command(&command) =>
+                    {
+                        (
+                            ConnectActionState::Todo,
+                            format!(
+                                "Removes Waylode `{SERVER_NAME}` (`{command}`) from {}.",
+                                cursor_mcp_path.display()
+                            ),
+                        )
+                    }
+                    Registration::Different { command, .. } => (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: `{SERVER_NAME}` in {} points to foreign command `{command}`.",
+                            cursor_mcp_path.display()
+                        ),
+                    ),
+                    Registration::Unknown(why) => (
+                        ConnectActionState::Blocked,
+                        format!("Could not check Cursor's MCP config: {why}"),
+                    ),
+                };
+                plan.actions.push(ConnectAction {
+                    id: "uninstall:cursor".into(),
+                    kind: ConnectActionKind::Register,
+                    agent: Some("cursor".into()),
+                    title: "Unregister from Cursor".into(),
+                    target: cursor_mcp_path.to_string_lossy().into_owned(),
+                    state,
+                    detail,
+                    commands: Vec::new(),
+                    claude_config_dir: None,
+                });
+            }
+            IntegrationHost::Antigravity => {
+                let agy_program = host_cli_program(&cli_statuses, agent).map(str::to_string);
+                let Ok(cfg_dir) = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
+                    Some(&env.home),
+                    env.antigravity_home.as_deref(),
+                ) else {
+                    continue;
+                };
+                let mcp_config_path = cfg_dir.join("mcp_config.json");
+                if agy_program.is_none() && !mcp_config_path.exists() {
+                    continue;
+                }
+                plan.agents_found.push("antigravity".into());
+                let registered = agy_registration_for(
+                    SERVER_NAME,
+                    &mcp_config_path,
+                    agy_program.as_deref(),
+                    env.runner,
+                    env.command_mode,
+                    mcp_path,
+                    &local_bin_mcp,
+                );
+                let (state, detail) = match registered {
+                    Registration::Absent => (
+                        ConnectActionState::Done,
+                        "Not registered with Antigravity.".into(),
+                    ),
+                    Registration::Current { .. } | Registration::LegacyAbsolute { .. } => (
+                        ConnectActionState::Todo,
+                        "Removes `waylode` registration from Antigravity.".into(),
+                    ),
+                    Registration::Different { command, .. }
+                        if command == BARE_MCP_COMMAND || is_legacy_mcp_command(&command) =>
+                    {
+                        (
+                            ConnectActionState::Todo,
+                            format!(
+                                "Removes Waylode `waylode` registration (`{command}`) from Antigravity."
+                            ),
+                        )
+                    }
+                    Registration::Different { command, .. } => (
+                        ConnectActionState::Blocked,
+                        format!(
+                            "Left alone: `waylode` in Antigravity points to foreign command `{command}`."
+                        ),
+                    ),
+                    Registration::Unknown(why) => (
+                        ConnectActionState::Blocked,
+                        format!("Could not check Antigravity's MCP registry: {why}"),
+                    ),
+                };
+                plan.actions.push(ConnectAction {
+                    id: "uninstall:antigravity".into(),
+                    kind: ConnectActionKind::Register,
+                    agent: Some("antigravity".into()),
+                    title: "Unregister from Antigravity".into(),
+                    target: mcp_config_path.to_string_lossy().into_owned(),
+                    state,
+                    detail,
+                    commands: Vec::new(),
+                    claude_config_dir: None,
+                });
+            }
+        }
+    }
+
+    for name in [
+        "waylode-mcp",
+        "waylode-hook",
+        "gitpulse-mcp",
+        "gitpulse-hook",
+    ] {
+        let dest = link_path(&env.home, name);
+        let (state, detail) = match std::fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&dest) {
+                Ok(target) if is_repointable_symlink(&target) => (
+                    ConnectActionState::Todo,
+                    format!("Removes Waylode symlink -> {}.", target.display()),
+                ),
+                Ok(target) => (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Left alone: symlink points to foreign target {}.",
+                        target.display()
+                    ),
+                ),
+                Err(e) => (
+                    ConnectActionState::Blocked,
+                    format!("Could not read symlink: {e}"),
+                ),
+            },
+            Ok(_) => (
+                ConnectActionState::Blocked,
+                "Left alone: non-symlink file exists at this path.".into(),
+            ),
+            Err(e) => (
+                ConnectActionState::Blocked,
+                format!("Could not inspect path: {e}"),
+            ),
+        };
+        plan.actions.push(ConnectAction {
+            id: format!("unlink:{name}"),
+            kind: ConnectActionKind::Link,
+            agent: None,
+            title: format!("Remove {name} symlink from ~/.local/bin"),
+            target: dest.to_string_lossy().into_owned(),
+            state,
+            detail,
+            commands: Vec::new(),
+            claude_config_dir: None,
+        });
+    }
+
+    plan
+}
+
+/// Applies the uninstall plan for Waylode MCP registrations and `~/.local/bin` symlinks.
+pub fn apply_uninstall(env: &ConnectEnv) -> ConnectOutcome {
+    let plan = plan_uninstall(env);
+    let mut results = Vec::new();
+    for action in &plan.actions {
+        let result = match action.state {
+            ConnectActionState::Done => ActionResult {
+                id: action.id.clone(),
+                ok: true,
+                message: action.detail.clone(),
+            },
+            ConnectActionState::Blocked => ActionResult {
+                id: action.id.clone(),
+                ok: false,
+                message: action.detail.clone(),
+            },
+            ConnectActionState::Todo => {
+                let outcome = match action.kind {
+                    ConnectActionKind::Link => {
+                        let name = action.id.trim_start_matches("unlink:");
+                        unlink_local_bin(&env.home, name).map(|_| ())
+                    }
+                    ConnectActionKind::Register => apply_unregister(env, action),
+                };
+                match outcome {
+                    Ok(()) => ActionResult {
+                        id: action.id.clone(),
+                        ok: true,
+                        message: "Removed.".into(),
+                    },
+                    Err(e) => ActionResult {
+                        id: action.id.clone(),
+                        ok: false,
+                        message: cap(&e),
+                    },
+                }
+            }
+        };
+        results.push(result);
+    }
+    ConnectOutcome {
+        results,
+        plan: plan_uninstall(env),
+    }
+}
+
+fn apply_unregister(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
+    let key = action.agent.as_deref().unwrap_or_default();
+    let agent = AGENTS
+        .into_iter()
+        .find(|a| a.key() == key)
+        .ok_or_else(|| format!("unknown agent {key}"))?;
+    let profile_dir = action.claude_config_dir.as_deref().map(Path::new);
+    let local_bin_mcp = link_path(&env.home, "waylode-mcp");
+    let mcp_path = env.mcp.as_deref().unwrap_or_else(|_| Path::new(""));
+    match agent {
+        IntegrationHost::Antigravity => {
+            if let Some(program) = crate::devmap::probe_host_cli_with(agent, env.find_tool).program
+            {
+                let run = env
+                    .runner
+                    .run(&program, &agent.remove_args_for(SERVER_NAME, None))?;
+                return if run.success {
+                    Ok(())
+                } else {
+                    Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+                };
+            }
+            let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
+                Some(&env.home),
+                env.antigravity_home.as_deref(),
+            )?;
+            remove_mcp_server_from_json(&cfg.join("mcp_config.json"), SERVER_NAME)
+        }
+        IntegrationHost::Cursor => {
+            remove_mcp_server_from_json(&env.home.join(".cursor/mcp.json"), SERVER_NAME)
+        }
+        IntegrationHost::Claude | IntegrationHost::Codex => {
+            let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
+                .program
+                .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
+            let scope = match registration_for(
+                agent,
+                SERVER_NAME,
+                &program,
+                env.runner,
+                env.command_mode,
+                mcp_path,
+                &local_bin_mcp,
+                profile_dir,
+            ) {
+                Registration::Current { scope } | Registration::LegacyAbsolute { scope, .. } => {
+                    scope
+                }
+                Registration::Different { scope, command }
+                    if command == BARE_MCP_COMMAND || is_legacy_mcp_command(&command) =>
+                {
+                    scope
+                }
+                _ => return Ok(()),
+            };
+            let run = run_for_profile(
+                env.runner,
+                &program,
+                &agent.remove_args_for(SERVER_NAME, scope),
+                profile_dir,
+            )?;
+            if run.success {
+                Ok(())
+            } else {
+                Err(format!("{} refused: {}", agent.label(), run.output.trim()))
+            }
+        }
+    }
+}
+
+/// Parses agent names from `ConnectOptions::agents`. Returns `None` when all
+/// agents are selected (empty list or contains `"all"`).
+pub fn parse_agents_filter(agents: &[String]) -> Result<Option<Vec<Agent>>, String> {
+    if agents.is_empty() || agents.iter().any(|a| a.eq_ignore_ascii_case("all")) {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for raw in agents {
+        let key = raw.trim().to_ascii_lowercase();
+        let agent = match key.as_str() {
+            "claude" | "claude-code" => IntegrationHost::Claude,
+            "codex" => IntegrationHost::Codex,
+            "cursor" => IntegrationHost::Cursor,
+            "antigravity" | "agy" => IntegrationHost::Antigravity,
+            other => {
+                return Err(format!(
+                    "unknown agent `{other}` (expected one of: all, claude, codex, cursor, antigravity)"
+                ));
+            }
+        };
+        if !out.contains(&agent) {
+            out.push(agent);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Resolves the list of Claude Code profile directories from [`ConnectOptions`].
+/// Returns an empty `Vec` when only the default profile (`None`, i.e., current
+/// `CLAUDE_CONFIG_DIR` or `~/.claude`) should be targeted.
+pub fn resolve_claude_profiles(options: &ConnectOptions) -> Vec<Option<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for raw in options.claude_config_dirs.as_deref().unwrap_or(&[]) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    if options.all_claude_profiles {
+        let discovered = crate::workbench::conversation::claude_config_dirs();
+        for dir in discovered.dirs {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs.into_iter().map(Some).collect()
+}
+
+/// The plan for this machine and this running app (with default options).
 pub fn plan_for_this_app() -> ConnectPlan {
-    with_real_env(build_plan)
+    plan_for_this_app_with_options(&ConnectOptions::default())
 }
 
-/// Applies the plan for this machine and this running app.
+/// The plan for this machine and this running app with explicit [`ConnectOptions`].
+pub fn plan_for_this_app_with_options(options: &ConnectOptions) -> ConnectPlan {
+    with_real_env_with_options(options, build_plan)
+}
+
+/// Applies the plan for this machine and this running app (with default options).
 pub fn apply_for_this_app() -> ConnectOutcome {
-    with_real_env(apply)
+    apply_for_this_app_with_options(&ConnectOptions::default())
 }
 
+/// Applies the plan for this machine and this running app with explicit [`ConnectOptions`].
+pub fn apply_for_this_app_with_options(options: &ConnectOptions) -> ConnectOutcome {
+    with_real_env_with_options(options, apply)
+}
+
+/// Builds an uninstall plan for this machine with explicit [`ConnectOptions`].
+pub fn plan_uninstall_for_this_app_with_options(options: &ConnectOptions) -> ConnectPlan {
+    with_real_env_with_options(options, plan_uninstall)
+}
+
+/// Applies uninstall for this machine with explicit [`ConnectOptions`].
+pub fn apply_uninstall_for_this_app_with_options(options: &ConnectOptions) -> ConnectOutcome {
+    with_real_env_with_options(options, apply_uninstall)
+}
+
+#[cfg(test)]
 fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
+    with_real_env_with_options(&ConnectOptions::default(), f)
+}
+
+fn with_real_env_with_options<T>(options: &ConnectOptions, f: impl FnOnce(&ConnectEnv) -> T) -> T {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -2621,6 +3860,11 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
     let antigravity_home = std::env::var_os("ANTIGRAVITY_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let agents_filter = options
+        .agents
+        .as_deref()
+        .and_then(|a| parse_agents_filter(a).ok().flatten());
+    let claude_profiles = resolve_claude_profiles(options);
     let env = ConnectEnv {
         home,
         antigravity_home,
@@ -2629,6 +3873,11 @@ fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
         hook,
         find_tool: &find,
         runner: &BoundedCliRunner,
+        command_mode: options.command_mode,
+        path_env: std::env::var_os("PATH"),
+        allow_missing_path: options.allow_missing_path,
+        agents_filter,
+        claude_profiles,
     };
     f(&env)
 }
@@ -2662,6 +3911,11 @@ mod cursor_antigravity_tests {
             hook: Ok(bundle.join("waylode-hook")),
             find_tool: find,
             runner,
+            command_mode: CommandMode::Portable,
+            path_env: Some(home.join(".local/bin").into_os_string()),
+            allow_missing_path: false,
+            agents_filter: None,
+            claude_profiles: Vec::new(),
         }
     }
 
