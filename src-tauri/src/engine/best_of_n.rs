@@ -8,7 +8,7 @@
 //! every losing candidate worktree and branch.
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
-use crate::engine::git_cli::{git_captured, git_text, validate_repo};
+use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
@@ -16,7 +16,7 @@ use crate::engine::worktree::{
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -369,15 +369,236 @@ impl BestOfNRace {
     }
 }
 
-/// Coordinates Best-of-N candidate worktree races in memory.
+/// Coordinates Best-of-N candidate worktree races with atomic JSON persistence
+/// under `<git-common-dir>/gitpulse/races/<race_id>.json`.
 #[derive(Default)]
 pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
+    hydrated_repos: Mutex<HashSet<PathBuf>>,
+}
+
+/// Validates that `race_id` is a safe single path segment (no traversal).
+fn validate_race_id(race_id: &str) -> bool {
+    !race_id.is_empty()
+        && race_id.len() <= 128
+        && race_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Resolves `<git-common-dir>/gitpulse/races/<race_id>.json` safely.
+pub fn resolve_race_path(repo_path: &str, race_id: &str) -> Result<PathBuf, CommandError> {
+    if !validate_race_id(race_id) {
+        return Err(CommandError::plain(format!(
+            "Invalid Best-of-N race id '{race_id}'."
+        )));
+    }
+    let repo = validate_repo(repo_path)?;
+    let common = resolve_git_common_dir(&repo)?;
+    Ok(common
+        .join("gitpulse")
+        .join("races")
+        .join(format!("{race_id}.json")))
+}
+
+/// Persists a [`BestOfNRace`] atomically under `<git-common-dir>/gitpulse/races/<race_id>.json`.
+pub fn save_race(race: &BestOfNRace) -> Result<PathBuf, CommandError> {
+    let path = resolve_race_path(&race.repo_path, &race.id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CommandError::plain(format!(
+                "Failed to create race persistence directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let json = serde_json::to_string_pretty(race)
+        .map_err(|e| CommandError::plain(format!("Failed to serialize Best-of-N race: {e}")))?;
+    let tmp_seq = RACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{}.{tmp_seq}.json.tmp", race.id));
+    if let Err(e) = std::fs::write(&tmp, json.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CommandError::plain(format!(
+            "Failed to write race temp file {}: {e}",
+            tmp.display()
+        )));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CommandError::plain(format!(
+            "Failed to commit race file {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Reconciles persisted candidate worktree state against the filesystem.
+///
+/// Returns `true` if any candidate state was updated during reconciliation.
+fn reconcile_race_worktrees(race: &mut BestOfNRace) -> bool {
+    let mut changed = false;
+    for cand in &mut race.candidates {
+        if matches!(
+            cand.status,
+            CandidateStatus::Promoted | CandidateStatus::Retired
+        ) {
+            continue;
+        }
+        let wt_exists = Path::new(&cand.worktree_path).is_dir();
+        if !wt_exists {
+            cand.status = CandidateStatus::Retired;
+            if cand.error.is_none() {
+                cand.error = Some("Worktree directory missing on disk after restart.".to_string());
+            }
+            changed = true;
+        } else if cand.status == CandidateStatus::Verifying {
+            cand.status = match &cand.metrics.ci {
+                Some(ci) if ci.all_passed => CandidateStatus::Completed,
+                Some(_) => CandidateStatus::Failed,
+                None => CandidateStatus::Provisioned,
+            };
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Loads all persisted [`BestOfNRace`] records for `repo_path` from
+/// `<git-common-dir>/gitpulse/races/*.json` and reconciles their worktree state.
+pub fn load_races_from_disk(repo_path: &str) -> Result<Vec<BestOfNRace>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let common = resolve_git_common_dir(&repo)?;
+    let dir = common.join("gitpulse").join("races");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(mut race) = serde_json::from_str::<BestOfNRace>(&raw) else {
+            continue;
+        };
+        if !validate_race_id(&race.id) {
+            continue;
+        }
+        if reconcile_race_worktrees(&mut race) {
+            let _ = save_race(&race);
+        }
+        out.push(race);
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.created_at_ms));
+    Ok(out)
+}
+
+fn cleanup_empty_race_dir(race: &BestOfNRace) {
+    if let Some(first) = race.candidates.first() {
+        if let Some(race_dir) = Path::new(&first.worktree_path).parent() {
+            let _ = std::fs::remove_dir(race_dir);
+        }
+    }
 }
 
 impl BestOfNCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a coordinator and eagerly hydrates persisted races from all
+    /// currently trusted repositories on disk.
+    pub fn new_hydrated() -> Self {
+        let coordinator = Self::new();
+        if let Ok(grants) = crate::repository_trust::list_grants() {
+            for grant in grants.grants {
+                if grant.approved.is_dir() {
+                    let _ = coordinator.hydrate_repo(&grant.approved.to_string_lossy());
+                }
+            }
+        }
+        coordinator
+    }
+
+    /// Loads persisted races for `repo_path` from `<git-common-dir>/gitpulse/races/`
+    /// into memory if not already hydrated, reconciling missing worktrees.
+    pub fn hydrate_repo(&self, repo_path: &str) -> Result<usize, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        {
+            let hydrated = self
+                .hydrated_repos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hydrated.contains(&repo) {
+                return Ok(0);
+            }
+        }
+
+        let loaded = load_races_from_disk(&repo.to_string_lossy())?;
+        let mut inserted = 0usize;
+        {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for race in loaded {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    guard.entry(race.id.clone())
+                {
+                    slot.insert(race);
+                    inserted += 1;
+                }
+            }
+        }
+        self.hydrated_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(repo);
+        Ok(inserted)
+    }
+
+    /// Detects `.gitpulse/races/<dir>` worktree directories that do not belong
+    /// to any active (non-promoted, non-cancelled) persisted race.
+    pub fn detect_orphaned_race_dirs(&self, repo_path: &str) -> Result<Vec<PathBuf>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _ = self.hydrate_repo(&repo.to_string_lossy());
+        let races_root = repo.join(".gitpulse").join("races");
+        let Ok(entries) = std::fs::read_dir(&races_root) else {
+            return Ok(Vec::new());
+        };
+        let active_ids: HashSet<String> = {
+            let guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .values()
+                .filter(|r| {
+                    Path::new(&r.repo_path) == repo.as_path()
+                        && !matches!(r.status, RaceStatus::Promoted | RaceStatus::Cancelled)
+                })
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        let mut orphans = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !active_ids.contains(name) {
+                orphans.push(path);
+            }
+        }
+        orphans.sort();
+        Ok(orphans)
     }
 
     /// Creates `N` isolated candidate worktrees stacked on the repository's
@@ -530,6 +751,7 @@ impl BestOfNCoordinator {
             winner_id: None,
             candidates,
         };
+        save_race(&race)?;
         self.races
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -539,6 +761,9 @@ impl BestOfNCoordinator {
 
     /// Lists races (optionally filtered to `repo_path`), newest first.
     pub fn list_races(&self, repo_path: Option<&str>) -> Vec<BestOfNRace> {
+        if let Some(raw) = repo_path {
+            let _ = self.hydrate_repo(raw);
+        }
         let filter_canon = repo_path.and_then(|p| validate_repo(p).ok());
         let guard = self
             .races
@@ -630,7 +855,10 @@ impl BestOfNCoordinator {
         {
             race.status = RaceStatus::ReadyForSelection;
         }
-        Ok(race.clone())
+        let updated = race.clone();
+        drop(guard);
+        save_race(&updated)?;
+        Ok(updated)
     }
 
     /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
@@ -640,27 +868,69 @@ impl BestOfNCoordinator {
         race_id: &str,
         candidate_id: &str,
     ) -> Result<ComparisonMatrix, CommandError> {
-        let (wt_path, prompt, base_oid) = {
-            let mut guard = self
+        let (repo_path, wt_path, prompt, base_oid, prev_status) = {
+            let guard = self
                 .races
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let race = guard.get_mut(race_id).ok_or_else(|| {
+            let race = guard.get(race_id).ok_or_else(|| {
                 CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
             })?;
-            let prompt = race.prompt.clone();
             let cand = race
                 .candidates
-                .iter_mut()
+                .iter()
                 .find(|c| c.id == candidate_id)
                 .ok_or_else(|| {
                     CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
                 })?;
-            cand.status = CandidateStatus::Verifying;
-            (cand.worktree_path.clone(), prompt, cand.base_oid.clone())
+            (
+                race.repo_path.clone(),
+                cand.worktree_path.clone(),
+                race.prompt.clone(),
+                cand.base_oid.clone(),
+                cand.status,
+            )
         };
 
-        let report = run_ci_local_for(&wt_path, Some(&prompt))?;
+        let repo = validate_repo(&repo_path)?;
+        crate::repository_trust::require(&repo)?;
+        if !Path::new(&wt_path).is_dir() {
+            return Err(CommandError::plain(format!(
+                "Candidate worktree '{wt_path}' no longer exists on disk."
+            )));
+        }
+
+        {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(race) = guard.get_mut(race_id) {
+                if let Some(cand) = race.candidates.iter_mut().find(|c| c.id == candidate_id) {
+                    cand.status = CandidateStatus::Verifying;
+                }
+            }
+        }
+
+        let report = match run_ci_local_for(&wt_path, Some(&prompt)) {
+            Ok(report) => report,
+            Err(err) => {
+                let mut guard = self
+                    .races
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(race) = guard.get_mut(race_id) {
+                    if let Some(cand) = race.candidates.iter_mut().find(|c| c.id == candidate_id) {
+                        cand.status = prev_status;
+                        cand.error = Some(err.message().to_string());
+                    }
+                    let snapshot = race.clone();
+                    drop(guard);
+                    let _ = save_race(&snapshot);
+                }
+                return Err(err);
+            }
+        };
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
         self.record_candidate_verification(race_id, candidate_id, &report, Some(diff))
@@ -713,7 +983,11 @@ impl BestOfNCoordinator {
             race.status = RaceStatus::ReadyForSelection;
         }
 
-        Ok(build_comparison_matrix(race))
+        let matrix = build_comparison_matrix(race);
+        let snapshot = race.clone();
+        drop(guard);
+        save_race(&snapshot)?;
+        Ok(matrix)
     }
 
     /// Produces a deterministic comparison matrix ranking every candidate lane.
@@ -791,20 +1065,27 @@ impl BestOfNCoordinator {
             retired.push(retire_candidate_lane(&race.repo_path, loser));
         }
 
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Promoted;
-            stored.winner_id = Some(winner.id.clone());
-            for cand in &mut stored.candidates {
-                if cand.id == winner.id {
-                    cand.status = CandidateStatus::Promoted;
-                } else {
-                    cand.status = CandidateStatus::Retired;
+        let updated = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get_mut(race_id).map(|stored| {
+                stored.status = RaceStatus::Promoted;
+                stored.winner_id = Some(winner.id.clone());
+                for cand in &mut stored.candidates {
+                    if cand.id == winner.id {
+                        cand.status = CandidateStatus::Promoted;
+                    } else {
+                        cand.status = CandidateStatus::Retired;
+                    }
                 }
-            }
+                stored.clone()
+            })
+        };
+        if let Some(snapshot) = updated {
+            cleanup_empty_race_dir(&snapshot);
+            save_race(&snapshot)?;
         }
 
         Ok(PromotionReport {
@@ -831,15 +1112,22 @@ impl BestOfNCoordinator {
                 retired.push(retire_candidate_lane(&race.repo_path, cand));
             }
         }
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Cancelled;
-            for cand in &mut stored.candidates {
-                cand.status = CandidateStatus::Retired;
-            }
+        let updated = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get_mut(race_id).map(|stored| {
+                stored.status = RaceStatus::Cancelled;
+                for cand in &mut stored.candidates {
+                    cand.status = CandidateStatus::Retired;
+                }
+                stored.clone()
+            })
+        };
+        if let Some(snapshot) = updated {
+            cleanup_empty_race_dir(&snapshot);
+            save_race(&snapshot)?;
         }
         Ok(retired)
     }
@@ -983,7 +1271,7 @@ fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut Di
 
 fn shared_coordinator() -> &'static BestOfNCoordinator {
     static COORDINATOR: OnceLock<BestOfNCoordinator> = OnceLock::new();
-    COORDINATOR.get_or_init(BestOfNCoordinator::new)
+    COORDINATOR.get_or_init(BestOfNCoordinator::new_hydrated)
 }
 
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
@@ -1025,6 +1313,7 @@ pub async fn cmd_best_of_n_promote(
     candidate_id: String,
 ) -> Result<BestOfNRaceView, IpcError> {
     crate::commands::off_thread(move || {
+        let _ = shared_coordinator().hydrate_repo(&repo_path);
         let race = shared_coordinator().get_race(&race_id)?;
         let expected_repo = validate_repo(&repo_path)?;
         if Path::new(&race.repo_path) != expected_repo.as_path() {
@@ -1050,7 +1339,7 @@ pub async fn cmd_best_of_n_promote(
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
 /// and returns the updated comparison matrix.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_verify(
     race_id: String,
     candidate_id: String,
@@ -1063,7 +1352,7 @@ pub async fn cmd_best_of_n_verify(
 
 /// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
     crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await
 }
@@ -1311,5 +1600,129 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn persists_races_atomically_and_hydrates_across_coordinator_restart() {
+        let (_dir, root) = init_repo();
+        let coord1 = BestOfNCoordinator::new();
+
+        let race = coord1
+            .create_race(
+                &root.to_string_lossy(),
+                "Restart-safe race",
+                "Ensure race state survives restart",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Claude".into(),
+                        provider: "claude".into(),
+                        model: Some("sonnet".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Codex".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        let persisted_path = resolve_race_path(&root.to_string_lossy(), &race.id).unwrap();
+        assert!(
+            persisted_path.is_file(),
+            "race JSON should be persisted under <git-common-dir>/gitpulse/races/<race_id>.json"
+        );
+
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        git(&c1_wt, &["add", "."]);
+        git(&c1_wt, &["commit", "-qm", "c1 fix"]);
+
+        coord1
+            .record_candidate_run(&race.id, "cand-1", 3_500, 0.03, None)
+            .unwrap();
+        coord1
+            .record_candidate_verification(&race.id, "cand-1", &ci_report(4, 0, 1_200), None)
+            .unwrap();
+        coord1
+            .record_candidate_verification(&race.id, "cand-2", &ci_report(2, 1, 900), None)
+            .unwrap();
+
+        // Simulate app restart with a fresh coordinator instance.
+        let coord2 = BestOfNCoordinator::new();
+        let hydrated_list = coord2.list_races(Some(&root.to_string_lossy()));
+        assert_eq!(hydrated_list.len(), 1);
+        let reloaded = &hydrated_list[0];
+        assert_eq!(reloaded.id, race.id);
+        assert_eq!(reloaded.status, RaceStatus::ReadyForSelection);
+        assert_eq!(reloaded.candidates[0].score.ci_passed, Some(true));
+        assert_eq!(reloaded.candidates[0].metrics.duration_ms, 3_500);
+        assert_eq!(reloaded.candidates[1].score.ci_passed, Some(false));
+
+        let matrix = coord2.comparison_matrix(&race.id).unwrap();
+        assert_eq!(matrix.recommended_winner_id.as_deref(), Some("cand-1"));
+        assert_eq!(matrix.rows[0].candidate_id, "cand-1");
+        assert_eq!(matrix.rows[0].rank, 1);
+        assert_eq!(matrix.rows[0].ci_summary, "4 passed (0 failed)");
+
+        // Cancel on the restarted coordinator and confirm persistence across another restart.
+        coord2.cancel_race(&race.id).unwrap();
+        let coord3 = BestOfNCoordinator::new();
+        let after_cancel = coord3.list_races(Some(&root.to_string_lossy()));
+        assert_eq!(after_cancel.len(), 1);
+        assert_eq!(after_cancel[0].status, RaceStatus::Cancelled);
+        assert!(after_cancel[0]
+            .candidates
+            .iter()
+            .all(|c| c.status == CandidateStatus::Retired));
+    }
+
+    #[test]
+    fn reconciles_missing_worktrees_and_detects_orphaned_race_dirs() {
+        let (_dir, root) = init_repo();
+        let coord1 = BestOfNCoordinator::new();
+
+        let race = coord1
+            .create_race(
+                &root.to_string_lossy(),
+                "Orphan detection",
+                "Reconcile missing worktrees on hydration",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        // Remove cand-1's worktree directory out-of-band and create an orphan dir.
+        let missing_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::remove_dir_all(&missing_wt).unwrap();
+        let orphan_dir = root.join(".gitpulse").join("races").join("race-orphan-999");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+
+        let coord2 = BestOfNCoordinator::new();
+        let hydrated = coord2.list_races(Some(&root.to_string_lossy()));
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].candidates[0].status, CandidateStatus::Retired);
+        assert!(hydrated[0].candidates[0].error.is_some());
+        assert_eq!(
+            hydrated[0].candidates[1].status,
+            CandidateStatus::Provisioned
+        );
+
+        let orphans = coord2
+            .detect_orphaned_race_dirs(&root.to_string_lossy())
+            .unwrap();
+        assert_eq!(orphans, vec![orphan_dir]);
     }
 }
