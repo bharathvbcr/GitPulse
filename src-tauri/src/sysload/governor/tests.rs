@@ -867,58 +867,68 @@ fn launch(report: &GovernorReport, sessions: u32, token: &mut bool) -> Result<Ad
 }
 
 #[test]
-fn the_session_caps_default_to_36_48_and_24() {
+fn the_session_caps_default_to_96_128_and_48() {
     let caps = HostLoadSessions::default();
     assert_eq!(
         (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
-        (36, 48, 24)
+        (96, 128, 48)
     );
 }
 
 #[test]
-fn thirty_six_sessions_warn_and_forty_eight_refuse_a_new_launch() {
+fn fifty_and_hundred_sessions_admit_under_normal_load_while_128_refuses() {
     let report = clear_report();
     let mut none = false;
-    let below = launch(&report, 35, &mut none).unwrap();
+    let at_50 = launch(&report, 50, &mut none).unwrap();
+    assert_eq!(at_50.warning, None);
+    let below = launch(&report, 95, &mut none).unwrap();
     assert_eq!(below.warning, None);
-    let warned = launch(&report, 36, &mut none).unwrap();
+    let warned = launch(&report, 96, &mut none).unwrap();
     assert!(
         warned
             .warning
             .as_deref()
-            .is_some_and(|w| w.contains("36 live agent sessions")),
+            .is_some_and(|w| w.contains("96 live agent sessions")),
         "{warned:?}"
     );
-    assert!(launch(&report, 47, &mut none).is_ok());
+    let at_100 = launch(&report, 100, &mut none).unwrap();
+    assert!(
+        at_100
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("100 live agent sessions")),
+        "{at_100:?}"
+    );
+    assert!(launch(&report, 127, &mut none).is_ok());
 
-    let refused = launch(&report, 48, &mut none).unwrap_err();
+    let refused = launch(&report, 128, &mut none).unwrap_err();
     assert_eq!(refused.verdict.reason, Reason::SessionCap);
     assert!(!refused.verdict.admit);
     let message = refused.message();
-    assert!(message.contains("48 live agent sessions"), "{message}");
-    assert!(message.contains("limit of 48"), "{message}");
+    assert!(message.contains("128 live agent sessions"), "{message}");
+    assert!(message.contains("limit of 128"), "{message}");
     assert!(message.contains("Admit anyway"), "{message}");
 }
 
 #[test]
-fn more_than_24_sessions_are_refused_once_memory_is_elevated() {
+fn more_than_48_sessions_are_refused_once_memory_is_elevated() {
     let elevated = elevated_report();
     let mut none = false;
-    assert!(launch(&elevated, 24, &mut none).is_ok());
-    let refused = launch(&elevated, 25, &mut none).unwrap_err();
+    assert!(launch(&elevated, 48, &mut none).is_ok());
+    let refused = launch(&elevated, 49, &mut none).unwrap_err();
     let message = refused.message();
-    assert!(message.contains("25 live agent sessions"), "{message}");
-    assert!(message.contains("above 24"), "{message}");
+    assert!(message.contains("49 live agent sessions"), "{message}");
+    assert!(message.contains("above 48"), "{message}");
     assert!(message.contains("memory"), "{message}");
-    // The same 25 on a healthy host are not refused.
-    assert!(launch(&clear_report(), 25, &mut none).is_ok());
+    // The same 49 on a healthy host are not refused.
+    assert!(launch(&clear_report(), 49, &mut none).is_ok());
 }
 
 #[test]
 fn a_persons_session_override_admits_exactly_one_launch() {
     let report = clear_report();
     let mut token = true;
-    let first = launch(&report, 50, &mut token).unwrap();
+    let first = launch(&report, 130, &mut token).unwrap();
     assert!(first.overridden);
     assert!(
         first
@@ -929,7 +939,7 @@ fn a_persons_session_override_admits_exactly_one_launch() {
     );
     assert!(!token, "the override was consumed");
     assert!(
-        launch(&report, 50, &mut token).is_err(),
+        launch(&report, 130, &mut token).is_err(),
         "the next launch is refused again"
     );
 }
@@ -1098,7 +1108,7 @@ fn the_session_override_does_not_admit_what_pressure_refuses_and_pressure_overri
     let report = governor.report(t);
     assert!(report.override_remaining_s.is_some());
     let mut none = false;
-    assert!(launch(&report, 60, &mut none).is_err());
+    assert!(launch(&report, 140, &mut none).is_err());
 }
 
 #[test]
@@ -1144,25 +1154,41 @@ fn a_dead_sensor_still_admits_and_the_session_cap_still_applies() {
         "fail open on the sensor, as before"
     );
     assert!(
-        launch(&report, 48, &mut none).is_err(),
+        launch(&report, 128, &mut none).is_err(),
         "the count is read by the process scan, not the sensor"
     );
     assert!(
-        launch(&report, 30, &mut none).is_ok(),
+        launch(&report, 60, &mut none).is_ok(),
         "no memory reading, so no memory-tier rule"
     );
 }
 
 #[test]
 fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
-    let caps = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 60}));
+    let caps = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 160}));
     assert_eq!(
         (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
-        (36, 60, 24)
+        (96, 160, 48)
     );
     let bad = HostLoadSessions::from_stored(serde_json::json!({"warn_at": "many", "refuse_at": 0}));
     assert_eq!(bad, HostLoadSessions::default());
     let crossed =
-        HostLoadSessions::from_stored(serde_json::json!({"warn_at": 90, "refuse_at": 40}));
+        HostLoadSessions::from_stored(serde_json::json!({"warn_at": 190, "refuse_at": 40}));
     assert!(crossed.warn_at <= crossed.refuse_at, "{crossed:?}");
+    // Custom lower caps enforce stricter limits for smaller laptops.
+    let small_laptop = HostLoadSessions::from_stored(serde_json::json!({
+        "warn_at": 16,
+        "refuse_at": 24,
+        "elevated_refuse_above": 12
+    }));
+    let report = clear_report();
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &report,
+        &SessionReading::Count(24),
+        &small_laptop,
+        &mut |_, _| false,
+    )
+    .is_err());
 }

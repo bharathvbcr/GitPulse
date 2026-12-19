@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-/// Maximum concurrency cap accepted for a Campaign DAG.
-pub const MAX_CAMPAIGN_CONCURRENCY: usize = 64;
+/// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
+pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
 
 /// Execution role of a node in a Campaign DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -182,10 +182,8 @@ impl std::fmt::Display for CampaignDagError {
                 )
             }
             Self::InvalidConcurrency(max) => {
-                write!(
-                    f,
-                    "invalid max_concurrency {max} (expected 1..={MAX_CAMPAIGN_CONCURRENCY})"
-                )
+                let cap = crate::tool_config::fleet_limits().max_campaign_concurrency;
+                write!(f, "invalid max_concurrency {max} (expected 1..={cap})")
             }
             Self::UnknownNode(id) => write!(f, "unknown campaign node: {id}"),
             Self::NodeNotReady { node_id, reason } => {
@@ -234,7 +232,8 @@ impl CampaignDag {
         if !validate_identifier(&self.id) {
             return Err(CampaignDagError::InvalidCampaignId(self.id.clone()));
         }
-        if self.max_concurrency == 0 || self.max_concurrency > MAX_CAMPAIGN_CONCURRENCY {
+        let max_concurrency = crate::tool_config::fleet_limits().max_campaign_concurrency;
+        if self.max_concurrency == 0 || self.max_concurrency > max_concurrency {
             return Err(CampaignDagError::InvalidConcurrency(self.max_concurrency));
         }
         validate_revision_oid(&self.base_oid)?;

@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -339,6 +340,7 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -432,6 +434,8 @@ pub fn run() {
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
             crate::ledger::set_app_handle(app.handle().clone());
+            // Long-lived GUI process: enable per-repo async WAL write batching.
+            crate::ledger::enable_write_batching();
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -652,6 +656,26 @@ pub fn run() {
                 let argv: Vec<String> = std::env::args().collect();
                 if let Some(path) = desktop::repository_arg(&argv) {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
+                }
+            }
+            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
+            // preserving user config checksums and keychain inventory for handoff to the
+            // Developer ID signed unified Waylode release.
+            match desktop::bridge_migration::run_bridge_handoff_default() {
+                Ok(receipt) => {
+                    log::info!(
+                        target: "setup",
+                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
+                        receipt.source_signing_mode,
+                        receipt.config_checksums.len(),
+                        receipt.keychain_services.len()
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "setup",
+                        "bridge migration receipt skipped: {error}"
+                    );
                 }
             }
             // Last, so a request another launch sent while this one started is
@@ -981,6 +1005,7 @@ pub fn run() {
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
+            cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
             cmd_bind_worktree_task,

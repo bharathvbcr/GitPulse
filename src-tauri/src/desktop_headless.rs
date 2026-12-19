@@ -14,6 +14,8 @@
 pub mod actions;
 #[path = "desktop/awake/mod.rs"]
 pub mod awake;
+#[path = "desktop/bridge_migration.rs"]
+pub mod bridge_migration;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
 #[cfg(unix)]
