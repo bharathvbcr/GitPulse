@@ -8,7 +8,7 @@
  * the text to the two ways it can leave the machine — the browser URL and
  * `gh` — each only after an explicit click.
  */
-import { REPOSITORY_URL } from "../updates/updateCheck";
+import { REPOSITORY_URL } from "../updates/repoUrl";
 import { redactDiagnosticText } from "./diagnostics";
 import { scrubHomeDir } from "./logReport";
 

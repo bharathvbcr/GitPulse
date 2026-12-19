@@ -39,9 +39,11 @@ import {
   type ResourceProfile,
 } from "./hostLoadStore";
 
+let tauri = true;
+
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("../platform", () => ({ isTauri: () => true }));
+vi.mock("../platform", () => ({ isTauri: () => tauri }));
 
 const calmGovernor: HostLoadStatus["governor"] = {
   verdict: {
@@ -110,9 +112,15 @@ function status(over: Partial<HostLoadStatus> = {}): HostLoadStatus {
 }
 
 beforeEach(() => {
+  tauri = true;
+  delete (globalThis as unknown as { window?: unknown }).window;
   vi.mocked(invoke).mockReset();
   vi.mocked(listen).mockClear();
   resetHostLoadForTests();
+});
+
+afterEach(() => {
+  delete (globalThis as unknown as { window?: unknown }).window;
 });
 
 describe("hostLoadStore", () => {
@@ -909,6 +917,68 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("GPUI bridge event routing", () => {
+    it("delivers host-load-pulse events through __WAYLODE_GPUI_BRIDGE__ when isTauri() is false", async () => {
+      tauri = false;
+      let emitPulse: (env: { event: string; payload: HostLoadPulse }) => void = () => {};
+      const bridgeUnlisten = vi.fn();
+      const bridgeListen = vi.fn(
+        async (event: string, handler: (env: { event: string; payload: HostLoadPulse }) => void) => {
+          if (event === HOST_LOAD_PULSE_EVENT) emitPulse = handler;
+          return bridgeUnlisten;
+        },
+      );
+      (globalThis as unknown as { window?: Record<string, unknown> }).window = {
+        __WAYLODE_GPUI_BRIDGE__: {
+          version: "stage2-v1",
+          commands: [],
+          events: [HOST_LOAD_PULSE_EVENT],
+          supportsCommand: () => false,
+          supportsEvent: (ev: string) => ev === HOST_LOAD_PULSE_EVENT,
+          dispatch: vi.fn(),
+          listen: bridgeListen,
+        },
+      };
+
+      startHostLoad();
+      expect(bridgeListen).toHaveBeenCalledWith(HOST_LOAD_PULSE_EVENT, expect.any(Function));
+      expect(listen).not.toHaveBeenCalled();
+
+      emitPulse({
+        event: HOST_LOAD_PULSE_EVENT,
+        payload: {
+          state: "fresh",
+          pressure: "warn",
+          level: "warn",
+          age_ms: 15,
+          enabled: true,
+          compressor_thrash: false,
+          role: "writer",
+          governor: calmPulse,
+        },
+      });
+
+      expect(get(hostPressure)).toBe("warn");
+      expect(get(hostLoadPulse)?.pressure).toBe("warn");
+      expect(get(hostLoadHistory)).toHaveLength(1);
+    });
+
+    it("falls back to Tauri listen when __WAYLODE_GPUI_BRIDGE__ is absent", () => {
+      tauri = true;
+      vi.mocked(invoke).mockResolvedValue(status() as never);
+
+      startHostLoad();
+      expect(listen).toHaveBeenCalledWith(HOST_LOAD_PULSE_EVENT, expect.any(Function));
+    });
+
+    it("does nothing when neither Tauri nor GPUI shell is active", () => {
+      tauri = false;
+      startHostLoad();
+      expect(listen).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalled();
     });
   });
 });

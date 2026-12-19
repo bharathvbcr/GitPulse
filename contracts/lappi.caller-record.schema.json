@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.dev/protocols/lappi/caller-record.schema.json",
+  "title": "Lappi Held-Out Caller Record v1",
+  "description": "Canonical held-out JSONL caller-record store contract shared by DevCouncil (Go) and GitPulse (Rust).",
+  "x-lappi-caller-record": {
+    "record": "lappi.caller_record",
+    "record_version": 1,
+    "admission": "not_admitted",
+    "store_relative_to_home": "Library/Application Support/Lappi/heldout/caller-records",
+    "held_out_markers": ["heldout", "held_out", "held-out"],
+    "max_record_bytes": 65536,
+    "max_day_file_bytes": 33554432,
+    "max_store_bytes": 268435456
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/decision_record" },
+    { "$ref": "#/$defs/outcome_record" }
+  ],
+  "$defs": {
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "model_answered",
+        "model_abstained",
+        "request_refused",
+        "backend_failed",
+        "unavailable",
+        "not_asked"
+      ]
+    },
+    "lappi_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asked", "task", "reading", "kind", "backend", "slots", "latency_ms"],
+      "properties": {
+        "asked": { "type": "boolean" },
+        "task": { "type": ["string", "null"] },
+        "reading": { "$ref": "#/$defs/outcome" },
+        "kind": { "type": ["string", "null"] },
+        "backend": { "type": ["string", "null"] },
+        "slots": { "type": ["object", "null"] },
+        "latency_ms": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "redaction_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy", "fields_redacted"],
+      "properties": {
+        "policy": { "type": "string", "minLength": 1 },
+        "fields_redacted": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "decision_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "record_version",
+        "kind",
+        "record_id",
+        "app",
+        "app_version",
+        "decision_point",
+        "created_at",
+        "admission",
+        "facts",
+        "app_choice",
+        "lappi",
+        "redaction"
+      ],
+      "properties": {
+        "record": { "type": "string", "const": "lappi.caller_record" },
+        "record_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "decision" },
+        "record_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "app": { "type": "string", "minLength": 1 },
+        "app_version": { "type": "string", "minLength": 1 },
+        "decision_point": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "admission": { "type": "string", "const": "not_admitted" },
+        "facts": { "type": "object" },
+        "app_choice": { "type": "object" },
+        "lappi": { "$ref": "#/$defs/lappi_block" },
+        "redaction": { "$ref": "#/$defs/redaction_block" }
+      }
+    },
+    "outcome_record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "record_version",
+        "kind",
+        "record_id",
+        "app",
+        "app_version",
+        "decision_point",
+        "created_at",
+        "admission",
+        "observed",
+        "redaction"
+      ],
+      "properties": {
+        "record": { "type": "string", "const": "lappi.caller_record" },
+        "record_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "outcome" },
+        "record_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "app": { "type": "string", "minLength": 1 },
+        "app_version": { "type": "string", "minLength": 1 },
+        "decision_point": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "admission": { "type": "string", "const": "not_admitted" },
+        "observed": { "type": "object" },
+        "redaction": { "$ref": "#/$defs/redaction_block" }
+      }
+    }
+  }
+}

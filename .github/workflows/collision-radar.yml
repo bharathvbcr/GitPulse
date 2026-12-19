@@ -1,0 +1,158 @@
+name: Collision Radar PR Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      fail-on:
+        description: Comma-separated radar layers to fail on (claim, semantic, odb, all)
+        required: false
+        type: string
+        default: odb
+      fail-on-incomplete:
+        description: Fail with exit 3 if the radar scan is truncated or has scan errors
+        required: false
+        type: boolean
+        default: false
+      check-name:
+        description: GitHub check run / commit status name
+        required: false
+        type: string
+        default: waylode/collision-radar
+
+# Minimal workflow-level permissions: read-only by default.
+# Only the `collision-radar` job elevates to `checks: write` and `statuses: write`
+# so it can publish the `waylode/collision-radar` result on the PR head commit.
+permissions:
+  contents: read
+
+concurrency:
+  group: collision-radar-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  collision-radar:
+    name: Waylode Collision Radar
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Minimal token permissions required to publish PR collision checks:
+    # - contents: read (checkout repository)
+    # - checks: write (POST /repos/{owner}/{repo}/check-runs)
+    # - statuses: write (fallback POST /repos/{owner}/{repo}/statuses/{sha})
+    permissions:
+      contents: read
+      checks: write
+      statuses: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Build waylode-worktree
+        run: cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
+
+      - name: Run Collision Radar and Publish PR Check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAIL_ON: ${{ inputs.fail-on || 'odb' }}
+          FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete || false }}
+          CHECK_NAME: ${{ inputs.check-name || 'waylode/collision-radar' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Run waylode-worktree radar locally on the checked-out repository.
+          args=(--json radar --repo "$PWD" --fail-on "$FAIL_ON")
+          if [ -n "$HEAD_BRANCH" ]; then
+            args+=(--branch "$HEAD_BRANCH")
+          fi
+          if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
+            args+=(--fail-on-incomplete)
+          fi
+
+          radar_code=0
+          ./crates/waylode-worktree/target/debug/waylode-worktree "${args[@]}" > radar-report.json 2> radar-stderr.log || radar_code=$?
+
+          case "$radar_code" in
+            0)
+              conclusion="success"
+              status_state="success"
+              title="Collision radar clean"
+              summary="No collisions detected in requested layer(s): ${FAIL_ON}."
+              ;;
+            10)
+              conclusion="failure"
+              status_state="failure"
+              title="Collision radar detected active conflicts"
+              summary="$(cat radar-stderr.log || echo 'Collision detected by waylode-worktree radar.')"
+              ;;
+            3)
+              if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
+                conclusion="failure"
+                status_state="failure"
+              else
+                conclusion="neutral"
+                status_state="error"
+              fi
+              title="Collision radar scan incomplete"
+              summary="$(cat radar-stderr.log || echo 'Radar scan was truncated or had scan errors.')"
+              ;;
+            *)
+              conclusion="failure"
+              status_state="error"
+              title="Collision radar failed to run"
+              summary="$(cat radar-stderr.log || echo "waylode-worktree radar exited $radar_code.")"
+              ;;
+          esac
+
+          # Publish check run (requires checks: write; falls back to commit status on fork/restricted tokens).
+          payload=$(jq -n \
+            --arg name "$CHECK_NAME" \
+            --arg head_sha "$HEAD_SHA" \
+            --arg conclusion "$conclusion" \
+            --arg title "$title" \
+            --arg summary "$summary" \
+            '{
+              name: $name,
+              head_sha: $head_sha,
+              status: "completed",
+              conclusion: $conclusion,
+              output: {
+                title: $title,
+                summary: $summary
+              }
+            }')
+
+          if ! printf '%s' "$payload" | gh api --method POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "repos/${REPO_SLUG}/check-runs" --input - >/dev/null 2>&1; then
+            desc="${summary:0:140}"
+            jq -n \
+              --arg context "$CHECK_NAME" \
+              --arg state "$status_state" \
+              --arg description "$desc" \
+              '{context: $context, state: $state, description: $description}' \
+              | gh api --method POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "repos/${REPO_SLUG}/statuses/${HEAD_SHA}" --input - >/dev/null || true
+          fi
+
+          exit "$radar_code"

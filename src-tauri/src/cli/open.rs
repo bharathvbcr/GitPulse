@@ -72,7 +72,7 @@ pub fn run(raw_path: &str) -> i32 {
     let target_str = target.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]
-    if let Some(dir) = crate::tool_config::default_config_dir() {
+    if let Some(dir) = crate::path_layout::runtime_dir() {
         use crate::desktop::instance::{claim, Claim, Request, CLAIM_DEADLINE};
         if let Claim::Secondary(owner) = claim(&dir, CLAIM_DEADLINE) {
             let pid = owner.owner_pid();

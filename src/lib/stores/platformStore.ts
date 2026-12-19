@@ -76,6 +76,12 @@ export const hostPlatform: Readable<HostProfile> = readable(current, (set) => {
   return () => subscribers.delete(set);
 });
 
+/** Seeds the resolved host platform from a pre-fetched `cmd_boot_snapshot` payload. */
+export function seedHostPlatform(raw: unknown): void {
+  publish(parseHostPlatform(raw));
+  loaded = true;
+}
+
 /** Synchronous read for non-reactive call sites. */
 export function hostPlatformNow(): HostProfile {
   return current;

@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+/**
+ * Rung 3 sidecar compatibility smoke check.
+ *
+ * Verifies the two failure modes that break clean-machine Rung 3 source
+ * installs:
+ * 1. `Manvi/manvi/go.mod` containing local `replace` directives (Go module
+ *    mode unconditionally refuses `go install pkg@version` when the target
+ *    module declares `replace` directives).
+ * 2. Pinned `devmap` / DevCouncil schema drift against Waylode's vendored
+ *    store schema (`CURRENT_SCHEMA_VERSION`, currently 45) and workbench
+ *    schema (`WORKBENCH_SCHEMA`, currently 19).
+ *
+ * Exit: 0 all requested checks passed · 1 compatibility failure · 2 usage error.
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { readCliSchema, readVendoredSchema } from "./check-vendor-schema.mjs";
+import { formatUsage, wantsHelp } from "./usage.mjs";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WORKBENCH_MOD_RS = path.join(
+  REPO,
+  "src-tauri",
+  "vendored",
+  "dc-store",
+  "src",
+  "workbench",
+  "mod.rs",
+);
+
+function usage() {
+  return formatUsage({
+    name: "check-sidecar-smoke",
+    summary: "Verify pinned Manvi go.mod has no replace directives and devmap/DevCouncil schemas match vendored store and workbench schemas.",
+    flags: [
+      { flag: "--manvi-go-mod <path>", description: "Path to pinned Manvi manvi/go.mod to scan for replace directives" },
+      { flag: "--devmap-bin <bin>", description: "Path or name of devmap binary to probe (default: devmap)" },
+      { flag: "--allow-missing-devmap", description: "Skip the live devmap CLI probe when devmap is not installed" },
+      { flag: "--schema-manifest <path>", description: "Path to DevCouncil protocols/schema-versions/v1.json at DEVMAP_REV" },
+      { flag: "--dcstore-bin <bin>", description: "Optional dcstore binary whose --version workbench_schema must match vendored WORKBENCH_SCHEMA" },
+      { flag: "--json", description: "Machine-readable JSON output" },
+      { flag: "--help, -h", description: "Show this message" },
+    ],
+    exits: "0 pass · 1 compatibility failure · 2 usage / unreadable local manifest",
+  });
+}
+
+/**
+ * Reads `WORKBENCH_SCHEMA` from the vendored `dc-store` crate so this script
+ * never hardcodes a schema number that drifts on re-vendor.
+ */
+export function readVendoredWorkbenchSchema() {
+  if (!existsSync(WORKBENCH_MOD_RS)) {
+    throw new Error(`missing ${WORKBENCH_MOD_RS}; run bun run vendor`);
+  }
+  const text = readFileSync(WORKBENCH_MOD_RS, "utf8");
+  const match = /pub const WORKBENCH_SCHEMA:\s*i64\s*=\s*(\d+)/.exec(text);
+  if (!match) {
+    throw new Error(`WORKBENCH_SCHEMA not found in ${WORKBENCH_MOD_RS}`);
+  }
+  return Number(match[1]);
+}
+
+/**
+ * Detects any `replace` directives (single-line or block) in a `go.mod` file,
+ * ignoring `//` comments.
+ *
+ * Go module mode rejects `go install module/cmd@rev` whenever the target
+ * `go.mod` contains any `replace` directive.
+ *
+ * @param {string} goModText
+ * @returns {{ line: number, directive: string }[]}
+ */
+export function goModReplaceDirectives(goModText) {
+  const hits = [];
+  const lines = goModText.split(/\r?\n/);
+  let inReplaceBlock = false;
+  for (let i = 0; i < lines.length; i++) {
+    const lineNumber = i + 1;
+    const raw = lines[i];
+    const commentIdx = raw.indexOf("//");
+    const code = (commentIdx === -1 ? raw : raw.slice(0, commentIdx)).trim();
+    if (!code) continue;
+
+    if (inReplaceBlock) {
+      if (code === ")" || code.startsWith(")")) {
+        inReplaceBlock = false;
+        continue;
+      }
+      hits.push({ line: lineNumber, directive: code });
+      continue;
+    }
+
+    if (/^replace\s*\(\s*$/.test(code)) {
+      inReplaceBlock = true;
+      continue;
+    }
+
+    if (/^replace\s*\(/.test(code)) {
+      // Single-line `replace ( a => b )` or `replace ( a => b`
+      const inside = code.replace(/^replace\s*\(/, "").replace(/\)\s*$/, "").trim();
+      if (inside) {
+        hits.push({ line: lineNumber, directive: inside });
+      }
+      if (!code.includes(")")) {
+        inReplaceBlock = true;
+      }
+      continue;
+    }
+
+    if (/^replace(?:\s+|$)/.test(code)) {
+      hits.push({ line: lineNumber, directive: code });
+    }
+  }
+  return hits;
+}
+
+/**
+ * Verifies a `DevCouncil/protocols/schema-versions/v1.json` manifest against
+ * Waylode's vendored store and workbench schema constants.
+ *
+ * @param {string} manifestPath
+ * @param {number} expectedStore
+ * @param {number} expectedWorkbench
+ */
+export function checkSchemaManifest(manifestPath, expectedStore, expectedWorkbench) {
+  if (!existsSync(manifestPath)) {
+    return {
+      ok: false,
+      path: manifestPath,
+      expectedStore,
+      expectedWorkbench,
+      errors: [`schema manifest not found: ${manifestPath}`],
+    };
+  }
+  /** @type {any} */
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    return {
+      ok: false,
+      path: manifestPath,
+      expectedStore,
+      expectedWorkbench,
+      errors: [`could not parse ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+  const store = doc?.devmap_store?.current_schema_version;
+  const workbench = doc?.dc_store?.workbench_schema;
+  const errors = [];
+  if (store !== expectedStore) {
+    errors.push(`schema manifest devmap_store.current_schema_version=${store} != vendored ${expectedStore}`);
+  }
+  if (workbench !== expectedWorkbench) {
+    errors.push(`schema manifest dc_store.workbench_schema=${workbench} != vendored ${expectedWorkbench}`);
+  }
+  return {
+    ok: errors.length === 0,
+    path: manifestPath,
+    store,
+    workbench,
+    expectedStore,
+    expectedWorkbench,
+    errors,
+  };
+}
+
+/**
+ * Probes `dcstore --version` for its reported `workbench_schema`.
+ *
+ * @param {string} [bin]
+ */
+export function readDcstoreWorkbenchSchema(bin = "dcstore") {
+  const out = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
+  if (out.error || out.status !== 0) {
+    return {
+      available: false,
+      reason: out.stderr?.trim() || out.error?.message || `${bin} --version failed`,
+    };
+  }
+  try {
+    const parsed = JSON.parse((out.stdout || "").trim().split("\n").pop() || "");
+    if (typeof parsed?.workbench_schema === "number") {
+      return { available: true, workbench: parsed.workbench_schema };
+    }
+    return { available: false, reason: `${bin} --version did not report numeric workbench_schema` };
+  } catch {
+    return { available: false, reason: `${bin} --version output was not JSON` };
+  }
+}
+
+/** @param {string[]} argv */
+export function main(argv = process.argv.slice(2)) {
+  if (wantsHelp(argv)) {
+    console.log(usage());
+    return 0;
+  }
+
+  let manviGoMod = null;
+  let devmapBin = "devmap";
+  let allowMissingDevmap = false;
+  let schemaManifest = null;
+  let dcstoreBin = null;
+  let asJson = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--manvi-go-mod") {
+      manviGoMod = argv[++i] ?? null;
+      if (!manviGoMod) {
+        console.error("FAIL: --manvi-go-mod requires a path");
+        return 2;
+      }
+    } else if (arg === "--devmap-bin") {
+      devmapBin = argv[++i] ?? "";
+      if (!devmapBin) {
+        console.error("FAIL: --devmap-bin requires a binary path or name");
+        return 2;
+      }
+    } else if (arg === "--allow-missing-devmap") {
+      allowMissingDevmap = true;
+    } else if (arg === "--schema-manifest") {
+      schemaManifest = argv[++i] ?? null;
+      if (!schemaManifest) {
+        console.error("FAIL: --schema-manifest requires a path");
+        return 2;
+      }
+    } else if (arg === "--dcstore-bin") {
+      dcstoreBin = argv[++i] ?? null;
+      if (!dcstoreBin) {
+        console.error("FAIL: --dcstore-bin requires a binary path or name");
+        return 2;
+      }
+    } else if (arg === "--json") {
+      asJson = true;
+    } else {
+      console.error(`FAIL: unknown option ${JSON.stringify(arg)}\n`);
+      console.error(usage());
+      return 2;
+    }
+  }
+
+  let vendoredStore;
+  let vendoredWorkbench;
+  try {
+    vendoredStore = readVendoredSchema();
+    vendoredWorkbench = readVendoredWorkbenchSchema();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (asJson) console.log(JSON.stringify({ ok: false, error: msg }));
+    else console.error(`FAIL: ${msg}`);
+    return 2;
+  }
+
+  const failures = [];
+  /** @type {Record<string, unknown>} */
+  const report = {
+    ok: true,
+    vendored: {
+      store: vendoredStore,
+      workbench: vendoredWorkbench,
+    },
+  };
+
+  if (manviGoMod !== null) {
+    if (!existsSync(manviGoMod)) {
+      const msg = `manvi/go.mod not found at ${manviGoMod}`;
+      failures.push(msg);
+      report.manviGoMod = { ok: false, path: manviGoMod, error: msg };
+    } else {
+      const text = readFileSync(manviGoMod, "utf8");
+      const replaces = goModReplaceDirectives(text);
+      const ok = replaces.length === 0;
+      if (!ok) {
+        failures.push(
+          `${manviGoMod} contains ${replaces.length} local replace directive(s) that break Rung 3 \`go install\`: ${replaces.map((r) => `L${r.line}: ${r.directive}`).join("; ")}`,
+        );
+      }
+      report.manviGoMod = { ok, path: manviGoMod, replaceDirectives: replaces };
+    }
+  }
+
+  const cli = readCliSchema(devmapBin);
+  if (!cli.available) {
+    if (allowMissingDevmap) {
+      report.devmap = { ok: true, skipped: true, reason: cli.reason };
+    } else {
+      failures.push(`devmap CLI unavailable (${cli.reason})`);
+      report.devmap = { ok: false, available: false, reason: cli.reason };
+    }
+  } else {
+    const ok = cli.expected === vendoredStore;
+    if (!ok) {
+      failures.push(`devmap store schema ${cli.expected} != vendored ${vendoredStore} (${cli.versionLine})`);
+    }
+    report.devmap = { ok, expected: cli.expected, vendored: vendoredStore, versionLine: cli.versionLine };
+  }
+
+  if (schemaManifest !== null) {
+    const manifestResult = checkSchemaManifest(schemaManifest, vendoredStore, vendoredWorkbench);
+    if (!manifestResult.ok) {
+      failures.push(...manifestResult.errors);
+    }
+    report.schemaManifest = manifestResult;
+  }
+
+  if (dcstoreBin !== null) {
+    const dcstore = readDcstoreWorkbenchSchema(dcstoreBin);
+    if (!dcstore.available) {
+      failures.push(`dcstore unavailable (${dcstore.reason})`);
+      report.dcstore = { ok: false, available: false, reason: dcstore.reason };
+    } else {
+      const ok = dcstore.workbench === vendoredWorkbench;
+      if (!ok) {
+        failures.push(`dcstore workbench_schema ${dcstore.workbench} != vendored ${vendoredWorkbench}`);
+      }
+      report.dcstore = { ok, workbench: dcstore.workbench, vendored: vendoredWorkbench };
+    }
+  }
+
+  report.ok = failures.length === 0;
+  report.failures = failures;
+
+  if (asJson) {
+    console.log(JSON.stringify(report));
+  } else if (report.ok) {
+    console.log(
+      `OK: sidecar smoke check passed (vendored store=${vendoredStore}, workbench=${vendoredWorkbench})`,
+    );
+  } else {
+    for (const f of failures) {
+      console.error(`FAIL: ${f}`);
+    }
+  }
+  return report.ok ? 0 : 1;
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("check-sidecar-smoke.mjs")) {
+  process.exitCode = main();
+}

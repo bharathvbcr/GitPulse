@@ -1,0 +1,186 @@
+/**
+ * Post-first-paint boot wiring, loaded dynamically from `App.svelte`
+ * (matching `src/lib/mods/boot.ts`) so idle shedding, resource-budget
+ * binding, release checks, GitHub alert polling, and window geometry
+ * persistence stay out of the startup entry chunk.
+ */
+import { get } from "svelte/store";
+import { diagnostics } from "../diagnostics/diagnostics";
+import { openExternal } from "../desktop/openExternal";
+import { installWindowStatePersistence } from "../desktop/windowState";
+import { sectionDisabled } from "../features/clamp";
+import { featureStore } from "../features/featureStore";
+import { loadGithubAlerts, maybeNotifyGithubAlerts } from "../health/githubAlerts";
+import { isTauri } from "../platform";
+import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+import { startIdleShedder, stopIdleShedder } from "../runtime/idleShedderWiring";
+import { interfaceStore } from "../stores/interfaceStore";
+import { repoStore } from "../stores/repoStore";
+import { startResourceBudgets } from "../stores/resourceBudgetWiring";
+import { toastStore } from "../stores/toastStore";
+import { formatError } from "../ui/formatError";
+import {
+  checkForAppUpdate,
+  createRecheckGate,
+  describeUpdateCheck,
+  maybeNotifyUpdate,
+} from "../updates/updateCheck";
+
+export interface PostMountBootOptions {
+  track: (dispose: () => void) => void;
+  isDisposed: () => boolean;
+  hasOpenModal: () => boolean;
+  onFlushBeforeHibernate: () => void;
+}
+
+export function startPostMountBoot(options: PostMountBootOptions): void {
+  const { track, isDisposed, hasOpenModal, onFlushBeforeHibernate } = options;
+  if (isDisposed()) return;
+
+  startResourceBudgets();
+
+  startIdleShedder({
+    hasOpenModal,
+    onFlushBeforeHibernate,
+  });
+  track(() => stopIdleShedder());
+
+  // Window geometry is remembered like everything else about a session.
+  // Detached from runBootSequence: a slow monitor enumeration must not delay
+  // the workspace restoring, and a refusal here is never fatal.
+  void installWindowStatePersistence(isTauri()).then(
+    (dispose) => track(dispose),
+    (error) => diagnostics.warn("boot:window-state", error),
+  );
+
+  // Opt-in GitHub security alert scan. Preference off means no request at all.
+  // The scan belongs to Insights -> Health, so it also needs that section on
+  // (Settings -> Features). It waits for Rust's answer so a stale last-known
+  // copy cannot start a request the user turned off.
+  if (!get(featureStore).loaded) {
+    void featureStore.load();
+  }
+  const githubScanWanted = () => {
+    const features = get(featureStore);
+    return (
+      get(interfaceStore).autoScanGithubAlerts &&
+      (features.loaded || features.error !== null) &&
+      !sectionDisabled("insights", "health", features.disabled)
+    );
+  };
+  let githubScanPath = "";
+  const notifiedGithub = new Map<string, string>();
+  const scanGithubAlerts = (path: string) => {
+    void maybeNotifyGithubAlerts({
+      repoPath: path,
+      enabled: githubScanWanted(),
+      load: loadGithubAlerts,
+      notified: notifiedGithub,
+      notify: (_snapshot, message) => {
+        toastStore.warning(
+          message,
+          {
+            label: "Open Health",
+            onClick: () => repoStore.setActiveTab("insights", "health"),
+          },
+          12_000,
+        );
+      },
+      onError: (message) => diagnostics.warn("github-alerts:check", message),
+    });
+  };
+  track(
+    repoStore.subscribe((state) => {
+      const path = state.currentPath;
+      if (!path || path === githubScanPath) return;
+      githubScanPath = path;
+      scanGithubAlerts(path);
+    }),
+  );
+  let githubAlertsEnabled = githubScanWanted();
+  const reconsiderGithubScan = () => {
+    const enabled = githubScanWanted();
+    const turnedOn = enabled && !githubAlertsEnabled;
+    githubAlertsEnabled = enabled;
+    if (!turnedOn) return;
+    const path = get(repoStore).currentPath;
+    if (path) scanGithubAlerts(path);
+  };
+  track(interfaceStore.subscribe(reconsiderGithubScan));
+  track(featureStore.subscribe(reconsiderGithubScan));
+
+  // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
+  // the preference is off, so the default build never contacts the network
+  // about itself.
+  const runBackgroundUpdateCheck = (bypassThrottle = false) => {
+    if (isDisposed()) return;
+    const prefs = get(interfaceStore);
+    const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
+    const stillValid = () => {
+      if (isDisposed()) return false;
+      const current = get(interfaceStore);
+      const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
+      return current.checkForUpdates && currentChannel === expectedChannel;
+    };
+    void maybeNotifyUpdate({
+      prefs: {
+        checkForUpdates: prefs.checkForUpdates,
+        lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
+        dismissedUpdateVersion: prefs.dismissedUpdateVersion,
+      },
+      now: Date.now(),
+      check: () => checkForAppUpdate(),
+      markChecked: (at) => {
+        if (stillValid()) interfaceStore.markUpdateChecked(at);
+      },
+      notify: (result) => {
+        if (!stillValid()) return;
+        toastStore.action(
+          describeUpdateCheck(result).message,
+          "View release",
+          async () => {
+            try {
+              await openExternal(result.releaseUrl);
+              if (!isDisposed()) {
+                interfaceStore.dismissUpdateVersion(result.latestVersion);
+              }
+            } catch (err) {
+              diagnostics.warn("update:open", err);
+              toastStore.error(`Couldn't open release page. ${formatError(err)}`);
+              return false;
+            }
+          },
+          12000,
+        );
+      },
+      onError: (message) => {
+        if (!isDisposed()) diagnostics.warn("update:check", message);
+      },
+    });
+  };
+
+  runBackgroundUpdateCheck();
+
+  let prevCheckForUpdates = get(interfaceStore).checkForUpdates;
+  let prevIncludeBetaUpdates = get(interfaceStore).includeBetaUpdates;
+  track(
+    interfaceStore.subscribe((prefs) => {
+      const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
+      const channelChanged =
+        prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
+      prevCheckForUpdates = prefs.checkForUpdates;
+      prevIncludeBetaUpdates = prefs.includeBetaUpdates;
+      if (turnedOn || channelChanged) {
+        runBackgroundUpdateCheck(channelChanged);
+      }
+    }),
+  );
+
+  const updateRecheckDue = createRecheckGate(Date.now);
+  track(
+    createAdaptiveTimer(() => {
+      if (isDisposed() || !updateRecheckDue()) return;
+      runBackgroundUpdateCheck();
+    }, 60_000),
+  );
+}

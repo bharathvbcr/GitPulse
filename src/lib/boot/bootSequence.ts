@@ -1,5 +1,6 @@
 import type { NativeMenuHandlers } from "../desktop/nativeActions";
 import type { RepoChange } from "../repos/events";
+import type { BootSnapshot } from "./bootSnapshot";
 
 /**
  * nativeShell.ts consumes NativeMenuHandlers without re-exporting it;
@@ -10,6 +11,7 @@ export type NativeShellHandlers = NativeMenuHandlers;
 
 export type BootStepName =
   | "native-shell"
+  | "boot-snapshot"
   | "pending-open"
   | "workspace-restore"
   | "open-pending"
@@ -18,6 +20,10 @@ export type BootStepName =
 
 export interface BootStepDeps {
   subscribeNativeShell(handlers: NativeShellHandlers): Promise<() => void>;
+  /** Coalesced static boot snapshot (`cmd_boot_snapshot`). Optional for legacy callers/tests. */
+  bootSnapshot?: () => Promise<BootSnapshot>;
+  /** Seeds shell stores (features, tool config, window state, user config) from a boot snapshot. */
+  applyBootSnapshot?: (snapshot: BootSnapshot) => void;
   takePendingOpen(): Promise<string | null>;
   restoreWorkspace(): Promise<void>;
   /** True when a crash loop put this launch in safe mode: the saved session is left alone. */
@@ -61,23 +67,57 @@ export async function runBootSequence(
     deps.track(await deps.subscribeNativeShell(handlers));
   });
 
+  // When a coalesced boot snapshot provider is supplied, fetch it once and
+  // report any per-section errors independently without aborting boot.
+  let snapshot: BootSnapshot | null = null;
+  if (deps.bootSnapshot) {
+    await guarded("boot-snapshot", async () => {
+      snapshot = await deps.bootSnapshot!();
+      const sections: ReadonlyArray<[string, { ok: boolean; error: string | null }]> = [
+        ["safeMode", snapshot.safeMode],
+        ["pendingOpen", snapshot.pendingOpen],
+        ["toolConfig", snapshot.toolConfig],
+        ["features", snapshot.features],
+        ["windowState", snapshot.windowState],
+        ["userConfig", snapshot.userConfig],
+      ];
+      for (const [name, section] of sections) {
+        if (!section.ok) {
+          deps.onError(
+            "boot-snapshot",
+            new Error(`boot snapshot section "${name}" failed: ${section.error ?? "unknown error"}`),
+          );
+        }
+      }
+      deps.applyBootSnapshot?.(snapshot);
+    });
+  }
+
   // Pending open is captured BEFORE restore so an external open intent is
   // not clobbered by hydration, and applied AFTER restore so hydration wins
   // nothing over it.
   let pending: string | null = null;
-  await guarded("pending-open", async () => {
-    pending = await deps.takePendingOpen();
-  });
+  if (snapshot && (snapshot as BootSnapshot).pendingOpen.ok) {
+    pending = (snapshot as BootSnapshot).pendingOpen.data;
+  } else {
+    await guarded("pending-open", async () => {
+      pending = await deps.takePendingOpen();
+    });
+  }
   await guarded("workspace-restore", async () => {
     // Safe mode skips the saved tabs and terminals, which are the likeliest
     // thing to crash again. A check that fails is reported, not read as "no
     // safe mode" silently; the person's saved session is then restored, since
     // losing it on a failed check would be the worse mistake.
     let safe = false;
-    try {
-      safe = await deps.safeMode();
-    } catch (err) {
-      deps.onError("workspace-restore", err);
+    if (snapshot && (snapshot as BootSnapshot).safeMode.ok && (snapshot as BootSnapshot).safeMode.data) {
+      safe = (snapshot as BootSnapshot).safeMode.data!.active;
+    } else {
+      try {
+        safe = await deps.safeMode();
+      } catch (err) {
+        deps.onError("workspace-restore", err);
+      }
     }
     if (safe) return;
     await deps.restoreWorkspace();
