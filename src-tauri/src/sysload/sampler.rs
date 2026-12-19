@@ -36,6 +36,51 @@ use std::time::{Duration, Instant};
 /// retain ample margin under `STALE_RECENT_MS`.
 pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
+/// Relaxed sampling cadence when the main WebView is hibernated (hidden),
+/// active managed runs or launched agents are running, and the governor
+/// verdict is clear with no active Keep Awake hold. Bounded below
+/// [`super::FRESH_MS`] (`10_000 ms`) so snapshot readers never see
+/// [`SensorState::StaleRecent`] during calm agent runs while cutting
+/// steady-state wakeups by ~67% compared to [`CADENCE_MS`].
+pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepMode {
+    Normal,
+    CalmActive,
+    HibernatedIdle,
+}
+
+impl SleepMode {
+    fn cadence(
+        self,
+        normal: Duration,
+        calm_active: Duration,
+        hibernated_idle: Duration,
+    ) -> Duration {
+        match self {
+            Self::Normal => normal,
+            Self::CalmActive => calm_active,
+            Self::HibernatedIdle => hibernated_idle,
+        }
+    }
+}
+
+fn sleep_mode(
+    hibernated_requested: bool,
+    active_work: bool,
+    awake_active: bool,
+    governor_clear: bool,
+) -> SleepMode {
+    if !hibernated_requested || awake_active || !governor_clear {
+        SleepMode::Normal
+    } else if active_work {
+        SleepMode::CalmActive
+    } else {
+        SleepMode::HibernatedIdle
+    }
+}
+
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
@@ -413,8 +458,14 @@ pub struct SamplerOptions {
     /// input. Unsupported unless [`start_app`] starts the probe, so a sampler
     /// started by a test or the soak never spawns a child of its own.
     pub exec_latency: Box<dyn Fn() -> Reading<super::exec_probe::ExecLatency> + Send>,
+    /// Notifies [`super::exec_probe::ExecProbe`] whether load is escalated
+    /// (`tier != Tier::Clear` or tick overrun). `None` in tests unless wired.
+    pub exec_probe_escalated: Option<Box<dyn Fn(bool) + Send>>,
     /// Sleep cadence when the app is hibernated and idle.
     pub hibernated_cadence: Duration,
+    /// Sleep cadence when the app is hibernated (hidden) with calm active work
+    /// and a clear governor verdict.
+    pub calm_active_cadence: Duration,
     /// Whether the main WebView is hibernated. Defaults to `APP_HIBERNATED`.
     pub hibernated: Box<dyn Fn() -> bool + Send>,
     /// Whether Keep Awake is currently active, keeping App Nap disabled and
@@ -426,6 +477,10 @@ pub struct SamplerOptions {
     /// so hibernation/App Nap tests do not depend on the live host's current VM pressure.
     #[cfg(test)]
     pub sensor_factory: Option<SensorFactory>,
+    /// Test seam to override `snap.platform` (e.g. [`Platform::Governed`]) so
+    /// governor escalation tests run deterministically on Linux (`Platform::Advise`).
+    #[cfg(test)]
+    pub platform_override: Option<Platform>,
     /// Whether each tick also feeds the WebContent footprint ring. Only
     /// [`start_app`] turns it on: the ring is process-wide, so a sampler a
     /// test starts must not write to it.
@@ -454,12 +509,16 @@ impl SamplerOptions {
             }),
             trace_opener: trace::file_opener(),
             exec_latency: Box::new(Reading::default),
+            exec_probe_escalated: None,
             hibernated_cadence: Duration::from_millis(HIBERNATED_CADENCE_MS),
+            calm_active_cadence: Duration::from_millis(CALM_ACTIVE_CADENCE_MS),
             hibernated: Box::new(|| APP_HIBERNATED.load(Ordering::Acquire)),
             awake_active: Box::new(crate::desktop::awake::is_session_active),
             active_work: Box::new(move |procs| active_work_present(&lease_dir, procs)),
             #[cfg(test)]
             sensor_factory: None,
+            #[cfg(test)]
+            platform_override: None,
             watch_webcontent: false,
             relief: None,
         }
@@ -561,6 +620,7 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     }));
     if let Some(probe) = &probe {
         options.exec_latency = Box::new(probe.reader());
+        options.exec_probe_escalated = Some(Box::new(probe.escalator()));
     }
     let mut handle = match start(options) {
         Ok(handle) => handle,
@@ -873,6 +933,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let identity = own_identity();
     let cadence = options.cadence.max(Duration::from_millis(10));
     let hibernated_cadence = options.hibernated_cadence.max(cadence);
+    let calm_active_cadence = options.calm_active_cadence.max(cadence);
     let mut origin = Instant::now();
     let cpu_origin = super::probe::thread_cpu_ns();
     let mut slot: u64 = 0;
@@ -963,10 +1024,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 at.elapsed().as_secs()
             ));
         }
-        let hibernated_idle;
+        let tick_active_work;
         let status = match writer.as_mut() {
             Some(w) => {
                 let mut snap = Snapshot::empty(Clock::now(), identity.clone(), enabled);
+                #[cfg(test)]
+                if let Some(platform) = options.platform_override {
+                    snap.platform = platform;
+                }
                 let mut procs = None;
                 if enabled {
                     let view = scanner.scan(&ScanContext::here());
@@ -992,8 +1057,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     snap.disk_fill_sustained = Reading::Unavailable(Why::Disabled);
                 }
                 let active_work = (options.active_work)(procs.as_ref());
-                hibernated_idle = hibernated_requested && !active_work && !awake_active;
-                let nap_allowed = hibernated_idle && last_governor_clear;
+                tick_active_work = active_work;
+                let mode = sleep_mode(
+                    hibernated_requested,
+                    active_work,
+                    awake_active,
+                    last_governor_clear,
+                );
+                let nap_allowed = mode != SleepMode::Normal;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
@@ -1004,16 +1075,9 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                             .map(str::to_string),
                     );
                 }
+                let tick_cadence = mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
                 snap.tick = tick;
-                snap.cadence_ms = u32::try_from(
-                    if nap_allowed {
-                        hibernated_cadence
-                    } else {
-                        cadence
-                    }
-                    .as_millis(),
-                )
-                .unwrap_or(u32::MAX);
+                snap.cadence_ms = u32::try_from(tick_cadence.as_millis()).unwrap_or(u32::MAX);
                 // The verdict the previous tick's count produced (pending on
                 // the first): the record is published before this tick's
                 // sample is counted.
@@ -1039,8 +1103,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
             None => {
                 let active_work = (options.active_work)(None);
-                hibernated_idle = hibernated_requested && !active_work && !awake_active;
-                let nap_allowed = hibernated_idle && last_governor_clear;
+                tick_active_work = active_work;
+                let mode = sleep_mode(
+                    hibernated_requested,
+                    active_work,
+                    awake_active,
+                    last_governor_clear,
+                );
+                let nap_allowed = mode != SleepMode::Normal;
                 if !activity_checked {
                     tick_problems.extend(
                         activity
@@ -1139,7 +1209,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         tick.ticks += 1;
         tick.last_us = u32::try_from(took.as_micros()).unwrap_or(u32::MAX);
         tick.max_us = tick.max_us.max(tick.last_us);
-        if took > cadence {
+        let tick_overran = took > cadence;
+        if tick_overran {
             tick.overruns += 1;
         }
         if let (Some(origin), Some(now)) = (cpu_origin, super::probe::thread_cpu_ns()) {
@@ -1150,6 +1221,11 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             && !status.governor.verdict.shed.background
             && !status.governor.verdict.shed.reactive;
         last_governor_clear = governor_clear;
+        let exec_escalated = enabled
+            && (status.governor.verdict.tier != super::governor::Tier::Clear || tick_overran);
+        if let Some(set_escalated) = &options.exec_probe_escalated {
+            set_escalated(exec_escalated);
+        }
         let pulse = pulse_of(&status);
         *shared
             .status
@@ -1163,17 +1239,27 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         // supervisor clears its record only when the body returns.
         crate::supervisor::note_recovered(SUBSYSTEM);
 
-        let nap_sleep = hibernated_idle && governor_clear && !awake_active;
+        let post_mode = sleep_mode(
+            hibernated_requested,
+            tick_active_work,
+            awake_active,
+            governor_clear,
+        );
+        let nap_sleep = post_mode != SleepMode::Normal;
         if !nap_sleep && (enabled || awake_active) && !activity.engaged {
             let _ = activity.follow(true, options.begin_activity.as_ref());
         }
 
         if nap_sleep {
             was_hibernated_idle = true;
-            let deadline = Instant::now() + hibernated_cadence;
+            let sleep_cadence = post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
+            let deadline = Instant::now() + sleep_cadence;
             let (lock, cvar) = wake_signal();
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            while !shared.stop.load(Ordering::Acquire) && (options.hibernated)() {
+            while !shared.stop.load(Ordering::Acquire)
+                && (options.hibernated)()
+                && !(options.awake_active)()
+            {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -1210,7 +1296,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 if now >= next {
                     break;
                 }
-                if (options.hibernated)() && !hibernated_idle {
+                if !hibernated_requested && (options.hibernated)() && !(options.awake_active)() {
                     break;
                 }
                 let (next_guard, _) = cvar
@@ -2454,7 +2540,10 @@ mod tests {
         let wake_limit = crate::test_support::coverage_relaxed(Duration::from_secs(2));
         let hibernated_cadence = wake_limit * 3;
         let hibernated_cadence_ms = u32::try_from(hibernated_cadence.as_millis()).unwrap();
+        let calm_active_cadence = Duration::from_millis(2_500);
+        let calm_active_cadence_ms = u32::try_from(calm_active_cadence.as_millis()).unwrap();
         options.hibernated_cadence = hibernated_cadence;
+        options.calm_active_cadence = calm_active_cadence;
         options.thresholds = Box::new(|| {
             use super::super::thresholds::{InputMode, Thresholds};
             let mut t = Thresholds::default();
@@ -2549,18 +2638,134 @@ mod tests {
             "intentional hibernated sleep must not be counted as missed ticks"
         );
 
-        // Hibernated flag true while active work is running: must keep App Nap
-        // activity token and stay on fast cadence.
+        // Hibernated flag true while calm active work is running: releases the
+        // App Nap hold and relaxes cadence to calm_active_cadence (above normal
+        // cadence, below hibernated_cadence and FRESH_MS).
         active_work.store(true, Ordering::Release);
         hibernated.store(true, Ordering::Release);
         notify_wake();
-        let ticks_before_active = sampler.status().unwrap().tick.ticks;
-        wait_for("fast ticks while active work runs", &|| {
-            sampler
-                .status()
-                .is_some_and(|s| s.tick.ticks >= ticks_before_active + 3)
+        wait_for("calm active cadence and activity release", &|| {
+            live.load(Ordering::SeqCst) == 0
+                && sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| s.cadence_ms == calm_active_cadence_ms)
         });
-        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        // Window focus while active work is running wakes immediately and
+        // restores App Nap and normal cadence.
+        hibernated.store(false, Ordering::Release);
+        notify_wake();
+        wait_for("restore fast cadence on focus with active work", &|| {
+            live.load(Ordering::SeqCst) == 1
+                && sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| s.cadence_ms == 250)
+        });
+
+        sampler.stop();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn calm_hidden_active_work_relaxes_cadence_and_snaps_back_on_escalation() {
+        const {
+            assert!(CALM_ACTIVE_CADENCE_MS > CADENCE_MS);
+            assert!(CALM_ACTIVE_CADENCE_MS < super::super::FRESH_MS);
+        }
+
+        struct DynamicSensor {
+            pressure: Arc<std::sync::atomic::AtomicU8>,
+        }
+        impl Sensor for DynamicSensor {
+            fn sample(&mut self) -> HostSample {
+                let level = match self.pressure.load(Ordering::Acquire) {
+                    2 => Level::Critical,
+                    1 => Level::Warn,
+                    _ => Level::Normal,
+                };
+                HostSample {
+                    pressure: Reading::Value(level),
+                    ..HostSample::default()
+                }
+            }
+            fn reset(&mut self) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pressure = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let exec_escalated = Arc::new(AtomicBool::new(false));
+        let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(2_100);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.active_work = Box::new(|_| true);
+        options.awake_active = Box::new(|| false);
+        options.begin_activity = Box::new(counting_begin(&begun, &live));
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        let esc_flag = exec_escalated.clone();
+        options.exec_probe_escalated = Some(Box::new(move |escalated| {
+            esc_flag.store(escalated, Ordering::Release);
+        }));
+        let pressure_for_sensor = pressure.clone();
+        options.sensor_factory = Some(Box::new(move |_| {
+            Box::new(DynamicSensor {
+                pressure: pressure_for_sensor.clone(),
+            })
+        }));
+        options.platform_override = Some(Platform::Governed);
+
+        let sampler = start(options).unwrap();
+        let reached_calm = crate::test_support::wait_until(Duration::from_secs(10), || {
+            live.load(Ordering::SeqCst) == 0
+                && !exec_escalated.load(Ordering::Acquire)
+                && sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| s.cadence_ms == 2_100 && s.cadence_ms as u64 > CADENCE_MS)
+        });
+        assert!(
+            reached_calm,
+            "calm hidden active_work must relax cadence above 2000 ms, release App Nap, and keep exec_probe parked: status={:?}",
+            sampler.status().map(|s| s.snapshot.map(|sn| sn.cadence_ms))
+        );
+
+        // Escalate host pressure: feed enough critical samples to cross
+        // governor enter hysteresis (3 samples).
+        pressure.store(2, Ordering::Release);
+        let snapped_back = crate::test_support::wait_until(Duration::from_secs(15), || {
+            live.load(Ordering::SeqCst) == 1
+                && exec_escalated.load(Ordering::Acquire)
+                && sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| s.cadence_ms == 80)
+        });
+        assert!(
+            snapped_back,
+            "load escalation must snap cadence back to fast cadence, re-acquire App Nap, and wake ExecProbe: live={}, esc={}, status={:?}",
+            live.load(Ordering::SeqCst),
+            exec_escalated.load(Ordering::Acquire),
+            sampler.status().map(|s| (s.snapshot.map(|sn| sn.cadence_ms), s.governor.verdict.tier))
+        );
 
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
