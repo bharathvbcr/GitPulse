@@ -1,0 +1,22 @@
+#cloud-config
+# Shared declarative cloud-init template for Waylode headless Linux hosts.
+#
+# Security invariants:
+# - Never embeds provider tokens, API keys, or SSH private keys.
+# - Host identity is pinned out-of-band in cloud-vms.json (host_public_key).
+# - Downloads SHA-256-verified prebuilt archives; no cold cargo compile.
+# - Uses waylode-ptyd connect as terminal transport (tmux is not required).
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - openssh-server
+  - xz-utils
+
+runcmd:
+  - [sh, -c, "mkdir -p /usr/local/bin /var/lib/waylode"]
+  - [sh, -c, "if [ -x /opt/waylode/bootstrap.sh ]; then /opt/waylode/bootstrap.sh --bin-dir /usr/local/bin; fi"]
