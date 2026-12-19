@@ -2408,6 +2408,10 @@
         "maxItems": 64,
         "type": "array"
       },
+      "force": {
+        "description": "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
+        "type": "boolean"
+      },
       "from_agent": {
         "description": "Orchestrator or sender agent identifier (at most 128 bytes, UTF-8)",
         "maxLength": 128,
@@ -2722,6 +2726,87 @@
     },
     "required": [
       "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_merge_queue_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "budget_ms": {
+        "description": "Wall-clock planning budget in milliseconds (default 2000, max 15000)",
+        "maximum": 15000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "external_conflicts": {
+        "description": "Optional external conflict pairs (e.g. from git merge-tree) to incorporate into the conflict matrix",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "description": "Optional conflicting repo-relative file paths (each item at most 512 bytes, UTF-8)",
+              "items": {
+                "maxLength": 512,
+                "type": "string"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            "source": {
+              "description": "Optional conflict source label (default 'git_merge_tree') (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target_a": {
+              "description": "First conflicting target (branch, commit, or worktree path) (at most 4096 bytes, UTF-8)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target_b": {
+              "description": "Second conflicting target (branch, commit, or worktree path) (at most 4096 bytes, UTF-8)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "target_a",
+            "target_b"
+          ],
+          "type": "object"
+        },
+        "maxItems": 128,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target base branch or ref to plan against (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "targets": {
+        "description": "Candidate targets (branches, commits, or worktree paths) to order and partition into conflict-free batches (1 to 32 targets) (each item at most 4096 bytes, UTF-8)",
+        "items": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "repo_path",
+      "targets"
     ],
     "type": "object"
   },
@@ -3377,6 +3462,24 @@
         "minLength": 1,
         "type": "string"
       },
+      "claimed_files": {
+        "description": "Optional pre-edit file paths this spawned session intends to touch (checked by preflight gate) (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "claimed_symbols": {
+        "description": "Optional symbols this spawned session intends to touch (checked by preflight gate) (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
       "cols": {
         "description": "Initial PTY width in columns (default 100)",
         "maximum": 1000,
@@ -3394,6 +3497,10 @@
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
+      },
+      "force": {
+        "description": "Override the 3-layer preflight conflict gate when true (default false refuses on conflict)",
+        "type": "boolean"
       },
       "isolate_worktree": {
         "type": "boolean"

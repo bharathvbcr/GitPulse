@@ -483,10 +483,12 @@ describe("createRecheckGate (the hourly gate on the App update timer)", () => {
     expect(due()).toBe(true);
   });
 
-  it("is wired into App.svelte's update timer", async () => {
+  it("is wired into the deferred post-mount boot update timer", async () => {
     const { readFileSync } = await import("node:fs");
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
-    expect(app).toMatch(/createRecheckGate\(Date\.now\)/);
-    expect(app).toMatch(/!updateRecheckDue\(\)\) return;\s+runBackgroundUpdateCheck\(\)/);
+    const postMountBoot = readFileSync(new URL("../boot/postMountBoot.ts", import.meta.url), "utf8");
+    expect(app).toContain('import("./lib/boot/postMountBoot")');
+    expect(postMountBoot).toMatch(/createRecheckGate\(Date\.now\)/);
+    expect(postMountBoot).toMatch(/!updateRecheckDue\(\)\) return;\s+runBackgroundUpdateCheck\(\)/);
   });
 });
