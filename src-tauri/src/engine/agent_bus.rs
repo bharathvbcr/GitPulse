@@ -56,7 +56,7 @@ pub const MAX_PINNED_UNREAD_PER_RECIPIENT: usize = 8;
 pub const MAX_PINNED_UNREAD_DIRECT: usize = 64;
 pub const MAX_READ_BY_ENTRIES: usize = 64;
 pub const DEFAULT_MAX_HOPS: u32 = 6;
-pub const MAX_ODB_RADAR_PAIRS: usize = 128;
+pub const MAX_ODB_RADAR_PAIRS: usize = 512;
 pub const MAX_RADAR_CONFLICTS_PER_LAYER: usize = 128;
 pub const LANE_CLAIM_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const PEER_HEARTBEAT_WRITE_MIN_MS: u64 = 30_000;
@@ -13624,18 +13624,147 @@ mod tests {
     }
 
     #[test]
-    fn registers_100_active_lanes_without_hitting_old_64_lane_cap() {
+    fn register_lane_accepts_100_active_lanes_up_to_128_cap() {
+        assert_eq!(MAX_ACTIVE_LANES, 128);
+        assert_eq!(MAX_ODB_RADAR_PAIRS, 512);
         let repo_dir = crate::test_support::git_repo();
         let repo = repo_dir.path().to_str().unwrap();
         for i in 0..100 {
             let agent = format!("agent-{i:03}");
-            let branch = format!("feat/lane-{i:03}");
-            register_or_update_lane(repo, &agent, &branch, None, &[], &[], &[])
-                .unwrap_or_else(|e| panic!("failed to register lane {i}: {e:?}"));
+            let branch = format!("lane-{i:03}");
+            let rec = register_or_update_lane(
+                repo,
+                &agent,
+                &branch,
+                None,
+                &[],
+                &[format!("src/file_{i:03}.rs")],
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("lane {i} should register under 128 cap: {e:?}"));
+            assert_eq!(rec.agent_id, agent);
         }
-        let lanes = list_live_lanes(repo).expect("list_live_lanes");
-        assert_eq!(lanes.len(), 100);
-        assert_eq!(MAX_ACTIVE_LANES, 128);
-        assert_eq!(MAX_ODB_RADAR_PAIRS, 128);
+        let live = list_live_lanes(repo).unwrap();
+        assert_eq!(
+            live.len(),
+            100,
+            "all 100 lanes must be tracked without drops"
+        );
+    }
+
+    #[test]
+    fn radar_odb_conflicts_checks_all_overlapping_pairs_at_50_and_100_branches() {
+        let repo_dir = crate::test_support::git_repo();
+        let root = repo_dir.path().canonicalize().unwrap();
+        crate::test_support::write(&root, "hot_a.txt", "base\n");
+        crate::test_support::write(&root, "hot_b.txt", "base\n");
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let make_commit = |file: &str, content: &str, msg: &str| -> String {
+            let blob = crate::engine::git_cli::git_captured_with_stdin_timeout(
+                &root,
+                &["hash-object", "-w", "--stdin"],
+                content.as_bytes(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let blob_oid = String::from_utf8_lossy(&blob.stdout).trim().to_string();
+            let ls = crate::engine::git_cli::git_text(&root, &["ls-tree", &base_oid]).unwrap();
+            let mut tree_input = String::new();
+            let mut replaced = false;
+            for line in ls.lines() {
+                if line.ends_with(&format!("\t{file}")) {
+                    tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+                    replaced = true;
+                } else {
+                    tree_input.push_str(line);
+                    tree_input.push('\n');
+                }
+            }
+            if !replaced {
+                tree_input.push_str(&format!("100644 blob {blob_oid}\t{file}\n"));
+            }
+            let tree = crate::engine::git_cli::git_captured_with_stdin_timeout(
+                &root,
+                &["mktree"],
+                tree_input.as_bytes(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let tree_oid = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+            crate::engine::git_cli::git_text(
+                &root,
+                &["commit-tree", &tree_oid, "-p", &base_oid, "-m", msg],
+            )
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+
+        let make_wt = |name: String, head: String, is_main: bool| WorktreeInfo {
+            path: root
+                .join(format!(".lanes/{name}"))
+                .to_string_lossy()
+                .into_owned(),
+            name: name.clone(),
+            head,
+            branch: Some(name),
+            is_bare: false,
+            is_detached: false,
+            is_main,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: Some(0),
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: crate::engine::worktree::StatusRead::NotRead,
+        };
+
+        for total_branches in [50usize, 100usize] {
+            let mut storage = vec![make_wt("main".to_string(), base_oid.clone(), true)];
+            // 3 lanes conflict on hot_a.txt (C(3,2)=3 pairs), 3 lanes conflict on hot_b.txt
+            // (C(3,2)=3 pairs) => 6 overlapping conflicting pairs; remaining lanes are disjoint.
+            for i in 0..(total_branches - 1) {
+                let (file, content) = if i < 3 {
+                    (
+                        "hot_a.txt".to_string(),
+                        format!("hot_a edit from lane {i}\n"),
+                    )
+                } else if i < 6 {
+                    (
+                        "hot_b.txt".to_string(),
+                        format!("hot_b edit from lane {i}\n"),
+                    )
+                } else {
+                    (
+                        format!("disjoint_{i:03}.txt"),
+                        format!("disjoint content {i}\n"),
+                    )
+                };
+                let tip = make_commit(&file, &content, &format!("lane-{i:03}"));
+                storage.push(make_wt(format!("lane-{i:03}"), tip, false));
+            }
+            let refs: Vec<&WorktreeInfo> = storage.iter().collect();
+            let active = HashSet::new();
+            let (conflicts, truncated, errors) =
+                radar_odb_conflicts(&root, &refs, &active, MAX_ODB_RADAR_PAIRS, RADAR_ODB_BUDGET);
+            assert!(
+                !truncated,
+                "{total_branches} branches must not truncate with pre-filter: errors={errors:?}"
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            let conflict_count = conflicts.iter().filter(|c| c.state == "conflict").count();
+            assert_eq!(
+                conflict_count, 6,
+                "expected all 6 conflicting pairs at {total_branches} branches, got {conflicts:?}"
+            );
+        }
     }
 }

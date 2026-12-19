@@ -173,7 +173,7 @@ struct AnalysisCrateSpec {
     bin: Option<&'static str>,
 }
 
-const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
+const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 5] = [
     AnalysisCrateSpec {
         id: "devmap",
         subdir: "rust/devmap-cli",
@@ -201,6 +201,13 @@ const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
         alt_subdir: None,
         package: "dc-grep",
         bin: Some("dcgrep"),
+    },
+    AnalysisCrateSpec {
+        id: "dcredact",
+        subdir: "rust/dc-redact-cli",
+        alt_subdir: None,
+        package: "dc-redact-cli",
+        bin: Some("dcredact"),
     },
 ];
 
@@ -2621,6 +2628,9 @@ struct DoctorSchemas {
     code_graph_schema_version: Option<u32>,
     contract_package_version: Option<String>,
     contract_manifest_digest: Option<String>,
+    csr_graph_version: Option<u32>,
+    extraction_schema_version: Option<String>,
+    resolution_reuse_epoch: Option<String>,
 }
 
 fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
@@ -2655,6 +2665,20 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
                 .map(str::to_string)
         })
     };
+    let string_or_int_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k).and_then(|x| {
+                if x.is_null() {
+                    None
+                } else if let Some(s) = x.as_str() {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    x.as_i64().map(|n| n.to_string())
+                }
+            })
+        })
+    };
     DoctorSchemas {
         // Prefer the binary's declared schema. Legacy aliases kept so an older
         // doctor payload does not force a --version scrape fallback.
@@ -2667,6 +2691,9 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
         code_graph_schema_version: u32_field(&["code_graph_schema_version", "code_graph_schema"]),
         contract_package_version: str_field(&["contract_package_version"]),
         contract_manifest_digest: str_field(&["contract_manifest_digest"]),
+        csr_graph_version: u32_field(&["csr_graph_version"]),
+        extraction_schema_version: string_or_int_field(&["extraction_schema_version"]),
+        resolution_reuse_epoch: string_or_int_field(&["resolution_reuse_epoch"]),
     }
 }
 
@@ -2686,6 +2713,9 @@ fn verify_devmap() -> VerifyReport {
     let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
     let expected_contract = expected_contract_manifest();
     let strict = strict_contracts_enabled();
+    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
+    let expected_extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    let expected_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
     let binary = match crate::devmap::cli::resolve_binary() {
         Ok(r) => r.path,
         Err(e) => {
@@ -2709,141 +2739,351 @@ fn verify_devmap() -> VerifyReport {
         }
     };
 
-    // Delegate devmap schema & format verification to the shared DevCouncil
-    // compatibility verifier (`dc-compat`), failing closed if the verifier or
-    // devmap binary is missing, stale, or mixed-schema, then validate the
-    // binary's shared-contracts version and manifest digest locally.
-    match compat::verify_binary("devmap", &binary) {
-        Ok(res) => {
-            let spoken = res
-                .reported
-                .get("expected_schema_version")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|n| i32::try_from(n).ok());
-            let cg = res
-                .reported
-                .get("code_graph_schema_version")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok());
-            let mut reported_version = res
-                .reported
-                .get("contract_package_version")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let mut reported_digest = res
-                .reported
-                .get("contract_manifest_digest")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+    // Prefer the shared DevCouncil compatibility verifier (`dc-compat`) when
+    // installed or configured, failing closed if the verifier or devmap binary
+    // is stale or mixed-schema, then validate the binary's shared-contracts
+    // version and manifest digest locally. When `dc-compat` is not installed,
+    // fall back to our direct fail-closed `devmap doctor --json` handshake
+    // enforcing all five canonical schema fields plus shared-contracts metadata.
+    if compat::is_available() {
+        return match compat::verify_binary("devmap", &binary) {
+            Ok(res) => {
+                let spoken = res
+                    .reported
+                    .get("expected_schema_version")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                let cg = res
+                    .reported
+                    .get("code_graph_schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let mut reported_version = res
+                    .reported
+                    .get("contract_package_version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mut reported_digest = res
+                    .reported
+                    .get("contract_manifest_digest")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
 
-            // If dc-compat did not forward contract metadata in `reported`,
-            // probe `devmap doctor --json` directly so we still enforce
-            // local contract compatibility.
-            if res.ok && reported_version.is_none() && reported_digest.is_none() {
-                let mut cmd = Command::new(&binary);
-                cmd.args(["doctor", "--json"]);
-                if let Ok(run) = process::run_bounded_capped(
-                    cmd,
-                    "devmap doctor",
-                    Duration::from_secs(10),
-                    None,
-                    256 * 1024,
-                ) {
-                    if run.success && run.incomplete.is_none() && run.stderr_incomplete.is_none() {
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout) {
-                            let parsed = parse_doctor_json(&v);
-                            reported_version = parsed.contract_package_version;
-                            reported_digest = parsed.contract_manifest_digest;
+                // If dc-compat did not forward contract metadata in `reported`,
+                // probe `devmap doctor --json` directly so we still enforce
+                // local contract compatibility.
+                if res.ok && reported_version.is_none() && reported_digest.is_none() {
+                    let mut cmd = Command::new(&binary);
+                    cmd.args(["doctor", "--json"]);
+                    cmd.current_dir(std::env::temp_dir());
+                    if let Ok(run) = process::run_bounded_capped(
+                        cmd,
+                        "devmap doctor",
+                        Duration::from_secs(10),
+                        None,
+                        256 * 1024,
+                    ) {
+                        if run.success
+                            && run.incomplete.is_none()
+                            && run.stderr_incomplete.is_none()
+                        {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout)
+                            {
+                                let parsed = parse_doctor_json(&v);
+                                reported_version = parsed.contract_package_version;
+                                reported_digest = parsed.contract_manifest_digest;
+                            }
                         }
                     }
                 }
-            }
 
-            let contract_check = evaluate_contract_compatibility(
-                "devmap",
-                &expected_contract,
-                reported_version.as_deref(),
-                reported_digest.as_deref(),
-                strict,
-            );
-            let base_err = || {
-                if let Some(reason) = devmap_too_old(spoken) {
-                    format!("{reason}; {}", compat::format_diagnostics(&res))
-                } else {
-                    compat::format_diagnostics(&res)
-                }
-            };
-            let (ok, detail, warning) = match (&contract_check, res.ok) {
-                (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
-                (ContractCheck::Mismatch(reason), false) => {
-                    (false, format!("{}; {reason}", base_err()), None)
-                }
-                (ContractCheck::Match, true) => (
-                    true,
-                    format!(
-                        "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}, contracts {} ({})",
-                        cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-                        expected_contract.version,
-                        short_digest(&expected_contract.digest),
+                let contract_check = evaluate_contract_compatibility(
+                    "devmap",
+                    &expected_contract,
+                    reported_version.as_deref(),
+                    reported_digest.as_deref(),
+                    strict,
+                );
+                let base_err = || {
+                    if let Some(reason) = devmap_too_old(spoken) {
+                        format!("{reason}; {}", compat::format_diagnostics(&res))
+                    } else {
+                        compat::format_diagnostics(&res)
+                    }
+                };
+                let (ok, detail, warning) = match (&contract_check, res.ok) {
+                    (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
+                    (ContractCheck::Mismatch(reason), false) => {
+                        (false, format!("{}; {reason}", base_err()), None)
+                    }
+                    (ContractCheck::Match, true) => (
+                        true,
+                        format!(
+                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}, contracts {} ({})",
+                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                            expected_contract.version,
+                            short_digest(&expected_contract.digest),
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-                (ContractCheck::LegacyWarning(warn), true) => (
-                    true,
-                    format!(
-                        "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {} (warning: {warn})",
-                        cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                    (ContractCheck::LegacyWarning(warn), true) => (
+                        true,
+                        format!(
+                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {} (warning: {warn})",
+                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                        ),
+                        Some(warn.clone()),
                     ),
-                    Some(warn.clone()),
-                ),
-                (_, false) => {
-                    let warn = match contract_check {
-                        ContractCheck::LegacyWarning(w) => Some(w),
-                        _ => None,
-                    };
-                    (false, base_err(), warn)
+                    (_, false) => {
+                        let warn = match contract_check {
+                            ContractCheck::LegacyWarning(w) => Some(w),
+                            _ => None,
+                        };
+                        (false, base_err(), warn)
+                    }
+                };
+                VerifyReport {
+                    tool: ExternalTool::Devmap,
+                    ok,
+                    binary: Some(binary),
+                    detail,
+                    store_schema: spoken,
+                    expected_store_schema: Some(expected_store),
+                    code_graph_schema: cg,
+                    expected_code_graph_schema: Some(expected_cg),
+                    manvi_protocol: None,
+                    manvi_posture: None,
+                    contract_package_version: reported_version,
+                    expected_contract_package_version: Some(expected_contract.version),
+                    contract_manifest_digest: reported_digest,
+                    expected_contract_manifest_digest: Some(expected_contract.digest),
+                    contract_compatibility_warning: warning,
                 }
-            };
-            VerifyReport {
+            }
+            Err(err) => VerifyReport {
                 tool: ExternalTool::Devmap,
-                ok,
+                ok: false,
                 binary: Some(binary),
-                detail,
-                store_schema: spoken,
+                detail: err,
+                store_schema: None,
                 expected_store_schema: Some(expected_store),
-                code_graph_schema: cg,
+                code_graph_schema: None,
                 expected_code_graph_schema: Some(expected_cg),
                 manvi_protocol: None,
                 manvi_posture: None,
-                contract_package_version: reported_version,
+                contract_package_version: None,
                 expected_contract_package_version: Some(expected_contract.version),
-                contract_manifest_digest: reported_digest,
+                contract_manifest_digest: None,
                 expected_contract_manifest_digest: Some(expected_contract.digest),
-                contract_compatibility_warning: warning,
+                contract_compatibility_warning: None,
+            },
+        };
+    }
+
+    // Prefer `devmap doctor --json` over scraping `--version` prose.
+    // Run in temp_dir so the probe never creates or mutates workspace state.
+    let mut cmd = Command::new(&binary);
+    cmd.args(["doctor", "--json"]);
+    cmd.current_dir(std::env::temp_dir());
+    if let Ok(run) = process::run_bounded_capped(
+        cmd,
+        "devmap doctor",
+        Duration::from_secs(10),
+        None,
+        256 * 1024,
+    ) {
+        if run.success && run.incomplete.is_none() && run.stderr_incomplete.is_none() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout) {
+                let parsed = parse_doctor_json(&v);
+                // Handshake every declared schema field against vendored
+                // constants — never pass on `expected_schema_version` alone.
+                let spoken = parsed.expected_schema_version;
+                let cg = parsed.code_graph_schema_version;
+                let csr = parsed.csr_graph_version;
+                let extraction = parsed.extraction_schema_version.as_deref();
+                let epoch = parsed.resolution_reuse_epoch.as_deref();
+
+                let mut mismatches: Vec<String> = Vec::new();
+                if spoken != Some(expected_store) {
+                    mismatches.push(format!(
+                        "expected_schema_version={spoken:?} (expected {expected_store})"
+                    ));
+                }
+                if cg != Some(expected_cg) {
+                    mismatches.push(format!(
+                        "code_graph_schema_version={cg:?} (expected {expected_cg})"
+                    ));
+                }
+                if csr != Some(expected_csr) {
+                    mismatches.push(format!(
+                        "csr_graph_version={csr:?} (expected {expected_csr})"
+                    ));
+                }
+                if extraction != Some(expected_extraction) {
+                    mismatches.push(format!(
+                        "extraction_schema_version={extraction:?} (expected {expected_extraction:?})"
+                    ));
+                }
+                if epoch != Some(expected_epoch) {
+                    mismatches.push(format!(
+                        "resolution_reuse_epoch={epoch:?} (expected {expected_epoch:?})"
+                    ));
+                }
+                let contract_check = evaluate_contract_compatibility(
+                    "devmap",
+                    &expected_contract,
+                    parsed.contract_package_version.as_deref(),
+                    parsed.contract_manifest_digest.as_deref(),
+                    strict,
+                );
+                let base_err = || {
+                    if let Some(reason) = devmap_too_old(spoken) {
+                        format!("{reason} ({binary}: {})", mismatches.join("; "))
+                    } else {
+                        format!(
+                            "`{binary}` schema handshake failed: {}; update devmap to match Waylode",
+                            mismatches.join("; ")
+                        )
+                    }
+                };
+                let (ok, detail, warning) = match (&contract_check, mismatches.is_empty()) {
+                    (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
+                    (ContractCheck::Mismatch(reason), false) => {
+                        (false, format!("{}; {reason}", base_err()), None)
+                    }
+                    (ContractCheck::Match, true) => (
+                        true,
+                        format!(
+                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {expected_cg}, csr_graph_version {expected_csr}, extraction_schema_version {expected_extraction}, resolution_reuse_epoch {expected_epoch}, contracts {} ({})",
+                            expected_contract.version,
+                            short_digest(&expected_contract.digest),
+                        ),
+                        None,
+                    ),
+                    (ContractCheck::LegacyWarning(warn), true) => (
+                        true,
+                        format!(
+                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {expected_cg}, csr_graph_version {expected_csr}, extraction_schema_version {expected_extraction}, resolution_reuse_epoch {expected_epoch} (warning: {warn})"
+                        ),
+                        Some(warn.clone()),
+                    ),
+                    (_, false) => {
+                        let warn = match contract_check {
+                            ContractCheck::LegacyWarning(w) => Some(w),
+                            _ => None,
+                        };
+                        (false, base_err(), warn)
+                    }
+                };
+                return VerifyReport {
+                    tool: ExternalTool::Devmap,
+                    ok,
+                    binary: Some(binary),
+                    detail,
+                    store_schema: spoken.or(parsed.schema_version),
+                    expected_store_schema: Some(expected_store),
+                    code_graph_schema: cg,
+                    expected_code_graph_schema: Some(expected_cg),
+                    manvi_protocol: None,
+                    manvi_posture: None,
+                    contract_package_version: parsed.contract_package_version,
+                    expected_contract_package_version: Some(expected_contract.version),
+                    contract_manifest_digest: parsed.contract_manifest_digest,
+                    expected_contract_manifest_digest: Some(expected_contract.digest),
+                    contract_compatibility_warning: warning,
+                };
             }
         }
-        Err(err) => VerifyReport {
-            tool: ExternalTool::Devmap,
-            ok: false,
-            binary: Some(binary),
-            detail: err,
-            store_schema: None,
-            expected_store_schema: Some(expected_store),
-            code_graph_schema: None,
-            expected_code_graph_schema: Some(expected_cg),
-            manvi_protocol: None,
-            manvi_posture: None,
-            contract_package_version: None,
-            expected_contract_package_version: Some(expected_contract.version),
-            contract_manifest_digest: None,
-            expected_contract_manifest_digest: Some(expected_contract.digest),
-            contract_compatibility_warning: None,
-        },
     }
+
+    let mut cmd = Command::new(&binary);
+    cmd.arg("--version");
+    cmd.current_dir(std::env::temp_dir());
+    let run = match process::run_bounded_capped(
+        cmd,
+        "devmap --version",
+        Duration::from_secs(5),
+        None,
+        64 * 1024,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return VerifyReport {
+                tool: ExternalTool::Devmap,
+                ok: false,
+                binary: Some(binary),
+                detail: e.into_message(),
+                store_schema: None,
+                expected_store_schema: Some(expected_store),
+                code_graph_schema: None,
+                expected_code_graph_schema: Some(expected_cg),
+                manvi_protocol: None,
+                manvi_posture: None,
+                contract_package_version: None,
+                expected_contract_package_version: Some(expected_contract.version),
+                contract_manifest_digest: None,
+                expected_contract_manifest_digest: Some(expected_contract.digest),
+                contract_compatibility_warning: None,
+            };
+        }
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let store = scrape_schema(&text, "store schema");
+    let detail = if let Some(reason) = devmap_too_old(store) {
+        reason
+    } else {
+        format!(
+            "`{binary}` did not answer `devmap doctor --json` with full schema handshake (expected expected_schema_version={expected_store}, code_graph_schema_version={expected_cg}, csr_graph_version={expected_csr}, extraction_schema_version={expected_extraction:?}, resolution_reuse_epoch={expected_epoch:?}); --version output: {}",
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect::<String>()
+        )
+    };
+    VerifyReport {
+        tool: ExternalTool::Devmap,
+        ok: false,
+        binary: Some(binary),
+        detail,
+        store_schema: store,
+        expected_store_schema: Some(expected_store),
+        code_graph_schema: scrape_schema_u32(&text, "code graph schema"),
+        expected_code_graph_schema: Some(expected_cg),
+        manvi_protocol: None,
+        manvi_posture: None,
+        contract_package_version: None,
+        expected_contract_package_version: Some(expected_contract.version),
+        contract_manifest_digest: None,
+        expected_contract_manifest_digest: Some(expected_contract.digest),
+        contract_compatibility_warning: None,
+    }
+}
+
+fn scrape_schema(text: &str, label: &str) -> Option<i32> {
+    let lower = text.to_ascii_lowercase();
+    let needle = label.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    let after = &text[idx + label.len()..];
+    let digits: String = after
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn scrape_schema_u32(text: &str, label: &str) -> Option<u32> {
+    scrape_schema(text, label).map(|v| v as u32)
 }
 
 fn verify_manvi() -> VerifyReport {
@@ -3803,15 +4043,17 @@ esac"#,
             format!(
                 r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
-  printf '{{"tool":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
+  printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
   exit 0
 fi
-printf '{{"ok":false,"tool":"devmap","binary":"%s","manifest_digest":"{}","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"errors":["devmap expected_schema_version mismatch: expected 30, reported 22"],"remediation":"Upgrade devmap."}}\n' "$4"
-exit 1
+printf '{{"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"{}","ok":false,"status":"incompatible","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"mismatches":[{{"field":"expected_schema_version","expected":30,"reported":22}}],"missing_fields":[],"detail":"devmap expected_schema_version mismatch: expected 30, reported 22","remediation":"Upgrade devmap."}}]}}\n'
+exit 0
 "#,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
+                compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
+                binary,
             ),
         )
         .unwrap();
@@ -3827,7 +4069,7 @@ exit 1
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
             .set("GITPULSE_DEVMAP_BIN", &binary)
-            .set(compat::DC_COMPAT_BIN_ENV, &compat_bin)
+            .set(compat::ENV_COMPAT_BINARY, &compat_bin)
             .invalidating(crate::tool_config::invalidate_cache)
             .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
         let outcome = finish_ok(
@@ -3858,6 +4100,112 @@ exit 1
     }
 
     #[test]
+    #[cfg(unix)]
+    fn verify_devmap_validates_all_five_canonical_schema_fields() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+        let cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+        let csr = devmap_store::csr::DC_GRAPH_VERSION;
+        let extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+        let epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+
+        let run_stub = |json_payload: &str| {
+            let dir = TempDir::new().unwrap();
+            let binary = audit_binary(
+                dir.path(),
+                &format!("printf '%s\\n' '{}'", json_payload.replace('\'', "'\\''")),
+            );
+            let bound = crate::devmap::cli::bind_test_binary(binary);
+            let report = verify_devmap();
+            drop(bound);
+            report
+        };
+
+        // 1. Full matching payload passes.
+        let full = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+            "csr_graph_version": csr,
+            "extraction_schema_version": extraction,
+            "resolution_reuse_epoch": epoch,
+        })
+        .to_string();
+        let ok_report = run_stub(&full);
+        assert!(ok_report.ok, "full schema payload must pass: {ok_report:?}");
+
+        // 2. Missing CSR / extraction / epoch fields (legacy doctor JSON) must fail closed.
+        let legacy = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+        })
+        .to_string();
+        let legacy_report = run_stub(&legacy);
+        assert!(
+            !legacy_report.ok,
+            "legacy doctor payload missing CSR/extraction/epoch must fail: {legacy_report:?}"
+        );
+        assert!(legacy_report.detail.contains("csr_graph_version"));
+        assert!(legacy_report.detail.contains("extraction_schema_version"));
+        assert!(legacy_report.detail.contains("resolution_reuse_epoch"));
+
+        // 3. Mixed-schema: store & code_graph match, but each individual format field diverges.
+        let mixed_cases = [
+            (
+                "code_graph_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg + 1,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "csr_graph_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr.saturating_sub(1),
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "extraction_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": "0",
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "resolution_reuse_epoch",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": "0",
+                }),
+            ),
+        ];
+        for (field, payload) in mixed_cases {
+            let report = run_stub(&payload.to_string());
+            assert!(
+                !report.ok,
+                "mixed-schema payload diverging on {field} must fail: {report:?}"
+            );
+            assert!(
+                report.detail.contains(field),
+                "detail must name mismatched field {field}: {}",
+                report.detail
+            );
+        }
+    }
+
+    #[test]
     fn public_urls_are_constants() {
         assert!(PUBLIC_DEVMAP_REPO.contains("DevCouncil"));
         assert!(PUBLIC_MANVI_REPO.contains("Manvi"));
@@ -3869,7 +4217,7 @@ exit 1
             .iter()
             .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
             .collect();
-        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered.len(), 5);
         for (id, cmd) in &rendered {
             assert!(cmd.contains("--rev"), "{id}: {cmd}");
             assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
@@ -3879,6 +4227,7 @@ exit 1
         assert!(rendered[1].1.contains("--bin dcstore dc-store"));
         assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
         assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+        assert!(rendered[4].1.contains("--bin dcredact dc-redact-cli"));
     }
 
     #[test]
@@ -4027,9 +4376,14 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
     }
 
     #[test]
-    fn analysis_checkout_targets_require_all_four_crates() {
+    fn analysis_checkout_targets_require_all_five_crates() {
         let tmp = TempDir::new().unwrap();
-        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep"] {
+        for sub in [
+            "rust/devmap-cli",
+            "rust/dc-verify",
+            "rust/dc-grep",
+            "rust/dc-redact-cli",
+        ] {
             let dir = tmp.path().join(sub);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
@@ -4041,7 +4395,7 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("Cargo.toml"), "[package]\nname=\"dc-store\"\n").unwrap();
         let targets = analysis_checkout_targets(tmp.path()).unwrap();
-        assert_eq!(targets.len(), 4);
+        assert_eq!(targets.len(), 5);
     }
 
     #[test]

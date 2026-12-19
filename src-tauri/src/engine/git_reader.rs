@@ -951,13 +951,15 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        if let crate::engine::gix_refs::GixRead::Value(oid) =
-            crate::engine::gix_refs::head_oid(&repo)?
-        {
-            return Ok(oid);
-        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
-            ref_cache::git_text_head(&repo, &["rev-parse", "HEAD"])
+            ref_cache::head_with(&repo, &["rev-parse", "HEAD"], || {
+                if let crate::engine::gix_refs::GixRead::Value(oid) =
+                    crate::engine::gix_refs::head_oid(&repo)?
+                {
+                    return Ok(oid);
+                }
+                git_cli::git_text_shared(&repo, &["rev-parse", "HEAD"])
+            })
         })?
         .trim()
         .to_string())
@@ -4249,6 +4251,11 @@ fn config_snapshot_with(
     repo: &Path,
     reads: Reads,
 ) -> Result<HashMap<String, String>, CommandError> {
+    if reads == Reads::Cached {
+        if let Some(map) = crate::engine::gix_pool::config_snapshot(repo)? {
+            return Ok(map);
+        }
+    }
     let args = ["config", "--list", "-z"];
     let text = match reads {
         Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
@@ -5549,11 +5556,18 @@ fn compute_branch_churn(
     let churn = DiffChurn::parse_shortstat(&shortstat);
     let (ahead, behind) = match counts {
         Some(known) => known,
-        None => {
-            let walked = git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
-            let (behind, ahead) = git_cli::parse_left_right_count(&walked);
-            (ahead, behind)
-        }
+        None => match crate::engine::gix_pool::ahead_behind_revs(repo, branch, base)
+            .ok()
+            .flatten()
+        {
+            Some(pair) => pair,
+            None => {
+                let walked =
+                    git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
+                let (behind, ahead) = git_cli::parse_left_right_count(&walked);
+                (ahead, behind)
+            }
+        },
     };
     Some(Churn {
         additions: churn.additions,
@@ -10017,10 +10031,6 @@ mod tests {
         assert_eq!(resolve_default_remote(empty.path()), "origin");
     }
 
-    /// The one process every default-base computation starts and no cache can
-    /// answer: the primary remote's HEAD symref. The config reads before it go
-    /// through the ref cache, so counting them would count cache misses, not
-    /// computations.
     const DEFAULT_BASE_MARKER: &str = "refs/remotes/origin/HEAD";
 
     /// One `hydrate` asks `list_branches`, `list_tags` and `branch_stats` in
@@ -15975,6 +15985,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         };
         let short = |count: usize| rows((0..count).map(|n| format!("f{n:04}")).collect());
         assert_eq!(MAX_NUMSTAT_PATHSPECS, 50);
+        assert_eq!(limited(&short(50)), Some(50));
+        assert_eq!(limited(&short(51)), None);
         assert_eq!(
             limited(&short(MAX_NUMSTAT_PATHSPECS)),
             Some(MAX_NUMSTAT_PATHSPECS)
@@ -16802,8 +16814,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         assert_eq!(resolve_default_remote(&repo), "upstream");
         assert_eq!(
             config_reads() - before,
-            1,
-            "one config listing, no `git remote`"
+            0,
+            "in-process config snapshot, no `git config` or `git remote`"
         );
 
         git_in(&repo, &["config", "branch.Feature.remote", "fork.example"]);

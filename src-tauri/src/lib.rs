@@ -13,7 +13,7 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
@@ -81,6 +81,8 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+pub mod portable_repo_id;
+pub mod workspace_pack;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
@@ -713,6 +715,7 @@ pub fn run() {
             cmd_branch_stats,
             cmd_get_status,
             cmd_get_commit_graph,
+            cmd_get_commit_graph_slice,
             cmd_cancel_read,
             cmd_get_file_diff,
             cmd_get_commit_diff,
@@ -946,6 +949,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_boot_snapshot,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
