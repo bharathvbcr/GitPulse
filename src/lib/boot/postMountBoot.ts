@@ -57,7 +57,9 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   // The scan belongs to Insights -> Health, so it also needs that section on
   // (Settings -> Features). It waits for Rust's answer so a stale last-known
   // copy cannot start a request the user turned off.
-  void featureStore.load();
+  if (!get(featureStore).loaded) {
+    void featureStore.load();
+  }
   const githubScanWanted = () => {
     const features = get(featureStore);
     return (

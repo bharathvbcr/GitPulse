@@ -78,6 +78,10 @@ pub(super) struct Record {
     /// it parses and admits exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) granted_at: Option<u64>,
+    /// Optional signed portable folder token so a VM rebuild at the same mount
+    /// path still honors the folder approval once ownership is verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) portable: Option<super::PortableFolderToken>,
 }
 
 pub(super) fn record_path(root: &Path, folder: &Path) -> PathBuf {
@@ -476,12 +480,14 @@ pub(crate) fn grant_confirmed_in(
             "Folder changed while trust was being requested. Inspect and approve it again.".into(),
         );
     }
+    let portable = super::sign_portable_folder_token(root, &identity.path).ok();
     let record = Record {
         kind: KIND.into(),
         schema: SCHEMA,
         folder: identity.clone(),
         granted_by: Some(source),
         granted_at: Some(super::now_secs()),
+        portable,
     };
     // A folder record is the first write that can create `root`. Once `root`
     // exists the pre-rename store is no longer read, so what it holds has to be
@@ -578,11 +584,35 @@ pub(super) fn covering(
         if record.kind != KIND || record.schema != SCHEMA {
             continue;
         }
-        // Bound to the directory at that path *now*: path, inode and birth time.
+        // Bound to the directory at that path *now*: path, inode and birth time,
+        // or a verified portable folder token when inodes changed after a VM rebuild.
         let Ok(now) = directory(ancestor) else {
             continue;
         };
-        if record.folder.same_persisted_object(&now) && admits(&now.path, current) {
+        let host_match = record.folder.same_persisted_object(&now);
+        let portable_match = !host_match
+            && record.folder.path == now.path
+            && record
+                .portable
+                .as_ref()
+                .is_some_and(|tok| super::verify_portable_folder_token(root, tok, &now.path));
+        if host_match && admits(&now.path, current) {
+            return Ok(if member(current) {
+                Cover::Folder
+            } else {
+                Cover::NotMember
+            });
+        }
+        if portable_match {
+            if !admits(&now.path, current) {
+                return Err(format!(
+                    "{}: refusing portable folder trust for {} because directory ownership or \
+                     permissions are shared with other accounts.",
+                    super::SHARED_DIRECTORY,
+                    now.path.display()
+                )
+                .into());
+            }
             return Ok(if member(current) {
                 Cover::Folder
             } else {

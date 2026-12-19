@@ -3178,6 +3178,103 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_absent() {
+    use crate::desktop::instance::{claim, Claim, Request};
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "99999999-9999-4999-8999-999999999988";
+    register_inbox_peer(&repo, sid, "unix-peer");
+
+    let profile = tempfile::Builder::new()
+        .prefix("gpux")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    // 1. No desktop owner running -> reach_desktop_agent_deliver returns None and send falls back to mailbox.
+    let no_owner = super::a2a::reach_desktop_agent_deliver(
+        &repo,
+        "unix-peer",
+        "msg-no-owner",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        no_owner.is_none(),
+        "without a running desktop socket owner, reach_desktop_agent_deliver must return None"
+    );
+    let fallback_send = send_json(
+        &repo,
+        json!({
+            "from_peer": "claude:lead",
+            "to_peer": "unix-peer",
+            "body": "mailbox fallback when no desktop owner is running",
+            "msg_id": "unix-fallback-1",
+        }),
+    )
+    .expect("mailbox fallback send");
+    assert_eq!(
+        fallback_send["mailbox"]["deposited"], true,
+        "{fallback_send}"
+    );
+    assert_eq!(
+        fallback_send["delivery_outcome"], "queued_for_hook_boundary",
+        "{fallback_send}"
+    );
+
+    // 2. Claim desktop owner Unix socket -> reach_desktop_agent_deliver delivers Request::AgentDeliver.
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary unix socket"),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+    let seen_sink = std::sync::Arc::clone(&seen);
+    owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
+        seen_sink.lock().unwrap().push(req.clone());
+        Ok(json!({
+            "ok": true,
+            "delivery_outcome": "woken_immediately",
+            "channel": "managed",
+        }))
+    }));
+
+    let live_send = send_json(
+        &repo,
+        json!({
+            "from_peer": "claude:lead",
+            "to_peer": "unix-peer",
+            "body": "live wake over unix socket",
+            "msg_id": "unix-live-1",
+        }),
+    )
+    .expect("live unix wake send");
+    assert_eq!(
+        live_send["delivery_outcome"], "woken_immediately",
+        "{live_send}"
+    );
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1, "desktop owner must receive AgentDeliver");
+    match &captured[0] {
+        Request::AgentDeliver {
+            repo: got_repo,
+            msg_id,
+            ..
+        } => {
+            assert_eq!(got_repo, &repo);
+            assert_eq!(msg_id, "unix-live-1");
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
 #[test]
 fn the_default_listing_hides_dormant_exited_and_day_old_resumable_peers_and_names_why() {
     use super::a2a::{default_hide_reason, HideReason};

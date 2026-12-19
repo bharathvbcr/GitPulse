@@ -3620,6 +3620,34 @@ pub(crate) fn evict_diff_stamps_under_folder(folder: &Path) {
 /// - An entry lives [`DIFF_STAMP_TTL`] whatever the stamp says, which bounds
 ///   the inputs no stamp sees (files a config `include`s). Only measured
 ///   successes are kept, and at most [`diff_stamp::effective_capacity`] at once.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn diff_stamp_evict_all() -> usize {
+    diff_stamp::evict_all()
+}
+
+pub(crate) fn diff_stamp_trim_idle() -> usize {
+    diff_stamp::trim_idle()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_stats() -> diff_stamp::DiffStampStats {
+    diff_stamp::stats()
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_contains(path: &Path) -> bool {
+    diff_stamp::contains_worktree(path)
+}
+
+#[cfg(test)]
+pub(crate) fn diff_stamp_through_for_test(
+    dir: &Path,
+    status: &Arc<str>,
+    measure: impl FnOnce() -> Option<WorktreeDiffStat>,
+) -> Option<WorktreeDiffStat> {
+    let pass = ScanPass::now();
+    diff_stamp::through(dir, status, &pass, measure)
+}
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
     #[cfg(unix)]
@@ -3640,8 +3668,10 @@ mod diff_stamp {
         std::sync::atomic::AtomicUsize::new(DIFF_STAMP_FLOOR);
 
     pub(super) fn effective_capacity() -> usize {
+        let from_watcher = crate::engine::gix_pool::active_worktrees().saturating_mul(2);
         ACTIVE_WORKTREES
             .load(std::sync::atomic::Ordering::Relaxed)
+            .max(from_watcher)
             .clamp(DIFF_STAMP_FLOOR, DIFF_STAMP_CEILING)
     }
 
@@ -3668,11 +3698,13 @@ mod diff_stamp {
         stat: WorktreeDiffStat,
         common_dir: Option<PathBuf>,
         stored: Instant,
+        last_used_seq: u64,
     }
 
     #[derive(Default)]
     struct TableState {
         entries: HashMap<PathBuf, Kept>,
+        seq: u64,
         hits: u64,
         misses: u64,
         evictions: u64,
@@ -3702,12 +3734,15 @@ mod diff_stamp {
         };
         {
             let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(kept) = state.entries.get(&key) {
+            state.seq = state.seq.wrapping_add(1);
+            let seq = state.seq;
+            if let Some(kept) = state.entries.get_mut(&key) {
                 let young = pass
                     .mono_now()
                     .checked_duration_since(kept.stored)
                     .is_some_and(|age| age < DIFF_STAMP_TTL);
                 if young && kept.stamp == before {
+                    kept.last_used_seq = seq;
                     let stat = kept.stat.clone();
                     state.hits = state.hits.saturating_add(1);
                     return Some(stat);
@@ -3727,7 +3762,7 @@ mod diff_stamp {
                     let oldest = state
                         .entries
                         .iter()
-                        .min_by_key(|(_, kept)| kept.stored)
+                        .min_by_key(|(_, kept)| (kept.last_used_seq, kept.stored))
                         .map(|(key, _)| key.clone());
                     if let Some(oldest) = oldest {
                         state.entries.remove(&oldest);
@@ -3736,6 +3771,8 @@ mod diff_stamp {
                         break;
                     }
                 }
+                state.seq = state.seq.wrapping_add(1);
+                let seq = state.seq;
                 state.entries.insert(
                     key,
                     Kept {
@@ -3743,6 +3780,7 @@ mod diff_stamp {
                         stat: stat.clone(),
                         common_dir,
                         stored: pass.mono_now(),
+                        last_used_seq: seq,
                     },
                 );
             }
@@ -3761,9 +3799,20 @@ mod diff_stamp {
 
     pub(super) fn evict_repository_family(common_dir: &Path) {
         let target = key(common_dir);
+        let resolved_common = super::resolve_git_common_dir(&target)
+            .ok()
+            .map(|p| p.canonicalize().unwrap_or(p));
         let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.retain(|worktree_key, kept| {
-            kept.common_dir.as_deref() != Some(target.as_path()) && worktree_key != &target
+            if worktree_key == &target || kept.common_dir.as_deref() == Some(target.as_path()) {
+                return false;
+            }
+            if let Some(common) = &resolved_common {
+                if kept.common_dir.as_deref() == Some(common.as_path()) {
+                    return false;
+                }
+            }
+            true
         });
     }
 
@@ -3779,9 +3828,23 @@ mod diff_stamp {
         });
     }
 
+    pub(super) fn evict_all() -> usize {
+        let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
+        let evicted = state.entries.len();
+        if evicted > 0 {
+            state.entries.clear();
+            state.entries.shrink_to_fit();
+        }
+        evicted
+    }
+
+    pub(super) fn trim_idle() -> usize {
+        evict_all()
+    }
+
     #[cfg(test)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(super) struct DiffStampStats {
+    pub(crate) struct DiffStampStats {
         pub len: usize,
         pub capacity: usize,
         pub hits: u64,
@@ -3805,6 +3868,7 @@ mod diff_stamp {
     pub(super) fn reset_for_tests() {
         let mut state = table().lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.clear();
+        state.seq = 0;
         state.hits = 0;
         state.misses = 0;
         state.evictions = 0;
@@ -6923,6 +6987,9 @@ fn recheck_after_verify(
 /// Whether `ancestor` is contained in `descendant` (`merge-base --is-ancestor`).
 /// Exit 0 and 1 are the answer. Any other exit is a failed read.
 fn commit_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, CommandError> {
+    if let Some(result) = crate::engine::gix_pool::is_ancestor(repo, ancestor, descendant)? {
+        return Ok(result);
+    }
     let run = crate::engine::git_cli::git_captured(
         repo,
         &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -14151,6 +14218,7 @@ some-future-field whatever
     fn a_full_listing_looks_up_main_once_whatever_the_worktree_count() {
         let (main, _parent, linked) = repo_with_worktrees(5);
         let root = plain(main.path());
+        let before_lookups = crate::engine::git_reader::default_base_computations_in(&root);
         let listed = list_worktrees(root.to_str().unwrap()).expect("list");
         assert_eq!(listed.len(), 6);
         let mut cwds = linked.clone();
@@ -14164,7 +14232,7 @@ some-future-field whatever
         // Default-base computation runs once (and its symref runs in-process
         // via gix_refs with 0 subprocess spawns).
         assert_eq!(
-            crate::engine::git_reader::default_base_computations_in(&root),
+            crate::engine::git_reader::default_base_computations_in(&root) - before_lookups,
             1,
             "expected exactly one default-base lookup"
         );

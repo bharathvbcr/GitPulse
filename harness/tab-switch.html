@@ -130,6 +130,31 @@
         // Settings → Features as a fresh install reads it: everything on. The
         // header and its guide cards count sections against this list.
         cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),
+        cmd_boot_snapshot: () => ({
+          safeMode: { ok: true, data: { active: false, reason: null }, error: null },
+          pendingOpen: { ok: true, data: null, error: null },
+          toolConfig: { ok: true, data: null, error: null },
+          features: { ok: true, data: { disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }, error: null },
+          windowState: {
+            ok: true,
+            data: {
+              hostPlatform: { os: "macos", dock_hiding: true, browser_sessions: true, native_material: true, liquid_glass: false, high_refresh: false },
+              accessibilityDisplay: { reduceTransparency: "standard", reason: null, seq: 1 },
+              idleMemory: { mode: "balanced", lifecycle: "visible", main_ready: false, hibernate_count: 0, last_hibernated_at_ms: null, last_wake_ms: null, pending_event_count: 0, last_trim_report: null },
+            },
+            error: null,
+          },
+          userConfig: {
+            ok: true,
+            data: {
+              schema: "waylode-tools-export/1",
+              sessionAlerts: { enabled: true, sound: false, shell_bell: false, configure_agents: true, hook_bridge: true, quiet_start: null, quiet_end: null },
+              desktopChrome: { show_status_icon: false, hide_dock_when_closed: true },
+              notifications: { desktop_banners: true, sound: true, quiet_hours: false },
+            },
+            error: null,
+          },
+        }),
         // No mods installed, so nothing is injected into the shell under test.
         cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/tmp/gitpulse-harness-mods", stateError: null, mods: [] }),
         // No other agents in either repository.
