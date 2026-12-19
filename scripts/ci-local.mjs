@@ -135,6 +135,14 @@ export const GATES = [
     why: "ci.yml, coverage.yml, test-parallel.yml, and release.yml run strict check:vendor-schema after building pinned devmap (release.yml also checks --allow-missing-cli before installing devmap)",
   },
   {
+    id: "schema-parity",
+    name: "Source-only schema parity (vs DevCouncil v1.json)",
+    program: "bun",
+    args: ["run", "check:schema-parity", "--", "--source-only"],
+    covers: ["bun run check:schema-parity -- --source-only"],
+    why: "ci.yml runs source-only parity against DevCouncil at DEVMAP_REV without requiring installed host binaries",
+  },
+  {
     id: "workflow-lint",
     name: "Workflow lint (actionlint)",
     program: "bun",
@@ -184,6 +192,13 @@ export const GATES = [
     program: "bun",
     args: ["run", "check:brand-assets"],
     covers: ["bun run check:brand-assets"],
+  },
+  {
+    id: "docs-parity",
+    name: "Stack docs parity check",
+    program: "bun",
+    args: ["run", "check:docs"],
+    covers: ["bun run check:docs"],
   },
   {
     id: "edition-parity",

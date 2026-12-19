@@ -112,6 +112,58 @@ impl Body {
     }
 }
 
+struct PemPrefixMatches<'a> {
+    content: &'a str,
+    needle: &'static [u8],
+    pos: usize,
+}
+
+impl Iterator for PemPrefixMatches<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        while self.pos + self.needle.len() <= self.content.len() {
+            let rel = self.content[self.pos..].find("-----")?;
+            let start = self.pos + rel;
+            let end = start + self.needle.len();
+            if end > self.content.len() {
+                self.pos = self.content.len();
+                return None;
+            }
+            if self.content.as_bytes()[start..end].eq_ignore_ascii_case(self.needle) {
+                self.pos = end;
+                return Some(start);
+            }
+            self.pos = start + 1;
+        }
+        None
+    }
+}
+
+fn pem_prefix_matches<'a>(content: &'a str, needle: &'static [u8]) -> PemPrefixMatches<'a> {
+    PemPrefixMatches {
+        content,
+        needle,
+        pos: 0,
+    }
+}
+
+enum PrefixMatchStarts<'a> {
+    Exact(std::str::MatchIndices<'a, &'static str>),
+    Pem(PemPrefixMatches<'a>),
+}
+
+impl Iterator for PrefixMatchStarts<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Exact(it) => it.next().map(|(start, _)| start),
+            Self::Pem(it) => it.next(),
+        }
+    }
+}
+
 impl SecretPattern {
     /// Validated UTF-8 byte spans. Rejected prefixes do not hide subsequent
     /// candidates; a matched token is consumed once, including nested prefixes.
@@ -128,59 +180,61 @@ impl SecretPattern {
         let mut quote_state: Option<u8> = None;
         let mut token_end = 0;
         let mut consumed = 0;
-        content
-            .match_indices(self.prefix)
-            .filter_map(move |(start, _)| {
-                // A PEM header or footer opens with its own dashes, which are the
-                // boundary; one glued to the word before it is still a header.
-                if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
+        let matches = if pem_begin {
+            PrefixMatchStarts::Pem(pem_prefix_matches(content, b"-----begin"))
+        } else if pem_end {
+            PrefixMatchStarts::Pem(pem_prefix_matches(content, b"-----end"))
+        } else {
+            PrefixMatchStarts::Exact(content.match_indices(self.prefix))
+        };
+        matches.filter_map(move |start| {
+            // A PEM header or footer opens with its own dashes, which are the
+            // boundary; one glued to the word before it is still a header.
+            if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
+                return None;
+            }
+            let end = if pem_begin {
+                let (header_end, header_label) =
+                    pem_private_header(content, start + self.prefix.len())?;
+                quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+                quote_pos = start;
+                let limit = match quote_state {
+                    Some(q) => find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len()),
+                    None => content.len(),
+                };
+                let end = first_pem_private_footer_end_matching(
+                    &content[..limit],
+                    header_end,
+                    header_label,
+                )
+                .unwrap_or(limit);
+                quote_pos = end;
+                end
+            } else if pem_end {
+                pem_private_footer_end(content, start + self.prefix.len())?
+            } else {
+                // Reuse the token boundary when rejected prefixes occur in
+                // one long token, avoiding repeated scans of the same suffix.
+                // The run is measured after the prefix: the webhook's
+                // prefix carries `:`, which no key's body does.
+                let body = start + self.prefix.len();
+                if body >= token_end {
+                    token_end = body
+                        + content[body..]
+                            .find(|c: char| !self.body.continues(c))
+                            .unwrap_or(content.len() - body);
+                }
+                // A period closing a sentence is not part of the key.
+                let end = start + content[start..token_end].trim_end_matches('.').len();
+                let token = &content[start..end];
+                if token.len() < self.min_len || !self.body.admits(&token[self.prefix.len()..]) {
                     return None;
                 }
-                let end = if pem_begin {
-                    let (header_end, header_label) =
-                        pem_private_header(content, start + self.prefix.len())?;
-                    quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
-                    quote_pos = start;
-                    let limit = match quote_state {
-                        Some(q) => {
-                            find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len())
-                        }
-                        None => content.len(),
-                    };
-                    let end = first_pem_private_footer_end_matching(
-                        &content[..limit],
-                        header_end,
-                        header_label,
-                    )
-                    .unwrap_or(limit);
-                    quote_pos = end;
-                    end
-                } else if pem_end {
-                    pem_private_footer_end(content, start + self.prefix.len())?
-                } else {
-                    // Reuse the token boundary when rejected prefixes occur in
-                    // one long token, avoiding repeated scans of the same suffix.
-                    // The run is measured after the prefix: the webhook's
-                    // prefix carries `:`, which no key's body does.
-                    let body = start + self.prefix.len();
-                    if body >= token_end {
-                        token_end = body
-                            + content[body..]
-                                .find(|c: char| !self.body.continues(c))
-                                .unwrap_or(content.len() - body);
-                    }
-                    // A period closing a sentence is not part of the key.
-                    let end = start + content[start..token_end].trim_end_matches('.').len();
-                    let token = &content[start..end];
-                    if token.len() < self.min_len || !self.body.admits(&token[self.prefix.len()..])
-                    {
-                        return None;
-                    }
-                    end
-                };
-                consumed = end;
-                Some(start..end)
-            })
+                end
+            };
+            consumed = end;
+            Some(start..end)
+        })
     }
 }
 
@@ -247,8 +301,8 @@ fn pem_private_footer_end(content: &str, label_at: usize) -> Option<usize> {
 
 /// The end offset of the first private-key PEM footer on `line` at or after `from`.
 fn first_pem_private_footer_end(line: &str, from: usize) -> Option<usize> {
-    let prefix = "-----END";
-    for (rel, _) in line[from..].match_indices(prefix) {
+    let prefix = b"-----end";
+    for rel in pem_prefix_matches(&line[from..], prefix) {
         let start = from + rel;
         if let Some(end) = pem_private_footer_end(line, start + prefix.len()) {
             return Some(end);
@@ -265,9 +319,9 @@ fn first_pem_private_footer_end_matching(
     from: usize,
     header_label: &str,
 ) -> Option<usize> {
-    let prefix = "-----END";
+    let prefix = b"-----end";
     let mut first_any = None;
-    for (rel, _) in line[from..].match_indices(prefix) {
+    for rel in pem_prefix_matches(&line[from..], prefix) {
         let start = from + rel;
         if let Some((end, label)) = pem_private_footer(line, start + prefix.len()) {
             if label.eq_ignore_ascii_case(header_label) {
@@ -331,13 +385,13 @@ fn find_unescaped_quote(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
 /// Whether `line` opens a private-key PEM block that is not closed on the same line
 /// (neither by a same-line footer nor by a closing quote of its enclosing string literal).
 fn opens_unclosed_pem_block(line: &str) -> bool {
-    let prefix = "-----BEGIN";
+    let prefix = b"-----begin";
     let bytes = line.as_bytes();
     let mut quote_pos = 0;
     let mut quote_state: Option<u8> = None;
     let mut consumed = 0;
     let mut opens = false;
-    for (start, _) in line.match_indices(prefix) {
+    for start in pem_prefix_matches(line, prefix) {
         if start < consumed {
             continue;
         }
@@ -373,8 +427,10 @@ fn pem_partial_block_spans(
     _boundary: &dyn Fn(usize) -> bool,
     _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
-    let prefix = "-----BEGIN";
-    if !line.contains("-----END") || !line.contains(prefix) {
+    let prefix = b"-----begin";
+    if pem_prefix_matches(line, b"-----end").next().is_none()
+        || pem_prefix_matches(line, prefix).next().is_none()
+    {
         return Vec::new();
     }
     let bytes = line.as_bytes();
@@ -382,7 +438,7 @@ fn pem_partial_block_spans(
     let mut quote_state: Option<u8> = None;
     let mut consumed = 0;
     let mut spans = Vec::new();
-    for (start, _) in line.match_indices(prefix) {
+    for start in pem_prefix_matches(line, prefix) {
         if start < consumed {
             continue;
         }
@@ -420,7 +476,11 @@ fn pem_partial_block_spans(
 /// Whether `line` starts with a unified diff marker (`+`, `-`, or space) before a PEM header.
 fn is_diff_prefixed_pem_header(line: &str) -> bool {
     matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '))
-        && line[1..].trim_start().starts_with("-----BEGIN")
+        && line[1..]
+            .trim_start()
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"-----begin"))
 }
 
 /// Redacts a body or footer slice inside a multiline PEM private key block.
@@ -1969,11 +2029,10 @@ fn jwt_in_run(
         let seg1 = &line[s1..e1];
         let seg2 = &line[s2..e2];
 
-        let jwt_tail = seg1.len() >= 10
-            && seg2.len() >= 10
-            && starts_with_json_obj_b64url(seg1)
-            && is_base64url_part(seg2)
-            && is_json_object_b64url(seg1);
+        let jwt_payload_ok =
+            seg1.len() >= 10 && starts_with_json_obj_b64url(seg1) && is_json_object_b64url(seg1);
+        let jwt_signed_tail = jwt_payload_ok && seg2.len() >= 10 && is_base64url_part(seg2);
+        let jwt_unsigned_tail = jwt_payload_ok && seg2.is_empty();
 
         let jwe_tail = if i + 4 < segs.len() {
             let (s3, e3) = segs[i + 3];
@@ -1991,24 +2050,31 @@ fn jwt_in_run(
             false
         };
 
-        if !jwt_tail && !jwe_tail {
+        if !jwt_signed_tail && !jwt_unsigned_tail && !jwe_tail {
             continue;
         }
 
-        let Some((at, header_has_enc)) = find_jwt_header_start(line, s0, e0, boundary) else {
+        let Some(header) = find_jwt_header_start(line, s0, e0, boundary) else {
             continue;
         };
 
-        if jwe_tail && (!jwt_tail || header_has_enc) {
-            spans.push(at..segs[i + 4].1);
+        let jwt_tail = jwt_signed_tail || (jwt_unsigned_tail && header.alg_none);
+        if jwe_tail && (!jwt_tail || header.has_enc) {
+            spans.push(header.start..segs[i + 4].1);
         } else if jwt_tail {
-            spans.push(at..e2);
+            spans.push(header.start..e2);
         }
     }
 }
 
+struct JwtHeader {
+    start: usize,
+    has_enc: bool,
+    alg_none: bool,
+}
+
 /// Finds the leftmost valid JOSE header start inside `line[seg_start..seg_end]`
-/// at a token or piece boundary, returning `(start, header_has_enc)`.
+/// at a token or piece boundary.
 ///
 /// Scans the trailing [`MAX_JWT_HEADER_LEN`] window first. If `seg` is longer
 /// and the trailing window finds no header, scans `seg[..scan_from]` under
@@ -2018,14 +2084,13 @@ fn find_jwt_header_start(
     seg_start: usize,
     seg_end: usize,
     boundary: &dyn Fn(usize) -> bool,
-) -> Option<(usize, bool)> {
+) -> Option<JwtHeader> {
     let seg = &line[seg_start..seg_end];
     let scan_from = seg.len().saturating_sub(MAX_JWT_HEADER_LEN);
     let bytes = &seg.as_bytes()[scan_from..];
     let mut pos = 0;
     while pos + 10 <= bytes.len() {
-        if bytes[pos] == b'e'
-            && matches!(bytes[pos + 1], b'y' | b'w')
+        if matches!(bytes[pos], b'e' | b'I' | b'C' | b'D')
             && starts_with_json_obj_b64url(&seg[scan_from + pos..])
         {
             let at = seg_start + scan_from + pos;
@@ -2034,7 +2099,12 @@ fn find_jwt_header_start(
                 && is_json_object(&decoded)
             {
                 let has_enc = std::str::from_utf8(&decoded).is_ok_and(|s| s.contains("\"enc\""));
-                return Some((at, has_enc));
+                let alg_none = json_header_has_alg_none(&decoded);
+                return Some(JwtHeader {
+                    start: at,
+                    has_enc,
+                    alg_none,
+                });
             }
         }
         pos += 1;
@@ -2043,15 +2113,18 @@ fn find_jwt_header_start(
         let all_bytes = seg.as_bytes();
         let mut budget = MAX_JWT_HEADER_DECODE_BUDGET;
         for pos in 0..scan_from {
-            if all_bytes[pos] == b'e'
-                && matches!(all_bytes[pos + 1], b'y' | b'w')
+            if matches!(all_bytes[pos], b'e' | b'I' | b'C' | b'D')
                 && starts_with_json_obj_b64url(&seg[pos..])
             {
                 let at = seg_start + pos;
                 if starts_a_token(line, at) || boundary(at) {
                     let candidate_len = seg_end - at;
                     if candidate_len > budget {
-                        return Some((at, false));
+                        return Some(JwtHeader {
+                            start: at,
+                            has_enc: false,
+                            alg_none: false,
+                        });
                     }
                     budget -= candidate_len;
                     if let Some(decoded) = decode_base64url(&line[at..seg_end])
@@ -2059,7 +2132,12 @@ fn find_jwt_header_start(
                     {
                         let has_enc =
                             std::str::from_utf8(&decoded).is_ok_and(|s| s.contains("\"enc\""));
-                        return Some((at, has_enc));
+                        let alg_none = json_header_has_alg_none(&decoded);
+                        return Some(JwtHeader {
+                            start: at,
+                            has_enc,
+                            alg_none,
+                        });
                     }
                 }
             }
@@ -2068,21 +2146,80 @@ fn find_jwt_header_start(
     None
 }
 
-/// O(1) check that a base64url slice starts with `{` followed by a valid JSON
-/// object continuation byte (`"`, ` `, `\t`, `\n`, or `\r`).
+/// O(1) check that a base64url slice starts with either `{` followed by a valid
+/// JSON object continuation byte (`"`, ` `, `\t`, `\n`, or `\r`), or optional
+/// leading ASCII JSON whitespace (` `, `\t`, `\n`, `\r`) followed by `{` or
+/// further ASCII JSON whitespace.
 fn starts_with_json_obj_b64url(text: &str) -> bool {
     let bytes = text.as_bytes();
-    if bytes.len() < 3 || bytes[0] != b'e' || !matches!(bytes[1], b'y' | b'w') {
+    if bytes.len() < 3 || !matches!(bytes[0], b'e' | b'I' | b'C' | b'D') {
         return false;
     }
+    let Some(b0) = base64url_val(bytes[0]) else {
+        return false;
+    };
     let Some(b1) = base64url_val(bytes[1]) else {
         return false;
     };
     let Some(b2) = base64url_val(bytes[2]) else {
         return false;
     };
+    let decoded_first = (b0 << 2) | (b1 >> 4);
     let decoded_second = ((b1 & 0x0f) << 4) | (b2 >> 2);
-    matches!(decoded_second, b'"' | b' ' | b'\t' | b'\n' | b'\r')
+    match decoded_first {
+        b'{' => matches!(decoded_second, b'"' | b' ' | b'\t' | b'\n' | b'\r'),
+        b' ' | b'\t' | b'\n' | b'\r' => {
+            matches!(decoded_second, b'{' | b' ' | b'\t' | b'\n' | b'\r')
+        }
+        _ => false,
+    }
+}
+
+/// Whether a validated JSON object has a top-level `"alg"` string set to `"none"`
+/// (ASCII case-insensitive).
+fn json_header_has_alg_none(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    json_skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+    json_skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b'}') {
+        return false;
+    }
+    loop {
+        let key_start = i;
+        if !json_parse_string(bytes, &mut i) {
+            return false;
+        }
+        let key = &bytes[key_start..i];
+        json_skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return false;
+        }
+        i += 1;
+        json_skip_ws(bytes, &mut i);
+        if key == b"\"alg\"" && bytes.get(i) == Some(&b'"') {
+            let val_start = i;
+            if !json_parse_string(bytes, &mut i) {
+                return false;
+            }
+            if bytes[val_start + 1..i - 1].eq_ignore_ascii_case(b"none") {
+                return true;
+            }
+        } else if !json_parse_value(bytes, &mut i, 32) {
+            return false;
+        }
+        json_skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => {
+                i += 1;
+                json_skip_ws(bytes, &mut i);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Whether `seg` is a valid base64url segment (URL-safe alphabet with optional
@@ -3245,15 +3382,12 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
     let first = rest.chars().next()?;
     if let Some(q) = ['"', '\'', '`'].iter().position(|c| *c == first) {
         let close = ends.quotes[q].closing_quote(line, start, first as u8);
-        if close == line.len() {
-            return None;
-        }
         let span = start + 1..close;
         return is_literal_secret(&line[span.clone()], true).then_some(span);
     }
-    let end = ends
-        .unquoted
-        .at_or_after(line, start, |c| c.is_whitespace() || ",;)}]\"'".contains(c));
+    let end = ends.unquoted.at_or_after(line, start, |c| {
+        c.is_whitespace() || ",;)}]\"'`".contains(c)
+    });
     if !is_literal_secret(&line[start..end], false) {
         return None;
     }
@@ -3287,7 +3421,8 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
     let stem = value
         .trim_end_matches(|c: char| c.is_ascii_digit())
         .trim_end_matches(['_', '-']);
-    let numbered_name = stem.len() < value.len()
+    let numbered_name = (!quoted || stem.contains(['_', '-']))
+        && stem.len() < value.len()
         && !stem.bytes().any(|b| b.is_ascii_digit())
         && reads_as_words(stem, 2);
     // A qualified name: `v1.Token`, `config.Secrets`. Its last part is a
@@ -3525,42 +3660,127 @@ fn shell_word_end(line: &str, start: usize) -> usize {
 /// A value standing in for a credential rather than being one: a template, a
 /// shell expansion, a documented placeholder, a masked or fake value.
 fn is_placeholder(value: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "fake",
-        "dummy",
-        "placeholder",
-        "changeme",
-        "change_me",
-        "your",
-        "redacted",
-        "sample",
-    ];
     let lowered = value.to_ascii_lowercase();
-    // An angle-bracket slot, `<your-token>`: a `<` with a `>` after it. A lone
-    // bracket is a character a password may contain.
-    let slot = value
-        .find('<')
-        .is_some_and(|open| value[open..].contains('>'));
     value.starts_with('$')
-        || slot
+        || is_angle_bracket_placeholder(value)
+        || is_double_brace_template(value)
         || has_brace_slot(value)
-        || ["${", "{{", "$(", "%("].iter().any(|t| value.contains(t))
-        || WORDS.iter().any(|w| lowered.contains(w))
+        || ["${", "$(", "%("].iter().any(|t| value.contains(t))
+        || is_placeholder_word_value(&lowered)
         || value
             .chars()
             .all(|c| c == value.chars().next().unwrap_or(c))
         || value.contains('…')
 }
 
+/// Whether `value` is a pure whole-value angle-bracket placeholder such as
+/// `<your-token>` or `<API_KEY>`, rather than a secret containing `<...>`.
+fn is_angle_bracket_placeholder(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix('<').and_then(|v| v.strip_suffix('>')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' ' | b':' | b'/')
+        })
+}
+
+/// Whether `value` is an exact whole-value `{{...}}` template expression such
+/// as `{{.Values.password}}`, rather than a secret containing `{{`.
+fn is_double_brace_template(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix("{{").and_then(|v| v.strip_suffix("}}")) else {
+        return false;
+    };
+    !inner.contains("{{") && !inner.contains("}}")
+}
+
+/// Whether `lowered` is a pure placeholder word (`fake`, `dummy`, `sample`,
+/// `changeme`, `placeholder`, `redacted`, etc.) or a pure alphabetic `_`/`-`
+/// placeholder phrase composed solely of placeholder words and generic
+/// credential nouns (with no digits or special characters).
+fn is_placeholder_word_value(lowered: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "fake",
+        "dummy",
+        "placeholder",
+        "changeme",
+        "change_me",
+        "change-me",
+        "your",
+        "redacted",
+        "sample",
+    ];
+    const NOUNS: &[&str] = &[
+        "token",
+        "secret",
+        "key",
+        "password",
+        "passwd",
+        "pass",
+        "api",
+        "auth",
+        "value",
+        "val",
+        "here",
+        "for",
+        "test",
+        "tests",
+        "example",
+        "me",
+        "id",
+        "client",
+        "access",
+        "refresh",
+        "session",
+        "bearer",
+        "credential",
+        "credentials",
+        "private",
+        "public",
+        "cookie",
+        "header",
+    ];
+    if WORDS.contains(&lowered) {
+        return true;
+    }
+    if !lowered
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    let mut has_word = false;
+    let mut part_count = 0usize;
+    for part in lowered.split(['_', '-']).filter(|p| !p.is_empty()) {
+        part_count += 1;
+        if WORDS.contains(&part) {
+            has_word = true;
+        } else if !NOUNS.contains(&part) {
+            return false;
+        }
+    }
+    has_word && part_count > 0
+}
+
 /// Whether `value` holds a single-brace template slot — `{}`, `{token}`,
 /// `{pw:?}`, `{0}` — the interpolation of a Rust or Python format string,
 /// which a program fills in. Like the angle-bracket slot, it needs its closing
 /// brace, and its inside must read as a name or a format spec: braces around
-/// anything else are characters of a literal. One pass, so a value of
-/// unclosed braces costs no more than its length.
+/// anything else are characters of a literal. Escaped `{{` pairs are skipped
+/// so double-brace substrings inside a secret do not trigger single-brace
+/// exemption. One pass, so a value of unclosed braces costs no more than its
+/// length.
 fn has_brace_slot(value: &str) -> bool {
+    let bytes = value.as_bytes();
     let mut open = false;
-    for b in value.bytes() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' && bytes.get(i + 1) == Some(&b'{') {
+            open = false;
+            i += 2;
+            continue;
+        }
         match b {
             b'{' => open = true,
             b'}' if open => return true,
@@ -3572,6 +3792,7 @@ fn has_brace_slot(value: &str) -> bool {
             }
             _ => {}
         }
+        i += 1;
     }
     false
 }
@@ -4964,19 +5185,20 @@ mod redaction_tests {
         }
     }
 
-    /// A placeholder is an angle-bracket slot, `<your-token>`; a lone `<` or
-    /// `>` is a character a password may contain, and it hid the password.
+    /// A placeholder is a whole-value angle-bracket slot, `<your-token>`; a lone
+    /// `<` or `>`, or an embedded `<ID>` inside a secret-like value, is redacted.
     #[test]
     fn only_an_angle_bracket_slot_is_a_placeholder() {
         for line in [
             fixture(r#"password¦ = "x>y2Zq81!mN""#),
             fixture(r#"password¦ = "Zq81!mN<y2x""#),
+            fixture(r#"api_key¦ = "key-<ID>-9x7Qa2""#),
         ] {
             assert!(contains_secret(line), "missed: {line}");
         }
         for line in [
             r#"password = "<your-password>""#,
-            r#"api_key = "key-<ID>-9x7Qa2""#,
+            r#"api_key = "<API_KEY>""#,
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
         }
@@ -6520,6 +6742,259 @@ mod redaction_tests {
             "postgres://postgres@localhost:5432/app",
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn jwt_leading_whitespace_and_alg_none_are_redacted_in_both_modes() {
+        let std_hdr = fixture("eyJ¦hbGciOiJIUzI1NiJ9");
+        let space_hdr = fixture("IHs¦iYWxnIjoiSFMyNTYifQ");
+        let nl_hdr = fixture("Cns¦iYWxnIjoiSFMyNTYifQ");
+        let tab_hdr = fixture("CXs¦iYWxnIjoiSFMyNTYifQ");
+        let cr_hdr = fixture("DXs¦iYWxnIjoiSFMyNTYifQ");
+        let std_pay = fixture("eyJ¦zdWIiOiIxMjM0NTY3ODkwIn0");
+        let space_pay = fixture("IHs¦ic3ViIjoiMTIzNDU2Nzg5MCJ9");
+        let nl_pay = fixture("Cns¦ic3ViIjoiMTIzNDU2Nzg5MCJ9");
+        let tab_pay = fixture("CXs¦ic3ViIjoiMTIzNDU2Nzg5MCJ9");
+        let alg_none_hdr = fixture("eyJ¦hbGciOiJub25lIiwidHlwIjoiSldUIn0");
+        let alg_none_ws_hdr = fixture("IHs¦iYWxnIiA6ICJub25lIn0");
+        let sig = "SynthSig0123456789ab";
+
+        let cases: &[(&str, String, &str)] = &[
+            (
+                "leading space in header",
+                format!("tok={space_hdr}.{std_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading newline in header",
+                format!("tok={nl_hdr}.{std_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading tab in header",
+                format!("tok={tab_hdr}.{std_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading cr in header",
+                format!("tok={cr_hdr}.{std_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading space in payload",
+                format!("tok={std_hdr}.{space_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading newline in payload",
+                format!("tok={std_hdr}.{nl_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "leading tab in payload",
+                format!("tok={std_hdr}.{tab_pay}.{sig}"),
+                sig,
+            ),
+            (
+                "unsigned alg:none JWT",
+                format!("tok={alg_none_hdr}.{std_pay}."),
+                std_pay,
+            ),
+            (
+                "unsigned alg:none JWT with leading space header",
+                format!("tok={alg_none_ws_hdr}.{space_pay}."),
+                space_pay,
+            ),
+        ];
+
+        for (label, line, leaked_needle) in cases {
+            assert!(contains_secret(line), "{label}: missed in HighConfidence");
+            let hc = redact_secrets_with_mode(line, RedactionMode::HighConfidence);
+            assert!(
+                !hc.contains(leaked_needle),
+                "{label}: leaked in HighConfidence"
+            );
+            assert_eq!(
+                redact_secrets_with_mode(&hc, RedactionMode::HighConfidence),
+                hc,
+                "{label}: HighConfidence not idempotent"
+            );
+
+            let full = redact_secrets_with_mode(line, RedactionMode::Full);
+            assert!(!full.contains(leaked_needle), "{label}: leaked in Full");
+            assert_eq!(
+                redact_secrets_with_mode(&full, RedactionMode::Full),
+                full,
+                "{label}: Full not idempotent"
+            );
+        }
+
+        // Signed alg (HS256) with empty or short signature must stay unflagged.
+        for clean in [
+            format!("{std_hdr}.{std_pay}."),
+            format!("{std_hdr}.{std_pay}.short"),
+        ] {
+            assert!(
+                !contains_secret(&clean),
+                "false positive on non-none empty/short sig"
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_quoted_assignments_and_headers_are_redacted() {
+        let trunc_pw = fixture(r#"pass¦word="SuperSecretValue123"#);
+        assert!(
+            contains_secret(trunc_pw),
+            "unclosed quoted assignment missed in HighConfidence"
+        );
+        let hc_pw = redact_secrets_with_mode(trunc_pw, RedactionMode::HighConfidence);
+        assert!(
+            !hc_pw.contains("SuperSecretValue123"),
+            "unclosed quoted assignment leaked in HighConfidence"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&hc_pw, RedactionMode::HighConfidence),
+            hc_pw,
+            "unclosed quoted assignment HighConfidence not idempotent"
+        );
+
+        let full_pw = redact_secrets_with_mode(trunc_pw, RedactionMode::Full);
+        assert!(
+            !full_pw.contains("SuperSecretValue123"),
+            "unclosed quoted assignment leaked in Full"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&full_pw, RedactionMode::Full),
+            full_pw,
+            "unclosed quoted assignment Full not idempotent"
+        );
+
+        let unclosed_auth = fixture("Author¦ization: \"Bear¦er secret_token_123");
+        let full_auth = redact_secrets_with_mode(unclosed_auth, RedactionMode::Full);
+        assert!(
+            !full_auth.contains("secret_token_123"),
+            "unclosed Authorization header leaked in Full"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&full_auth, RedactionMode::Full),
+            full_auth,
+            "unclosed Authorization header Full not idempotent"
+        );
+
+        let unclosed_cookie = fixture("Coo¦kie: \"session=secret_value_123");
+        let full_cookie = redact_secrets_with_mode(unclosed_cookie, RedactionMode::Full);
+        assert!(
+            !full_cookie.contains("secret_value_123"),
+            "unclosed Cookie header leaked in Full"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&full_cookie, RedactionMode::Full),
+            full_cookie,
+            "unclosed Cookie header Full not idempotent"
+        );
+
+        // Unclosed quoted header stops at newline and does not swallow the next line.
+        let multiline_auth = format!("{unclosed_auth}\nstatus: ok");
+        let full_multi = redact_secrets_with_mode(&multiline_auth, RedactionMode::Full);
+        assert!(
+            !full_multi.contains("secret_token_123"),
+            "multiline unclosed Authorization header leaked"
+        );
+        assert!(
+            full_multi.ends_with("\nstatus: ok"),
+            "multiline unclosed Authorization header swallowed next line"
+        );
+    }
+
+    #[test]
+    fn lowercase_and_mixed_case_pem_headers_are_redacted_in_high_confidence() {
+        let lower_head = concat!("-----begin rsa private", " key-----");
+        let lower_end = concat!("-----end rsa private", " key-----");
+        let mixed_head = concat!("-----Begin EC Private", " Key-----");
+        let body = "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg";
+
+        assert!(
+            contains_secret(lower_head),
+            "lowercase PEM header missed in HighConfidence"
+        );
+        let out_head = redact_secrets(lower_head);
+        assert!(!out_head.contains("rsa private"), "lowercase header leaked");
+        assert!(!contains_secret(&out_head), "redacted header still flagged");
+        assert_eq!(
+            redact_secrets(&out_head),
+            out_head,
+            "lowercase PEM header not idempotent"
+        );
+
+        assert!(
+            contains_secret(mixed_head),
+            "mixed-case PEM header missed in HighConfidence"
+        );
+        let out_mixed = redact_secrets(mixed_head);
+        assert!(!contains_secret(&out_mixed), "redacted mixed still flagged");
+
+        let block = format!("{lower_head}\n{body}\n{lower_end}");
+        let out_block = redact_secrets(&block);
+        assert!(!out_block.contains(body), "lowercase PEM body leaked");
+        assert!(!out_block.contains("rsa private"), "lowercase PEM leaked");
+        assert!(!contains_secret(&out_block), "redacted block still flagged");
+        assert_eq!(
+            redact_secrets(&out_block),
+            out_block,
+            "lowercase PEM block not idempotent"
+        );
+    }
+
+    #[test]
+    fn placeholder_substrings_inside_real_passwords_are_redacted() {
+        for (label, line, leaked_needle) in [
+            (
+                "contains sample",
+                fixture(r#"pass¦word="my_sample_Prod99!Secret""#),
+                "Prod99!Secret",
+            ),
+            (
+                "contains fake",
+                fixture(r#"pass¦word="my_fake_Prod99!Secret""#),
+                "Prod99!Secret",
+            ),
+            (
+                "contains double brace",
+                fixture(r#"pass¦word="my_{{Prod99!Secret""#),
+                "Prod99!Secret",
+            ),
+            (
+                "contains closed double brace inside secret",
+                fixture(r#"pass¦word="my_{{x}}Prod99!Secret""#),
+                "Prod99!Secret",
+            ),
+            (
+                "contains angle bracket pair",
+                fixture(r#"pass¦word="my_<x>_Prod99!Secret""#),
+                "Prod99!Secret",
+            ),
+        ] {
+            assert!(contains_secret(line), "{label}: missed in HighConfidence");
+            let hc = redact_secrets(line);
+            assert!(
+                !hc.contains(leaked_needle),
+                "{label}: leaked in HighConfidence"
+            );
+            assert_eq!(redact_secrets(&hc), hc, "{label}: not idempotent");
+        }
+
+        // Pure whole-value placeholders and exact templates remain exempted.
+        for clean in [
+            r#"password = "<your-password>""#,
+            r#"password = "REDACTED""#,
+            r#"password = "changeme""#,
+            r#"password = "placeholder""#,
+            r#"password = "{{.Values.password}}""#,
+            r#"token = "fake-token-for-tests""#,
+        ] {
+            assert!(!contains_secret(clean), "false positive on {clean:?}");
         }
     }
 }

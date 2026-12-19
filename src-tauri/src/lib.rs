@@ -46,10 +46,12 @@ pub mod github;
 pub mod grants;
 pub mod graph;
 pub mod harness;
+pub mod headless_credentials;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
 pub mod path_layout;
+pub mod plugin_bundle;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -855,6 +857,9 @@ pub fn run() {
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_pr_check_annotations,
+            cmd_github_pr_preflight,
+            cmd_github_pr_order,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,
@@ -1147,6 +1152,8 @@ pub fn run() {
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_promote,
+            engine::best_of_n::cmd_best_of_n_verify,
+            engine::best_of_n::cmd_best_of_n_compare,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
@@ -1161,6 +1168,7 @@ pub fn run() {
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
+            cmd_isolation_resign_and_push_lane,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,

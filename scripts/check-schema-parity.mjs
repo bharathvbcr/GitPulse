@@ -587,6 +587,9 @@ export function sharedContractsToolsRow(pkgDir = SHARED_CONTRACTS_DIR) {
   }
 }
 
+/** The sidecar manifest golden fixture DevCouncil owns and Waylode copies, relative to either checkout. */
+export const SIDECAR_MANIFEST_GOLDEN = path.join("protocols", "sidecar-manifest", "golden.v1.json");
+
 /**
  * @typedef {"DevCouncil" | "Manvi" | "GitPulse"} ContractRepo
  * @typedef {{ repo: ContractRepo, path: string, reader: string }} ContractConsumer
@@ -646,6 +649,117 @@ export function sharedContractRows(checkouts, ownership = CONTRACT_OWNERSHIP) {
     }
   }
   return rows;
+}
+
+/**
+ * Every format key in DevCouncil's `protocols/schema-versions/v1.json` under
+ * `devmap_store`, `devmap_formats`, and `dc_store`, mapped to its Rust constant.
+ * Checked dynamically against `v1.json` so new format keys (like
+ * `csr_graph_version` and `resolution_reuse_epoch`) cannot drift silently.
+ */
+export const V1_MANIFEST_FORMATS = Object.freeze({
+  "devmap_store.current_schema_version": { label: "devmap store", constant: "CURRENT_SCHEMA_VERSION", file: "devmap-store/src/schema.rs" },
+  "devmap_store.min_reader_schema_version": { label: "min reader store", constant: "MIN_READER_SCHEMA_VERSION", file: "devmap-store/src/schema.rs" },
+  "devmap_formats.extraction_schema_version": { label: "devmap-extract", constant: "EXTRACTION_SCHEMA_VERSION", file: "devmap-extract/src/cache.rs" },
+  "devmap_formats.code_graph_schema_version": { label: "code graph", constant: "CODE_GRAPH_SCHEMA_VERSION", file: "devmap-query/src/code_graph.rs" },
+  "devmap_formats.resolution_reuse_epoch": { label: "resolution reuse epoch", constant: "RESOLUTION_REUSE_EPOCH", file: "devmap-resolve/src/resolver/resolve_all.rs" },
+  "devmap_formats.stack_lease_format": { label: "stack lease", constant: "STACK_FORMAT_VERSION", file: "devmap-query/src/stacked.rs" },
+  "devmap_formats.host_contract_version": { label: "host contract", constant: "HOST_CONTRACT_VERSION", file: "devmap-query/src/contract.rs" },
+  "devmap_formats.csr_graph_version": { label: "csr graph", constant: "DC_GRAPH_VERSION", file: "devmap-store/src/csr/graph.rs" },
+  "dc_store.schema_version": { label: "dc-store", constant: "SCHEMA_VERSION", file: "dc-store/src/lib.rs" },
+  "dc_store.workbench_schema": { label: "workbench", constant: "WORKBENCH_SCHEMA", file: "dc-store/src/workbench/mod.rs" },
+});
+
+/**
+ * Validates every format key declared in DevCouncil's `protocols/schema-versions/v1.json`
+ * (`devmap_store`, `devmap_formats`, `dc_store`) against both DevCouncil's Rust source
+ * and Waylode's vendored crates. Any unmapped key in `v1.json` is reported `unverifiable`
+ * so newly added format versions can never be silently ignored.
+ *
+ * @param {string} devcouncil
+ * @param {string} [repoRoot]
+ * @returns {Row}
+ */
+export function manifestFormatsRow(devcouncil, repoRoot = REPO_ROOT) {
+  const reader = "Waylode vendored crates (v1.json full format vector)";
+  const file = path.join(devcouncil, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(file)) return { reader, verdict: "absent", detail: `${file} not present` };
+  /** @type {any} */
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    return { reader, verdict: "unverifiable", detail: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const toInt = (/** @type {unknown} */ v) => {
+    if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) return v;
+    if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
+    return null;
+  };
+  const sections = ["devmap_store", "devmap_formats", "dc_store"];
+  /** @type {string[]} */
+  const stale = [];
+  /** @type {string[]} */
+  const unverifiable = [];
+  /** @type {string[]} */
+  const matched = [];
+  for (const section of sections) {
+    const obj = doc?.[section];
+    if (!obj || typeof obj !== "object") {
+      unverifiable.push(`v1.json missing section ${section}`);
+      continue;
+    }
+    for (const [key, rawVal] of Object.entries(obj)) {
+      if (key === "description" || key === "schema_path") continue;
+      const dotted = `${section}.${key}`;
+      const spec = V1_MANIFEST_FORMATS[/** @type {keyof typeof V1_MANIFEST_FORMATS} */ (dotted)];
+      if (!spec) {
+        unverifiable.push(`unmapped v1.json key ${dotted}`);
+        continue;
+      }
+      const manifestVal = toInt(rawVal);
+      if (manifestVal === null) {
+        unverifiable.push(`${dotted} has non-integer value ${JSON.stringify(rawVal)}`);
+        continue;
+      }
+      const ownerPath = path.join(devcouncil, OWNER_PREFIX, spec.file);
+      const vendoredPath = path.join(repoRoot, VENDORED_PREFIX, spec.file);
+      if (!existsSync(ownerPath)) {
+        unverifiable.push(`DevCouncil missing ${spec.file}`);
+        continue;
+      }
+      const ownerVal = rustConstant(readFileSync(ownerPath, "utf8"), spec.constant);
+      if (ownerVal === null) {
+        unverifiable.push(`${spec.constant} not found in DevCouncil ${spec.file}`);
+        continue;
+      }
+      if (ownerVal !== manifestVal) {
+        stale.push(`${spec.label} (${dotted}): v1.json=${manifestVal}, DevCouncil source=${ownerVal}`);
+        continue;
+      }
+      if (!existsSync(vendoredPath)) {
+        unverifiable.push(`Waylode vendored missing ${spec.file}`);
+        continue;
+      }
+      const vendoredVal = rustConstant(readFileSync(vendoredPath, "utf8"), spec.constant);
+      if (vendoredVal === null) {
+        unverifiable.push(`${spec.constant} not found in vendored ${spec.file}`);
+        continue;
+      }
+      if (vendoredVal !== manifestVal) {
+        stale.push(`${spec.label} (${dotted}): vendored=${vendoredVal}, DevCouncil v1.json=${manifestVal}`);
+        continue;
+      }
+      matched.push(`${key}=${manifestVal}`);
+    }
+  }
+  if (stale.length > 0) {
+    return { reader, verdict: "stale", detail: [...stale, ...unverifiable].join("; ") };
+  }
+  if (unverifiable.length > 0) {
+    return { reader, verdict: "unverifiable", detail: unverifiable.join("; ") };
+  }
+  return { reader, verdict: "match", detail: `${matched.length} keys (${matched.join(", ")})` };
 }
 
 /**
@@ -967,10 +1081,10 @@ function checkout(name, override) {
 }
 
 /**
- * @param {{ app: string, timeoutMs: number, env?: NodeJS.ProcessEnv }} options
+ * @param {{ app: string, timeoutMs: number, sourceOnly?: boolean, env?: NodeJS.ProcessEnv }} options
  * @returns {Promise<{ owner: Required<Schemas> | null, ownerError: string | null, devcouncil: string | null, rows: Row[] }>}
  */
-export async function collect({ app, timeoutMs, env = process.env }) {
+export async function collect({ app, timeoutMs, sourceOnly = false, env = process.env }) {
   const devcouncil = checkout("DevCouncil", env.WAYLODE_DEVCOUNCIL_ROOT ?? env.GITPULSE_DEVCOUNCIL_ROOT);
   if (devcouncil === null) {
     return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, rows: [] };
@@ -993,47 +1107,49 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   }
   readings.push(protocolManifestReading(devcouncil));
   readings.push(sharedContractsSchemasReading());
-  readings.push(devmapReading());
-  readings.push(dcstoreReading());
-  const waylodeOnPath = resolveOnPath(SERVER_BIN);
-  readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
-  const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);
-  if (legacyOnPath !== null && !sameRealPath(legacyOnPath, waylodeOnPath)) {
+  if (!sourceOnly) {
+    readings.push(devmapReading());
+    readings.push(dcstoreReading());
+    const waylodeOnPath = resolveOnPath(SERVER_BIN);
+    readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
+    const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);
+    if (legacyOnPath !== null && !sameRealPath(legacyOnPath, waylodeOnPath)) {
+      readings.push(await serverReading(
+        `${LEGACY_SERVER_BIN} (PATH, distinct legacy binary)`,
+        legacyOnPath,
+        "not on PATH",
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ));
+    }
     readings.push(await serverReading(
-      `${LEGACY_SERVER_BIN} (PATH, distinct legacy binary)`,
-      legacyOnPath,
-      "not on PATH",
+      `Waylode.app (its bundled ${SERVER_BIN})`,
+      path.join(app, "Contents", "MacOS", SERVER_BIN),
+      `no ${app}`,
       timeoutMs,
-      { allowLegacyManifestUri: true },
     ));
-  }
-  readings.push(await serverReading(
-    `Waylode.app (its bundled ${SERVER_BIN})`,
-    path.join(app, "Contents", "MacOS", SERVER_BIN),
-    `no ${app}`,
-    timeoutMs,
-  ));
-  const legacyApp = env.WAYLODE_LEGACY_APP ?? DEFAULT_LEGACY_APP;
-  const legacyAppBin = path.join(legacyApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
-  if (existsSync(legacyAppBin)) {
-    readings.push(await serverReading(
-      `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyAppBin,
-      `no ${legacyApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
-  }
-  const legacyLabsApp = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP ?? DEFAULT_LEGACY_LABS_APP;
-  const legacyLabsBin = path.join(legacyLabsApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
-  if (existsSync(legacyLabsBin)) {
-    readings.push(await serverReading(
-      `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyLabsBin,
-      `no ${legacyLabsApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
+    const legacyApp = env.WAYLODE_LEGACY_APP ?? DEFAULT_LEGACY_APP;
+    const legacyAppBin = path.join(legacyApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
+    if (existsSync(legacyAppBin)) {
+      readings.push(await serverReading(
+        `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+        legacyAppBin,
+        `no ${legacyApp}`,
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ));
+    }
+    const legacyLabsApp = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP ?? DEFAULT_LEGACY_LABS_APP;
+    const legacyLabsBin = path.join(legacyLabsApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
+    if (existsSync(legacyLabsBin)) {
+      readings.push(await serverReading(
+        `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+        legacyLabsBin,
+        `no ${legacyLabsApp}`,
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ));
+    }
   }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
   readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
@@ -1042,7 +1158,9 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(sharedContractsManifestRow());
   rows.push(sharedContractsToolsRow());
+  rows.push(manifestFormatsRow(devcouncil, REPO_ROOT));
   rows.push(...sharedContractRows({ DevCouncil: devcouncil, Manvi: manvi, GitPulse: REPO_ROOT }));
+  rows.push(contractRow("Waylode copy of DevCouncil's sidecar manifest golden fixture", path.join(REPO_ROOT, SIDECAR_MANIFEST_GOLDEN), devcouncil, SIDECAR_MANIFEST_GOLDEN));
   rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi }));
   rows.push(localChecksumsRow(REPO_ROOT));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
@@ -1054,6 +1172,7 @@ export function usage() {
     name: "check-schema-parity",
     summary: "Ask every installed reader which DevCouncil schemas it reads, and compare them with what DevCouncil writes.",
     flags: [
+      { flag: "--source-only", description: "Check only source trees, v1.json manifest, pins, and contracts (skip installed-binary probes; safe for hosted CI)" },
       { flag: "--app <path>", description: "The Waylode.app bundle to ask (default /Applications/Waylode.app)" },
       { flag: "--timeout <ms>", description: `Per-server handshake budget (default ${DEFAULT_TIMEOUT_MS})` },
       { flag: "--json", description: "Machine-readable result" },
@@ -1065,22 +1184,24 @@ export function usage() {
 
 /**
  * @param {string[]} argv
- * @returns {{ app: string, timeoutMs: number, json: boolean } | { error: string }}
+ * @returns {{ app: string, timeoutMs: number, json: boolean, sourceOnly: boolean } | { error: string }}
  */
 export function parseArgs(argv) {
   let app = "/Applications/Waylode.app";
   let timeoutMs = DEFAULT_TIMEOUT_MS;
   let json = false;
+  let sourceOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") json = true;
+    else if (arg === "--source-only") sourceOnly = true;
     else if (arg === "--app" && argv[i + 1]) app = argv[++i];
     else if (arg === "--timeout" && argv[i + 1]) {
       timeoutMs = Number(argv[++i]);
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return { error: "--timeout takes a positive whole number of milliseconds" };
     } else return { error: `unknown option ${JSON.stringify(arg)}` };
   }
-  return { app, timeoutMs, json };
+  return { app, timeoutMs, json, sourceOnly };
 }
 
 /** @param {string[]} argv */

@@ -2035,6 +2035,11 @@
           "required": false,
           "omitempty": true
         },
+        "contract_digest": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "contract_manifest_digest": {
           "type": "string",
           "required": false,
@@ -5839,6 +5844,30 @@
                   "type": "string",
                   "required": false,
                   "omitempty": true
+                }
+              }
+            },
+            "checks": {
+              "type": "array",
+              "required": false,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "name": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "status": {
+                    "type": "string",
+                    "required": true
+                  }
                 }
               }
             },
