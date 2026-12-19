@@ -11,6 +11,7 @@ import {
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
+  parseWorkflowYaml,
   pipedDownloads,
   unpinnedActions,
   workflowFiles,
@@ -1302,5 +1303,29 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+  });
+
+  it("exposes manvi-compat.yml with the seven Manvi consumer-gate inputs, correlation_id run-name, and SHA-256 verification", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const text = readFileSync(path.join(dir, "manvi-compat.yml"), "utf8");
+    const root = parseWorkflowYaml(text);
+    expect(root instanceof Map).toBe(true);
+    const onNode = (root as Map<string, unknown>).get("on") as Map<string, unknown>;
+    const dispatch = onNode.get("workflow_dispatch") as Map<string, unknown>;
+    const inputs = dispatch.get("inputs") as Map<string, unknown>;
+    expect([...inputs.keys()].sort()).toEqual([
+      "correlation_id",
+      "manvi_artifact_name",
+      "manvi_binary_sha256",
+      "manvi_binary_url",
+      "manvi_repo",
+      "manvi_run_id",
+      "manvi_sha",
+    ]);
+    const runName = (root as Map<string, { value: string }>).get("run-name")?.value ?? "";
+    expect(runName).toContain("inputs.correlation_id");
+    expect(text).toContain("sha256sum -c -");
+    expect(workflowPolicyFindings(dir)).toEqual([]);
+    expect(workflowsMissingPermissions(dir)).toEqual([]);
   });
 });

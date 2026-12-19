@@ -128,6 +128,7 @@
   let addError = $state<string | null>(null);
   let editingRemote = $state<string | null>(null);
   let editUrl = $state("");
+  let editPush = $state(false);
   let editDropCredentials = $state(false);
   let renamingRemote = $state<string | null>(null);
   let renameTo = $state("");
@@ -175,6 +176,8 @@
       submodulesTruncated = false;
       renamingRemote = null;
       editingRemote = null;
+      editPush = false;
+      editDropCredentials = false;
       return;
     }
     void load();
@@ -317,8 +320,14 @@
     void run(key, () => repoStore.stashAction(action, entry));
   }
 
+  function remoteActionKey(change: RemoteChange): string {
+    return change.kind === "seturl"
+      ? `remote-seturl-${change.push ? "push" : "fetch"}-${change.name}`
+      : `remote-${change.kind}-${change.name}`;
+  }
+
   function activateRemote(change: RemoteChange) {
-    const key = `remote-${change.kind}-${change.name}`;
+    const key = remoteActionKey(change);
     if (isDestructiveRemoteChange(change) && armed?.key !== key) {
       armed = { kind: "remote", key, change };
       return;
@@ -360,7 +369,14 @@
       addError = urlErr;
       return;
     }
-    activateRemote({ kind: "seturl", name, url: editUrl.trim(), push: false, drop_credentials: editDropCredentials });
+    addError = null;
+    activateRemote({
+      kind: "seturl",
+      name,
+      url: editUrl.trim(),
+      push: editPush,
+      drop_credentials: editDropCredentials,
+    });
   }
 
   function submitRename(name: string) {
@@ -414,7 +430,7 @@
         </button>
       </header>
 
-      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textSecondary">
+      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textMuted">
         <label class="inline-flex items-center gap-1.5">
           Pull by
           <select class="gp-select" data-size="sm" bind:value={pullStrategy} disabled={busy !== null}>
@@ -457,7 +473,8 @@
           {#each remotes as remote (remote.name)}
             {@const pruneKey = `remote-prune-${remote.name}`}
             {@const removeKey = `remote-remove-${remote.name}`}
-            {@const setKey = `remote-seturl-${remote.name}`}
+            {@const setKey = `remote-seturl-${editPush ? "push" : "fetch"}-${remote.name}`}
+            {@const clearPushKey = `remote-clearpushurl-${remote.name}`}
             <li class="rounded-xl border border-edgeSoft px-3 py-2">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-mono font-semibold text-textPrimary">{remote.name}</span>
@@ -477,12 +494,24 @@
               {#if hasSplitUrls(remote)}
                 <!-- Either a deliberate fork workflow or work going to the
                      wrong repository; both are invisible if collapsed. -->
-                <p class="mt-1 flex items-start gap-1.5 text-meta text-warn">
-                  <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-                  <span class="min-w-0 break-all">
-                    Pushes go elsewhere: <span class="font-mono">{remote.push_url}</span>
-                  </span>
-                </p>
+                <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-meta text-warn">
+                  <div class="flex min-w-0 items-start gap-1.5">
+                    <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+                    <span class="min-w-0 break-all">
+                      Pushes go elsewhere: <span class="font-mono">{remote.push_url}</span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    data-variant={armed?.key === clearPushKey ? "danger" : undefined}
+                    disabled={busy !== null}
+                    onclick={() => activateRemote({ kind: "clearpushurl", name: remote.name })}
+                  >
+                    {armed?.key === clearPushKey ? "Confirm clear push URL" : "Clear push URL"}
+                  </button>
+                </div>
               {/if}
               {#if remote.has_credentials}
                 <p class="mt-1 flex items-start gap-1.5 text-meta text-warn">
@@ -497,6 +526,7 @@
                   disabled={busy !== null}
                   onclick={() => {
                     editingRemote = remote.name;
+                    editPush = false;
                     editUrl = remote.fetch_url ?? "";
                     editDropCredentials = false;
                     renamingRemote = null;
@@ -541,7 +571,7 @@
                   <Trash2 size={11} />
                   {armed?.key === removeKey ? "Confirm remove" : "Remove"}
                 </button>
-                {#if armed?.kind === "remote" && (armed.key === pruneKey || armed.key === removeKey || armed.key === setKey)}
+                {#if armed?.kind === "remote" && armed.change.name === remote.name}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
                   </button>
@@ -555,10 +585,44 @@
                     submitSetUrl(remote.name);
                   }}
                 >
+                  <div class="w-full">
+                    <div class="gp-segmented" role="group" aria-label="URL target for {remote.name}">
+                      <button
+                        type="button"
+                        class="gp-seg-btn"
+                        aria-pressed={!editPush}
+                        data-active={!editPush ? "true" : "false"}
+                        disabled={busy !== null}
+                        onclick={() => {
+                          editPush = false;
+                          editUrl = remote.fetch_url ?? "";
+                          editDropCredentials = false;
+                          armed = null;
+                        }}
+                      >
+                        Fetch URL
+                      </button>
+                      <button
+                        type="button"
+                        class="gp-seg-btn"
+                        aria-pressed={editPush}
+                        data-active={editPush ? "true" : "false"}
+                        disabled={busy !== null}
+                        onclick={() => {
+                          editPush = true;
+                          editUrl = remote.push_url ?? remote.fetch_url ?? "";
+                          editDropCredentials = false;
+                          armed = null;
+                        }}
+                      >
+                        Push URL
+                      </button>
+                    </div>
+                  </div>
                   <input
                     class="gp-field min-w-0 flex-1 font-mono text-meta!"
                     bind:value={editUrl}
-                    aria-label="New URL for {remote.name}"
+                    aria-label="{editPush ? 'New push URL' : 'New fetch URL'} for {remote.name}"
                     placeholder="https://github.com/owner/repo.git"
                   />
                   {#if remote.has_credentials}
@@ -573,6 +637,18 @@
                   <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy !== null}>
                     {armed?.key === setKey ? "Confirm URL" : "Apply URL"}
                   </button>
+                  {#if editPush && remote.push_url}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant={armed?.key === clearPushKey ? "danger" : undefined}
+                      disabled={busy !== null}
+                      onclick={() => activateRemote({ kind: "clearpushurl", name: remote.name })}
+                    >
+                      {armed?.key === clearPushKey ? "Confirm clear push URL" : "Clear push URL"}
+                    </button>
+                  {/if}
                 </form>
               {/if}
               {#if renamingRemote === remote.name}
@@ -786,11 +862,11 @@
       </header>
 
       <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
-        <label class="block text-meta text-textSecondary">
+        <label class="block text-meta text-textMuted">
           Stash message
           <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
         </label>
-        <div class="flex flex-wrap gap-3 text-meta text-textSecondary">
+        <div class="flex flex-wrap gap-3 text-meta text-textMuted">
           <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />
           <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null} onchange={(next) => (keepIndex = next)} />
           <Checkbox label="Only selected files" checked={stashSelectedOnly} disabled={busy !== null || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />

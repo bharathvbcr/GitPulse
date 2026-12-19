@@ -48,6 +48,7 @@ pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
+pub mod path_layout;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -157,7 +158,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
-    let Some(dir) = tool_config::default_config_dir() else {
+    let Some(dir) = path_layout::state_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
     };
@@ -188,7 +189,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 #[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {
-    let Some(config) = tool_config::default_config_dir() else {
+    let Some(config) = path_layout::state_dir() else {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
@@ -822,6 +823,7 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
             cmd_github_dependabot_alerts,

@@ -121,12 +121,61 @@ describe("installTransparencyPreference against the Tauri bridge", () => {
     expect(console.warn).toHaveBeenCalledWith("Reduce Transparency: changes will not be observed");
   });
 
-  it("does nothing outside Tauri", async () => {
+  it("does nothing outside Tauri and GPUI shell", async () => {
     tauri = false;
     const stop = await installTransparencyPreference();
     expect(invoke).not.toHaveBeenCalled();
     expect(listen).not.toHaveBeenCalled();
     expect(root.attributes.size).toBe(0);
     expect(stop()).toBeUndefined();
+  });
+
+  it("activates and receives events through __WAYLODE_GPUI_BRIDGE__ when isTauri() is false", async () => {
+    tauri = false;
+    invoke.mockResolvedValue(display("standard", 1));
+    let pushBridgeEvent: (payload: AccessibilityDisplay) => void = () => {};
+    const bridgeUnlisten = vi.fn();
+    const bridgeListen = vi.fn(
+      async (
+        _event: string,
+        handler: (envelope: { event: string; payload: AccessibilityDisplay }) => void,
+      ) => {
+        pushBridgeEvent = (payload) => handler({ event: ACCESSIBILITY_EVENT, payload });
+        return bridgeUnlisten;
+      },
+    );
+    vi.stubGlobal("window", {
+      __WAYLODE_GPUI_BRIDGE__: {
+        version: "stage2-v1",
+        commands: [ACCESSIBILITY_COMMAND],
+        events: [ACCESSIBILITY_EVENT],
+        supportsCommand: (cmd: string) => cmd === ACCESSIBILITY_COMMAND,
+        supportsEvent: (ev: string) => ev === ACCESSIBILITY_EVENT,
+        dispatch: vi.fn(),
+        listen: bridgeListen,
+      },
+      addEventListener: (name: string, fn: () => void) => {
+        if (name === "focus") focusListeners.push(fn);
+      },
+      removeEventListener: (name: string, fn: () => void) => {
+        if (name === "focus") focusListeners = focusListeners.filter((other) => other !== fn);
+      },
+    });
+
+    const stop = await installTransparencyPreference();
+    expect(bridgeListen).toHaveBeenCalledWith(ACCESSIBILITY_EVENT, expect.any(Function));
+    expect(listen).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledWith(ACCESSIBILITY_COMMAND);
+    expect(root.attributes.has(TRANSPARENCY_ATTRIBUTE)).toBe(false);
+
+    pushBridgeEvent(display("reduced", 2));
+    expect(root.attributes.get(TRANSPARENCY_ATTRIBUTE)).toBe("reduced");
+
+    pushBridgeEvent(display("standard", 3));
+    expect(root.attributes.has(TRANSPARENCY_ATTRIBUTE)).toBe(false);
+
+    stop();
+    expect(bridgeUnlisten).toHaveBeenCalledTimes(1);
+    expect(focusListeners).toHaveLength(0);
   });
 });
