@@ -665,6 +665,20 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if let Some(dir) = path_layout::runtime_dir() {
+                    if let desktop::instance::Claim::Primary(primary) =
+                        desktop::instance::claim(&dir, desktop::instance::CLAIM_DEADLINE)
+                    {
+                        let deliver_app = app.handle().clone();
+                        primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+                            desktop::serve_agent_deliver(&deliver_app, request)
+                        }));
+                        let _ = UNIX_INSTANCE_PRIMARY.set(primary);
+                    }
+                }
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -1170,6 +1184,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
+                    primary.shutdown();
+                }
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
@@ -1177,3 +1195,7 @@ pub fn run() {
             desktop::handle_run_event(app, &event);
         });
 }
+
+#[cfg(all(feature = "gui", unix, not(target_os = "macos")))]
+static UNIX_INSTANCE_PRIMARY: std::sync::OnceLock<desktop::instance::Primary> =
+    std::sync::OnceLock::new();

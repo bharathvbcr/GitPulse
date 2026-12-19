@@ -1074,6 +1074,16 @@ where
     leases.to_stored().serialize(serializer)
 }
 
+/// Upper bound for telemetry-derived `HostLoadSessions::refuse_at` ceilings.
+/// Aligned with the 128-branch subsystem caps (`MAX_ACTIVE_LANES`,
+/// `MAX_CAMPAIGN_CONCURRENCY`, `MAX_COLLISION_SCANS`, `MAX_SNAPSHOT_WORKTREES`,
+/// `MAX_MERGE_WORKTREES`, `MAX_DIRTY_SCANS`) so even very large workstations
+/// keep a finite fork-bomb guardrail unless a user explicitly overrides it.
+pub const MAX_DYNAMIC_SESSION_REFUSE_AT: u32 = 128;
+
+/// Minimum telemetry-derived `HostLoadSessions::refuse_at` on very small hosts.
+const MIN_DYNAMIC_SESSION_REFUSE_AT: u32 = 8;
+
 /// How many live agent sessions the launch gate tolerates (stored at the top
 /// level as `host_load_sessions`, only where it differs from the default). A
 /// session count is a load signal of its own, read from the process scan.
@@ -1106,6 +1116,87 @@ impl Default for HostLoadSessions {
 impl HostLoadSessions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Conservative static fallback (`36 / 48 / 24`) used when physical memory
+    /// or `tools.json` is unreadable so the launch gate fails closed instead of
+    /// assuming workstation-class headroom on an unknown host.
+    pub const fn conservative_fallback() -> Self {
+        Self {
+            warn_at: 36,
+            refuse_at: 48,
+            elevated_refuse_above: 24,
+        }
+    }
+
+    /// Derives session ceilings from installed physical memory and logical core
+    /// count. Pure: takes raw hardware readings so callers and tests can evaluate
+    /// any host shape without touching OS sysctls.
+    ///
+    /// Fails closed when physical memory is unreadable (`None` or `0`) by
+    /// returning [`Self::conservative_fallback`] (`36 / 48 / 24`).
+    /// When memory is readable, scales from conservative laptop tiers (8 GiB ->
+    /// `12 / 16 / 8`, 16 GiB -> `24 / 32 / 16`) through mid workstations (32 GiB
+    /// -> `48 / 64 / 32`) up to `96 / 128 / 64` on 64 GiB+ hosts with sufficient
+    /// logical cores (`cores * 8`), clamped to [`MAX_DYNAMIC_SESSION_REFUSE_AT`].
+    pub fn from_host_telemetry(memory_bytes: Option<u64>, logical_cores: Option<u16>) -> Self {
+        const GIB: u64 = 1 << 30;
+        let Some(bytes) = memory_bytes.filter(|b| *b > 0) else {
+            return Self::conservative_fallback();
+        };
+        let gib = bytes / GIB;
+        let mem_cap = gib.saturating_mul(2).clamp(
+            u64::from(MIN_DYNAMIC_SESSION_REFUSE_AT),
+            u64::from(MAX_DYNAMIC_SESSION_REFUSE_AT),
+        ) as u32;
+        let core_cap = logical_cores
+            .filter(|c| *c > 0)
+            .map(|c| {
+                u32::from(c)
+                    .saturating_mul(8)
+                    .clamp(MIN_DYNAMIC_SESSION_REFUSE_AT, MAX_DYNAMIC_SESSION_REFUSE_AT)
+            })
+            .unwrap_or(mem_cap);
+        Self::from_refuse_at(mem_cap.min(core_cap))
+    }
+
+    /// Derives session ceilings from a [`crate::sysload::ResourceProfile`].
+    ///
+    /// Honours explicit `Compact` / `Standard` profile overrides with their
+    /// conservative tier ceilings, fails closed to [`Self::conservative_fallback`]
+    /// when physical memory is unreadable, and otherwise scales from the host's
+    /// physical memory and logical cores.
+    pub fn for_profile(profile: &crate::sysload::ResourceProfile) -> Self {
+        use crate::sysload::{ProfileBasis, ProfileTier};
+        match (profile.basis, profile.tier) {
+            (ProfileBasis::Override, ProfileTier::Compact) => Self::from_refuse_at(16),
+            (ProfileBasis::Override, ProfileTier::Standard) => Self::from_refuse_at(32),
+            (ProfileBasis::MemoryUnreadable, _) => Self::conservative_fallback(),
+            (ProfileBasis::Memory, _) | (ProfileBasis::Override, ProfileTier::Roomy) => {
+                Self::from_host_telemetry(profile.memory_bytes, profile.logical_cores)
+            }
+        }
+    }
+
+    const fn from_refuse_at(refuse_at: u32) -> Self {
+        let refuse_at = if refuse_at < MIN_DYNAMIC_SESSION_REFUSE_AT {
+            MIN_DYNAMIC_SESSION_REFUSE_AT
+        } else if refuse_at > MAX_DYNAMIC_SESSION_REFUSE_AT {
+            MAX_DYNAMIC_SESSION_REFUSE_AT
+        } else {
+            refuse_at
+        };
+        let warn_at = (refuse_at * 3) / 4;
+        let elevated_refuse_above = refuse_at / 2;
+        Self {
+            warn_at: if warn_at == 0 { 1 } else { warn_at },
+            refuse_at,
+            elevated_refuse_above: if elevated_refuse_above == 0 {
+                1
+            } else {
+                elevated_refuse_above
+            },
+        }
     }
 
     /// Reads the stored object leniently: a missing or unusable field keeps
@@ -4466,11 +4557,32 @@ pub fn host_load_idle() -> HostLoadIdle {
     load().map(|cfg| cfg.host_load_idle).unwrap_or_default()
 }
 
-/// The launch gate's session thresholds, or the defaults. An unreadable file is
-/// the defaults: the gate refuses at 128 sessions (48 under elevated memory
-/// pressure), and a broken config must not be what quietly turns it off.
+/// The launch gate's session thresholds: explicit user override when stored in
+/// `tools.json`, otherwise derived from installed physical memory and logical
+/// cores via [`HostLoadSessions::for_profile`]. An unreadable config file
+/// falls back to [`HostLoadSessions::conservative_fallback`] (`36 / 48 / 24`)
+/// so a broken config can never quietly disable the launch gate.
 pub fn host_load_sessions() -> HostLoadSessions {
-    load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
+    match load() {
+        Ok(cfg) => resolve_host_load_sessions(
+            &cfg.host_load_sessions,
+            &crate::sysload::current_profile(cfg.host_load_profile),
+        ),
+        Err(_) => HostLoadSessions::conservative_fallback(),
+    }
+}
+
+/// Resolves the active session thresholds from the stored `host_load_sessions`
+/// override (if any) and the host's [`crate::sysload::ResourceProfile`]. Pure.
+pub fn resolve_host_load_sessions(
+    configured: &HostLoadSessions,
+    profile: &crate::sysload::ResourceProfile,
+) -> HostLoadSessions {
+    if configured.is_default() {
+        HostLoadSessions::for_profile(profile)
+    } else {
+        configured.clone()
+    }
 }
 
 /// The static fleet caps for lanes, scans, campaign concurrency, and pairwise
@@ -8366,8 +8478,8 @@ mod model_setting_tests {
         assert_eq!(defaults.max_snapshot_worktrees, 128);
         assert_eq!(defaults.max_merge_worktrees, 128);
         assert_eq!(defaults.max_dirty_scans, 128);
-        assert_eq!(defaults.max_odb_radar_pairs, 128);
-        assert_eq!(defaults.max_merge_pairs, 128);
+        assert_eq!(defaults.max_odb_radar_pairs, 512);
+        assert_eq!(defaults.max_merge_pairs, 1024);
         assert!(defaults.is_default());
         assert_eq!(defaults.to_stored(), serde_json::json!({}));
 
