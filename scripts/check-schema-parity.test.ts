@@ -15,9 +15,11 @@ import {
   gitpulseToolNames,
   jarvisPin,
   judge,
+  localChecksumsRow,
   manviPin,
   parseArgs,
   pinReading,
+  pinnedContractRow,
   protocolManifestReading,
   readSchemas,
   rustConstant,
@@ -786,4 +788,52 @@ describe("CSR graph version and resolution reuse epoch format parity", () => {
     expect(row.detail).toContain("1, DevCouncil writes 2");
     expect(row.detail).toContain("32, DevCouncil writes 33");
   }, PIN_TEST_TIMEOUT_MS);
+});
+
+describe("pinnedContractRow and localChecksumsRow", () => {
+  it("reports stale when a consumer contract is unpinned or lags canonical producer", () => {
+    const consumer = mkdtempSync(path.join(tmpdir(), "waylode-pin-consumer-"));
+    const producer = mkdtempSync(path.join(tmpdir(), "waylode-pin-producer-"));
+    tempDirs.push(consumer, producer);
+
+    mkdirSync(path.join(consumer, "contracts"), { recursive: true });
+    mkdirSync(path.join(producer, "contracts"), { recursive: true });
+    writeFileSync(path.join(consumer, "contracts", "serve.ops.schema.json"), '{"v":1}\n');
+    writeFileSync(path.join(producer, "contracts", "serve.ops.schema.json"), '{"v":2}\n');
+
+    const unpinned = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: consumer,
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: producer,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(unpinned.verdict).toBe("stale");
+    expect(unpinned.detail).toContain("not pinned");
+    expect(unpinned.detail).toContain("drifted from canonical");
+  });
+
+  it("reports absent when producer checkout is missing", () => {
+    const row = pinnedContractRow({
+      reader: "serve contract pin",
+      consumerRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+      consumerLabel: "GitPulse",
+      pkgName: "@bharathvbcr/manvi-contracts",
+      pkgFile: "serve.ops.schema.json",
+      consumerPath: "contracts/serve.ops.schema.json",
+      producerRoot: null,
+      producerPath: "contracts/serve.ops.schema.json",
+    });
+    expect(row.verdict).toBe("absent");
+  });
+
+  it("reports match for GitPulse's own contracts/CHECKSUMS coverage", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const row = localChecksumsRow(repoRoot);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("contract files verified");
+  });
 });

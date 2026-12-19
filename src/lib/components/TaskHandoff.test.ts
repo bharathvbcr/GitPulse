@@ -264,6 +264,14 @@ describe("the agent handoff has one implementation", () => {
       'settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });'
     );
   });
+
+  it("runs preflight conflict checks before launch and requires explicit override confirmation", () => {
+    expect(form).toContain("getLaunchPreflight");
+    expect(form).toContain('data-testid="handoff-preflight-conflicts"');
+    expect(form).toContain('data-testid="handoff-preflight-degraded"');
+    expect(form).toContain("overrideConflicts");
+    expect(form).toContain("override_conflicts");
+  });
 });
 
 

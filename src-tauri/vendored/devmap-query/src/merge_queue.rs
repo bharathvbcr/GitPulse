@@ -4,8 +4,8 @@
 //! [`crate::stacked::collect_target_dirty_nodes`], evaluates layered blast radius via
 //! [`crate::engine::StoreQueryEngine::impact_layered_many`], builds an N-by-N semantic +
 //! optional external (`git merge-tree`) conflict matrix, scores merge risk deterministically,
-//! sorts targets lowest-risk-first with topological tie-breaking, and partitions targets into
-//! zero-conflict compatible landing batches.
+//! enforces hard topological prerequisite ordering (with lowest-risk-first priority among
+//! independent targets), and partitions targets into zero-conflict compatible landing batches.
 //!
 //! Fail-closed: when the CSR sidecar is missing or the base revision cannot be resolved,
 //! returns `status = "degraded"`, `verified = false`, and `has_conflicts = None` so callers
@@ -26,7 +26,7 @@ use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_m
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -714,11 +714,11 @@ pub fn plan_merge_queue_from_targets_with_experiments(
             let direction = detect_1hop_direction(a, b, csr);
             match direction.as_deref() {
                 Some("a_calls_b") => {
-                    // b is callee, a is caller => land b before a on tie.
+                    // b is callee, a is caller => b is a hard prerequisite of a.
                     topo_edges[j].insert(i);
                 }
                 Some("b_calls_a") => {
-                    // a is callee, b is caller => land a before b on tie.
+                    // a is callee, b is caller => a is a hard prerequisite of b.
                     topo_edges[i].insert(j);
                 }
                 _ => {}
@@ -770,9 +770,6 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         }
     }
 
-    // Compute deterministic topological rank (Kahn's algorithm; cycles break deterministically).
-    let topo_rank = compute_topological_ranks(n, &topo_edges, targets);
-
     // Score each target deterministically.
     struct ScoredTarget {
         idx: usize,
@@ -782,7 +779,6 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         conflict_degree: usize,
         touched_symbols: usize,
         hot_file_overlap: usize,
-        topo_rank: usize,
     }
 
     let mut scored: Vec<ScoredTarget> = Vec::with_capacity(n);
@@ -828,25 +824,52 @@ pub fn plan_merge_queue_from_targets_with_experiments(
             conflict_degree,
             touched_symbols,
             hot_file_overlap: hot_overlap,
-            topo_rank: topo_rank[idx],
         });
     }
 
-    // Deterministic lowest-risk-first sort with topological tie-breaking.
-    scored.sort_by(|a, b| {
-        a.risk_score
-            .cmp(&b.risk_score)
-            .then_with(|| a.conflict_degree.cmp(&b.conflict_degree))
-            .then_with(|| a.topo_rank.cmp(&b.topo_rank))
-            .then_with(|| targets[a.idx].target.cmp(&targets[b.idx].target))
-    });
+    // Hard topological prerequisite ordering via priority-queue Kahn's algorithm:
+    // - A caller never sorts ahead of its callee prerequisite regardless of risk_score or conflict_degree.
+    // - Independent ready targets sort by (risk_score, conflict_degree, lexical target name).
+    // - Cycles resolve deterministically in lexical target order.
+    let topo_order = compute_priority_topological_order(
+        n,
+        &topo_edges,
+        targets,
+        &scored
+            .iter()
+            .map(|s| (s.risk_score, s.conflict_degree))
+            .collect::<Vec<_>>(),
+    );
+    let mut scored_by_idx: Vec<Option<ScoredTarget>> = scored.into_iter().map(Some).collect();
+    let scored: Vec<ScoredTarget> = topo_order
+        .into_iter()
+        .filter_map(|idx| scored_by_idx[idx].take())
+        .collect();
 
-    // Deterministic greedy independent-set partitioning into compatible batches.
+    // Build reverse prerequisite adjacency so compatible batch assignment also
+    // respects hard topological order (a caller is placed strictly after all
+    // already-assigned callee prerequisites).
+    let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, outs) in topo_edges.iter().enumerate() {
+        for &v in outs {
+            prereqs[v].push(u);
+        }
+    }
+
+    // Deterministic greedy independent-set partitioning into compatible batches,
+    // constrained to preserve hard topological prerequisite ordering across batches.
     let mut batch_members: Vec<Vec<usize>> = Vec::new();
     let mut assigned_batch: Vec<usize> = vec![0; n];
+    let mut is_assigned: Vec<bool> = vec![false; n];
     for item in &scored {
+        let min_batch = prereqs[item.idx]
+            .iter()
+            .filter(|&&u| is_assigned[u])
+            .map(|&u| assigned_batch[u] + 1)
+            .max()
+            .unwrap_or(0);
         let mut placed = None;
-        for (b_idx, members) in batch_members.iter_mut().enumerate() {
+        for (b_idx, members) in batch_members.iter_mut().enumerate().skip(min_batch) {
             let compatible = members.iter().all(|m| !conflict_adj[item.idx].contains(m));
             if compatible {
                 members.push(item.idx);
@@ -863,6 +886,7 @@ pub fn plan_merge_queue_from_targets_with_experiments(
             }
         };
         assigned_batch[item.idx] = b_idx;
+        is_assigned[item.idx] = true;
     }
 
     let risk_by_idx: HashMap<usize, u64> = scored.iter().map(|s| (s.idx, s.risk_score)).collect();
@@ -988,10 +1012,11 @@ fn detect_1hop_direction(
     }
 }
 
-fn compute_topological_ranks(
+fn compute_priority_topological_order(
     n: usize,
     edges: &[BTreeSet<usize>],
     targets: &[PrecollectedMergeTarget],
+    priorities: &[(u64, usize)],
 ) -> Vec<usize> {
     let mut indegree = vec![0usize; n];
     for outs in edges {
@@ -1000,44 +1025,53 @@ fn compute_topological_ranks(
         }
     }
 
-    let mut ready: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-    ready.sort_by(|&a, &b| targets[a].target.cmp(&targets[b].target));
-    let mut queue: VecDeque<usize> = ready.into_iter().collect();
+    let key = |i: usize| (priorities[i].0, priorities[i].1, targets[i].target.as_str(), i);
+    let mut ready: BTreeSet<(u64, usize, &str, usize)> = BTreeSet::new();
+    for i in 0..n {
+        if indegree[i] == 0 {
+            ready.insert(key(i));
+        }
+    }
+
+    let mut placed = vec![false; n];
     let mut order: Vec<usize> = Vec::with_capacity(n);
 
-    while let Some(u) = queue.pop_front() {
-        order.push(u);
-        let mut newly_ready = Vec::new();
-        for &v in &edges[u] {
+    while order.len() < n {
+        let next = if let Some((_, _, _, u)) = ready.pop_first() {
+            u
+        } else {
+            // Remaining unplaced nodes are in or downstream of a cycle.
+            // Break cycles deterministically by lexical target name, preferring
+            // nodes with outgoing edges so downstream dependents still wait for
+            // their cycle prerequisites.
+            let mut cycle_candidates: Vec<usize> = (0..n)
+                .filter(|&i| !placed[i] && !edges[i].is_empty())
+                .collect();
+            if cycle_candidates.is_empty() {
+                cycle_candidates = (0..n).filter(|&i| !placed[i]).collect();
+            }
+            cycle_candidates.sort_by(|&a, &b| targets[a].target.cmp(&targets[b].target));
+            cycle_candidates[0]
+        };
+
+        if placed[next] {
+            continue;
+        }
+        placed[next] = true;
+        order.push(next);
+
+        for &v in &edges[next] {
+            if placed[v] {
+                continue;
+            }
             indegree[v] = indegree[v].saturating_sub(1);
             if indegree[v] == 0 {
-                newly_ready.push(v);
-            }
-        }
-        if !newly_ready.is_empty() {
-            newly_ready.sort_by(|&a, &b| targets[a].target.cmp(&targets[b].target));
-            for v in newly_ready {
-                queue.push_back(v);
+                ready.insert(key(v));
             }
         }
     }
 
-    // Any nodes in a cycle are appended in deterministic lexical order.
-    if order.len() < n {
-        let mut placed = vec![false; n];
-        for &u in &order {
-            placed[u] = true;
-        }
-        let mut rest: Vec<usize> = (0..n).filter(|&i| !placed[i]).collect();
-        rest.sort_by(|&a, &b| targets[a].target.cmp(&targets[b].target));
-        order.extend(rest);
-    }
-
-    let mut rank = vec![0usize; n];
-    for (pos, node) in order.into_iter().enumerate() {
-        rank[node] = pos;
-    }
-    rank
+    order
 }
 
 #[cfg(test)]
@@ -1756,6 +1790,116 @@ pub fn beta() -> i32 {
         assert_eq!(
             expired.experimental_semantic_conflict_status.as_deref(),
             Some("degraded_timeout")
+        );
+    }
+
+    #[test]
+    fn hard_topological_order_places_low_risk_caller_after_higher_risk_callee() {
+        // Node 1 (caller) calls Node 2 (callee) => a_calls_b => callee must land first.
+        // Node 3 shares a conflict with Node 2 so callee also has a higher conflict_degree.
+        let csr = build_csr(6, &[(1, 2)]);
+        let targets = vec![
+            // Caller has blast_radius = 0 (very low risk_score) and conflict_degree = 1.
+            make_target("a_caller_low_risk", &[1], &["src/caller.rs"], &[], 0),
+            // Callee has blast_radius = 12 (much higher risk_score) and conflict_degree = 2.
+            make_target("z_callee_high_risk", &[2], &["src/callee.rs"], &[], 12),
+            // Independent blocker sharing node 2's file/node so callee has conflict_degree = 2
+            // and is pushed to a later batch than batch 0.
+            make_target("b_indep_conflict", &[2], &["src/callee.rs"], &[], 0),
+            // Completely independent target with lowest risk.
+            make_target("m_indep_clean", &[4], &["src/clean.rs"], &[], 0),
+        ];
+
+        let opts = MergeQueuePlanOptions::default();
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        assert!(report.verified);
+        assert!(
+            report.conflict_matrix.iter().any(|e| {
+                e.target_a == "a_caller_low_risk"
+                    && e.target_b == "z_callee_high_risk"
+                    && e.dependency_direction.as_deref() == Some("a_calls_b")
+            }),
+            "expected a_calls_b edge in conflict_matrix: {:?}",
+            report.conflict_matrix
+        );
+
+        let caller_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == "a_caller_low_risk")
+            .unwrap();
+        let callee_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == "z_callee_high_risk")
+            .unwrap();
+        assert!(
+            caller_risk.risk_score < callee_risk.risk_score,
+            "test setup requires caller risk ({}) < callee risk ({})",
+            caller_risk.risk_score,
+            callee_risk.risk_score
+        );
+
+        let pos_callee = report
+            .recommended_order
+            .iter()
+            .position(|t| t == "z_callee_high_risk")
+            .unwrap();
+        let pos_caller = report
+            .recommended_order
+            .iter()
+            .position(|t| t == "a_caller_low_risk")
+            .unwrap();
+        assert!(
+            pos_callee < pos_caller,
+            "callee must strictly precede lower-risk caller in recommended_order: {:?}",
+            report.recommended_order
+        );
+        assert!(
+            callee_risk.batch_index < caller_risk.batch_index,
+            "callee batch ({}) must strictly precede caller batch ({}): {:?}",
+            callee_risk.batch_index,
+            caller_risk.batch_index,
+            report.compatible_batches
+        );
+    }
+
+    #[test]
+    fn cycles_resolve_deterministically_and_independent_targets_sort_by_risk_degree_lexical() {
+        // 3-node cycle: 0 -> 1 -> 2 -> 0 (each target calls the next).
+        let csr = build_csr(8, &[(0, 1), (1, 2), (2, 0)]);
+        let targets = vec![
+            make_target("cyc_c", &[0], &["src/c.rs"], &[], 1),
+            make_target("cyc_a", &[1], &["src/a.rs"], &[], 5),
+            make_target("cyc_b", &[2], &["src/b.rs"], &[], 2),
+            // Independent targets with no dependency edges.
+            make_target("ind_b", &[4], &["src/ib.rs"], &[], 1),
+            make_target("ind_a", &[5], &["src/ia.rs"], &[], 1),
+            make_target("ind_low", &[6], &["src/il.rs"], &[], 0),
+        ];
+
+        let opts = MergeQueuePlanOptions::default();
+        let r1 = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        let r2 = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        assert_eq!(r1, r2, "cycle resolution must be strictly deterministic");
+
+        // Independent targets have indegree 0 and sort by (risk_score, conflict_degree, lexical).
+        assert_eq!(
+            &r1.recommended_order[..3],
+            &[
+                "ind_low".to_string(),
+                "ind_a".to_string(),
+                "ind_b".to_string()
+            ],
+            "independent targets must sort by risk_score, conflict_degree, then lexical name: {:?}",
+            r1.recommended_order
+        );
+        // Cycle starts at lexically smallest member `cyc_a`.
+        assert_eq!(
+            r1.recommended_order[3], "cyc_a",
+            "cycle tie-breaker must start with lexically smallest target: {:?}",
+            r1.recommended_order
         );
     }
 }

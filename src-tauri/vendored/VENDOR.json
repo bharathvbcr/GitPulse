@@ -663,7 +663,7 @@
         "src/linguist.rs": "b551ff55726c022b1d6657cb7a9709b730d3feb28c5f45b252447a10416c09bd",
         "src/manifest.rs": "691018308b9c0f05683b02c2bd26d77e6f82640a732b3aee378fa19955a5015b",
         "src/map_preview.rs": "a1203fdfdbdcc445cbec62af9860d22fdf65639dad917341d5fa4f1edd7854f4",
-        "src/merge_queue.rs": "7a8da658e15af48c720dffac28d3ded87286a7bc1b58410eea80ece9f042077e",
+        "src/merge_queue.rs": "46c965e032a2137b4f13280ac0116245f5aae30cb2fb002541a1836fcdb5ae09",
         "src/model.rs": "977f12a63fa1bcc51e51cf7a0e2988db90b36f5397098b31eb9c6c3c647f4250",
         "src/overlay.rs": "ef04d2a6d5fe24ecc3394cea6a7125a2eee5d9a96dd5d8deefbf57926bd6bdb5",
         "src/page.rs": "e55f303192ef0828c6ea6d5cff596e9ee38f3da39db97307e2e185d8966d008f",
@@ -978,12 +978,12 @@
       "commit": "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131"
     },
     "files": {
-      "CHECKSUMS": "dddd8ec3284c334d8b660b58cb92fdc14e97e553fbc1144f32029b9af5b1ccbe",
+      "CHECKSUMS": "f18bb6d292144ad182ba832c3c3d60f0d3327f0c8c75a526e054f2bc3898d8d5",
       "README.md": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
       "dcgrep.schema.json": "bb82107c9208eb8df71cc1ee4dcdd6334bdfcc93d21de51ccea9eecca963b33c",
       "devmap.mcp.schema.json": "6dabee15732fc98026b7e34f81114b749ef689f03a392a84165f83df3164c21b",
       "event.schema.json": "ce779174a2c0c5d7b5d452e537d1043bb4aac662c11942ae29fcb4431f8bb020",
-      "lease.schema.md": "0aa7b02867eddc4af9a70e7de5d2fbd633407be004942849f80d7542da4aa1a4",
+      "lease.schema.md": "9c99e982913b2a9176ffe627e49d0adde04604104d217b2144d4d1dd072057ce",
       "verdict.cases.json": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",
       "verdict.schema.json": "b35f4471c7708b3e665a5a193be16def45ec45a24814f792ed8286917faa9ab6"
     }
