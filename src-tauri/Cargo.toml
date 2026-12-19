@@ -526,7 +526,6 @@ test = false
 
 [[bench]]
 name = "graph_window"
-required-features = ["gui"]
 harness = false
 test = false
 
