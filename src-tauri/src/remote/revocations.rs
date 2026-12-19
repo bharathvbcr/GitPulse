@@ -165,6 +165,94 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
     }
 }
 
+/// Ephemeral in-memory credential broker trust anchor provider for headless
+/// Unix VMs (Opus Board #15 & #31 compliant: zero disk persistence, `0600`
+/// Unix domain socket / inherited FD with `SO_PEERCRED` caller scoping).
+#[derive(Debug, Clone)]
+pub struct BrokerTrustAnchor {
+    access_group: String,
+    client: crate::cred_broker::BrokerClient,
+}
+
+impl BrokerTrustAnchor {
+    /// Creates a broker-backed trust anchor provider reading its endpoint from
+    /// `WAYLODE_CRED_BROKER_SOCKET` or `WAYLODE_CRED_BROKER_FD`.
+    pub fn new(access_group: impl Into<String>) -> Self {
+        Self {
+            access_group: access_group.into(),
+            client: crate::cred_broker::BrokerClient::from_env(),
+        }
+    }
+
+    /// Creates a broker-backed trust anchor provider targeting an explicit
+    /// Unix domain socket path.
+    pub fn for_socket(
+        access_group: impl Into<String>,
+        socket_path: std::path::PathBuf,
+        role_token: Option<String>,
+    ) -> Self {
+        Self {
+            access_group: access_group.into(),
+            client: crate::cred_broker::BrokerClient::for_socket(socket_path, role_token),
+        }
+    }
+
+    fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        self.client
+            .fetch_trust_anchor_32(account)
+            .map_err(|reason| {
+                if reason.contains("invalid") || reason.contains("expected 32 bytes") {
+                    TrustAnchorError::InvalidKeyMaterial(reason)
+                } else {
+                    TrustAnchorError::Unavailable(reason)
+                }
+            })
+    }
+}
+
+impl TrustAnchorProvider for BrokerTrustAnchor {
+    fn keychain_status(&self) -> KeychainStatus {
+        if self.access_group.trim().is_empty() {
+            return KeychainStatus::Unavailable {
+                reason: "keychain_access_group is empty".into(),
+            };
+        }
+        match self.client.probe() {
+            crate::cred_broker::BrokerHealth::Ready => KeychainStatus::Unlocked {
+                access_group: self.access_group.clone(),
+            },
+            crate::cred_broker::BrokerHealth::Unavailable(reason) => {
+                KeychainStatus::Unavailable { reason }
+            }
+            crate::cred_broker::BrokerHealth::Unconfigured => KeychainStatus::Unavailable {
+                reason: "ephemeral credential broker is not configured".into(),
+            },
+        }
+    }
+
+    fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
+        let bytes = self.read_fixed_32(IDENTITY_PUB_ACCOUNT)?;
+        Ok(*bytes)
+    }
+
+    fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(HOST_ED25519_SEED_ACCOUNT)
+    }
+
+    fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_data_protection {
     use super::TrustAnchorError;

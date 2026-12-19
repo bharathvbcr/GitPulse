@@ -9,6 +9,8 @@ import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
+  HEADLESS_BINARIES,
+  PLATFORM_HEADLESS_BUNDLES,
   PLATFORM_INSTALLERS,
   bundleArgs,
   bundleSpecs,
@@ -18,12 +20,26 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedGpgSignatureNames,
+  expectedHeadlessBundleNames,
   expectedHeadlessCliNames,
   expectedInstallerNames,
   expectedPublishedArtifactNames,
+  expectedSignatureNames,
+  expectedStagedNames,
+  expectedUploadNames,
+  gpgSignedInstallerNames,
+  hasPeAuthenticodeSignature,
+  releaseArtifactNames,
+  signedAssetNames,
+  signedInstallerNames,
+  updateMetaName,
+  verifyArmoredPgpSignature,
+  verifyOsSignatures,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
+  inspectHeadlessBundle,
   inspectReleaseAssets,
   supplementNames,
 } from "./check-release-assets.mjs";
@@ -133,19 +149,24 @@ describe("release asset completeness contract", () => {
     //
     // That release predates the ARM legs and the attest stage, so its seven
     // names must all still be expected, and what it lacks must be exactly the
-    // five ARM installers and three supplements added since — no renamed
-    // x64 or universal asset may hide in either list.
+    // five ARM installers, the signatures and the three supplements added since
+    // — no renamed x64 or universal asset may hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const headless = expectedHeadlessCliNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
+    const pkg = "Waylode_0.0.3_universal.pkg";
     expect(arm).toHaveLength(5);
     expect(headless).toHaveLength(6);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...headless, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
+    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && name !== pkg));
+    // Signatures arrived with the updater: 7 for a stable release (macOS app
+    // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
+    // dmg, deb or rpm.
+    expect(expectedSignatureNames("0.0.3")).toHaveLength(8);
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -185,12 +206,11 @@ describe("release metadata cannot imply an unperformed upload", () => {
 });
 
 describe("installer manifest follows the release matrix", () => {
-  it("names exactly the runners release.yml builds on", () => {
+  it("names exactly the runners build-installers.yml builds on", () => {
     // Every build job uploads its installers as `release-assets-<runner>`: the
     // matrix legs under their own label, and the macOS bundle job, which is
     // not a leg, under a name written out in full.
-    const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
-    const builds = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+    const builds = readFileSync(new URL("../.github/workflows/build-installers.yml", import.meta.url), "utf8");
     const legs = [...builds.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
     const named = [...builds.matchAll(/^ {10}name: release-assets-([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect(builds).toContain("          name: release-assets-${{ matrix.platform }}\n");
@@ -209,14 +229,14 @@ describe("installer manifest follows the release matrix", () => {
     expect(job).toContain("node scripts/check-release-assets.mjs --bundles");
   });
 
-  it("passes each runner's bundle args to tauri build, in release.yml and in ci.yml's arm-bundle job", () => {
+  it("passes each runner's bundle args to tauri build, in build-installers.yml (release and nightly) and in ci.yml's arm-bundle job", () => {
     // The targets bundled and the names this manifest expects come from one
     // rule (bundleArgs): a workflow that bundled all targets for a beta would
     // fail on the rpm, and one that dropped the args would never reach it.
-    const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    const release = readFileSync(new URL("../.github/workflows/build-installers.yml", import.meta.url), "utf8");
     const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
     const jobs = [
-      release.slice(release.indexOf("\n  release:"), release.indexOf("\n  attest:")),
+      release.slice(release.indexOf("\n  build:")),
       ci.slice(ci.indexOf("\n  arm-bundle:"), ci.indexOf("\n  gusset:")),
     ];
     for (const job of jobs) {
@@ -238,10 +258,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects eleven installers and no rpm for a beta, thirteen with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -257,10 +277,13 @@ describe("a beta ships no rpm", () => {
   });
 
   it("verifies a complete beta draft without rpms, and still requires both rpms of a stable one", () => {
-    // Built from the stable set minus its rpms, not from the manifest under
-    // test, so a manifest that still wanted rpms for a beta fails here.
-    const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(19);
+    // Built from the stable set minus its rpms (and their .rpm.asc GPG signatures),
+    // not from the manifest under test, so a manifest that still wanted rpms for a beta fails here.
+    // A beta's MSI is never offered as an update, so it has no .msi.sig either.
+    const betaDraft = expectedAssetNames("0.2.0")
+      .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
+      .map((name) => name.replace("0.2.0", beta));
+    expect(betaDraft).toHaveLength(36); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 3 supplements + 3 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -286,7 +309,7 @@ describe("a beta ships no rpm", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 11 installers; AppImage, dmg and pkg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -332,9 +355,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -755,7 +778,7 @@ describe("bundle contents", () => {
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.coverage).toBe("opened 7 of 13 installers; AppImage, dmg, pkg and rpm are not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
@@ -1056,7 +1079,7 @@ describe("bundle contents", () => {
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stdout)).toContain("opened 3 of 13 installers");
   });
 });
 
@@ -1431,5 +1454,250 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
     expect(universalOnlyErr.code).toBe(2);
+  });
+});
+
+describe("signed updater assets and the nightly installer set", () => {
+  const nightly = "0.2.6-nightly.20261202";
+  const stable = "0.2.6";
+  const beta = "0.2.6-beta.1";
+
+  it("signs exactly what the updater applies: app archive, NSIS, AppImage, and a stable release's MSI", () => {
+    expect(signedInstallerNames(stable)).toEqual([
+      `Waylode_${stable}_aarch64.AppImage`,
+      `Waylode_${stable}_amd64.AppImage`,
+      `Waylode_${stable}_arm64-setup.exe`,
+      `Waylode_${stable}_arm64_en-US.msi`,
+      `Waylode_${stable}_universal.app.tar.gz`,
+      `Waylode_${stable}_x64-setup.exe`,
+      `Waylode_${stable}_x64_en-US.msi`,
+    ].sort());
+    // dmg, deb and rpm are never updater payloads, so they carry no signature.
+    expect(expectedSignatureNames(stable).some((name) => /\.(?:dmg|deb|rpm)\.sig$/.test(name))).toBe(false);
+    expect(expectedSignatureNames(beta).some((name) => name.endsWith(".msi.sig"))).toBe(false);
+    expect(expectedSignatureNames(beta)).toHaveLength(6); // 5 payloads + the update metadata
+  });
+
+  it("uploads staged assets plus signatures and expects the supplements after them", () => {
+    for (const version of [stable, beta, nightly]) {
+      expect(expectedUploadNames(version)).toEqual([
+        ...expectedStagedNames(version),
+        ...(version === nightly ? [] : expectedHeadlessCliNames(version)),
+        updateMetaName(version),
+        ...expectedSignatureNames(version),
+        ...expectedGpgSignatureNames(version),
+      ].sort());
+      expect(expectedAssetNames(version)).toEqual([...expectedUploadNames(version), ...Object.values(supplementNames(version))].sort());
+    }
+  });
+
+  it("gives a nightly the dmg, app archive, NSIS and AppImage, and no deb, rpm or MSI", () => {
+    expect(expectedInstallerNames(nightly)).toEqual([
+      `Waylode_${nightly}_aarch64.AppImage`,
+      `Waylode_${nightly}_amd64.AppImage`,
+      `Waylode_${nightly}_arm64-setup.exe`,
+      `Waylode_${nightly}_universal.app.tar.gz`,
+      `Waylode_${nightly}_universal.dmg`,
+      `Waylode_${nightly}_x64-setup.exe`,
+    ].sort());
+    expect(expectedSignatureNames(nightly)).toHaveLength(6); // 5 payloads + the update metadata
+  });
+
+  it("names the update metadata a signed asset and the build artifacts exactly, one per runner", () => {
+    for (const version of [stable, beta, nightly]) {
+      expect(updateMetaName(version)).toBe(`Waylode_${version}_update-meta.json`);
+      expect(signedAssetNames(version)).toEqual([...signedInstallerNames(version), updateMetaName(version)].sort());
+      expect(expectedSignatureNames(version)).toContain(`${updateMetaName(version)}.sig`);
+    }
+    expect(releaseArtifactNames()).toEqual(Object.keys(PLATFORM_INSTALLERS).map((platform) => `release-assets-${platform}`).sort());
+  });
+
+  it("bundles a nightly's Linux legs as appimage and Windows legs as nsis, and gives macOS the config's targets", () => {
+    expect(bundleArgs("ubuntu-22.04", nightly)).toEqual(["--bundles", "appimage"]);
+    expect(bundleArgs("ubuntu-22.04-arm", nightly)).toEqual(["--bundles", "appimage"]);
+    expect(bundleArgs("windows-latest", nightly)).toEqual(["--bundles", "nsis"]);
+    expect(bundleArgs("windows-11-arm", nightly)).toEqual(["--bundles", "nsis"]);
+    expect(bundleArgs("macos-latest", nightly)).toEqual([]);
+    expect(bundleArgs("windows-latest", stable)).toEqual([]);
+  });
+
+  it("refuses a deb or MSI that a nightly's bundler should not have made", () => {
+    const paths = [`/b/nsis/Waylode_${nightly}_x64-setup.exe`, `/b/msi/Waylode_${nightly}_x64_en-US.msi`];
+    const result = inspectBundles({ platform: "windows-latest", version: nightly, paths });
+    expect(result.ok).toBe(false);
+    expect(result.violations).toEqual([`unexpected: Waylode_${nightly}_x64_en-US.msi`]);
+    const linux = inspectBundles({ platform: "ubuntu-22.04", version: nightly, paths: [`/b/appimage/Waylode_${nightly}_amd64.AppImage`, `/b/deb/Waylode_${nightly}_amd64.deb`] });
+    expect(linux.violations).toEqual([`unexpected: Waylode_${nightly}_amd64.deb`]);
+  });
+
+  it("requires every signature in a release payload, by name", () => {
+    const all = expectedAssetNames(stable);
+    const withoutSig = all.filter((name) => name !== `Waylode_${stable}_x64-setup.exe.sig`);
+    const result = inspectReleaseAssets({ tag: `v${stable}`, json: payload(stable, withoutSig) });
+    expect(result.ok).toBe(false);
+    expect(result.violations).toEqual([`missing: Waylode_${stable}_x64-setup.exe.sig`]);
+  });
+
+  it("keeps the v* asset checker closed to a nightly tag", () => {
+    const result = inspectReleaseAssets({ tag: "nightly-20261202", json: payload(nightly, expectedAssetNames(nightly)) });
+    expect(result.ok).toBe(false);
+    expect(result.invalid).toBe(true);
+  });
+
+  it("verifies .pkg, .asc GPG signatures, and OS-level signatures before release upload", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-os-sig-"));
+    tempDirs.push(dir);
+    const validAsc = [
+      "-----BEGIN PGP SIGNATURE-----",
+      "",
+      "iQIzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgkQAAAAAAAAAA==",
+      "=abcd",
+      "-----END PGP SIGNATURE-----",
+    ].join("\n");
+    expect(verifyArmoredPgpSignature(validAsc)).toBe(true);
+    expect(verifyArmoredPgpSignature("not a pgp signature")).toBe(false);
+
+    // Build a minimal PE32+ executable buffer with a valid Authenticode Security Directory.
+    const signedPe = Buffer.alloc(512);
+    signedPe[0] = 0x4d;
+    signedPe[1] = 0x5a;
+    signedPe.writeUInt32LE(0x80, 0x3c); // e_lfanew
+    signedPe.write("PE\0\0", 0x80, "latin1");
+    signedPe.writeUInt16LE(0x20b, 0x80 + 24); // PE32+
+    // Security Directory = DataDirectory[4] at optOffset + 112 + 32 = 0x80 + 24 + 144 = 0x128
+    signedPe.writeUInt32LE(0x180, 0x128);
+    signedPe.writeUInt32LE(0x40, 0x12c);
+    expect(hasPeAuthenticodeSignature(signedPe)).toBe(true);
+
+    const unsignedPe = Buffer.from(signedPe);
+    unsignedPe.writeUInt32LE(0, 0x128);
+    unsignedPe.writeUInt32LE(0, 0x12c);
+    expect(hasPeAuthenticodeSignature(unsignedPe)).toBe(false);
+
+    for (const name of expectedInstallerNames(stable)) {
+      writeFileSync(path.join(dir, name), name.endsWith(".exe") ? signedPe : Buffer.from("signed-installer"));
+    }
+    for (const asc of expectedGpgSignatureNames(stable)) {
+      writeFileSync(path.join(dir, asc), validAsc);
+    }
+
+    expect(gpgSignedInstallerNames(stable)).toHaveLength(6);
+    expect(expectedGpgSignatureNames(stable)).toHaveLength(6);
+
+    const ok = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
+    expect(ok.ok).toBe(true);
+    expect(ok.violations).toEqual([]);
+    expect(ok.checked).toContain(`Waylode_${stable}_universal.pkg`);
+    expect(ok.checked).toContain(`Waylode_${stable}_amd64.deb.asc`);
+
+    // Missing .pkg fails verification.
+    rmSync(path.join(dir, `Waylode_${stable}_universal.pkg`));
+    const missingPkg = verifyOsSignatures({ dir, version: stable, platform: "linux" });
+    expect(missingPkg.ok).toBe(false);
+    expect(missingPkg.violations.join("\n")).toContain(`Waylode_${stable}_universal.pkg`);
+
+    // Unsigned PE .exe fails when requireAuthenticode is enabled.
+    writeFileSync(path.join(dir, `Waylode_${stable}_universal.pkg`), "signed-pkg");
+    writeFileSync(path.join(dir, `Waylode_${stable}_x64-setup.exe`), unsignedPe);
+    const unsignedWin = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
+    expect(unsignedWin.ok).toBe(false);
+    expect(unsignedWin.violations.join("\n")).toContain("Authenticode");
+
+    // macOS verifier invokes codesign, pkgutil, and stapler.
+    const calls: string[] = [];
+    const macOk = verifyOsSignatures({
+      dir,
+      version: stable,
+      platform: "darwin",
+      scope: "macos",
+      runner: (cmd, args) => {
+        calls.push(`${cmd} ${args[0]}`);
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(macOk.ok).toBe(true);
+    expect(calls).toContain("codesign --verify");
+    expect(calls).toContain("pkgutil --check-signature");
+    expect(calls).toContain("xcrun stapler");
+  });
+});
+
+describe("headless Linux bundle manifest and inspection", () => {
+  function makeElf(arch: "x64" | "arm64"): Buffer {
+    const buf = Buffer.alloc(64);
+    buf.writeUInt32BE(0x7f454c46, 0);
+    buf[4] = 2;
+    buf[5] = 1;
+    buf.writeUInt16LE(arch === "arm64" ? 0xb7 : 0x3e, 18);
+    return buf;
+  }
+
+  function buildTarGz(entries: Array<{ name: string; data: Buffer; mode?: number }>): Buffer {
+    const chunks: Buffer[] = [];
+    for (const { name, data, mode = 0o755 } of entries) {
+      const header = Buffer.alloc(512);
+      header.write(name, 0, 100, "utf8");
+      header.write(`${mode.toString(8).padStart(7, "0")}\0`, 100, 8, "latin1");
+      header.write("0000000\0", 108, 8, "latin1");
+      header.write("0000000\0", 116, 8, "latin1");
+      header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+      header.write("00000000000\0", 136, 12, "latin1");
+      header.fill(0x20, 148, 156);
+      header[156] = 0x30;
+      header.write("ustar\0", 257, 6, "latin1");
+      header.write("00", 263, 2, "latin1");
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+      chunks.push(header);
+      if (data.length > 0) {
+        chunks.push(data);
+        const pad = (512 - (data.length % 512)) % 512;
+        if (pad > 0) chunks.push(Buffer.alloc(pad));
+      }
+    }
+    chunks.push(Buffer.alloc(1024));
+    return gzipSync(Buffer.concat(chunks));
+  }
+
+  it("names both Linux headless bundles and excludes them from updater signing", () => {
+    expect(expectedHeadlessBundleNames("0.2.6")).toEqual([
+      "Waylode_0.2.6_linux_aarch64_headless.tar.gz",
+      "Waylode_0.2.6_linux_x86_64_headless.tar.gz",
+    ]);
+    expect(Object.keys(PLATFORM_HEADLESS_BUNDLES).sort()).toEqual(["ubuntu-22.04", "ubuntu-22.04-arm"]);
+    expect(expectedSignatureNames("0.2.6").some((name) => name.includes("_headless.tar.gz"))).toBe(false);
+  });
+
+  it("accepts valid x64 and arm64 headless bundles and rejects missing, wrong-arch, or GUI binaries", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-headless-"));
+    tempDirs.push(dir);
+    for (const [platform, arch] of [["ubuntu-22.04", "x64"], ["ubuntu-22.04-arm", "arm64"]] as const) {
+      const okArchive = path.join(dir, `ok-${arch}.tar.gz`);
+      writeFileSync(okArchive, buildTarGz(HEADLESS_BINARIES.map((name) => ({ name, data: makeElf(arch) }))));
+      expect(inspectHeadlessBundle({ archivePath: okArchive, platform })).toEqual({ ok: true, invalid: false, violations: [] });
+      const cli = await execFileAsync(process.execPath, [scriptPath, "--headless-bundle", okArchive, "--platform", platform]);
+      expect(cli.stdout).toContain("holds every headless binary");
+    }
+
+    const wrongArch = path.join(dir, "wrong-arch.tar.gz");
+    writeFileSync(wrongArch, buildTarGz(HEADLESS_BINARIES.map((name) => ({ name, data: makeElf("arm64") }))));
+    const wrongResult = inspectHeadlessBundle({ archivePath: wrongArch, platform: "ubuntu-22.04" });
+    expect(wrongResult.ok).toBe(false);
+    expect(wrongResult.violations).toContain("wrong-arch: waylode-mcp");
+
+    const withGui = path.join(dir, "with-gui.tar.gz");
+    writeFileSync(withGui, buildTarGz([...HEADLESS_BINARIES, "waylode"].map((name) => ({ name, data: makeElf("x64") }))));
+    const guiResult = inspectHeadlessBundle({ archivePath: withGui, platform: "ubuntu-22.04" });
+    expect(guiResult.ok).toBe(false);
+    expect(guiResult.violations).toContain("unexpected: waylode");
+
+    const missingOne = path.join(dir, "missing-one.tar.gz");
+    writeFileSync(missingOne, buildTarGz(HEADLESS_BINARIES.filter((n) => n !== "waylode-ptyd").map((name) => ({ name, data: makeElf("x64") }))));
+    const missingResult = inspectHeadlessBundle({ archivePath: missingOne, platform: "ubuntu-22.04" });
+    expect(missingResult.ok).toBe(false);
+    expect(missingResult.violations).toContain("missing: waylode-ptyd");
+
+    expect(() => inspectHeadlessBundle({ archivePath: wrongArch, platform: "macos-latest" })).toThrow(/unknown headless Linux platform/);
   });
 });

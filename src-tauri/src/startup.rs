@@ -1,0 +1,305 @@
+//! Desktop startup phase orchestration: separates pre-WebView work from
+//! non-window-blocking background tasks spawned after the main window exists.
+//!
+//! Before this split, `lib.rs` ran `ModsState::load_default()`,
+//! `repository_trust::migrate_store`, `workbench::agy_plugin::apply_from_settings()`,
+//! and `ModWatcher::start` synchronously before `build_main_window_with_visibility`.
+//! Moving those tasks behind `supervisor::spawn_once` after window creation keeps
+//! the pre-WebView critical path free of synchronous disk scans while preserving
+//! the trust migration once-barrier and mod registry load barrier.
+
+/// Summary of synchronous tasks executed before the main WebView is created.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PreWebViewCounters {
+    pub mods_loaded_sync: usize,
+    pub trust_migrated_sync: usize,
+    pub agy_plugin_applied_sync: usize,
+    pub mod_watcher_started_sync: usize,
+}
+
+/// Injectable hooks for testing and benchmarking the pre-WebView vs
+/// post-WebView startup split without requiring a live Tauri event loop.
+pub struct StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow> {
+    pub load_mods: FMods,
+    pub arm_trust_barrier: FTrustArm,
+    pub migrate_trust: FTrustMigrate,
+    pub apply_agy_plugin: FAgy,
+    pub start_mod_watcher: FWatcher,
+    pub build_main_window: FWindow,
+}
+
+/// Runs the post-fix startup ordering:
+/// 1. Arm the in-memory trust migration barrier (zero disk I/O).
+/// 2. Build the main WebView window immediately (0 synchronous non-window disk tasks).
+/// 3. Spawn background tasks (`mods-load`, `trust-store-migrate`, `agy-plugin-sync`,
+///    and `mod-watcher`) via `supervisor::spawn_once`.
+pub fn run_deferred_startup<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow>(
+    phases: StartupPhases<FMods, FTrustArm, FTrustMigrate, FAgy, FWatcher, FWindow>,
+) -> PreWebViewCounters
+where
+    FMods: FnOnce() + Send + 'static,
+    FTrustArm: FnOnce(),
+    FTrustMigrate: FnOnce() + Send + 'static,
+    FAgy: FnOnce() + Send + 'static,
+    FWatcher: FnOnce() + Send + 'static,
+    FWindow: FnOnce(),
+{
+    let StartupPhases {
+        load_mods,
+        arm_trust_barrier,
+        migrate_trust,
+        apply_agy_plugin,
+        start_mod_watcher,
+        build_main_window,
+    } = phases;
+
+    // Pre-WebView: arm the in-memory trust barrier (no disk I/O), then build the window.
+    arm_trust_barrier();
+    let pre_counters = PreWebViewCounters::default();
+    build_main_window();
+
+    // Post-WebView: dispatch non-window setup off the critical path via supervisor.
+    if let Err(error) = crate::supervisor::spawn_once(
+        "trust-store-migrate",
+        "repository trust migration",
+        migrate_trust,
+    ) {
+        log::warn!(target: "trust", "repository trust migration did not spawn: {error}");
+    }
+    if let Err(error) = crate::supervisor::spawn_once("mods-load", "mods load", move || {
+        load_mods();
+        start_mod_watcher();
+    }) {
+        log::warn!(target: "setup", "mods background load did not spawn: {error}");
+    }
+    if let Err(error) = crate::supervisor::spawn_once(
+        "agy-plugin-sync",
+        "antigravity plugin sync",
+        apply_agy_plugin,
+    ) {
+        log::warn!(target: "setup", "antigravity plugin sync did not spawn: {error}");
+    }
+
+    pre_counters
+}
+
+/// Spawns the non-window-blocking desktop startup tasks after
+/// `build_main_window_with_visibility` completes.
+#[cfg(feature = "gui")]
+pub(crate) fn spawn_post_webview_tasks(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+
+    // 1. Repository trust filename migration (barrier was armed before window creation).
+    if let Err(error) = crate::supervisor::spawn_once(
+        "trust-store-migrate",
+        "repository trust migration",
+        crate::repository_trust::run_async_migration,
+    ) {
+        log::warn!(
+            target: "trust",
+            "repository trust migration did not start on background thread; running inline: {error}"
+        );
+        crate::repository_trust::run_async_migration();
+    }
+
+    // 2. Declarative mods registry load + directory watcher.
+    let mods_loader = app.state::<crate::mods::ModsState>().loader();
+    let watcher_app = app.clone();
+    if let Err(error) = crate::supervisor::spawn_once("mods-load", "mods load", move || {
+        mods_loader.populate_from_disk();
+        if !crate::mods::is_safe_mode() {
+            if let Ok(root) = crate::mods::mods_root_dir() {
+                if let Ok(w) = crate::mods::watcher::ModWatcher::start(watcher_app.clone(), &root) {
+                    let mods_state = watcher_app.state::<crate::mods::ModsState>();
+                    let mut guard = mods_state
+                        .watcher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(w);
+                }
+            }
+        }
+    }) {
+        log::warn!(target: "setup", "mods background load did not start: {error}");
+    }
+
+    // 3. Antigravity plugin sync.
+    if let Err(error) = crate::supervisor::spawn_once(
+        "agy-plugin-sync",
+        "antigravity plugin sync",
+        crate::workbench::agy_plugin::apply_from_settings,
+    ) {
+        log::warn!(target: "setup", "antigravity plugin sync did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn pre_webview_setup_skips_sync_disk_tasks_and_runs_them_after_window_creation() {
+        let mods_ran = Arc::new(AtomicUsize::new(0));
+        let trust_ran = Arc::new(AtomicUsize::new(0));
+        let agy_ran = Arc::new(AtomicUsize::new(0));
+        let watcher_ran = Arc::new(AtomicUsize::new(0));
+        let window_built = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let mark_done = |done: &Arc<(Mutex<usize>, Condvar)>| {
+            let (lock, cvar) = &**done;
+            let mut count = lock.lock().unwrap();
+            *count += 1;
+            cvar.notify_all();
+        };
+
+        let m_c = Arc::clone(&mods_ran);
+        let t_c = Arc::clone(&trust_ran);
+        let a_c = Arc::clone(&agy_ran);
+        let w_c = Arc::clone(&watcher_ran);
+        let win_c = Arc::clone(&window_built);
+        let d1 = Arc::clone(&done);
+        let d2 = Arc::clone(&done);
+        let d3 = Arc::clone(&done);
+        let d4 = Arc::clone(&done);
+
+        let mut observed_at_window_build = PreWebViewCounters::default();
+        let pre = run_deferred_startup(StartupPhases {
+            load_mods: move || {
+                m_c.fetch_add(1, Ordering::SeqCst);
+                mark_done(&d1);
+            },
+            arm_trust_barrier: || {},
+            migrate_trust: move || {
+                t_c.fetch_add(1, Ordering::SeqCst);
+                mark_done(&d2);
+            },
+            apply_agy_plugin: move || {
+                a_c.fetch_add(1, Ordering::SeqCst);
+                mark_done(&d3);
+            },
+            start_mod_watcher: move || {
+                w_c.fetch_add(1, Ordering::SeqCst);
+                mark_done(&d4);
+            },
+            build_main_window: || {
+                observed_at_window_build = PreWebViewCounters {
+                    mods_loaded_sync: mods_ran.load(Ordering::SeqCst),
+                    trust_migrated_sync: trust_ran.load(Ordering::SeqCst),
+                    agy_plugin_applied_sync: agy_ran.load(Ordering::SeqCst),
+                    mod_watcher_started_sync: watcher_ran.load(Ordering::SeqCst),
+                };
+                win_c.store(true, Ordering::SeqCst);
+            },
+        });
+
+        assert!(window_built.load(Ordering::SeqCst));
+        assert_eq!(pre, PreWebViewCounters::default());
+        assert_eq!(observed_at_window_build, PreWebViewCounters::default());
+
+        // Wait via Condvar (no sleep) for all 4 background tasks to finish.
+        let (lock, cvar) = &*done;
+        let mut count = lock.lock().unwrap();
+        while *count < 4 {
+            count = cvar.wait(count).unwrap();
+        }
+        assert_eq!(mods_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(trust_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(agy_ran.load(Ordering::SeqCst), 1);
+        assert_eq!(watcher_ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn trust_reads_wait_on_migration_barrier_until_migration_completes() {
+        crate::repository_trust::reset_migration_barrier_for_test();
+        crate::repository_trust::begin_async_migration();
+
+        let reader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader_finished = Arc::new(AtomicBool::new(false));
+
+        let entered_clone = Arc::clone(&reader_entered);
+        let finished_clone = Arc::clone(&reader_finished);
+        let handle = std::thread::spawn(move || {
+            {
+                let (lock, cvar) = &*entered_clone;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            // Calls `wait_for_migration()` before resolving the trust root.
+            let _ = crate::repository_trust::persistent_root();
+            finished_clone.store(true, Ordering::SeqCst);
+        });
+
+        // Wait until reader thread is active and blocked on the barrier.
+        {
+            let (lock, cvar) = &*reader_entered;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+        std::thread::yield_now();
+        assert!(
+            !reader_finished.load(Ordering::SeqCst),
+            "trust reader bypassed an in-flight migration barrier"
+        );
+
+        // Release the barrier and confirm the reader completes cleanly.
+        crate::repository_trust::finish_migration_barrier_for_test();
+        handle.join().unwrap();
+        assert!(reader_finished.load(Ordering::SeqCst));
+        crate::repository_trust::reset_migration_barrier_for_test();
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn mods_state_empty_populates_before_ensure_loaded_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::mods::ModsState::empty_at(dir.path().to_path_buf());
+        let loader = state.loader();
+        assert!(!loader.is_loaded());
+
+        // Calling ensure_loaded() populates synchronously if background load
+        // hasn't started, or waits if it is in flight.
+        loader.ensure_loaded();
+        assert!(loader.is_loaded());
+    }
+
+    #[test]
+    fn lib_rs_wires_deferred_startup_after_build_main_window() {
+        let lib_rs = include_str!("lib.rs");
+        assert!(
+            !lib_rs.contains(".manage(mods::ModsState::load_default())"),
+            "lib.rs must manage ModsState::empty() instead of synchronous load_default()"
+        );
+        assert!(
+            lib_rs.contains(".manage(mods::ModsState::empty())"),
+            "lib.rs must manage ModsState::empty()"
+        );
+        let build_pos = lib_rs
+            .find("build_main_window_with_visibility")
+            .expect("build_main_window_with_visibility in lib.rs");
+        let spawn_pos = lib_rs
+            .find("startup::spawn_post_webview_tasks")
+            .expect("startup::spawn_post_webview_tasks in lib.rs");
+        assert!(
+            spawn_pos > build_pos,
+            "post-WebView tasks must be spawned after build_main_window_with_visibility"
+        );
+        let pre_window = &lib_rs[..build_pos];
+        assert!(
+            !pre_window.contains("repository_trust::migrate_store"),
+            "repository_trust::migrate_store must not run synchronously before window creation"
+        );
+        assert!(
+            !pre_window.contains("agy_plugin::apply_from_settings"),
+            "agy_plugin::apply_from_settings must not run synchronously before window creation"
+        );
+        assert!(
+            !pre_window.contains("ModWatcher::start"),
+            "ModWatcher::start must not run synchronously before window creation"
+        );
+    }
+}

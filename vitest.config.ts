@@ -54,6 +54,7 @@ export default defineConfig({
         "src/**/*.test.ts",
         "src/**/*.spec.ts",
         "src/**/__tests__/**",
+        "src/**/*.bench.ts", // owner: bharath; review by 2027-01-31; Vitest benchmark harness, executed via vitest bench rather than vitest run --coverage
         "src/lib/stores/repoStore.ts", // owner: bharath; review by 2027-01-31; 4,043 lines, exercised through repoStore.*.test.ts but not attributable per line
         "src/lib/stores/harnessStore.ts", // owner: bharath; review by 2027-01-31; 964 lines, exercised through harnessStore.test.ts
         "src/lib/desktop/nativeShell.ts", // owner: bharath; review by 2027-01-31; Tauri window glue, exercised by nativeShell.test.ts

@@ -43,6 +43,10 @@ struct Preparation {
     queue_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    /// Explicitly bypasses the 3-layer preflight conflict gate after the caller
+    /// reviewed the blocking conflicts.
+    #[serde(default)]
+    override_conflicts: bool,
 }
 
 fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
@@ -362,6 +366,51 @@ fn check_task_readiness(
     Ok(())
 }
 
+/// Runs the shared 3-layer preflight conflict gate before any worktree is
+/// provisioned or any attempt is committed to the store.
+fn check_launch_preflight(
+    state: &WorkbenchState,
+    input: &Preparation,
+) -> Result<(), WorkbenchError> {
+    if input.override_conflicts {
+        return Ok(());
+    }
+    let description = state
+        .with_store(|store| {
+            query(
+                store,
+                "items.get",
+                &json!({"id": input.task_id}).to_string(),
+            )
+        })
+        .ok()
+        .and_then(|task| task["item"]["description"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let candidate_files =
+        super::intake::declared_paths(&input.repo_path, &input.task_id, &description);
+    let req = crate::engine::agent_bus::LaunchPreflightRequest {
+        repo_path: input.repo_path.clone(),
+        checkout_path: Some(input.repo_path.clone()),
+        target_branch: None,
+        candidate_files,
+        candidate_symbols: Vec::new(),
+        exclude_agent_id: None,
+        exclude_session_id: None,
+        exclude_run_id: Some(input.id.clone()),
+        isolate_worktree: input.worktree,
+    };
+    match crate::engine::agent_bus::evaluate_launch_preflight(&req) {
+        Ok(verdict) if verdict.blocked => Err(WorkbenchError::new(
+            "preflight_conflict",
+            crate::engine::agent_bus::format_preflight_refusal(&verdict),
+        )),
+        Ok(_) => Ok(()),
+        // Non-git or unavailable paths are already checked with specific
+        // repository_unavailable errors by `checkout()` right below.
+        Err(_) => Ok(()),
+    }
+}
+
 fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value, WorkbenchError> {
     let input = parse(input)?;
     if kind == "managed"
@@ -398,6 +447,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         managed_adapter_gate(state, &input.provider)?;
     }
     let model_choice = recorded_model_choice(&input, kind)?;
+    check_launch_preflight(state, &input)?;
     // Two retries can both find nothing above and both send; the store
     // commits one and refuses the other, whose host-read fields differ, as
     // an idempotency conflict. That loser's attempt is the winner's.
@@ -2825,5 +2875,82 @@ mod tests {
             .request("queue.get", &json!({"id": "q-1"}).to_string())
             .unwrap();
         assert_eq!(queue["item"]["members"][0]["run_id"], "run-leased");
+    }
+
+    #[test]
+    fn prepare_kind_blocks_on_preflight_conflict_and_allows_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // Give `task` a declared file scope in its description so intake::declared_paths finds it.
+        state
+            .request(
+                "items.put",
+                &json!({
+                    "id": "task",
+                    "request_id": "put-task-scope",
+                    "expected_revision": 1,
+                    "title": "Scoped task",
+                    "description": "Scoped work\n\n## Planned files\n- src/conflict.rs",
+                    "repository_ids": ["repo"],
+                    "primary_repository_id": "repo"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Register an active external claim on `src/conflict.rs`.
+        crate::engine::agent_bus::register_or_update_lane(
+            root.to_str().unwrap(),
+            "agent-holder",
+            "feat/holder",
+            None,
+            &[],
+            &["src/conflict.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. Without override_conflicts, prepare_terminal refuses with `preflight_conflict`
+        // and provisions zero worktrees.
+        let mut blocked = prepare(&root);
+        blocked["id"] = json!("run-blocked");
+        blocked["request_id"] = json!("prepare-blocked");
+        blocked["source_revision"] = json!(2);
+        blocked["worktree"] = json!(true);
+        let refused = state
+            .request("runs.prepare_terminal", &blocked.to_string())
+            .unwrap_err();
+        assert_eq!(refused.code, "preflight_conflict");
+        assert!(
+            refused.message.contains("src/conflict.rs"),
+            "preflight refusal must mention the colliding file path"
+        );
+        assert!(
+            !root.join(".git").join("worktrees").exists(),
+            "preflight refusal must not provision a worktree"
+        );
+
+        // 2. With override_conflicts = true, prepare_terminal succeeds.
+        let mut overridden = prepare(&root);
+        overridden["id"] = json!("run-override");
+        overridden["request_id"] = json!("prepare-override");
+        overridden["source_revision"] = json!(2);
+        overridden["override_conflicts"] = json!(true);
+        let run = state
+            .request("runs.prepare_terminal", &overridden.to_string())
+            .unwrap();
+        assert_eq!(run["item"]["state"], "prepared");
+
+        // 3. Replaying the same request_id remains idempotent even without override_conflicts.
+        overridden["override_conflicts"] = json!(false);
+        let replayed = state
+            .request("runs.prepare_terminal", &overridden.to_string())
+            .unwrap();
+        assert_eq!(replayed["item"]["id"], "run-override");
     }
 }
