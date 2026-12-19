@@ -46,6 +46,8 @@
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
     "check:edition-parity": "node scripts/check-edition-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
+    "generate:perf-docs": "node scripts/generate-perf-docs.mjs",
+    "check:perf-docs": "node scripts/generate-perf-docs.mjs --check",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "mcp:install": "cargo install --path src-tauri --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",
     "mcp:doctor": "node scripts/check-mcp-install.mjs",
