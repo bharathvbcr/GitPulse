@@ -574,17 +574,18 @@ describe("RepoTabBar", () => {
     });
 
     it("keeps group and strip actions on their own menus, off the tab's", () => {
+      const menusSource = readFileSync(new URL("./RepoTabBarMenus.svelte", import.meta.url), "utf8");
       const block = (start: string, end: string) => {
-        const from = source.indexOf(start);
-        const to = source.indexOf(end, from);
+        const from = menusSource.indexOf(start);
+        const to = menusSource.indexOf(end, from);
         expect(from).toBeGreaterThan(-1);
         expect(to).toBeGreaterThan(from);
-        return source.slice(from, to);
+        return menusSource.slice(from, to);
       };
       const tabMenu = block("{#if menu}", "{#if groupMenu}");
       const groupMenu = block("{#if groupMenu}", "{#if stackMenu}");
       const stackMenu = block("{#if stackMenu}", "{#if stripMenu}");
-      const stripMenu = source.slice(source.indexOf("{#if stripMenu}"));
+      const stripMenu = menusSource.slice(menusSource.indexOf("{#if stripMenu}"));
 
       // The tab menu acts on one tab only.
       for (const label of ["Pin", "Move to start", "Move to end", "Add to group", "Change group (", "Remove from group",
@@ -594,7 +595,7 @@ describe("RepoTabBar", () => {
       // Joining a group is a submenu row (with its arrow) that swaps in the
       // group picker page, not a prompt; its own rows live in RepoGroupPicker.
       expect(tabMenu.match(/data-group-submenu aria-haspopup="menu"/g)?.length).toBe(2);
-      expect(tabMenu).toContain("<RepoGroupPicker");
+      expect(tabMenu).toContain("loadRepoGroupPicker");
       expect(tabMenu).not.toContain("Add to group…");
       expect(tabMenu).not.toContain("Change group…");
       for (const label of ["Move left", "Move right", "Move to group", "Collapse", "Expand", "Ungroup",

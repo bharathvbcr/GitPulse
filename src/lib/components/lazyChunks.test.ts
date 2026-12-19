@@ -61,6 +61,11 @@ const DEFERRED = [
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",
+  "RepoPanel",
+  "BranchList",
+  "WorktreesPanel",
+  "RepoTabBarMenus",
+  "RepoGroupPicker",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -212,5 +217,51 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
   it("lib/mods/boot is only reached through a dynamic import", () => {
     const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
+});
+
+describe("entry-chunk budget: targeted splits, deferred boot, and CSS partitioning", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  const commitComposer = readFileSync(join(src, "lib/components/CommitComposer.svelte"), "utf8");
+  const worktreesPanel = readFileSync(join(src, "lib/components/WorktreesPanel.svelte"), "utf8");
+  const resourceBudgetWiring = readFileSync(join(src, "lib/stores/resourceBudgetWiring.ts"), "utf8");
+  const idleShedderWiring = readFileSync(join(src, "lib/runtime/idleShedderWiring.ts"), "utf8");
+  const appCss = readFileSync(join(src, "app.css"), "utf8");
+
+  it("CommitComposer loads MarkdownBody lazily instead of pulling Markdown into startup", () => {
+    expect(commitComposer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/MarkdownBody\.svelte["']/m);
+    expect(commitComposer).toContain("loadMarkdownBody");
+  });
+
+  it("WorktreesPanel and App load workbench/taskOpen dynamically on demand", () => {
+    const staticTaskOpen = /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/workbench\/taskOpen["']/m;
+    expect(worktreesPanel).not.toMatch(staticTaskOpen);
+    expect(app).not.toMatch(staticTaskOpen);
+  });
+
+  it("resourceBudgetWiring and idleShedderWiring decouple from terminal/gpuRenderer", () => {
+    const staticGpu = /^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/terminal\/gpuRenderer["']/m;
+    expect(resourceBudgetWiring).not.toMatch(staticGpu);
+    expect(idleShedderWiring).not.toMatch(staticGpu);
+  });
+
+  it("App.svelte defers post-first-paint boot wiring into lib/boot/postMountBoot", () => {
+    for (const mod of [
+      "runtime/idleShedderWiring",
+      "stores/resourceBudgetWiring",
+      "updates/updateCheck",
+      "health/githubAlerts",
+    ]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*${mod}["']`, "m");
+      expect(app, `${mod} is statically imported by App.svelte`).not.toMatch(staticImport);
+    }
+    expect(app).toContain('import("./lib/boot/postMountBoot")');
+    const staticBoot = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/boot\/postMountBoot["']/m;
+    expect(files.filter((file) => staticBoot.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
+
+  it("partitions Markdown and terminal block-chip CSS out of eager src/app.css", () => {
+    expect(appCss).not.toContain(".gp-markdown {");
+    expect(appCss).not.toContain(".gp-block-deco");
   });
 });
