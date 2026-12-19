@@ -647,6 +647,40 @@ where
     }))
 }
 
+/// Opt-in commit message provenance trailer settings.
+///
+/// Off by default so generated commit messages stay trailer-free unless the
+/// user explicitly enables `Assisted-by:` trailers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitTrailerSettings {
+    /// When true, append a verified `Assisted-by:` trailer to generated commit
+    /// messages while continuing to strip unverified `Co-Authored-By:` and
+    /// `Signed-Off-By:` lines.
+    #[serde(default)]
+    pub assisted_by: bool,
+}
+
+impl CommitTrailerSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_commit_trailers<'de, D>(deserializer: D) -> Result<CommitTrailerSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable commit_trailers block, Assisted-by trailers stay off: {error}"
+        );
+        CommitTrailerSettings::default()
+    }))
+}
+
 /// What the `command-gate` hook does with a heavy command while the host is
 /// overloaded (`hooks::load_gate`). Stored as its own top-level key,
 /// `host_load_hook_mode`: a build older than this one keeps an unknown
@@ -1986,6 +2020,13 @@ pub struct ToolConfig {
         skip_serializing_if = "LappiSettings::is_default"
     )]
     pub lappi: LappiSettings,
+    /// Opt-in commit message provenance trailers (`Assisted-by:`). Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_commit_trailers",
+        skip_serializing_if = "CommitTrailerSettings::is_default"
+    )]
+    pub commit_trailers: CommitTrailerSettings,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2225,6 +2266,7 @@ impl Default for ToolConfig {
             agent_defaults: StoredAgentPermissions::default(),
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
+            commit_trailers: CommitTrailerSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -3972,6 +4014,12 @@ pub fn lappi_settings() -> LappiSettings {
     load().map(|cfg| cfg.lappi).unwrap_or_default()
 }
 
+/// The stored commit trailer settings, defaulting to off on any read error so
+/// an unreadable config never turns opt-in trailers on.
+pub fn commit_trailer_settings() -> CommitTrailerSettings {
+    load().map(|cfg| cfg.commit_trailers).unwrap_or_default()
+}
+
 /// Whether the agent-output review gate applies to the repository whose
 /// canonical common Git directory is `common_dir`.
 ///
@@ -4262,6 +4310,14 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.lappi = next;
+        Ok(())
+    })
+}
+
+/// Persists opt-in commit trailer settings to `tools.json`.
+pub fn set_commit_trailer_settings(next: CommitTrailerSettings) -> Result<(), String> {
+    update(|cfg| {
+        cfg.commit_trailers = next;
         Ok(())
     })
 }
