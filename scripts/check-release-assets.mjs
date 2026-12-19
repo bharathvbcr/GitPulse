@@ -91,11 +91,70 @@ export function bundleArgs(platform, version) {
 }
 
 /**
+ * The 14 binaries shipped in each unified headless suite archive:
+ * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ *
+ * @type {readonly string[]}
+ */
+export const SUITE_BINARIES = Object.freeze([
+  "wl",
+  "wayloded",
+  "waylode-mcp",
+  "waylode-hook",
+  "waylode-ptyd",
+  "devcouncil",
+  "devmap",
+  "dcstore",
+  "dcverify",
+  "dcgrep",
+  "dcredact",
+  "manvi",
+  "manvi-desktop",
+  "anthropic-account",
+]);
+
+/**
+ * Unified headless CLI + sidecar suite archives produced by the `headless-suite`
+ * job in `release.yml`, keyed by target triple.
+ *
+ * @type {Readonly<Record<string, (version: string) => string[]>>}
+ */
+export const PLATFORM_SUITE_ARCHIVES = Object.freeze({
+  "x86_64-unknown-linux-musl": (version) => [`waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`],
+  "aarch64-unknown-linux-musl": (version) => [`waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`],
+  "aarch64-apple-darwin": (version) => [`waylode-suite-${version}-aarch64-apple-darwin.tar.gz`],
+  "x86_64-apple-darwin": (version) => [`waylode-suite-${version}-x86_64-apple-darwin.tar.gz`],
+  "x86_64-pc-windows-msvc": (version) => [`waylode-suite-${version}-x86_64-pc-windows-msvc.zip`],
+  "aarch64-pc-windows-msvc": (version) => [`waylode-suite-${version}-aarch64-pc-windows-msvc.zip`],
+});
+
+/**
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Unified headless suite archive names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSuiteArchiveNames(version) {
+  return Object.values(PLATFORM_SUITE_ARCHIVES).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Every build-produced asset staged before attestation: all desktop installers
+ * plus all unified headless suite archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedStagedNames(version) {
+  return [...expectedInstallerNames(version), ...expectedSuiteArchiveNames(version)].sort();
 }
 
 /**
@@ -141,13 +200,14 @@ export function supplementNames(version) {
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The complete published set: every desktop installer, every unified headless
+ * suite archive, and every supplement (SHA256SUMS + SBOMs).
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedStagedNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */
