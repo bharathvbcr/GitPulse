@@ -16,10 +16,17 @@ use crate::bridge::{
     IdleMemorySettings, Transparency, BRIDGED_COMMANDS, BRIDGED_EVENTS,
 };
 use crate::handle::{extract_from_gpui_window, HostHandle, NativeHandleKind};
-use gpui::{div, Context, IntoElement, ParentElement, Render, Styled, Window};
+use gpui::{
+    div, prelude::*, App, Context, Entity, IntoElement, ParentElement, Render, Styled,
+    TestAppContext, VisualTestContext, Window, WindowHandle, WindowOptions,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use waylode_gpui_views::lappi_settings::{
+    bind_keys as bind_lappi_keys, LappiBackend, LappiSettingsView, LappiViewState,
+};
+use waylode_gpui_views::WaylodeLappiBackend;
 
 /// Configuration for launching or testing the Stage 2 GPUI + `wry` shell.
 #[derive(Debug, Clone)]
@@ -74,11 +81,13 @@ impl std::fmt::Display for ShellError {
 impl std::error::Error for ShellError {}
 
 /// GPUI root view that owns the [`DirectBridge`] handle and provides the host
-/// chrome container into which the `wry` child webview is embedded.
+/// chrome container into which the `wry` child webview and native GPUI views
+/// (such as [`LappiSettingsView`]) are embedded.
 pub struct ShellRoot {
     config: ShellConfig,
     bridge: DirectBridge,
     attached_handle: Option<NativeHandleKind>,
+    lappi_settings: Option<Entity<LappiSettingsView>>,
 }
 
 impl ShellRoot {
@@ -89,7 +98,36 @@ impl ShellRoot {
             config,
             bridge,
             attached_handle: None,
+            lappi_settings: None,
         }
+    }
+
+    /// Creates a GPUI root view with an already-constructed [`LappiSettingsView`] child.
+    #[must_use]
+    pub fn with_lappi_settings(
+        config: ShellConfig,
+        bridge: DirectBridge,
+        lappi_settings: Entity<LappiSettingsView>,
+    ) -> Self {
+        Self {
+            config,
+            bridge,
+            attached_handle: None,
+            lappi_settings: Some(lappi_settings),
+        }
+    }
+
+    /// Creates a GPUI root view mounting [`LappiSettingsView`] backed by the
+    /// production [`WaylodeLappiBackend`] (live `waylode_lib::lappi::view()`
+    /// and `waylode_lib::tool_config::set_lappi_settings`).
+    pub fn with_production_lappi_settings(
+        config: ShellConfig,
+        bridge: DirectBridge,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let backend: Arc<dyn LappiBackend> = Arc::new(WaylodeLappiBackend::new());
+        let lappi_settings = cx.new(|cx| LappiSettingsView::new(backend, cx));
+        Self::with_lappi_settings(config, bridge, lappi_settings)
     }
 
     /// Returns a reference to the shared direct Rust bridge.
@@ -102,6 +140,12 @@ impl ShellRoot {
     #[must_use]
     pub fn config(&self) -> &ShellConfig {
         &self.config
+    }
+
+    /// Returns the mounted [`LappiSettingsView`] entity, if attached.
+    #[must_use]
+    pub fn lappi_settings(&self) -> Option<&Entity<LappiSettingsView>> {
+        self.lappi_settings.as_ref()
     }
 
     /// Records the native handle kind once the GPUI window has been realized.
@@ -121,12 +165,100 @@ impl ShellRoot {
 
 impl Render for ShellRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let mut root = div()
             .size_full()
             .flex()
             .flex_col()
-            .child(self.config.title.clone())
+            .child(self.config.title.clone());
+        if let Some(lappi_settings) = &self.lappi_settings {
+            root = root.child(lappi_settings.clone());
+        }
+        root
     }
+}
+
+/// Registers Lappi keyboard bindings (`Tab`, `Shift-Tab`, `Up`, `Down`,
+/// `Space`, `Enter`, `r`) and opens a GPUI window hosting [`LappiSettingsView`]
+/// with the supplied [`LappiBackend`].
+pub fn mount_lappi_settings(
+    cx: &mut App,
+    backend: Arc<dyn LappiBackend>,
+) -> gpui::Task<gpui::Result<WindowHandle<LappiSettingsView>>> {
+    bind_lappi_keys(cx);
+    cx.open_window(WindowOptions::default(), |_, cx| {
+        cx.new(|cx| LappiSettingsView::new(backend, cx))
+    })
+}
+
+/// Opens a GPUI window hosting [`LappiSettingsView`] wired to the production
+/// [`WaylodeLappiBackend`].
+pub fn mount_production_lappi_settings(
+    cx: &mut App,
+) -> gpui::Task<gpui::Result<WindowHandle<LappiSettingsView>>> {
+    mount_lappi_settings(cx, Arc::new(WaylodeLappiBackend::new()))
+}
+
+/// Registers Lappi keyboard bindings and opens a [`ShellRoot`] GPUI window
+/// embedding [`LappiSettingsView`] wired to the production [`WaylodeLappiBackend`].
+pub fn mount_shell_with_production_lappi(
+    cx: &mut App,
+    config: ShellConfig,
+    bridge: DirectBridge,
+) -> gpui::Task<gpui::Result<WindowHandle<ShellRoot>>> {
+    bind_lappi_keys(cx);
+    cx.open_window(WindowOptions::default(), |_, cx| {
+        cx.new(|cx| ShellRoot::with_production_lappi_settings(config, bridge, cx))
+    })
+}
+
+/// Exercises mounting [`ShellRoot`] + [`LappiSettingsView`] + [`WaylodeLappiBackend`]
+/// in a headless GPUI `TestAppContext` without requiring a display server.
+pub fn verify_headless_lappi_mount() -> Result<LappiViewState, String> {
+    let result: Arc<std::sync::Mutex<Option<Result<LappiViewState, String>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let out = Arc::clone(&result);
+
+    gpui::run_test_once(
+        1,
+        Box::new(move |dispatcher| {
+            let mut cx = TestAppContext::build(dispatcher, None);
+            cx.update(bind_lappi_keys);
+            let window = cx.add_window(|_, cx| {
+                ShellRoot::with_production_lappi_settings(
+                    ShellConfig::default(),
+                    DirectBridge::default(),
+                    cx,
+                )
+            });
+            let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+            vcx.run_until_parked();
+            let outcome = window
+                .root(&mut vcx)
+                .map_err(|err| format!("failed to read ShellRoot: {err}"))
+                .and_then(|root| {
+                    let lappi = root
+                        .read_with(&vcx, |r, _| r.lappi_settings().cloned())
+                        .ok_or_else(|| "ShellRoot missing LappiSettingsView".to_owned())?;
+                    lappi.read_with(&vcx, |view, _| {
+                        if let Some(err) = view.error() {
+                            Err(format!("LappiSettingsView load error: {err}"))
+                        } else {
+                            Ok(view.state().clone())
+                        }
+                    })
+                });
+            if let Ok(mut guard) = out.lock() {
+                *guard = Some(outcome);
+            }
+        }),
+    );
+
+    let outcome = result
+        .lock()
+        .map_err(|_| "headless lappi mount lock poisoned".to_owned())?
+        .take()
+        .unwrap_or_else(|| Err("headless lappi mount did not produce a result".to_owned()));
+    outcome
 }
 
 /// Attaches a `wry::WebView` child hosting the Svelte frontend to a GPUI
