@@ -9,6 +9,7 @@ pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod orchestrate;
 pub mod outcome;
 pub mod pr_order;
 pub mod pr_preflight;
