@@ -20,7 +20,7 @@ import { hostPressure, resourceProfile, type PressureInput } from "../stores/hos
 import { interfaceStore } from "../stores/interfaceStore";
 import { isPromptOpen } from "../stores/modalStore";
 import { repoStore } from "../stores/repoStore";
-import { gpuPolicy, gpuSlots } from "../terminal/gpuRenderer";
+import { gpuBudgetPolicy, gpuBudgetSlots } from "../terminal/gpuBudgetRegistry";
 import type { ForegroundDocument } from "./foreground";
 import {
   createIdleShedder,
@@ -157,20 +157,7 @@ export const idleMemoryMode: Readable<IdleMemoryMode> = { subscribe: modeStore.s
 
 let activeShedder: IdleShedder | null = null;
 let stopSubscriptions: (() => void) | null = null;
-let bootListenersPromise: Promise<unknown> = Promise.resolve();
-
-/**
- * Registers async Tauri event-listener promises installed by `main.ts` so
- * `App.svelte` waits for them before calling `cmd_main_ready`.
- */
-export function registerBootListenersPromise(promise: Promise<unknown>): void {
-  bootListenersPromise = promise;
-}
-
-/** Resolves once `main.ts` boot event listeners have finished attaching. */
-export async function waitForBootListeners(): Promise<void> {
-  await bootListenersPromise.catch(() => undefined);
-}
+export { registerBootListenersPromise, waitForBootListeners } from "./bootListeners";
 
 export async function loadIdleMemoryMode(
   deps: { isTauri?: () => boolean; invoke?: InvokeLike } = {},
@@ -235,7 +222,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const invokeFn = deps.invoke ?? (invoke as InvokeLike);
   const pressureSource = deps.pressureSource ?? hostPressure;
   const profileSource = deps.profileSource ?? resourceProfile;
-  const gpu = deps.gpu ?? { policy: gpuPolicy, slots: gpuSlots };
+  const gpu = deps.gpu ?? { policy: gpuBudgetPolicy, slots: gpuBudgetSlots };
   const graph = deps.graph ?? graphStore;
   const invalidateListing = deps.invalidateListing ?? invalidateRepoListing;
   const evictHarness = deps.evictHarness ?? (() => harnessStore.evictInactiveRepositories());

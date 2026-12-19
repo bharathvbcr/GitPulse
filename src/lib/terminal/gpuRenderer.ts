@@ -68,6 +68,7 @@
  */
 import { COMPACT_BUDGETS } from "../resourceBudgets";
 import { MAX_VISIBLE_SESSIONS } from "./attendance";
+import { registerGpuBudgetTarget } from "./gpuBudgetRegistry";
 
 /**
  * How a session is drawing: through the DOM (`dom`), through WebGL (`webgl`),
@@ -600,6 +601,7 @@ export function createGpuSlots(
  * to `MAX_VISIBLE_SESSIONS`.
  */
 export const gpuSlots = createGpuSlots(COMPACT_BUDGETS.gpu_contexts, MAX_VISIBLE_SESSIONS);
+registerGpuBudgetTarget({ slots: gpuSlots, policy: gpuPolicy });
 
 export interface GpuRenderer {
   /**
