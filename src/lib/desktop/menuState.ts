@@ -3,7 +3,7 @@ import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
-import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
+import { canonicalChordKey, chordToTauriAccelerator, findActionSpec, parseChord, resolveKeymap } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
@@ -533,6 +533,9 @@ export function buildMenuState(
   // this module is also in the status popover's import graph, which may call
   // only the commands it is granted.
   os: HostOS = "macos",
+  // Global bindings from the unified keymapStore (chord -> actionId), passed in
+  // by menuStateStore so native menu accelerators track live customizations.
+  globalKeys?: Readonly<Record<string, string>>,
 ): MenuState {
   const enabled = new Set(
     GLOBAL_ACTIONS.filter((id) => {
@@ -746,10 +749,23 @@ export function buildMenuState(
   const accelerators: Record<string, string> = {};
   // Only overrides the keymap accepts reach the native menu: a refused chord
   // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
-    if (!binding.nativeMenuId || !binding.overridden) continue;
-    const accel = chordToTauriAccelerator(binding.chord, os);
-    if (accel) accelerators[binding.nativeMenuId] = accel;
+  if (globalKeys) {
+    const overrides: Record<string, string> = {};
+    for (const [chord, actionId] of Object.entries(globalKeys)) {
+      const spec = findActionSpec(actionId);
+      if (!spec || !spec.nativeMenuId) continue;
+      const defaultParsed = parseChord(os === "macos" ? spec.defaultMac : spec.defaultOther, os);
+      const boundParsed = parseChord(chord, os);
+      if (!boundParsed) continue;
+      if (!defaultParsed || canonicalChordKey(boundParsed) !== canonicalChordKey(defaultParsed)) {
+        overrides[spec.legacyId ?? spec.id] = chord;
+      }
+    }
+    for (const binding of resolveKeymap(overrides, os)) {
+      if (!binding.nativeMenuId || !binding.overridden) continue;
+      const accel = chordToTauriAccelerator(binding.chord, os);
+      if (accel) accelerators[binding.nativeMenuId] = accel;
+    }
   }
   return {
     // Every list is capped on the way out. The counts below sit well inside
