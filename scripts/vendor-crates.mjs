@@ -275,6 +275,10 @@ export function sources(env = process.env, from = REPO) {
         "devmap-query",
         "devmap-resolve",
         "devmap-store",
+        // Transport-agnostic dual-era MCP protocol negotiation shared with
+        // devmap-serve so waylode-mcp and devmap mcp satisfy the same
+        // negotiation.v1.json conformance contract.
+        "mcp-negotiation",
       ],
       crateDir: (/** @type {string} */ name) => path.posix.join("rust", name),
       contracts: path.posix.join("backend", "contracts"),
