@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
+import { get, writable } from "svelte/store";
 import { runBootSequence, type BootStepDeps, type BootStepName } from "./bootSequence";
+import type { BootSnapshot } from "./bootSnapshot";
+import { isMainReady, markMainReady, resetMainReadyForTest, whenMainReady } from "./bootReady";
 import { createListenerTracker } from "../dom/listenerTracker";
+import { createRepoStore, type InvokeFn } from "../stores/repoStore";
+import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../repos/persist";
 
 /**
  * Recording fakes: every dep appends to a shared call log so ordering and
@@ -246,3 +251,215 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unlisten-repo-changed");
   });
 });
+
+function makeHealthySnapshot(overrides: Partial<BootSnapshot> = {}): BootSnapshot {
+  return {
+    safeMode: { ok: true, data: { active: false, recent_crashes: 0, threshold: 3, window_secs: 60 } as never, error: null },
+    pendingOpen: { ok: true, data: null, error: null },
+    toolConfig: {
+      ok: true,
+      data: {
+        terminal: { preferred: "auto", resolved: null },
+        editor: { preferred: "auto", resolved: null },
+        ai: { preferred: "auto", resolved: null },
+      } as never,
+      error: null,
+    },
+    features: { ok: true, data: { flags: [] } as never, error: null },
+    windowState: {
+      ok: true,
+      data: {
+        hostPlatform: { os: "macos", arch: "aarch64" } as never,
+        accessibilityDisplay: { reduceTransparency: false, reduceMotion: false, highContrast: false } as never,
+        idleMemory: { enabled: true, state: "active", idleSecs: 0 } as never,
+      },
+      error: null,
+    },
+    userConfig: {
+      ok: true,
+      data: {
+        schema: "waylode.config.v1",
+        sessionAlerts: {} as never,
+        desktopChrome: { show_status_icon: true, hide_dock_when_closed: false },
+        notifications: { desktop_banners: true, sound: true, quiet_hours: false },
+      },
+      error: null,
+    },
+    ...overrides,
+  };
+}
+
+describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
+  it("keeps eager IPCs <= 8 before cmd_main_ready on a 4-tab workspace with 0 background tabs hydrated and 0 sidecar probes", async () => {
+    resetMainReadyForTest();
+    expect(isMainReady()).toBe(false);
+
+    const tabs = ["/workspace/alpha", "/workspace/beta", "/workspace/gamma", "/workspace/delta"];
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: tabs[0],
+      tabs: tabs.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      recents: tabs,
+      lastClosed: [],
+    });
+
+    const ipcCalls: Array<{ cmd: string; repoPath?: string }> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      const repoPath = typeof args?.repoPath === "string" ? args.repoPath : undefined;
+      ipcCalls.push({ cmd, repoPath });
+      switch (cmd) {
+        case "cmd_boot_snapshot":
+          return makeHealthySnapshot() as never;
+        case "cmd_resolve_repo":
+          return {
+            path: repoPath ?? "",
+            name: (repoPath ?? "").split("/").pop() ?? "repo",
+            is_bare: false,
+            common_dir: `${repoPath ?? ""}/.git`,
+          } as never;
+        case "cmd_watch_repo":
+          return (repoPath ?? "") as never;
+        case "cmd_get_status":
+          return [] as never;
+        case "cmd_list_branches":
+          return [] as never;
+        case "cmd_list_tags":
+          return { tags: [], truncated: false } as never;
+        case "cmd_repo_operation":
+          return null as never;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false } as never;
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
+        default:
+          return null as never;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    // Simulate HarnessBadge / sidecar probes gated on whenMainReady().
+    const sidecarLog: string[] = [];
+    void whenMainReady().then(() => {
+      sidecarLog.push("cmd_harness_status");
+      void invoke("cmd_harness_status");
+    });
+
+    let appliedSnapshot: BootSnapshot | null = null;
+    const errors: Array<{ step: BootStepName; err: unknown }> = [];
+    await runBootSequence(
+      {
+        subscribeNativeShell: async () => () => {},
+        bootSnapshot: () => invoke("cmd_boot_snapshot") as Promise<BootSnapshot>,
+        applyBootSnapshot: (snap) => {
+          appliedSnapshot = snap;
+        },
+        takePendingOpen: async () => {
+          throw new Error("should not call cmd_take_pending_open when snapshot succeeded");
+        },
+        restoreWorkspace: () => store.restoreWorkspace({ deferBackground: true }),
+        safeMode: async () => {
+          throw new Error("should not call cmd_crash_safe_mode_status when snapshot succeeded");
+        },
+        openRepo: async (p) => {
+          await store.openRepo(p);
+        },
+        syncRecentMenu: async () => {},
+        handleRepoChanged: () => {},
+        listenRepoChanged: async () => () => {},
+        track: () => {},
+        onError: (step, err) => errors.push({ step, err }),
+      },
+      tabs,
+      {} as never,
+    );
+
+    expect(errors).toEqual([]);
+    expect(appliedSnapshot).not.toBeNull();
+    // All 4 tabs are visible in the tab bar immediately.
+    const state = get(store);
+    expect(state.openTabs).toHaveLength(4);
+    expect(state.openTabs.find((tab) => tab.id === state.activeTabId)?.path).toBe("/workspace/alpha");
+
+    // Eager IPC budget before cmd_main_ready: <= 8 total IPCs.
+    expect(ipcCalls.length).toBeLessThanOrEqual(8);
+    expect(ipcCalls.filter((c) => c.cmd === "cmd_boot_snapshot")).toHaveLength(1);
+
+    // Exactly 1 tab (the active tab) hydrated; 0 background tabs hydrated.
+    const hydratedRepos = new Set(
+      ipcCalls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath),
+    );
+    expect([...hydratedRepos]).toEqual(["/workspace/alpha"]);
+
+    // 0 sidecar probes before cmd_main_ready.
+    expect(sidecarLog).toEqual([]);
+    expect(
+      ipcCalls.filter((c) =>
+        ["cmd_harness_status", "cmd_ai_status", "cmd_external_tools_status"].includes(c.cmd),
+      ),
+    ).toEqual([]);
+
+    // Post-ready: cmd_main_ready releases sidecar probes and background tab hydration.
+    markMainReady();
+    await store.hydrateDeferredTabs();
+    await Promise.resolve();
+
+    expect(sidecarLog).toEqual(["cmd_harness_status"]);
+    const hydratedAfter = new Set(
+      ipcCalls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath),
+    );
+    expect(hydratedAfter.size).toBe(4);
+  });
+
+  it("isolates partial boot snapshot section failures, reports them, and falls back for failed sections", async () => {
+    let applied: BootSnapshot | null = null;
+    const h = createHarness({
+      bootSnapshot: async () => {
+        h.log.push("boot-snapshot");
+        return makeHealthySnapshot({
+          toolConfig: { ok: false, data: null, error: "corrupt tool config" },
+          pendingOpen: { ok: false, data: null, error: "pending queue unavailable" },
+        });
+      },
+      applyBootSnapshot: (snap) => {
+        applied = snap;
+        h.log.push("apply-boot-snapshot");
+      },
+      takePendingOpen: async () => {
+        h.log.push("take-pending-open");
+        return "/repos/fallback-pending";
+      },
+    });
+
+    await runBootSequence(h.deps, RECENTS, {} as never);
+
+    expect(applied).not.toBeNull();
+    expect(h.errors.filter((e) => e.step === "boot-snapshot")).toHaveLength(2);
+    // Healthy safeMode section avoided calling deps.safeMode, while failed
+    // pendingOpen fell back to takePendingOpen and opened the repo.
+    expect(h.log).toContain("boot-snapshot");
+    expect(h.log).toContain("apply-boot-snapshot");
+    expect(h.log).toContain("take-pending-open");
+    expect(h.log).toContain("open-repo:/repos/fallback-pending");
+    expect(h.log).toContain("listen-repo-changed");
+  });
+});
+

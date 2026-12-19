@@ -59,16 +59,62 @@ pub fn mods_root_dir() -> Result<PathBuf, String> {
 }
 
 pub struct ModsState {
-    pub registry: Arc<Mutex<registry::ModRegistry>>,
+    registry: Arc<Mutex<Option<registry::ModRegistry>>>,
     pub watcher: Mutex<Option<watcher::ModWatcher>>,
 }
 
 impl ModsState {
+    /// Creates an unloaded `ModsState` with zero synchronous disk I/O.
+    ///
+    /// Registered before window creation so startup does not scan the mods
+    /// directory synchronously; post-window setup warms it off the main thread,
+    /// and any command arriving earlier initializes it on demand.
+    pub fn deferred() -> Self {
+        Self {
+            registry: Arc::new(Mutex::new(None)),
+            watcher: Mutex::new(None),
+        }
+    }
+
     pub fn load_default() -> Self {
         let root = mods_root_dir().unwrap_or_else(|_| std::env::temp_dir().join("waylode-mods"));
         Self {
-            registry: Arc::new(Mutex::new(registry::ModRegistry::load(&root))),
+            registry: Arc::new(Mutex::new(Some(registry::ModRegistry::load(&root)))),
             watcher: Mutex::new(None),
         }
+    }
+
+    /// Returns whether the mod registry has already been loaded from disk.
+    pub fn is_loaded(&self) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Returns a clone of the shared lazy registry handle for off-thread commands.
+    pub fn registry_handle(&self) -> Arc<Mutex<Option<registry::ModRegistry>>> {
+        Arc::clone(&self.registry)
+    }
+
+    /// Ensures the registry is loaded from disk, returning the loaded root directory.
+    pub fn warm(&self) -> PathBuf {
+        Self::with_registry_handle(&self.registry, |reg| reg.root_dir.clone())
+    }
+
+    /// Locks the registry handle, lazily loading from disk on first access.
+    pub fn with_registry_handle<R>(
+        handle: &Mutex<Option<registry::ModRegistry>>,
+        f: impl FnOnce(&mut registry::ModRegistry) -> R,
+    ) -> R {
+        let mut guard = handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reg = guard.get_or_insert_with(|| {
+            let root =
+                mods_root_dir().unwrap_or_else(|_| std::env::temp_dir().join("waylode-mods"));
+            registry::ModRegistry::load(&root)
+        });
+        f(reg)
     }
 }

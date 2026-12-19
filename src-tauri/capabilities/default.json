@@ -145,6 +145,7 @@
     "allow-cmd-crash-report-bundle",
     "allow-cmd-crash-safe-mode-status",
     "allow-cmd-crash-safe-mode-clear",
+    "allow-cmd-boot-snapshot",
     "allow-cmd-diagnostic-reveal-logs",
     "allow-cmd-diff-turn-checkpoint",
     "allow-cmd-discard-changes",

@@ -610,9 +610,19 @@ name = "worktree_create"
 harness = false
 test = false
 
+[[bench]]
+name = "startup_boot"
+harness = false
+test = false
+required-features = ["gui"]
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"
+required-features = ["gui"]
+
+[[test]]
+name = "boot_snapshot_parity"
 required-features = ["gui"]
 
 [[test]]
