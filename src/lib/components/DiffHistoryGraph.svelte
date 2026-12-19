@@ -602,7 +602,7 @@
               </span>
               <button
                 type="button"
-                class="gp-icon-btn hidden group-hover:inline-flex {armed ? 'text-accent' : ''}"
+                class="gp-icon-btn inline-flex group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 {armed || index === cursor ? 'opacity-100' : 'opacity-0'} {armed ? 'text-accent' : ''}"
                 data-size="sm"
                 title={armedBase && !armed
                   ? "Compare with the commit picked first"

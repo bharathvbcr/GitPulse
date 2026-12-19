@@ -97,4 +97,20 @@ describe("createDiffSelection", () => {
     await pending;
     expect(g.session().selectedDiff).toBeNull();
   });
+
+  it("tracks commitParentIndex, raises pending on parent switch, and resets it on another commit or kind", async () => {
+    const h = harness(async () => payload);
+    await h.sel.select({ ...base, commitId: "merge1", commitParentIndex: null });
+    expect(h.session().selectedCommitParentIndex).toBeNull();
+
+    // Switching parent on the same commit marks pending and updates selectedCommitParentIndex.
+    h.applied.length = 0;
+    await h.sel.select({ ...base, commitId: "merge1", commitParentIndex: 2 });
+    expect(h.applied[0]).toMatchObject({ selectedDiffPending: true, selectedDiffError: null });
+    expect(h.session().selectedCommitParentIndex).toBe(2);
+
+    // Opening a different commit without an explicit parent resets it to null.
+    await h.sel.select({ ...base, commitId: "other" });
+    expect(h.session().selectedCommitParentIndex).toBeNull();
+  });
 });
