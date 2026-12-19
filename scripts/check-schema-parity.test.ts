@@ -7,6 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  CONTRACT_OWNERSHIP,
   SERVE_CONTRACT,
   contractRow,
   devmapReading,
@@ -22,6 +23,7 @@ import {
   rustConstant,
   schemasAt,
   serverReading,
+  sharedContractRows,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
@@ -588,6 +590,59 @@ describe("contractRow", () => {
     const { copy, owner } = fixture("{}\n", null);
     expect(contractRow("serve", copy, owner).verdict).toBe("unverifiable");
     expect(contractRow("serve", copy, null).verdict).toBe("absent");
+  });
+});
+
+describe("sharedContractRows and CONTRACT_OWNERSHIP", () => {
+  it("declares one canonical owner per shared contract and covers all required contracts", () => {
+    const byId = new Map(CONTRACT_OWNERSHIP.contracts.map((c) => [c.id, c]));
+    expect(byId.size).toBe(CONTRACT_OWNERSHIP.contracts.length);
+    expect(byId.get("serve.ops.schema.json")?.owner).toEqual({ repo: "Manvi", path: "contracts/serve.ops.schema.json" });
+    expect(byId.get("devmap.mcp.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "backend/contracts/devmap.mcp.schema.json" });
+    expect(byId.get("protocols/isolation/v1.schema.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/isolation/v1.schema.json" });
+    expect(byId.get("protocols/test-paths/v1.json")?.owner).toEqual({ repo: "DevCouncil", path: "protocols/test-paths/v1.json" });
+  });
+
+  it("reports match when all copies are byte-identical and stale for each drifted copy", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-contracts-"));
+    tempDirs.push(root);
+    const dc = path.join(root, "DevCouncil");
+    const manvi = path.join(root, "Manvi");
+    const gp = path.join(root, "GitPulse");
+    const checkouts = { DevCouncil: dc, Manvi: manvi, GitPulse: gp };
+    const write = (base: string, rel: string, body: string) => {
+      const full = path.join(base, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    };
+    for (const entry of CONTRACT_OWNERSHIP.contracts) {
+      const body = `canonical:${entry.id}\n`;
+      write(checkouts[entry.owner.repo], entry.owner.path, body);
+      for (const consumer of entry.consumers) {
+        write(checkouts[consumer.repo], consumer.path, body);
+      }
+    }
+    const clean = sharedContractRows(checkouts);
+    expect(clean.every((r) => r.verdict === "match")).toBe(true);
+
+    // Drift two copies (one in Manvi, one in GitPulse) and confirm both report stale.
+    write(manvi, "contracts/devmap.mcp.schema.json", "stale-manvi\n");
+    write(gp, "src-tauri/src/isolation/v1.schema.json", "stale-isolation\n");
+    const drifted = sharedContractRows(checkouts);
+    const staleReaders = drifted.filter((r) => r.verdict === "stale").map((r) => r.reader);
+    expect(staleReaders).toEqual([
+      "Manvi copy of DevCouncil devmap.mcp.schema.json",
+      "Waylode copy of DevCouncil protocols/isolation/v1.schema.json",
+    ]);
+    expect(summarize(drifted).ok).toBe(false);
+  });
+
+  it("reports absent (never match) when a sibling checkout is missing", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-shared-absent-"));
+    tempDirs.push(root);
+    const rows = sharedContractRows({ DevCouncil: null, Manvi: null, GitPulse: root });
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.verdict === "absent")).toBe(true);
   });
 });
 

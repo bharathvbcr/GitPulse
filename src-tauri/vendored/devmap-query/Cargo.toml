@@ -41,6 +41,10 @@ required-features = ["parse"]
 name = "query_work_is_bounded_by_the_answer"
 required-features = ["parse"]
 
+[[test]]
+name = "streaming_snapshots_and_keyed_attribution_parity"
+required-features = ["parse"]
+
 [dependencies]
 devmap-extract = { path = "../devmap-extract", default-features = false }
 # The one is_test_path; a path dependency inside this workspace, already

@@ -19,7 +19,8 @@ use devmap_resolve::lsp::{
     LspSiteKey, LSP_SERVERS,
 };
 use devmap_resolve::resolver::{
-    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolveReuse, ReuseBudgetReceipt,
+    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolutionEdgesSnapshot,
+    ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt,
     ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
 };
 use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver};
@@ -33,6 +34,436 @@ const REUSE_BLOB_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// A reuse blob's file name: its JSON in a checksummed zstd frame.
 const REUSE_BLOB_SUFFIX: &str = ".json.zst";
+
+/// Sidecar file names persisted inside [`delta_reuse_dir`] and bound atomically
+/// to the latest generation via `generation.json`.
+pub const RESOLVER_INDEX_SIDECAR: &str = "resolver-index.bin.zst";
+pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
+pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
+pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
+const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
+pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
+/// Fast zstd compression level for generation-bound delta sidecars.
+const SIDECAR_ZSTD_LEVEL: i32 = 1;
+
+fn delta_reuse_dir_name() -> String {
+    format!(
+        "resolution-delta-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaSidecarStamp {
+    extraction_schema_version: String,
+    resolution_reuse_epoch: String,
+    analyzer_version: String,
+    codec_version: u32,
+    binary_identity: String,
+}
+
+fn current_binary_identity() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
+    let canonical = exe.canonicalize().unwrap_or(exe);
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("stat current_exe {}: {e}", canonical.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime_ns) = (0u64, 0i64);
+    Ok(format!("{}:{}:{}:{}", meta.len(), mtime_ns, ino, ctime_ns))
+}
+
+fn current_delta_sidecar_stamp() -> Result<DeltaSidecarStamp, String> {
+    Ok(DeltaSidecarStamp {
+        extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
+        resolution_reuse_epoch: RESOLUTION_REUSE_EPOCH.to_string(),
+        analyzer_version: devmap_extract::cache::ANALYZER_VERSION.to_string(),
+        codec_version: devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION,
+        binary_identity: current_binary_identity()?,
+    })
+}
+
+/// Directory storing the generation-bound delta sidecars (`resolver-index.bin.zst`,
+/// `resolution-state.bin.zst`, `analysis-extractions.bin.zst`).
+pub fn delta_reuse_dir(repo: &Path) -> PathBuf {
+    devmap_extract::paths::state_dir(repo).join(delta_reuse_dir_name())
+}
+
+/// Lightweight fingerprint of the per-file `.json.zst` blobs in [`reuse_dir`]
+/// (metadata-only: filename, byte length, modification time, and Unix inode/ctime).
+/// If any `.json.zst` blob is externally deleted, corrupted, or tampered with,
+/// the fingerprint mismatches and the delta path falls back to per-file reuse.
+fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("read reuse dir {}: {e}", dir.display()))?;
+    let mut records: Vec<(String, u64, u128, u64, i64)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read reuse dir entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(REUSE_BLOB_SUFFIX) {
+            continue;
+        }
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let (ino, ctime_ns) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let (ino, ctime_ns) = (0u64, 0i64);
+        records.push((name_str.to_string(), meta.len(), mtime_ns, ino, ctime_ns));
+    }
+    records.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update((records.len() as u64).to_le_bytes());
+    for (name, len, mtime_ns, ino, ctime_ns) in &records {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime_ns.to_le_bytes());
+        hasher.update(ino.to_le_bytes());
+        hasher.update(ctime_ns.to_le_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+const ANALYSIS_EXTRACTIONS_MAGIC: &[u8; 8] = b"DMEXAN01";
+
+/// Stream-compress directly into a temp file in `target`'s parent directory
+/// using checksummed zstd level 1, then atomically rename into place.
+fn write_sidecar_zst_atomic<F>(target: &Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(
+        &mut zstd::stream::Encoder<'_, std::io::BufWriter<std::fs::File>>,
+    ) -> Result<(), String>,
+{
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("sidecar path {} has no parent", target.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sidecar"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+        let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut encoder = zstd::stream::Encoder::new(buf, SIDECAR_ZSTD_LEVEL)
+            .map_err(|e| format!("zstd encoder init failed: {e}"))?;
+        encoder
+            .include_checksum(true)
+            .map_err(|e| format!("zstd checksum enable failed: {e}"))?;
+        write_fn(&mut encoder)?;
+        let mut buf = encoder
+            .finish()
+            .map_err(|e| format!("zstd encoder finish failed: {e}"))?;
+        std::io::Write::flush(&mut buf)
+            .map_err(|e| format!("flush {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename {} -> {}: {e}", tmp_path.display(), target.display())
+    })
+}
+
+/// Open a streaming zstd decoder over `path` with zero full-file intermediate buffers.
+fn open_sidecar_zst_reader(
+    path: &Path,
+) -> Result<zstd::stream::Decoder<'static, std::io::BufReader<std::fs::File>>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    zstd::stream::Decoder::new(file)
+        .map_err(|e| format!("zstd decoder init for {}: {e}", path.display()))
+}
+
+/// Check whether the persisted delta sidecars (`resolver-index.bin.zst`,
+/// `resolution-meta.bin.zst`, `resolution-state.bin.zst`,
+/// `analysis-extractions.bin.zst`) are present, bound to `store`'s latest
+/// generation, and compatible with `limits`.
+pub fn check_delta_sidecars_eligible(
+    repo: &Path,
+    store: &Store,
+    limits: &ResolutionLimits,
+) -> Result<(), String> {
+    if !store
+        .latest_generation_payload_is_current()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "stored generation extraction schema or grammar identity is not current".to_string(),
+        );
+    }
+    if store
+        .latest_analysis_status()
+        .map_err(|e| e.to_string())?
+        .is_some_and(|status| {
+            previous_resolution_was_capped(&status) || previous_resolution_disabled_rung(&status)
+        })
+    {
+        return Err("previous generation was capped or degraded".to_string());
+    }
+    let dir = reuse_dir(repo);
+    let delta_dir = delta_reuse_dir(repo);
+    check_reuse_binding(&dir, store)?;
+    check_reuse_binding(&delta_dir, store)?;
+    let expected_stamp = current_delta_sidecar_stamp()?;
+    let stamp_bytes = std::fs::read(delta_dir.join(SIDECAR_STAMP_FILE))
+        .map_err(|e| format!("{SIDECAR_STAMP_FILE} unreadable: {e}"))?;
+    let saved_stamp: DeltaSidecarStamp = serde_json::from_slice(&stamp_bytes)
+        .map_err(|e| format!("{SIDECAR_STAMP_FILE} malformed: {e}"))?;
+    if saved_stamp != expected_stamp {
+        return Err(format!(
+            "delta sidecar stamp mismatch (schema/epoch/analyzer/codec/binary changed): saved={saved_stamp:?}, expected={expected_stamp:?}"
+        ));
+    }
+    let receipt_bytes = std::fs::read(dir.join("budget.json"))
+        .map_err(|e| format!("budget.json unreadable: {e}"))?;
+    let receipt: ReuseBudgetReceipt = serde_json::from_slice(&receipt_bytes)
+        .map_err(|e| format!("budget.json malformed: {e}"))?;
+    if !limits_match(&receipt, limits) {
+        return Err("resolution limits changed since last full resolve".to_string());
+    }
+    for name in [
+        RESOLVER_INDEX_SIDECAR,
+        RESOLUTION_META_SIDECAR,
+        RESOLUTION_STATE_SIDECAR,
+        ANALYSIS_EXTRACTIONS_SIDECAR,
+    ] {
+        if !delta_dir.join(name).is_file() {
+            return Err(format!("missing sidecar {name}"));
+        }
+    }
+    let saved_fp = std::fs::read_to_string(delta_dir.join(BLOBS_FINGERPRINT_FILE))
+        .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} unreadable: {e}"))?;
+    let current_fp = reuse_blobs_fingerprint(&dir)?;
+    if saved_fp.trim() != current_fp {
+        return Err("reuse cache blobs changed externally".to_string());
+    }
+    Ok(())
+}
+
+/// Stream-load and verify the persisted [`Resolver`] snapshot from `delta_reuse_dir(repo)`.
+pub fn load_resolver_snapshot(
+    repo: &Path,
+    manifests: &devmap_extract::ProjectManifests,
+) -> Result<Resolver, String> {
+    let path = delta_reuse_dir(repo).join(RESOLVER_INDEX_SIDECAR);
+    let decoder = open_sidecar_zst_reader(&path)?;
+    Resolver::read_snapshot(decoder, manifests)
+}
+
+/// Stream-persist the [`Resolver`] snapshot atomically into `delta_reuse_dir(repo)`.
+pub fn persist_resolver_snapshot(repo: &Path, resolver: &Resolver) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLVER_INDEX_SIDECAR);
+    write_sidecar_zst_atomic(&target, |enc| resolver.write_snapshot(enc))
+}
+
+/// Stream-load the lightweight [`ResolutionMetaSnapshot`] from `delta_reuse_dir(repo)`.
+pub fn load_resolution_meta_snapshot(repo: &Path) -> Result<ResolutionMetaSnapshot, String> {
+    let path = delta_reuse_dir(repo).join(RESOLUTION_META_SIDECAR);
+    let decoder = open_sidecar_zst_reader(&path)?;
+    ResolutionMetaSnapshot::read_from(decoder)
+}
+
+/// Stream-persist [`ResolutionMetaSnapshot`] from borrowed slices into `delta_reuse_dir(repo)`.
+pub fn persist_resolution_meta_snapshot_borrowed(
+    repo: &Path,
+    extractions: &[Extraction],
+    file_index_deps: &BTreeMap<String, Vec<u64>>,
+    usage: ResolutionBudgetUsage,
+) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLUTION_META_SIDECAR);
+    write_sidecar_zst_atomic(&target, |enc| {
+        ResolutionMetaSnapshot::write_borrowed(enc, extractions, file_index_deps, usage)
+    })
+}
+
+/// Stream-persist [`ResolutionMetaSnapshot`] into `delta_reuse_dir(repo)`.
+pub fn persist_resolution_meta_snapshot(
+    repo: &Path,
+    meta: &ResolutionMetaSnapshot,
+) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLUTION_META_SIDECAR);
+    write_sidecar_zst_atomic(&target, |enc| meta.write_to(enc))
+}
+
+/// Stream-load [`ResolutionEdgesSnapshot`] from `delta_reuse_dir(repo)`.
+pub fn load_resolution_edges_snapshot(repo: &Path) -> Result<ResolutionEdgesSnapshot, String> {
+    let path = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
+    let decoder = open_sidecar_zst_reader(&path)?;
+    ResolutionEdgesSnapshot::read_from(decoder)
+}
+
+/// Stream-persist [`ResolutionEdgesSnapshot`] from borrowed slices (zero edge cloning).
+pub fn persist_resolution_edges_snapshot_borrowed(
+    repo: &Path,
+    edges: &[ResolvedEdge],
+    unresolved: &[devmap_resolve::UnresolvedReference],
+) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
+    write_sidecar_zst_atomic(&target, |enc| {
+        ResolutionEdgesSnapshot::write_borrowed(enc, edges, unresolved)
+    })
+}
+
+/// Stream-persist [`ResolutionEdgesSnapshot`] into `delta_reuse_dir(repo)`.
+pub fn persist_resolution_edges_snapshot(
+    repo: &Path,
+    edges: &ResolutionEdgesSnapshot,
+) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
+    write_sidecar_zst_atomic(&target, |enc| edges.write_to(enc))
+}
+
+/// Load the persisted [`ResolutionStateSnapshot`] from `delta_reuse_dir(repo)`.
+pub fn load_resolution_state_snapshot(repo: &Path) -> Result<ResolutionStateSnapshot, String> {
+    let path = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
+    let mut decoder = open_sidecar_zst_reader(&path)?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut raw)
+        .map_err(|e| format!("decompress {}: {e}", path.display()))?;
+    ResolutionStateSnapshot::from_bytes(&raw)
+}
+
+/// Atomically persist [`ResolutionStateSnapshot`] into `delta_reuse_dir(repo)`.
+pub fn persist_resolution_state_snapshot(
+    repo: &Path,
+    state: &ResolutionStateSnapshot,
+) -> Result<(), String> {
+    let target = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
+    let raw = state.to_bytes()?;
+    write_sidecar_zst_atomic(&target, |enc| {
+        std::io::Write::write_all(enc, &raw)
+            .map_err(|e| format!("write {RESOLUTION_STATE_SIDECAR}: {e}"))
+    })
+}
+
+/// Stream-load the persisted slim analysis `Vec<Extraction>` from `delta_reuse_dir(repo)`.
+pub fn load_analysis_extractions_snapshot(repo: &Path) -> Result<Vec<Extraction>, String> {
+    let path = delta_reuse_dir(repo).join(ANALYSIS_EXTRACTIONS_SIDECAR);
+    let mut decoder = open_sidecar_zst_reader(&path)?;
+    devmap_resolve::resolver::bincodec::verify_sidecar_header(
+        &mut decoder,
+        ANALYSIS_EXTRACTIONS_MAGIC,
+    )?;
+    devmap_resolve::resolver::bincodec::from_reader(decoder)
+        .map_err(|e| format!("analysis extractions sidecar decode failed: {e}"))
+}
+
+/// Stream-persist slim analysis projections of `extractions` into `delta_reuse_dir(repo)`
+/// without allocating a cloned `Vec<Extraction>` or full intermediate byte buffer.
+///
+/// When `already_slim_except` is `Some(changed)`, unchanged entries are serialized
+/// directly in-place and only entries in `changed` are projected via
+/// `Extraction::for_analysis_cache()`.
+pub fn persist_analysis_extractions_snapshot_streaming(
+    repo: &Path,
+    extractions: &[Extraction],
+    already_slim_except: Option<&BTreeSet<String>>,
+) -> Result<(), String> {
+    use serde::ser::SerializeSeq;
+    struct SlimSlice<'a> {
+        extractions: &'a [Extraction],
+        already_slim_except: Option<&'a BTreeSet<String>>,
+    }
+    impl<'a> Serialize for SlimSlice<'a> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.extractions.len()))?;
+            for ext in self.extractions {
+                let needs_slim = match self.already_slim_except {
+                    Some(changed) => changed.contains(&ext.file_path),
+                    None => true,
+                };
+                if needs_slim {
+                    let slim = ext.for_analysis_cache();
+                    seq.serialize_element(&slim)?;
+                } else {
+                    seq.serialize_element(ext)?;
+                }
+            }
+            seq.end()
+        }
+    }
+    let target = delta_reuse_dir(repo).join(ANALYSIS_EXTRACTIONS_SIDECAR);
+    let slice = SlimSlice {
+        extractions,
+        already_slim_except,
+    };
+    write_sidecar_zst_atomic(&target, |enc| {
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, ANALYSIS_EXTRACTIONS_MAGIC)?;
+        devmap_resolve::resolver::bincodec::to_writer(enc, &slice).map_err(|e| e.to_string())
+    })
+}
+
+/// Atomically persist slim analysis projections of `extractions` into `delta_reuse_dir(repo)`.
+pub fn persist_analysis_extractions_snapshot(
+    repo: &Path,
+    extractions: &[Extraction],
+) -> Result<(), String> {
+    persist_analysis_extractions_snapshot_streaming(repo, extractions, None)
+}
+
+/// Bind `reuse_dir(repo)` and `delta_reuse_dir(repo)` to `generation_id`,
+/// record the current per-file reuse blob fingerprint, and remove old reuse
+/// epochs after all delta sidecars have been atomically persisted.
+pub fn finalize_delta_sidecars(
+    repo: &Path,
+    store: &Store,
+    generation_id: u32,
+) -> Result<(), String> {
+    let dir = reuse_dir(repo);
+    let delta_dir = delta_reuse_dir(repo);
+    std::fs::create_dir_all(&delta_dir)
+        .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
+    let fp = reuse_blobs_fingerprint(&dir)?;
+    write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
+        .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    let stamp = current_delta_sidecar_stamp()?;
+    let stamp_bytes =
+        serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
+    write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
+        .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
+    bind_reuse_cache(&dir, store, generation_id)?;
+    bind_reuse_cache(&delta_dir, store, generation_id)?;
+    remove_old_reuse_epochs(repo).map_err(|error| {
+        format!(
+            "the current reuse cache was written, but an older epoch could not be removed: {error}"
+        )
+    })
+}
 
 /// File-scoped cached LSP enrichment for one unchanged source file.
 ///
@@ -133,12 +564,15 @@ pub fn reuse_binding_path(dir: &Path) -> PathBuf {
 
 /// Remove the reuse cache binding so the next build resolves every file cleanly.
 pub fn unbind_reuse_cache(repo: &Path) -> std::io::Result<()> {
-    let binding = reuse_binding_path(&reuse_dir(repo));
-    match std::fs::remove_file(&binding) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    for dir in [reuse_dir(repo), delta_reuse_dir(repo)] {
+        let binding = reuse_binding_path(&dir);
+        match std::fs::remove_file(&binding) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(())
 }
 
 fn limits_match(receipt: &ReuseBudgetReceipt, limits: &ResolutionLimits) -> bool {
@@ -897,6 +1331,7 @@ fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
     // Every other `resolution-reuse-*` directory goes: another epoch's, and
     // another encoding's (the plain-JSON `resolution-reuse-<epoch>` included).
     let current = resolution_reuse_dir_name();
+    let current_delta = delta_reuse_dir_name();
     let entries = match std::fs::read_dir(&state) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -908,7 +1343,9 @@ fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with("resolution-reuse-") && name != current && entry.path().is_dir() {
+        let is_old_reuse = name.starts_with("resolution-reuse-") && name != current;
+        let is_old_delta = name.starts_with("resolution-delta-") && name != current_delta;
+        if (is_old_reuse || is_old_delta) && entry.path().is_dir() {
             std::fs::remove_dir_all(entry.path())?;
         }
     }
@@ -981,6 +1418,74 @@ pub fn changed_file_state(
     })
 }
 
+/// Compute [`ChangedFileState`] directly from a [`devmap_extract::ScannedTree`]
+/// without deserializing cached extractions from SQLite.
+///
+/// Also returns `(current_hashes, deleted_paths)` so the delta path can look up
+/// invalidated files by content hash even after `scanned.sources` is dropped.
+pub fn changed_file_state_from_scanned(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTree,
+) -> anyhow::Result<(ChangedFileState, BTreeMap<String, u64>, Vec<String>)> {
+    let previous_hashes = store.latest_file_hashes()?;
+    let hashed: Vec<(String, u64)> = scanned
+        .sources
+        .par_iter()
+        .map(|(path, src)| (path.clone(), devmap_extract::source_identity(src)))
+        .collect();
+    let current_hashes: BTreeMap<String, u64> = hashed.into_iter().collect();
+
+    if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {
+        return Ok((
+            ChangedFileState {
+                changed: BTreeSet::new(),
+                can_reuse: false,
+                can_narrow_write: false,
+            },
+            current_hashes,
+            Vec::new(),
+        ));
+    }
+
+    let mut same_file_set = previous_hashes.len() == current_hashes.len();
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for (path, hash) in &current_hashes {
+        match previous_hashes.get(path) {
+            Some(prev) if prev == hash => {}
+            Some(_) => {
+                changed.insert(path.clone());
+            }
+            None => {
+                same_file_set = false;
+                changed.insert(path.clone());
+            }
+        }
+    }
+    let deleted_paths: Vec<String> = previous_hashes
+        .keys()
+        .filter(|path| !current_hashes.contains_key(*path))
+        .cloned()
+        .collect();
+    if !deleted_paths.is_empty() {
+        same_file_set = false;
+    }
+    for path in store.latest_budget_refused_paths()? {
+        if previous_hashes.contains_key(&path) && current_hashes.contains_key(&path) {
+            changed.insert(path);
+        }
+    }
+
+    Ok((
+        ChangedFileState {
+            changed,
+            can_reuse: true,
+            can_narrow_write: same_file_set,
+        },
+        current_hashes,
+        deleted_paths,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1518,7 @@ mod tests {
                 unresolved: Vec::new(),
             },
             produced: BTreeMap::new(),
+            file_index_deps: BTreeMap::new(),
             budget: ResolutionBudgetUsage {
                 visits,
                 retained_bytes: 0,

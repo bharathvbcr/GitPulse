@@ -1269,7 +1269,7 @@ impl CacheKey {
         Self::for_content_hash(language, crate::source_identity(source))
     }
 
-    fn for_content_hash(language: &str, content_hash: u64) -> Self {
+    pub fn for_content_hash(language: &str, content_hash: u64) -> Self {
         let (grammar_version, analyzer_version) = current_payload_identity(language);
         Self {
             content_hash,

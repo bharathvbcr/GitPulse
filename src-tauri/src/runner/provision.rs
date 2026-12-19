@@ -208,12 +208,111 @@ pub const CLOUD_VMS_CONFIG_FILE: &str = "cloud-vms.json";
 const MAX_CLOUD_VMS_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_MONTHLY_BUDGET_CAP_CENTS: u64 = 100_000_000; // $1,000,000/mo ceiling
 
-/// On-disk BYOK AWS Cloud VMs configuration (`cloud-vms.json`).
+/// Supported provider identifiers accepted in `cloud-vms.json`.
+pub const PROVIDER_AWS: &str = "aws";
+pub const PROVIDER_AWS_EC2: &str = "aws_ec2";
+pub const PROVIDER_SSH_GENERIC: &str = "ssh_generic";
+pub const PROVIDER_CLOUD_INIT: &str = "cloud_init";
+pub const PROVIDER_OCI_LOCAL: &str = "oci_local";
+pub const PROVIDER_OCI_REMOTE: &str = "oci_remote";
+
+pub const SUPPORTED_PROVIDERS: [&str; 6] = [
+    PROVIDER_AWS,
+    PROVIDER_AWS_EC2,
+    PROVIDER_SSH_GENERIC,
+    PROVIDER_CLOUD_INIT,
+    PROVIDER_OCI_LOCAL,
+    PROVIDER_OCI_REMOTE,
+];
+
+/// Returns `true` when `provider` (already trimmed/lowercased) is an AWS EC2
+/// provider (`aws` or `aws_ec2`).
+pub fn is_aws_provider(provider: &str) -> bool {
+    matches!(provider, PROVIDER_AWS | PROVIDER_AWS_EC2)
+}
+
+/// Returns `true` when `provider` (already trimmed/lowercased) is recognized by
+/// the provisioner registry.
+pub fn is_supported_provider(provider: &str) -> bool {
+    SUPPORTED_PROVIDERS.contains(&provider)
+}
+
+/// Factory function registered in [`ProvisionerRegistry`] for a provider name.
+pub type ProvisionerFactory = Box<
+    dyn Fn(
+            &CloudVmsConfig,
+            &std::path::Path,
+            Option<std::path::PathBuf>,
+        ) -> Option<std::sync::Arc<dyn Provisioner>>
+        + Send
+        + Sync,
+>;
+
+/// Registry dispatching `cloud-vms.json` `provider` names to concrete
+/// [`Provisioner`] driver implementations. Unregistered or incomplete drivers
+/// fail closed to [`UnconfiguredProvisioner`].
+#[derive(Default)]
+pub struct ProvisionerRegistry {
+    factories: std::collections::BTreeMap<String, ProvisionerFactory>,
+}
+
+impl ProvisionerRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<F>(&mut self, provider: impl Into<String>, factory: F)
+    where
+        F: Fn(
+                &CloudVmsConfig,
+                &std::path::Path,
+                Option<std::path::PathBuf>,
+            ) -> Option<std::sync::Arc<dyn Provisioner>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.factories.insert(
+            provider.into().trim().to_ascii_lowercase(),
+            Box::new(factory),
+        );
+    }
+
+    pub fn supports(&self, provider: &str) -> bool {
+        self.factories
+            .contains_key(&provider.trim().to_ascii_lowercase())
+    }
+
+    pub fn resolve(
+        &self,
+        cfg: &CloudVmsConfig,
+        state_path: &std::path::Path,
+        helper: Option<std::path::PathBuf>,
+    ) -> Option<std::sync::Arc<dyn Provisioner>> {
+        let key = cfg.provider.trim().to_ascii_lowercase();
+        let factory = self.factories.get(&key)?;
+        factory(cfg, state_path, helper)
+    }
+
+    pub fn resolve_or_unconfigured(
+        &self,
+        cfg: Option<&CloudVmsConfig>,
+        state_path: Option<&std::path::Path>,
+        helper: Option<std::path::PathBuf>,
+    ) -> std::sync::Arc<dyn Provisioner> {
+        match (cfg, state_path) {
+            (Some(cfg), Some(state_path)) => self
+                .resolve(cfg, state_path, helper)
+                .unwrap_or_else(|| std::sync::Arc::new(UnconfiguredProvisioner)),
+            _ => std::sync::Arc::new(UnconfiguredProvisioner),
+        }
+    }
+}
+
+/// On-disk runner provisioning configuration (`cloud-vms.json`).
 ///
-/// Security invariant: `#[serde(deny_unknown_fields)]` guarantees AWS secret
-/// Security invariant: `#[serde(deny_unknown_fields)]` guarantees AWS secret
-/// access keys or session tokens can never be stored here; Waylode relies on
-/// the user's local AWS CLI `profile` credential chain.
+/// Security invariant: `#[serde(deny_unknown_fields)]` guarantees provider
+/// secret keys, API tokens, or SSH private keys can never be stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudVmsConfig {
@@ -242,6 +341,14 @@ pub struct CloudVmsConfig {
     pub idle_destroy_after_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_runtime: Option<String>,
 }
 
 /// Webview input for `cmd_save_cloud_vms_config`.
@@ -271,10 +378,18 @@ pub struct CloudVmsConfigInput {
     pub idle_destroy_after_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_runtime: Option<String>,
 }
 
 fn default_provider() -> String {
-    "aws".to_string()
+    PROVIDER_AWS.to_string()
 }
 
 /// Webview view returned by `cmd_get_cloud_vms_config` and `cmd_save_cloud_vms_config`.
@@ -302,13 +417,21 @@ pub struct CloudVmsConfigView {
     pub idle_destroy_after_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_runtime: Option<String>,
 }
 
 impl Default for CloudVmsConfigView {
     fn default() -> Self {
         Self {
             configured: false,
-            provider: "aws".to_string(),
+            provider: PROVIDER_AWS.to_string(),
             region: "us-east-1".to_string(),
             profile: String::new(),
             owner_tag: String::new(),
@@ -321,6 +444,10 @@ impl Default for CloudVmsConfigView {
             instance_type: Some("t3.large".to_string()),
             idle_destroy_after_s: Some(3600),
             max_lifetime_s: None,
+            endpoint: None,
+            host_public_key: None,
+            oci_image: None,
+            oci_runtime: None,
         }
     }
 }
@@ -342,6 +469,10 @@ impl From<CloudVmsConfig> for CloudVmsConfigView {
             instance_type: cfg.instance_type,
             idle_destroy_after_s: cfg.idle_destroy_after_s,
             max_lifetime_s: cfg.max_lifetime_s,
+            endpoint: cfg.endpoint,
+            host_public_key: cfg.host_public_key,
+            oci_image: cfg.oci_image,
+            oci_runtime: cfg.oci_runtime,
         }
     }
 }
@@ -371,13 +502,30 @@ fn is_valid_aws_region(raw: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
-fn looks_like_aws_credential(raw: &str) -> bool {
+pub(crate) fn is_valid_generic_region(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+pub(crate) fn looks_like_credential(raw: &str) -> bool {
     let upper = raw.to_ascii_uppercase();
     let lower = raw.to_ascii_lowercase();
     if lower.contains("aws_secret")
         || lower.contains("secret_access_key")
         || lower.contains("access_key_id")
         || lower.contains("session_token")
+        || lower.contains("private key")
+        || lower.contains("bearer ")
+        || lower.starts_with(concat!("gh", "p_"))
+        || lower.starts_with(concat!("github_", "pat_"))
+        || lower.starts_with(concat!("sk-", "ant-"))
+        || lower.starts_with(concat!("sk-", "proj-"))
     {
         return true;
     }
@@ -403,42 +551,79 @@ fn looks_like_aws_credential(raw: &str) -> bool {
     false
 }
 
-/// Validates and normalizes BYOK `cloud-vms.json` configuration. Refuses
-/// non-AWS providers, malformed regions, unsafe profiles/owner tags, AWS
-/// secrets/keys, and non-positive monthly budget caps.
+/// Validates and normalizes `cloud-vms.json` configuration across all supported
+/// providers (`aws`, `aws_ec2`, `ssh_generic`, `cloud_init`, `oci_local`,
+/// `oci_remote`). Refuses unknown providers, malformed regions, credential
+/// strings, and unsafe field values.
 pub fn validate_and_normalize_cloud_vms_config(
     input: &CloudVmsConfigInput,
 ) -> Result<CloudVmsConfig, String> {
     let provider = input.provider.trim().to_ascii_lowercase();
-    if provider != "aws" {
-        return Err("Only BYOK provider 'aws' is supported in cloud-vms.json.".to_string());
+    if !is_supported_provider(&provider) {
+        return Err(format!(
+            "Unsupported provider '{}' in cloud-vms.json. Supported providers: aws_ec2, ssh_generic, cloud_init, oci_local, oci_remote.",
+            input.provider.trim()
+        ));
     }
+    let is_aws = is_aws_provider(&provider);
     let region = input.region.trim().to_ascii_lowercase();
-    if !is_valid_aws_region(&region) {
+    if is_aws {
+        if !is_valid_aws_region(&region) {
+            return Err(
+                "AWS region must be a valid region identifier (for example, us-east-1 or eu-west-2)."
+                    .to_string(),
+            );
+        }
+    } else if !is_valid_generic_region(&region) {
         return Err(
-            "AWS region must be a valid region identifier (for example, us-east-1 or eu-west-2)."
+            "Region must be 1..=64 safe lowercase characters (letters, digits, '.', '_', '-')."
                 .to_string(),
         );
     }
-    let profile = input.profile.trim().to_string();
-    if profile.is_empty()
-        || profile.len() > 64
-        || profile.starts_with('-')
-        || !profile
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(
-            "AWS CLI profile name must be 1..=64 characters (letters, digits, '.', '_', '-') and must not start with '-'."
-                .to_string(),
-        );
-    }
-    if looks_like_aws_credential(&profile) {
-        return Err(
-            "Enter an AWS CLI profile name, never an AWS access key ID or secret access key."
-                .to_string(),
-        );
-    }
+
+    let raw_profile = input.profile.trim().to_string();
+    let profile = if is_aws {
+        if raw_profile.is_empty()
+            || raw_profile.len() > 64
+            || raw_profile.starts_with('-')
+            || !raw_profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(
+                "AWS CLI profile name must be 1..=64 characters (letters, digits, '.', '_', '-') and must not start with '-'."
+                    .to_string(),
+            );
+        }
+        if looks_like_credential(&raw_profile) {
+            return Err(
+                "Enter an AWS CLI profile name, never an AWS access key ID or secret access key."
+                    .to_string(),
+            );
+        }
+        Some(raw_profile)
+    } else if raw_profile.is_empty() {
+        None
+    } else {
+        if raw_profile.len() > 64
+            || raw_profile.starts_with('-')
+            || !raw_profile
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(
+                "Profile name must be 1..=64 safe characters and must not start with '-'."
+                    .to_string(),
+            );
+        }
+        if looks_like_credential(&raw_profile) {
+            return Err(
+                "Profile name must never contain credentials or secret tokens.".to_string(),
+            );
+        }
+        Some(raw_profile)
+    };
+
     let owner_tag = input.owner_tag.trim().to_string();
     if owner_tag.is_empty()
         || owner_tag.len() > 64
@@ -451,17 +636,22 @@ pub fn validate_and_normalize_cloud_vms_config(
                 .to_string(),
         );
     }
-    if looks_like_aws_credential(&owner_tag) {
+    if looks_like_credential(&owner_tag) {
         return Err(
-            "Owner tag must not contain AWS access keys or secret access keys.".to_string(),
+            "Owner tag must not contain access keys, tokens, or secret strings.".to_string(),
         );
     }
-    if input.monthly_budget_cap_cents == 0
-        || input.monthly_budget_cap_cents > MAX_MONTHLY_BUDGET_CAP_CENTS
-    {
-        return Err(
-            "Monthly budget cap must be greater than $0.00 and at most $1,000,000.00.".to_string(),
-        );
+    if is_aws {
+        if input.monthly_budget_cap_cents == 0
+            || input.monthly_budget_cap_cents > MAX_MONTHLY_BUDGET_CAP_CENTS
+        {
+            return Err(
+                "Monthly budget cap must be greater than $0.00 and at most $1,000,000.00."
+                    .to_string(),
+            );
+        }
+    } else if input.monthly_budget_cap_cents > MAX_MONTHLY_BUDGET_CAP_CENTS {
+        return Err("Monthly budget cap must be at most $1,000,000.00.".to_string());
     }
     let instance_type = match input.instance_type.as_deref().map(str::trim) {
         None | Some("") => None,
@@ -472,7 +662,7 @@ pub fn validate_and_normalize_cloud_vms_config(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
             {
                 return Err(
-                    "AWS instance type must be 1..=32 safe characters (for example, t3.large)."
+                    "Instance type must be 1..=32 safe characters (for example, t3.large)."
                         .to_string(),
                 );
             }
@@ -499,37 +689,41 @@ pub fn validate_and_normalize_cloud_vms_config(
         }
         Some(secs) => Some(secs),
     };
+    let trim_opt = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let endpoint = trim_opt(&input.endpoint);
+    let host_public_key = trim_opt(&input.host_public_key);
+    let oci_image = trim_opt(&input.oci_image);
+    let oci_runtime = trim_opt(&input.oci_runtime).map(|s| s.to_ascii_lowercase());
+    for (name, val) in [
+        ("endpoint", endpoint.as_deref()),
+        ("host_public_key", host_public_key.as_deref()),
+        ("oci_image", oci_image.as_deref()),
+        ("oci_runtime", oci_runtime.as_deref()),
+    ] {
+        if let Some(v) = val {
+            if looks_like_credential(v) {
+                return Err(format!(
+                    "{name} must never contain credentials, private keys, or secret tokens."
+                ));
+            }
+        }
+    }
     let cfg = CloudVmsConfig {
         version: 1,
         provider,
         region,
-        profile: Some(profile),
+        profile,
         owner_tag,
         monthly_budget_cap_cents: input.monthly_budget_cap_cents,
-        identity_file: input
-            .identity_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        user: input
-            .user
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        arch: input
-            .arch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        subnet_id: input
-            .subnet_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        identity_file: trim_opt(&input.identity_file),
+        user: trim_opt(&input.user),
+        arch: trim_opt(&input.arch),
+        subnet_id: trim_opt(&input.subnet_id),
         security_group_ids: input
             .security_group_ids
             .iter()
@@ -539,6 +733,10 @@ pub fn validate_and_normalize_cloud_vms_config(
         instance_type,
         idle_destroy_after_s,
         max_lifetime_s,
+        endpoint,
+        host_public_key,
+        oci_image,
+        oci_runtime,
     };
     cfg.validate()?;
     Ok(cfg)
@@ -578,17 +776,30 @@ pub fn load_cloud_vms_config_in_dir(
         *p = p.trim().to_string();
     }
     if let Some(p) = cfg.profile.as_deref() {
-        if looks_like_aws_credential(p) {
+        if looks_like_credential(p) {
             return Err(
-                "Enter an AWS CLI profile name, never an AWS access key ID or secret access key."
-                    .to_string(),
+                "Enter a profile name, never an access key ID, secret key, or token.".to_string(),
             );
         }
     }
-    if looks_like_aws_credential(&cfg.owner_tag) {
+    if looks_like_credential(&cfg.owner_tag) {
         return Err(
-            "Owner tag must not contain AWS access keys or secret access keys.".to_string(),
+            "Owner tag must not contain access keys, tokens, or secret strings.".to_string(),
         );
+    }
+    for (name, val) in [
+        ("endpoint", cfg.endpoint.as_deref()),
+        ("host_public_key", cfg.host_public_key.as_deref()),
+        ("oci_image", cfg.oci_image.as_deref()),
+        ("oci_runtime", cfg.oci_runtime.as_deref()),
+    ] {
+        if let Some(v) = val {
+            if looks_like_credential(v) {
+                return Err(format!(
+                    "{name} must never contain credentials, private keys, or secret tokens."
+                ));
+            }
+        }
     }
     if cfg.monthly_budget_cap_cents > MAX_MONTHLY_BUDGET_CAP_CENTS {
         return Err("Monthly budget cap must be at most $1,000,000.00.".to_string());
@@ -951,5 +1162,70 @@ mod tests {
             save_cloud_vms_config_in_dir(dir.path(), &valid).unwrap();
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
         }
+    }
+
+    #[test]
+    fn multi_provider_cloud_vms_config_validates_all_drivers_and_rejects_credentials() {
+        for (provider, region) in [
+            ("aws", "us-east-1"),
+            ("aws_ec2", "eu-west-2"),
+            ("ssh_generic", "on-prem"),
+            ("cloud_init", "hetzner-fsn1"),
+            ("oci_local", "local"),
+            ("oci_remote", "dc-west"),
+        ] {
+            let input = CloudVmsConfigInput {
+                provider: provider.into(),
+                region: region.into(),
+                profile: if is_aws_provider(provider) {
+                    "dev-profile".into()
+                } else {
+                    String::new()
+                },
+                owner_tag: "team:core".into(),
+                monthly_budget_cap_cents: if is_aws_provider(provider) { 2500 } else { 0 },
+                endpoint: Some("runner.example.com".into()),
+                host_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample".into()),
+                oci_image: Some("ghcr.io/bharathvbcr/waylode-headless:latest".into()),
+                oci_runtime: Some("podman".into()),
+                ..Default::default()
+            };
+            let normalized = validate_and_normalize_cloud_vms_config(&input)
+                .unwrap_or_else(|e| panic!("provider {provider} should validate: {e}"));
+            assert_eq!(normalized.provider, provider);
+        }
+
+        // Unknown provider is rejected.
+        let unknown = CloudVmsConfigInput {
+            provider: "gcp_magic".into(),
+            region: "us-central1".into(),
+            owner_tag: "me".into(),
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_cloud_vms_config(&unknown).is_err());
+
+        // Private keys or PATs in any field are rejected.
+        let bad_key = CloudVmsConfigInput {
+            provider: "ssh_generic".into(),
+            region: "local".into(),
+            owner_tag: "me".into(),
+            host_public_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_cloud_vms_config(&bad_key).is_err());
+
+        let bad_token = CloudVmsConfigInput {
+            provider: "ssh_generic".into(),
+            region: "local".into(),
+            owner_tag: "me".into(),
+            endpoint: Some(concat!("gh", "p_1234567890abcdef").into()),
+            ..Default::default()
+        };
+        assert!(validate_and_normalize_cloud_vms_config(&bad_token).is_err());
+
+        // Empty registry fails closed to UnconfiguredProvisioner.
+        let empty = ProvisionerRegistry::new();
+        let resolved = empty.resolve_or_unconfigured(None, None, None);
+        assert_eq!(resolved.kind(), "unconfigured");
     }
 }

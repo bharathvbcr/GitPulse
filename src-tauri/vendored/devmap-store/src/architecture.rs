@@ -192,6 +192,17 @@ pub fn derive_generation_architecture(
         sub_files.entry(sub_id).or_default().push(ext);
     }
 
+    // Materialize intermediate ancestor directories so every non-root `parent_id`
+    // references an existing subsystem row in `generation_subsystems`.
+    let leaf_ids: Vec<String> = sub_files.keys().cloned().collect();
+    for leaf_id in leaf_ids {
+        let mut cursor = parent_subsystem_of(&leaf_id);
+        while let Some(parent_id) = cursor {
+            sub_files.entry(parent_id.clone()).or_default();
+            cursor = parent_subsystem_of(&parent_id);
+        }
+    }
+
     // Best community cohesion per subsystem from analysis.communities (without
     // relying on analysis_json at query time).
     let mut sub_cohesion: BTreeMap<String, (f32, usize)> = BTreeMap::new();
@@ -760,5 +771,91 @@ mod tests {
         assert_eq!(arch_after.generation_id, gen2);
         assert_eq!(arch_after.files.len(), 1);
         assert_eq!(arch_after.files[0].file_path, "api/handler.ts");
+    }
+
+    #[test]
+    fn derive_generation_architecture_materializes_intermediate_ancestors_with_zero_dangling_parents(
+    ) {
+        let extractions = vec![
+            extract_file(
+                "rust/devmap-store/src/db/write.rs",
+                "pub fn save_row() -> i32 { 1 }\n",
+            ),
+            extract_file(
+                "rust/devmap-query/src/engine/run.rs",
+                "pub fn run_query() -> i32 { 2 }\n",
+            ),
+            extract_file("README.md", "# root doc\n"),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).expect("resolve");
+        let analysis = analyze(&extractions, &resolution);
+
+        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
+        let sub_ids: std::collections::BTreeSet<&str> = arch
+            .subsystems
+            .iter()
+            .map(|s| s.subsystem_id.as_str())
+            .collect();
+
+        // Every non-root parent_id must reference an existing materialized subsystem.
+        for sub in &arch.subsystems {
+            if let Some(ref parent) = sub.parent_id {
+                assert!(
+                    sub_ids.contains(parent.as_str()),
+                    "dangling parent_id `{parent}` for subsystem `{}` (known: {sub_ids:?})",
+                    sub.subsystem_id
+                );
+            }
+        }
+
+        // Intermediate ancestors must exist with 0 direct files (no double-counting).
+        for expected in [
+            ".",
+            "rust",
+            "rust/devmap-store",
+            "rust/devmap-store/src",
+            "rust/devmap-store/src/db",
+            "rust/devmap-query",
+            "rust/devmap-query/src",
+            "rust/devmap-query/src/engine",
+        ] {
+            assert!(
+                sub_ids.contains(expected),
+                "expected materialized subsystem `{expected}`, got {sub_ids:?}"
+            );
+        }
+
+        let total_direct_files: u32 = arch.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(
+            total_direct_files,
+            extractions.len() as u32,
+            "materialized ancestors must not double-count direct files"
+        );
+
+        // Persisting to SQLite must also preserve zero dangling parent_ids.
+        let store = Store::open_in_memory().expect("open in-memory store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        let persisted = store
+            .latest_architecture()
+            .expect("read arch")
+            .expect("some arch");
+        let persisted_ids: std::collections::BTreeSet<&str> = persisted
+            .subsystems
+            .iter()
+            .map(|s| s.subsystem_id.as_str())
+            .collect();
+        for sub in &persisted.subsystems {
+            if let Some(ref parent) = sub.parent_id {
+                assert!(
+                    persisted_ids.contains(parent.as_str()),
+                    "persisted dangling parent_id `{parent}` for `{}`",
+                    sub.subsystem_id
+                );
+            }
+        }
     }
 }

@@ -168,6 +168,10 @@ export interface CloudVmsConfigInput {
   instance_type?: string | null;
   idle_destroy_after_s?: number | null;
   max_lifetime_s?: number | null;
+  endpoint?: string | null;
+  host_public_key?: string | null;
+  oci_image?: string | null;
+  oci_runtime?: string | null;
 }
 
 export interface CloudVmsConfigView {
@@ -185,6 +189,10 @@ export interface CloudVmsConfigView {
   instance_type?: string;
   idle_destroy_after_s?: number;
   max_lifetime_s?: number;
+  endpoint?: string;
+  host_public_key?: string;
+  oci_image?: string;
+  oci_runtime?: string;
 }
 
 /** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */

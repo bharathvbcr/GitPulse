@@ -241,6 +241,104 @@ pub fn count_sql_statements<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (output, executed)
 }
 
+/// Counts of heavy store reads performed on the current thread inside
+/// [`count_query_reads`].
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryReadCounts {
+    pub extraction_json_decodes: usize,
+    pub scoped_attribution_rows_scanned: usize,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static QUERY_READ_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTRACTION_JSON_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCOPED_ATTR_ROWS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_extraction_json_decodes(n: usize) {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            EXTRACTION_JSON_DECODES.with(|count| count.set(count.get().saturating_add(n)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_extraction_json_decodes(_n: usize) {}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_scoped_attribution_row_scan() {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(count.get().saturating_add(1)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_scoped_attribution_row_scan() {}
+
+/// Runs `f` and returns `(output, QueryReadCounts)` counting decoded
+/// `extraction_json` blobs and scanned `generation_scoped_attribution_buckets`
+/// rows on the current thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn count_query_reads<T>(f: impl FnOnce() -> T) -> (T, QueryReadCounts) {
+    struct ResetGuard {
+        prev_active: bool,
+        prev_extractions: usize,
+        prev_scoped_rows: usize,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            QUERY_READ_COUNTING.with(|active| active.set(self.prev_active));
+            EXTRACTION_JSON_DECODES.with(|count| count.set(self.prev_extractions));
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(self.prev_scoped_rows));
+        }
+    }
+    let prev_active = QUERY_READ_COUNTING.with(|active| active.replace(true));
+    let prev_extractions = EXTRACTION_JSON_DECODES.with(|count| count.replace(0));
+    let prev_scoped_rows = SCOPED_ATTR_ROWS_SCANNED.with(|count| count.replace(0));
+    let _guard = ResetGuard {
+        prev_active,
+        prev_extractions,
+        prev_scoped_rows,
+    };
+    let output = f();
+    let counts = QueryReadCounts {
+        extraction_json_decodes: EXTRACTION_JSON_DECODES.with(|count| count.get()),
+        scoped_attribution_rows_scanned: SCOPED_ATTR_ROWS_SCANNED.with(|count| count.get()),
+    };
+    (output, counts)
+}
+
+/// Lightweight symbol metadata streamed from `payload_nodes` for budgeted
+/// semantic snapshots without decoding `file_payloads.extraction_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
+/// One file's metadata and symbols streamed from `file_rows`, `paths`,
+/// `file_payloads`, and `payload_nodes` in `ORDER BY p.path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotFile {
+    pub file_path: String,
+    pub language: String,
+    /// Populated only when `language == "c"` so callers avoid decoding
+    /// `engine_json` for other languages.
+    pub engine_json: Option<String>,
+    pub symbols: Vec<StoredSnapshotSymbol>,
+}
+
 /// What a reader is told about a damaged full-text index, and what to do.
 ///
 /// Two causes produce the same symptom, and the remedy differs, so both are

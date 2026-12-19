@@ -647,6 +647,40 @@ where
     }))
 }
 
+/// Opt-in commit message provenance trailer settings.
+///
+/// Off by default so generated commit messages stay trailer-free unless the
+/// user explicitly enables `Assisted-by:` trailers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommitTrailerSettings {
+    /// When true, append a verified `Assisted-by:` trailer to generated commit
+    /// messages while continuing to strip unverified `Co-Authored-By:` and
+    /// `Signed-Off-By:` lines.
+    #[serde(default)]
+    pub assisted_by: bool,
+}
+
+impl CommitTrailerSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_commit_trailers<'de, D>(deserializer: D) -> Result<CommitTrailerSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable commit_trailers block, Assisted-by trailers stay off: {error}"
+        );
+        CommitTrailerSettings::default()
+    }))
+}
+
 /// What the `command-gate` hook does with a heavy command while the host is
 /// overloaded (`hooks::load_gate`). Stored as its own top-level key,
 /// `host_load_hook_mode`: a build older than this one keeps an unknown
@@ -718,6 +752,22 @@ where
 
 fn is_default_shared_checkout_guard(mode: &SharedCheckoutGuardMode) -> bool {
     *mode == SharedCheckoutGuardMode::default()
+}
+
+fn lenient_cross_worktree_claim_guard<'de, D>(
+    deserializer: D,
+) -> Result<SharedCheckoutGuardMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable cross_worktree_claim_guard, keeping ask: {error}"
+        );
+        SharedCheckoutGuardMode::default()
+    }))
 }
 
 /// Reads `host_load_profile`; a value this build does not know (a newer tier,
@@ -1986,6 +2036,13 @@ pub struct ToolConfig {
         skip_serializing_if = "LappiSettings::is_default"
     )]
     pub lappi: LappiSettings,
+    /// Opt-in commit message provenance trailers (`Assisted-by:`). Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_commit_trailers",
+        skip_serializing_if = "CommitTrailerSettings::is_default"
+    )]
+    pub commit_trailers: CommitTrailerSettings,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2126,6 +2183,16 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    /// What `collision-guard` does when another live session holds a fresh
+    /// (< 5 min) claim on the same path in a different worktree (`off`, `ask`,
+    /// `enforce`; default `ask`). Stored as its own top-level key so older
+    /// builds keep it in `unknown`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_cross_worktree_claim_guard",
+        skip_serializing_if = "is_default_shared_checkout_guard"
+    )]
+    pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2225,6 +2292,7 @@ impl Default for ToolConfig {
             agent_defaults: StoredAgentPermissions::default(),
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
+            commit_trailers: CommitTrailerSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -2242,6 +2310,7 @@ impl Default for ToolConfig {
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -2339,42 +2408,15 @@ impl Drop for FileLock {
     }
 }
 
-fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("HOME")).map(|home| {
-            home.join("Library")
-                .join("Application Support")
-                .join(app_name)
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("APPDATA"))
-            .map(|base| base.join(app_name))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app_name;
-        crate::env_compat::xdg_base(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-            ".config",
-        )
-        .map(|base| base.join(linux_name))
-    }
-}
-
 /// Where the platform keeps application support / config for Waylode.
+/// Delegates to [`crate::path_layout::config_dir`].
 pub fn default_config_dir() -> Option<PathBuf> {
-    platform_config_dir("Waylode", "waylode")
+    crate::path_layout::config_dir()
 }
 
 /// Where GitPulse kept its application support / config before the Waylode rename.
 pub fn legacy_config_dir() -> Option<PathBuf> {
-    platform_config_dir("GitPulse", "gitpulse")
+    crate::path_layout::platform_config_dir("GitPulse", "gitpulse")
 }
 
 /// Where the platform keeps Waylode state that can be rebuilt at any time:
@@ -3168,14 +3210,15 @@ pub fn migrate_profile_dir(
     config_identifier: Option<&str>,
     on_blocked: impl FnMut(&str) -> bool,
 ) -> Result<(), String> {
-    if crate::env_compat::var_os_compat(TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV).is_some() {
+    if crate::path_layout::any_override_active() {
         return Ok(());
     }
     let own = current_bundle_identifier(config_identifier);
     if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
         return Ok(());
     }
-    let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
+    let (Some(legacy), Some(target)) = (legacy_config_dir(), crate::path_layout::config_dir())
+    else {
         return Ok(());
     };
     resolve_profile_migration_with(
@@ -3210,7 +3253,7 @@ pub fn config_path() -> Result<PathBuf, String> {
     if let Some(result) = explicit_config_path(LEGACY_TOOL_CONFIG_ENV) {
         return result;
     }
-    let dir = default_config_dir().ok_or_else(|| {
+    let dir = crate::path_layout::config_dir().ok_or_else(|| {
         "cannot resolve platform config directory (HOME / APPDATA / XDG_CONFIG_HOME unset)"
             .to_string()
     })?;
@@ -3972,6 +4015,12 @@ pub fn lappi_settings() -> LappiSettings {
     load().map(|cfg| cfg.lappi).unwrap_or_default()
 }
 
+/// The stored commit trailer settings, defaulting to off on any read error so
+/// an unreadable config never turns opt-in trailers on.
+pub fn commit_trailer_settings() -> CommitTrailerSettings {
+    load().map(|cfg| cfg.commit_trailers).unwrap_or_default()
+}
+
 /// Whether the agent-output review gate applies to the repository whose
 /// canonical common Git directory is `common_dir`.
 ///
@@ -4164,6 +4213,29 @@ pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), St
     })
 }
 
+/// What `collision-guard` does when another live session holds a fresh
+/// (< 5 min) claim on the same path in a different worktree (`ask` by default).
+pub fn cross_worktree_claim_guard() -> SharedCheckoutGuardMode {
+    load()
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// [`cross_worktree_claim_guard`] read from `tools.json` in `dir`.
+pub fn cross_worktree_claim_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// Persists `cross_worktree_claim_guard` (`off`, `ask`, or `enforce`) to `tools.json`.
+pub fn set_cross_worktree_claim_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
+    update(|cfg| {
+        cfg.cross_worktree_claim_guard = mode;
+        Ok(())
+    })
+}
+
 /// How builds are leased, or the defaults (on, 4 slots).
 ///
 /// An unreadable file is the defaults, which lease: a broken config must not
@@ -4262,6 +4334,14 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.lappi = next;
+        Ok(())
+    })
+}
+
+/// Persists opt-in commit trailer settings to `tools.json`.
+pub fn set_commit_trailer_settings(next: CommitTrailerSettings) -> Result<(), String> {
+    update(|cfg| {
+        cfg.commit_trailers = next;
         Ok(())
     })
 }
@@ -7602,6 +7682,48 @@ mod model_setting_tests {
             // Corrupt JSON falls back to `Ask`.
             write_raw(path, "{ broken");
             assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
+        });
+    }
+
+    #[test]
+    fn cross_worktree_claim_guard_defaults_to_ask_roundtrips_and_degrades_leniently() {
+        with_temp_config(|path| {
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Enforce).unwrap();
+            invalidate_cache();
+            assert_eq!(
+                cross_worktree_claim_guard(),
+                SharedCheckoutGuardMode::Enforce
+            );
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "enforce");
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Off).unwrap();
+            invalidate_cache();
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Off);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "off");
+
+            // Default (`ask`) is omitted on serialization.
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Ask).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("cross_worktree_claim_guard").is_none());
+
+            // Unreadable value degrades to `Ask` without losing sibling keys.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/fake"},"cross_worktree_claim_guard":"strict"}"#,
+            );
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+            assert_eq!(load().unwrap().devmap.binary.as_deref(), Some("/tmp/fake"));
+
+            // Corrupt JSON falls back to `Ask`.
+            write_raw(path, "{ broken");
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
         });
     }
 

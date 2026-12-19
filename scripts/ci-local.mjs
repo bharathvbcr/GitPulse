@@ -135,6 +135,14 @@ export const GATES = [
     why: "ci.yml, coverage.yml, test-parallel.yml, and release.yml run strict check:vendor-schema after building pinned devmap (release.yml also checks --allow-missing-cli before installing devmap)",
   },
   {
+    id: "schema-parity",
+    name: "DevCouncil manifest schema parity",
+    program: "bun",
+    args: ["run", "check:schema-parity"],
+    covers: ["bun run check:schema-parity"],
+    why: "ci.yml and release.yml check out DevCouncil at DEVMAP_REV and run check:schema-parity to verify every manifest-declared format version against vendored crates",
+  },
+  {
     id: "workflow-lint",
     name: "Workflow lint (actionlint)",
     program: "bun",
@@ -177,6 +185,13 @@ export const GATES = [
     program: "bun",
     args: ["run", "check:brand-assets"],
     covers: ["bun run check:brand-assets"],
+  },
+  {
+    id: "stack-docs",
+    name: "Stack docs parity check",
+    program: "bun",
+    args: ["run", "check:docs"],
+    covers: ["bun run check:docs"],
   },
   {
     id: "edition-parity",
