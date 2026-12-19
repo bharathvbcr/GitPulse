@@ -65,6 +65,9 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // The sidecar is asked to finish (it closes its runs) before the sweep
     // would kill it outright; the call gives up on its own after ~1.2 s.
     crate::harness::sidecar::shutdown();
+    // Drain and commit any queued per-repo ledger batches before exit so no
+    // buffered events are lost.
+    crate::ledger::flush_all();
     sweep();
 }
 

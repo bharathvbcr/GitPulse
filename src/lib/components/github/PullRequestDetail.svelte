@@ -42,9 +42,15 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import {
+    composerDraftStore,
+    prReviewDraftKey,
+    type PullRequestReviewDraft,
+  } from "../../stores/composerDraftStore";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -79,11 +85,14 @@
     onBusyChange?: (busy: boolean) => void;
   } = $props();
 
+  const initialReviewDraftKey = untrack(() => prReviewDraftKey(repoPath, number));
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let busy = $state(false);
-  let reviewBody = $state("");
+  let reviewBody = $state(
+    composerDraftStore.get<PullRequestReviewDraft>(initialReviewDraftKey)?.body ?? "",
+  );
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let overridePreflight = $state(false);
@@ -105,6 +114,26 @@
   let prOrderLoading = $state(false);
   let prOrderError = $state<string | null>(null);
   let prOrderGuard: AsyncGuard | null = null;
+
+  const reviewDraftKey = $derived(prReviewDraftKey(repoPath, number));
+  let hydratedReviewKey = initialReviewDraftKey;
+
+  $effect(() => {
+    const key = reviewDraftKey;
+    if (key === hydratedReviewKey) return;
+    hydratedReviewKey = key;
+    reviewBody = composerDraftStore.get<PullRequestReviewDraft>(key)?.body ?? "";
+  });
+
+  $effect(() => {
+    const key = reviewDraftKey;
+    if (hydratedReviewKey !== key) return;
+    if (reviewBody !== "") {
+      composerDraftStore.set(key, { kind: "pr-review", body: reviewBody });
+    } else if (composerDraftStore.has(key)) {
+      composerDraftStore.delete(key);
+    }
+  });
 
   /** "Couldn't <verb> <object>. <Reason>" for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -287,6 +316,9 @@
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
+      if (action.kind === "review") {
+        composerDraftStore.delete(reviewDraftKey);
+      }
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
@@ -558,6 +590,7 @@
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
+          draftScopeKey={reviewScopeKey}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}

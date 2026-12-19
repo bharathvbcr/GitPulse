@@ -26,6 +26,7 @@ pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod cred_broker;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
@@ -48,6 +49,7 @@ pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
+pub mod path_layout;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -157,7 +159,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
-    let Some(dir) = tool_config::default_config_dir() else {
+    let Some(dir) = path_layout::state_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
     };
@@ -188,7 +190,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 #[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {
-    let Some(config) = tool_config::default_config_dir() else {
+    let Some(config) = path_layout::state_dir() else {
         log::warn!(target: "leases", "no per-user config directory; build leases have no links");
         return;
     };
@@ -338,6 +340,7 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -431,6 +434,8 @@ pub fn run() {
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
             crate::ledger::set_app_handle(app.handle().clone());
+            // Long-lived GUI process: enable per-repo async WAL write batching.
+            crate::ledger::enable_write_batching();
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -653,6 +658,26 @@ pub fn run() {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
+            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
+            // preserving user config checksums and keychain inventory for handoff to the
+            // Developer ID signed unified Waylode release.
+            match desktop::bridge_migration::run_bridge_handoff_default() {
+                Ok(receipt) => {
+                    log::info!(
+                        target: "setup",
+                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
+                        receipt.source_signing_mode,
+                        receipt.config_checksums.len(),
+                        receipt.keychain_services.len()
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "setup",
+                        "bridge migration receipt skipped: {error}"
+                    );
+                }
+            }
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
@@ -822,6 +847,7 @@ pub fn run() {
             cmd_list_submodules,
             cmd_submodule_change,
             cmd_discard_changes,
+            cmd_restore_file_from_commit,
             cmd_github_context,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
@@ -982,6 +1008,7 @@ pub fn run() {
             cmd_crash_safe_mode_clear,
             cmd_ledger_tail,
             cmd_ledger_status,
+            cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
             cmd_bind_worktree_task,

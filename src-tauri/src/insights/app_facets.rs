@@ -38,7 +38,7 @@ use super::collision_memo::{memo_key, shared, CollisionMemo};
 use super::{
     changes_from_status, complete_snapshot, derive_facets, empty_changes, live_sessions,
     read_listing, AgentSummary, ChangesFacet, CollisionRisk, GitFacets, InsightsSnapshot,
-    WorktreeFacet, MAX_SNAPSHOT_WORKTREES,
+    WorktreeFacet,
 };
 use crate::engine::git_reader::GitReader;
 use crate::engine::process::{read_cancel, with_admission, Admission};
@@ -492,7 +492,7 @@ fn serve_with(
     let mut derived = derive_facets(
         repo,
         &clock,
-        MAX_SNAPSHOT_WORKTREES,
+        crate::tool_config::fleet_limits().max_snapshot_worktrees,
         observation,
         &read.listed,
         read.deadline_expired,
@@ -545,7 +545,7 @@ fn serve_with(
             derived = derive_facets(
                 repo,
                 &reread.deriving(&clock),
-                MAX_SNAPSHOT_WORKTREES,
+                crate::tool_config::fleet_limits().max_snapshot_worktrees,
                 observation,
                 &read.listed,
                 read.deadline_expired,
@@ -1065,7 +1065,7 @@ pub fn snapshot_from_app_partial(
             let derived = derive_facets(
                 repo_path,
                 &clock,
-                MAX_SNAPSHOT_WORKTREES,
+                crate::tool_config::fleet_limits().max_snapshot_worktrees,
                 &observation,
                 &listed,
                 any_deadline_expired,

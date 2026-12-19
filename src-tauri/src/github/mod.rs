@@ -1,7 +1,8 @@
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
-    capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
+    capture_command, capture_command_with_stdin, classify_tool_probe, run_command_in,
+    CapturedOutput, RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
@@ -3243,6 +3244,320 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
         Some(&repo),
     )?;
     parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
+/// Default check-run name / commit-status context published by Waylode's
+/// local-first collision radar PR gate.
+pub const DEFAULT_RADAR_CHECK_NAME: &str = "waylode/collision-radar";
+
+/// GitHub API endpoint target for publishing a local-first collision radar
+/// result to a pull request commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarCheckTarget {
+    /// GitHub Check Runs API (`POST /repos/{owner}/{repo}/check-runs`).
+    /// Requires `checks: write` on `GITHUB_TOKEN` or a GitHub App token.
+    CheckRun,
+    /// GitHub Commit Statuses API (`POST /repos/{owner}/{repo}/statuses/{sha}`).
+    /// Requires `statuses: write` on `GITHUB_TOKEN` or `repo:status` on a local `gh` token.
+    CommitStatus,
+}
+
+/// Configuration for publishing a `ParallelAgentRadarReport` to GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarCheckOptions {
+    /// Check run name or commit status context (defaults to `waylode/collision-radar`).
+    pub name: String,
+    /// When true, an incomplete radar scan (`truncated` or `scan_errors`)
+    /// publishes a failing conclusion/state instead of neutral/error.
+    pub fail_on_incomplete: bool,
+    /// Optional details/target URL attached to the check run or commit status.
+    pub details_url: Option<String>,
+}
+
+impl Default for RadarCheckOptions {
+    fn default() -> Self {
+        Self {
+            name: DEFAULT_RADAR_CHECK_NAME.to_string(),
+            fail_on_incomplete: false,
+            details_url: None,
+        }
+    }
+}
+
+/// Fully assembled `gh api` request for publishing a collision radar PR check.
+/// Built purely so unit tests verify the exact endpoint, argv, and JSON body
+/// without making live network calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarCheckRequest {
+    pub endpoint: String,
+    pub argv: Vec<String>,
+    pub payload: Value,
+}
+
+fn is_valid_commit_sha(sha: &str) -> bool {
+    (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Builds the `gh api` endpoint, argv, and JSON body to publish a
+/// [`crate::engine::agent_bus::ParallelAgentRadarReport`] as either a GitHub
+/// Check Run or Commit Status.
+pub fn build_radar_check_request(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<RadarCheckRequest, CommandError> {
+    let sha = head_sha.trim();
+    if !is_valid_commit_sha(sha) {
+        return Err(format!("invalid commit SHA for PR check: {head_sha:?}").into());
+    }
+    let name = if options.name.trim().is_empty() {
+        DEFAULT_RADAR_CHECK_NAME
+    } else {
+        options.name.trim()
+    };
+
+    let claim_count = report.claim_conflicts.len();
+    let semantic_count = report.semantic_conflicts.len();
+    let odb_confirmed = report
+        .odb_merge_conflicts
+        .iter()
+        .filter(|c| c.state == "conflict")
+        .count();
+    let odb_unknown = report
+        .odb_merge_conflicts
+        .len()
+        .saturating_sub(odb_confirmed);
+    let total_conflicts = claim_count + semantic_count + odb_confirmed;
+    let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
+
+    let (title, summary) = if total_conflicts > 0 {
+        (
+            format!("Collision radar detected {total_conflicts} conflict(s)"),
+            format!(
+                "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
+                 {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
+                report.worktrees_scanned
+            ),
+        )
+    } else if incomplete {
+        (
+            "Collision radar scan was incomplete".to_string(),
+            format!(
+                "No conflicts found in scanned worktrees, but scan was incomplete \
+                 (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                report.truncated,
+                report.scan_errors.len()
+            ),
+        )
+    } else {
+        (
+            "Collision radar clean".to_string(),
+            format!(
+                "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                report.worktrees_scanned
+            ),
+        )
+    };
+
+    let mut details_lines = Vec::new();
+    for conflict in &report.odb_merge_conflicts {
+        let a = conflict
+            .branch_a
+            .as_deref()
+            .unwrap_or(conflict.worktree_a.as_str());
+        let b = conflict
+            .branch_b
+            .as_deref()
+            .unwrap_or(conflict.worktree_b.as_str());
+        if conflict.state == "conflict" {
+            details_lines.push(format!(
+                "- **ODB conflict**: `{a}` <-> `{b}` ({})",
+                conflict.paths.join(", ")
+            ));
+        } else {
+            details_lines.push(format!(
+                "- **ODB unknown**: `{a}` <-> `{b}` ({})",
+                conflict.reason.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    for conflict in &report.claim_conflicts {
+        details_lines.push(format!(
+            "- **Claim conflict**: `{}` ({}) <-> `{}` ({}) [files: {}; symbols: {}]",
+            conflict.agent_a,
+            conflict.branch_a,
+            conflict.agent_b,
+            conflict.branch_b,
+            conflict.overlapping_files.join(", "),
+            conflict.overlapping_symbols.join(", ")
+        ));
+    }
+    for conflict in &report.semantic_conflicts {
+        let a = conflict
+            .branch_a
+            .as_deref()
+            .unwrap_or(conflict.worktree_a.as_str());
+        let b = conflict
+            .branch_b
+            .as_deref()
+            .unwrap_or(conflict.worktree_b.as_str());
+        details_lines.push(format!(
+            "- **Semantic conflict** (`{}`): `{a}` <-> `{b}` ({} direct, {} 1-hop)",
+            conflict.relation,
+            conflict.direct_dirty_node_overlap,
+            conflict.caller_callee_linked_nodes
+        ));
+    }
+    for err in &report.scan_errors {
+        details_lines.push(format!(
+            "- **Scan error** (`{}`): {}",
+            err.worktree, err.error
+        ));
+    }
+
+    let (endpoint, payload) = match target {
+        RadarCheckTarget::CheckRun => {
+            let conclusion = if total_conflicts > 0 {
+                "failure"
+            } else if incomplete {
+                if options.fail_on_incomplete {
+                    "failure"
+                } else {
+                    "neutral"
+                }
+            } else {
+                "success"
+            };
+            let mut body = serde_json::json!({
+                "name": name,
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": conclusion,
+                "output": {
+                    "title": title,
+                    "summary": summary,
+                    "text": details_lines.join("\n"),
+                }
+            });
+            if let Some(url) = options
+                .details_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+            {
+                body["details_url"] = Value::String(url.trim().to_string());
+            }
+            (
+                format!("repos/{}/{}/check-runs", remote.owner, remote.name),
+                body,
+            )
+        }
+        RadarCheckTarget::CommitStatus => {
+            let state = if total_conflicts > 0 {
+                "failure"
+            } else if incomplete {
+                if options.fail_on_incomplete {
+                    "failure"
+                } else {
+                    "error"
+                }
+            } else {
+                "success"
+            };
+            // GitHub Commit Status description has a 140-character limit.
+            let description = truncate_chars(&summary, 140);
+            let mut body = serde_json::json!({
+                "context": name,
+                "state": state,
+                "description": description,
+            });
+            if let Some(url) = options
+                .details_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+            {
+                body["target_url"] = Value::String(url.trim().to_string());
+            }
+            (
+                format!("repos/{}/{}/statuses/{sha}", remote.owner, remote.name),
+                body,
+            )
+        }
+    };
+
+    let mut argv = vec![
+        "api".to_string(),
+        "--method".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github+json".to_string(),
+        "-H".to_string(),
+        "X-GitHub-Api-Version: 2022-11-28".to_string(),
+        endpoint.clone(),
+        "--input".to_string(),
+        "-".to_string(),
+    ];
+    argv.extend(api_host_flags(remote));
+
+    Ok(RadarCheckRequest {
+        endpoint,
+        argv,
+        payload,
+    })
+}
+
+/// Publishes a local-first collision radar result to a GitHub pull request
+/// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
+/// Waylode server.
+pub fn publish_radar_pr_check(
+    repo_path: &str,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
+    let stdin_bytes = serde_json::to_vec(&request.payload)
+        .map_err(|e| format!("could not serialize radar PR check payload: {e}"))?;
+    let refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
+    let out = capture_command_with_stdin(
+        "gh",
+        &refs,
+        Some(&repo),
+        Duration::from_secs(30),
+        &[],
+        &stdin_bytes,
+    )?;
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "gh api {} failed (exit {:?}): {detail}",
+            request.endpoint, out.status_code
+        )
+        .into());
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("could not parse gh api {} response: {e}", request.endpoint).into())
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -6852,5 +7167,171 @@ mod non_ascii_tail_tests {
         assert_eq!(anns[0].annotation_level, "failure");
         assert_eq!(anns[0].title.as_deref(), Some("clippy::unwrap_used"));
         assert_eq!(anns[1].title, None);
+    }
+
+    #[test]
+    fn build_radar_check_request_formats_clean_colliding_and_incomplete_payloads() {
+        use crate::engine::agent_bus::{
+            ClaimConflict, OdbPairConflict, ParallelAgentRadarReport, RadarScanError,
+            SemanticLaneConflict,
+        };
+
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let base_report = ParallelAgentRadarReport {
+            worktrees_scanned: 3,
+            worktrees_unscanned: 0,
+            lanes_registered: 2,
+            csr_graph_available: true,
+            csr_generation: Some(4),
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+        let opts = RadarCheckOptions::default();
+
+        // 1. Clean report -> Check Run `success` & Commit Status `success`.
+        let clean_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &base_report,
+            RadarCheckTarget::CheckRun,
+            &opts,
+        )
+        .expect("clean check run");
+        assert_eq!(clean_cr.endpoint, "repos/acme/repo/check-runs");
+        assert!(clean_cr.argv.contains(&"--method".to_string()));
+        assert!(clean_cr.argv.contains(&"POST".to_string()));
+        assert!(clean_cr.argv.contains(&"--input".to_string()));
+        assert_eq!(clean_cr.payload["name"], "waylode/collision-radar");
+        assert_eq!(clean_cr.payload["head_sha"], sha);
+        assert_eq!(clean_cr.payload["status"], "completed");
+        assert_eq!(clean_cr.payload["conclusion"], "success");
+
+        let clean_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &base_report,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("clean commit status");
+        assert_eq!(clean_cs.endpoint, format!("repos/acme/repo/statuses/{sha}"));
+        assert_eq!(clean_cs.payload["context"], "waylode/collision-radar");
+        assert_eq!(clean_cs.payload["state"], "success");
+        assert!(clean_cs.payload["description"].as_str().unwrap().len() <= 140);
+
+        // 2. Colliding report -> `failure` with ODB, claim, and semantic details.
+        let mut colliding = base_report.clone();
+        colliding.odb_merge_conflicts.push(OdbPairConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            state: "conflict".into(),
+            paths: vec!["src/main.rs".into()],
+            paths_total: 1,
+            reason: None,
+        });
+        colliding.claim_conflicts.push(ClaimConflict {
+            agent_a: "alice".into(),
+            branch_a: "feat/a".into(),
+            agent_b: "bob".into(),
+            branch_b: "feat/b".into(),
+            overlapping_files: vec!["src/main.rs".into()],
+            overlapping_symbols: vec!["run".into()],
+        });
+        colliding.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            relation: "caller_callee_1hop".into(),
+            direct_dirty_node_overlap: 1,
+            caller_callee_linked_nodes: 2,
+        });
+
+        let fail_cr =
+            build_radar_check_request(&remote, sha, &colliding, RadarCheckTarget::CheckRun, &opts)
+                .expect("colliding check run");
+        assert_eq!(fail_cr.payload["conclusion"], "failure");
+        let text = fail_cr.payload["output"]["text"].as_str().unwrap();
+        assert!(text.contains("src/main.rs"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+        assert!(text.contains("caller_callee_1hop"), "{text}");
+
+        let fail_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &colliding,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("colliding commit status");
+        assert_eq!(fail_cs.payload["state"], "failure");
+
+        // 3. Incomplete report -> `neutral` / `error` by default, `failure` when fail_on_incomplete=true.
+        let mut incomplete = base_report;
+        incomplete.truncated = true;
+        incomplete.scan_errors.push(RadarScanError {
+            worktree: "/tmp/c".into(),
+            error: "scan budget exhausted".into(),
+        });
+
+        let inc_cr =
+            build_radar_check_request(&remote, sha, &incomplete, RadarCheckTarget::CheckRun, &opts)
+                .expect("incomplete check run");
+        assert_eq!(inc_cr.payload["conclusion"], "neutral");
+
+        let inc_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &incomplete,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("incomplete commit status");
+        assert_eq!(inc_cs.payload["state"], "error");
+
+        let strict_opts = RadarCheckOptions {
+            fail_on_incomplete: true,
+            ..RadarCheckOptions::default()
+        };
+        let strict_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &incomplete,
+            RadarCheckTarget::CheckRun,
+            &strict_opts,
+        )
+        .expect("strict incomplete check run");
+        assert_eq!(strict_cr.payload["conclusion"], "failure");
+
+        // 4. Enterprise host pins --hostname and invalid SHA is rejected.
+        let ghe = GitHubRepoRef {
+            host: "git.example.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let ghe_req =
+            build_radar_check_request(&ghe, sha, &colliding, RadarCheckTarget::CheckRun, &opts)
+                .expect("ghe check run");
+        assert!(ghe_req.argv.contains(&"--hostname".to_string()));
+        assert!(ghe_req.argv.contains(&"git.example.com".to_string()));
+
+        assert!(build_radar_check_request(
+            &remote,
+            "not-a-sha!",
+            &colliding,
+            RadarCheckTarget::CheckRun,
+            &opts
+        )
+        .is_err());
     }
 }

@@ -1,6 +1,7 @@
 //! CLI entrypoint for `waylode-gpui-term`:
 //! - `--local-pty-bench --bench-runs <N> [--agent] [--json-out <path>] [--md-out <path>]`
-//! - `--socket <ptyd-v6.sock> --session <id> [--agent]` (interactive GPUI window)
+//! - `--socket <ptyd-v6.sock> --session <id> [--cols <N>] [--rows <N>] [--agent] [--exit-on-session-end]`
+//! - `--build-info` (prints JSON build profile & protocol metadata)
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -9,15 +10,19 @@ use gpui::{AppContext, WindowOptions};
 use waylode_gpui_term::bench::{
     run_bench_pty_child, run_local_pty_bench, write_reports, BenchConfig,
 };
-use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient};
+use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient, PROTOCOL};
 use waylode_gpui_term::terminal::TerminalPaneState;
-use waylode_gpui_term::view::{PtyWriteCallback, TerminalPaneView};
+use waylode_gpui_term::view::{PtyWriteCallback, RepaintSignal, TerminalPaneView};
 
 struct CliArgs {
+    build_info: bool,
     local_pty_bench: bool,
     bench_pty_child: Option<(usize, usize, usize)>,
     bench_runs: usize,
     agent: bool,
+    cols: u16,
+    rows: u16,
+    exit_on_session_end: bool,
     json_out: Option<PathBuf>,
     md_out: Option<PathBuf>,
     socket: Option<PathBuf>,
@@ -27,10 +32,14 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs, String> {
     let mut args = std::env::args().skip(1);
     let mut out = CliArgs {
+        build_info: false,
         local_pty_bench: false,
         bench_pty_child: None,
         bench_runs: 7,
         agent: false,
+        cols: 80,
+        rows: 24,
+        exit_on_session_end: false,
         json_out: None,
         md_out: None,
         socket: None,
@@ -38,6 +47,7 @@ fn parse_args() -> Result<CliArgs, String> {
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--build-info" => out.build_info = true,
             "--local-pty-bench" => out.local_pty_bench = true,
             "--bench-pty-child" => {
                 let frames = args
@@ -58,6 +68,27 @@ fn parse_args() -> Result<CliArgs, String> {
                 out.bench_pty_child = Some((frames, cols, rows));
             }
             "--agent" => out.agent = true,
+            "--exit-on-session-end" => out.exit_on_session_end = true,
+            "--cols" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--cols requires a positive integer".to_owned())?;
+                out.cols = val
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --cols value {val:?}"))?;
+            }
+            "--rows" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--rows requires a positive integer".to_owned())?;
+                out.rows = val
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid --rows value {val:?}"))?;
+            }
             "--bench-runs" => {
                 let val = args
                     .next()
@@ -94,11 +125,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 println!(
                     "waylode-gpui-term (Stage 1 standalone GPUI terminal pane)\n\
                      \n\
+                     Build metadata:\n\
+                       waylode-gpui-term --build-info\n\
+                     \n\
                      Benchmark mode:\n\
                        waylode-gpui-term --local-pty-bench --bench-runs 7 [--agent] [--json-out <path>] [--md-out <path>]\n\
                      \n\
                      Interactive mode:\n\
-                       waylode-gpui-term --socket <ptyd-v6.sock> --session <id> [--agent]"
+                       waylode-gpui-term --socket <ptyd-v6.sock> --session <id> [--cols 80] [--rows 24] [--agent] [--exit-on-session-end]"
                 );
                 std::process::exit(0);
             }
@@ -116,6 +150,23 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if cli.build_info {
+        let build_profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let info = serde_json::json!({
+            "build_profile": build_profile,
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "gpui_version": "0.3.0",
+            "ptyd_protocol": PROTOCOL,
+        });
+        println!("{info}");
+        return;
+    }
 
     if let Some((frames, cols, rows)) = cli.bench_pty_child {
         if let Err(err) = run_bench_pty_child(frames, cols, rows) {
@@ -152,7 +203,16 @@ fn main() {
         return;
     }
 
-    let state = Arc::new(Mutex::new(TerminalPaneState::new(24, 80, cli.agent, None)));
+    let rows = cli.rows;
+    let cols = cli.cols;
+    let exit_on_session_end = cli.exit_on_session_end;
+    let state = Arc::new(Mutex::new(TerminalPaneState::new(
+        rows as usize,
+        cols as usize,
+        cli.agent,
+        None,
+    )));
+    let repaint_signal = RepaintSignal::new();
     let pty_write: PtyWriteCallback = if let (Some(sock), Some(session_id)) =
         (cli.socket, cli.session)
     {
@@ -160,7 +220,7 @@ fn main() {
             Ok(mut client) => {
                 let mut replay_ack_bytes = 0usize;
                 if let Err(err) =
-                    client.attach_and_wait(&session_id, 24, 80, |frame, payload| match frame {
+                    client.attach_and_wait(&session_id, rows, cols, |frame, payload| match frame {
                         HostFrame::Output { session } if session == session_id => {
                             let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
                             st.feed_replay(&payload);
@@ -179,6 +239,7 @@ fn main() {
                 }
                 if replay_ack_bytes > 0 {
                     let _ = client.ack(&session_id, replay_ack_bytes);
+                    repaint_signal.notify();
                 }
 
                 let mut reader_stream = match client.try_clone_stream() {
@@ -193,70 +254,106 @@ fn main() {
                 let client = Arc::new(Mutex::new(client));
                 let writer_client = Arc::clone(&client);
                 let reader_state = Arc::clone(&state);
+                let reader_repaint = Arc::clone(&repaint_signal);
                 let reader_session = session_id.clone();
 
                 // Dedicated reader thread owns its cloned UnixStream so blocking reads
                 // never hold the writer mutex needed by interactive keyboard callbacks.
-                std::thread::spawn(move || loop {
-                    let next = match read_frame(&mut reader_stream) {
-                        Ok(Some((hdr, payload))) => {
-                            decode::<HostFrame>(&hdr).map(|f| Some((f, payload)))
-                        }
-                        Ok(None) => Ok(None),
-                        Err(err) => Err(err),
-                    };
-                    match next {
-                        Ok(Some((HostFrame::Output { session }, payload)))
-                            if session == reader_session =>
-                        {
-                            let replies = {
-                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                                st.feed(&payload)
-                            };
-                            let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                            for reply in replies {
-                                let _ = c.write_pty(&reader_session, &reply);
+                // Every PTY state mutation notifies `reader_repaint` so the live GPUI
+                // Metal/Vulkan window repaints incoming frames and populates `FrameProbe`.
+                std::thread::spawn(move || {
+                    loop {
+                        let next = match read_frame(&mut reader_stream) {
+                            Ok(Some((hdr, payload))) => {
+                                decode::<HostFrame>(&hdr).map(|f| Some((f, payload)))
                             }
-                            let _ = c.ack(&reader_session, payload.len());
-                        }
-                        Ok(Some((HostFrame::Loss { loss }, _))) if loss.id == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_status = Some(format!("Output loss: {}", loss.message));
-                        }
-                        Ok(Some((HostFrame::End { session }, _))) if session == reader_session => {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            st.session_status = Some("Session ended".to_owned());
-                        }
-                        Ok(Some((HostFrame::Exit { ended }, _)))
-                            if ended.payload.id == reader_session =>
-                        {
-                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                            st.session_ended = true;
-                            let detail = match ended.payload.exit_code {
-                                Some(code) => format!("Session exited (code {code})"),
-                                None if !ended.payload.signal.is_empty() => {
-                                    format!("Session exited (signal {})", ended.payload.signal)
-                                }
-                                None => "Session exited".to_owned(),
-                            };
-                            st.session_status = Some(detail);
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => {
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(err),
+                        };
+                        match next {
+                            Ok(Some((HostFrame::Output { session }, payload)))
+                                if session == reader_session =>
                             {
-                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
-                                st.session_ended = true;
-                                if st.session_status.is_none() {
+                                let replies = {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.feed(&payload)
+                                };
+                                reader_repaint.notify();
+                                let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
+                                for reply in replies {
+                                    let _ = c.write_pty(&reader_session, &reply);
+                                }
+                                let _ = c.ack(&reader_session, payload.len());
+                            }
+                            Ok(Some((HostFrame::Loss { loss }, _)))
+                                if loss.id == reader_session =>
+                            {
+                                {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
                                     st.session_status =
-                                        Some("Disconnected from waylode-ptyd".to_owned());
+                                        Some(format!("Output loss: {}", loss.message));
+                                }
+                                reader_repaint.notify();
+                            }
+                            Ok(Some((HostFrame::End { session }, _)))
+                                if session == reader_session =>
+                            {
+                                {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.session_ended = true;
+                                    st.session_status = Some("Session ended".to_owned());
+                                }
+                                reader_repaint.notify();
+                                if exit_on_session_end {
+                                    break;
                                 }
                             }
-                            let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
-                            let _ = c.shutdown();
-                            break;
+                            Ok(Some((HostFrame::Exit { ended }, _)))
+                                if ended.payload.id == reader_session =>
+                            {
+                                {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.session_ended = true;
+                                    let detail = match ended.payload.exit_code {
+                                        Some(code) => format!("Session exited (code {code})"),
+                                        None if !ended.payload.signal.is_empty() => {
+                                            format!(
+                                                "Session exited (signal {})",
+                                                ended.payload.signal
+                                            )
+                                        }
+                                        None => "Session exited".to_owned(),
+                                    };
+                                    st.session_status = Some(detail);
+                                }
+                                reader_repaint.notify();
+                                if exit_on_session_end {
+                                    break;
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => {
+                                {
+                                    let mut st =
+                                        reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                    st.session_ended = true;
+                                    if st.session_status.is_none() {
+                                        st.session_status =
+                                            Some("Disconnected from waylode-ptyd".to_owned());
+                                    }
+                                }
+                                reader_repaint.notify();
+                                let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ = c.shutdown();
+                                break;
+                            }
                         }
                     }
+                    reader_repaint.close();
                 });
 
                 let write_state = Arc::clone(&state);
@@ -287,8 +384,19 @@ fn main() {
     gpui_platform::application().run(move |cx| {
         let state = Arc::clone(&state);
         let pty_write = Arc::clone(&pty_write);
-        drop(cx.open_window(WindowOptions::default(), |_window, cx| {
-            cx.new(|cx| TerminalPaneView::new(state, pty_write, cx))
-        }));
+        let repaint_signal = Arc::clone(&repaint_signal);
+        drop(
+            cx.open_window(WindowOptions::default(), move |_window, cx| {
+                cx.new(|cx| {
+                    TerminalPaneView::new_with_repaint_signal(
+                        state,
+                        pty_write,
+                        Some(repaint_signal),
+                        exit_on_session_end,
+                        cx,
+                    )
+                })
+            }),
+        );
     });
 }

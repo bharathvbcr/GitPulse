@@ -104,7 +104,7 @@ pub(crate) fn profile_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = TEST_PROFILE.with(|slot| slot.borrow().clone()) {
         return Some(dir);
     }
-    crate::tool_config::default_config_dir()
+    crate::path_layout::runtime_dir()
 }
 
 /// How long `ask_app_to_browse` waits for the running app's greeting.

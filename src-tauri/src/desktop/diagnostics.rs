@@ -76,9 +76,17 @@ pub struct WorktreeSummary {
 pub struct StorageHygieneSummary {
     pub cleaner_enabled: bool,
     pub max_target_clones: u32,
+    #[serde(default)]
+    pub max_private_bytes: u64,
     pub cache_entries_count: usize,
     pub cache_total_bytes: u64,
     pub cache_error: Option<String>,
+    #[serde(default)]
+    pub cache_wiring_status: String,
+    #[serde(default)]
+    pub snapshot_fallback_count: u64,
+    #[serde(default)]
+    pub lru_eviction_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -394,23 +402,34 @@ fn collect_hygiene() -> StorageHygieneSummary {
         .map(|st| st.config.enabled)
         .unwrap_or(false);
     let budget = crate::storage::hygiene::global::clone_budget();
+    let cache_wiring_status = crate::terminal::cache_wiring_status().to_owned();
+    let snapshot_fallback_count = crate::engine::cow_clone::snapshot_fallback_count();
+    let lru_eviction_count = crate::engine::cow_clone::lru_eviction_count();
     match crate::storage::hygiene::cache_inventory() {
         Ok(inv) => {
             let total_bytes: u64 = inv.entries.iter().filter_map(|e| e.bytes).sum();
             StorageHygieneSummary {
                 cleaner_enabled,
                 max_target_clones: budget.max_target_clones,
+                max_private_bytes: budget.max_private_bytes,
                 cache_entries_count: inv.entries.len(),
                 cache_total_bytes: total_bytes,
                 cache_error: None,
+                cache_wiring_status,
+                snapshot_fallback_count,
+                lru_eviction_count,
             }
         }
         Err(err) => StorageHygieneSummary {
             cleaner_enabled,
             max_target_clones: budget.max_target_clones,
+            max_private_bytes: budget.max_private_bytes,
             cache_entries_count: 0,
             cache_total_bytes: 0,
             cache_error: Some(err.into_message()),
+            cache_wiring_status,
+            snapshot_fallback_count,
+            lru_eviction_count,
         },
     }
 }
@@ -776,9 +795,13 @@ mod tests {
             storage_hygiene: StorageHygieneSummary {
                 cleaner_enabled: true,
                 max_target_clones: 4,
+                max_private_bytes: 50 * 1024 * 1024 * 1024,
                 cache_entries_count: 2,
                 cache_total_bytes: 1024,
                 cache_error: Some("password=mySuperSecretPassword123".to_owned()),
+                cache_wiring_status: "active".to_owned(),
+                snapshot_fallback_count: 1,
+                lru_eviction_count: 2,
             },
             mcp_health: McpHealthSummary {
                 protocol_version: "2024-11-05".to_owned(),
@@ -910,9 +933,13 @@ mod tests {
                 storage_hygiene: StorageHygieneSummary {
                     cleaner_enabled: false,
                     max_target_clones: 2,
+                    max_private_bytes: 50 * 1024 * 1024 * 1024,
                     cache_entries_count: 0,
                     cache_total_bytes: 0,
                     cache_error: None,
+                    cache_wiring_status: "unavailable".to_owned(),
+                    snapshot_fallback_count: 0,
+                    lru_eviction_count: 0,
                 },
                 mcp_health: McpHealthSummary {
                     protocol_version: "2024-11-05".to_owned(),

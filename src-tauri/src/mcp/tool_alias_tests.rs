@@ -2,8 +2,8 @@
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 74 legacy aliases alongside the 86 canonical tools, and
-//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools.
+//! listing all 82 legacy aliases alongside the 95 canonical tools, and
+//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 13 embedded `devmap_*` tools.
 
 use super::*;
 
