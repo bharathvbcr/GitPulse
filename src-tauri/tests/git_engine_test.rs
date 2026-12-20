@@ -85,7 +85,8 @@ fn test_git_workflow_lifecycle() {
     assert_eq!(current_b.name, "feature/awesome");
 
     // 6. Create tags
-    GitWriter::create_tag(path, "v0.1.0", None, Some("Release v0.1.0")).expect("create_tag failed");
+    GitWriter::create_tag(path, "v0.1.0", None, Some("Release v0.1.0"), false, None)
+        .expect("create_tag failed");
     let tags = GitReader::list_tags(path).expect("list_tags failed");
     assert!(!tags.truncated);
     assert_eq!(tags.tags.len(), 1);

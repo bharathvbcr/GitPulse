@@ -65,7 +65,7 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 static STORE: OnceLock<Option<Store>> = OnceLock::new();
 
 /// The process's store, or `None` when `$HOME` is unset.
-fn default_store() -> Option<&'static Store> {
+pub(super) fn default_store() -> Option<&'static Store> {
     STORE
         .get_or_init(|| {
             let dir = Store::default_dir()?;
@@ -334,7 +334,7 @@ pub fn observe_commit(
     append(store, &created_at, &line)
 }
 
-fn append(store: &Store, created_at: &str, line: &[u8]) -> Option<Appended> {
+pub(super) fn append(store: &Store, created_at: &str, line: &[u8]) -> Option<Appended> {
     let day = created_at.get(..10).unwrap_or("");
     match store.append(day, line) {
         Ok(appended) => Some(appended),
@@ -346,7 +346,7 @@ fn append(store: &Store, created_at: &str, line: &[u8]) -> Option<Appended> {
 }
 
 /// A failed record is logged once per process; it never changes a decision.
-fn log_failure(store: &Store, error: &str) {
+pub(super) fn log_failure(store: &Store, error: &str) {
     if store.first_failure() {
         log::warn!(
             target: "lappi",
@@ -358,7 +358,7 @@ fn log_failure(store: &Store, error: &str) {
 
 /// Repositories are keyed by their canonical path, so a draft and a commit
 /// that spell the same repository differently still pair.
-fn repo_key(repo_path: &str) -> String {
+pub(super) fn repo_key(repo_path: &str) -> String {
     std::fs::canonicalize(repo_path)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| repo_path.to_string())
