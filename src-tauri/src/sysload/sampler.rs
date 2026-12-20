@@ -2646,7 +2646,7 @@ mod tests {
             live.load(Ordering::SeqCst) == 1
                 && sampler
                     .status()
-                    .is_some_and(|s| s.tick.ticks >= ticks_while_hibernated + 1)
+                    .is_some_and(|s| s.tick.ticks > ticks_while_hibernated)
         });
         assert!(
             wake_start.elapsed() < wake_limit,
