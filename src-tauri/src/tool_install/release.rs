@@ -961,6 +961,7 @@ pub fn resolve_with_fallback(
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
 ///   build's profile is dc-store 11 / workbench 19, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
+///
 /// END GENERATED: gitpulse-release-rs-compat
 ///
 /// Pin a tool via `scripts/sync-sidecar-manifest.mjs` once a signed release
@@ -3077,7 +3078,12 @@ mod tests {
         let junk_dest = dir.path().join("out2").join("devmap");
         let err =
             unpack_asset(&junk, AssetFormat::Zip, ExternalTool::Devmap, &junk_dest).unwrap_err();
-        assert!(err.contains("zip extract failed"), "{}", err.message());
+        // validate_zip_bytes refuses it before any extractor runs.
+        assert!(
+            err.contains("zip archive is truncated or invalid"),
+            "{}",
+            err.message()
+        );
         assert!(!junk_dest.exists());
 
         // Zip without the expected binary is refused cleanly.
@@ -3389,8 +3395,13 @@ mod tests {
         );
 
         // Verify Windows manvi returns clean toolchain fallback without cryptographic failure.
+        let no_pins = DistManifest {
+            schema_version: 1,
+            expected_schemas: None,
+            sidecars: BTreeMap::new(),
+        };
         let win_manvi = resolve_with_fallback(
-            &[],
+            &no_pins,
             Some((&golden.manvi.manifest, &verifying)),
             ExternalTool::Manvi,
             "x86_64-pc-windows-msvc",

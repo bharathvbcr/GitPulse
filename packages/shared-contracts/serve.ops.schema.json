@@ -3076,6 +3076,118 @@
           "type": "string",
           "required": true
         },
+        "isolation": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "allow_devcontainer": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "break_glass_devcontainer": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "deny_read": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "deny_write": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "egress": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "allowed_domains": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "deny_raw_ips": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "inject_credential_origins": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "mode": {
+                  "type": "string",
+                  "required": true
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "cpus": {
+                  "type": "number",
+                  "required": false,
+                  "omitempty": true
+                },
+                "memory_mib": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "pids_limit": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            },
+            "runtime": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "writable_roots": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            }
+          }
+        },
         "max_budget_usd": {
           "type": "number",
           "required": false,
@@ -3106,6 +3218,57 @@
       "type": "object",
       "required": false,
       "fields": {
+        "effective_isolation": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "degraded_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "egress_mode": {
+              "type": "string",
+              "required": true
+            },
+            "limits": {
+              "type": "object",
+              "required": true,
+              "fields": {
+                "cpus": {
+                  "type": "number",
+                  "required": false,
+                  "omitempty": true
+                },
+                "memory_mib": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "pids_limit": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
+            "owner": {
+              "type": "string",
+              "required": true
+            },
+            "posture": {
+              "type": "string",
+              "required": true
+            },
+            "runtime": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
         "harness_digest": {
           "type": "string",
           "required": false,
@@ -4232,6 +4395,11 @@
           "required": false,
           "omitempty": true
         },
+        "disable_lappi": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "egress_consent": {
           "type": "object",
           "required": false,
@@ -4257,6 +4425,16 @@
         "head_sha": {
           "type": "string",
           "required": true
+        },
+        "lappi_shadow": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "lappi_timeout_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         },
         "last_reviewed_sha": {
           "type": "string",
@@ -4509,6 +4687,22 @@
             "key_id": {
               "type": "string",
               "required": true
+            },
+            "lappi_first_pass_sha256": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "lappi_first_pass_status": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "passed",
+                "escalated",
+                "skipped",
+                "not_run"
+              ]
             },
             "learnings_path": {
               "type": "string",
@@ -5309,6 +5503,68 @@
               "type": "boolean",
               "required": true
             },
+            "completeness_envelope": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "complete": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "degraded_reasons": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "schema_version": {
+                  "type": "integer",
+                  "required": true
+                },
+                "stale": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "unattributed": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reason": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "status": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "walk_incomplete": {
+                  "type": "boolean",
+                  "required": true
+                }
+              }
+            },
             "coverage_gaps": {
               "type": "array",
               "required": false,
@@ -5403,6 +5659,32 @@
               "required": false,
               "omitempty": true
             },
+            "walk_caveats": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "message": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "seed_count": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true
+                  }
+                }
+              }
+            },
             "widened_files": {
               "type": "array",
               "required": false,
@@ -5479,6 +5761,75 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "lappi_first_pass": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "backend": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "decision": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "pass",
+                "escalate"
+              ]
+            },
+            "escalated": {
+              "type": "boolean",
+              "required": true
+            },
+            "escalation_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "full_review_findings": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "latency_ms": {
+              "type": "integer",
+              "required": true
+            },
+            "missed_finding": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "reading": {
+              "type": "string",
+              "required": true
+            },
+            "score": {
+              "type": "number",
+              "required": false,
+              "omitempty": true
+            },
+            "shadow": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "passed",
+                "escalated",
+                "skipped",
+                "not_run"
+              ]
+            }
+          }
         },
         "learnings": {
           "type": "object",

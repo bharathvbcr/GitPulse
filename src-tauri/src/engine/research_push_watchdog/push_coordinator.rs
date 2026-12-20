@@ -328,14 +328,12 @@ fn extract_conflict_candidates(
         let mut symbols = c.overlapping_symbols.clone();
         symbols.sort();
         symbols.dedup();
-        let conflict_key = format!("claim:files={}|symbols={}", files.join(","), symbols.join(","));
-        let fp = sha256_short(&[
-            &pair.0,
-            &pair.1,
-            &c.branch_a,
-            &c.branch_b,
-            &conflict_key,
-        ]);
+        let conflict_key = format!(
+            "claim:files={}|symbols={}",
+            files.join(","),
+            symbols.join(",")
+        );
+        let fp = sha256_short(&[&pair.0, &pair.1, &c.branch_a, &c.branch_b, &conflict_key]);
         let dedup_key = ConflictDedupKey {
             lane_pair: pair.clone(),
             conflict_key,
@@ -430,11 +428,7 @@ fn extract_conflict_candidates(
     out
 }
 
-fn lane_id_for_worktree(
-    worktree: &str,
-    branch: Option<&str>,
-    lanes: &[AgentLaneClaim],
-) -> String {
+fn lane_id_for_worktree(worktree: &str, branch: Option<&str>, lanes: &[AgentLaneClaim]) -> String {
     let wt_canon = fs::canonicalize(worktree).ok();
     for lane in lanes {
         if let Some(ref lwt) = lane.worktree_path {
@@ -456,7 +450,13 @@ fn lane_id_for_worktree(
         }
         return format!("branch:{br}");
     }
-    format!("wt:{}", Path::new(worktree).file_name().and_then(|n| n.to_str()).unwrap_or("unknown"))
+    format!(
+        "wt:{}",
+        Path::new(worktree)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+    )
 }
 
 fn resolve_session_id_for_lane(

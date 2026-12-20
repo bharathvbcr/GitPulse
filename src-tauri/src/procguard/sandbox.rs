@@ -126,13 +126,21 @@ pub fn probe_sandbox_support() -> SandboxSupport {
     }
     #[cfg(target_os = "linux")]
     {
-        let bwrap = crate::engine::process::find_external_tool("bwrap")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let fallback = PathBuf::from("/usr/bin/bwrap");
-                fallback.is_file().then_some(fallback)
-            });
-        probe_sandbox_support_with("linux", None, bwrap.as_deref())
+        match crate::isolation::landlock::find_trusted_linux_binary("bwrap") {
+            Some(path) => match crate::isolation::landlock::probe_bwrap_live(&path) {
+                Ok(()) => probe_sandbox_support_with("linux", None, Some(&path)),
+                Err(reason) => SandboxSupport {
+                    available: false,
+                    backend: SandboxBackend::Bubblewrap,
+                    executable: None,
+                    detail: format!(
+                        "Linux bubblewrap unavailable at {}: {reason}",
+                        path.display()
+                    ),
+                },
+            },
+            None => probe_sandbox_support_with("linux", None, None),
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

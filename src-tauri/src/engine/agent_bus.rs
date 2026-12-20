@@ -8302,7 +8302,10 @@ const WATCHDOG_STATE_FILE: &str = "watchdog.json";
 struct LaneWatchdogStore {
     #[serde(default = "default_bus_schema_version")]
     version: u32,
-    lanes: std::collections::BTreeMap<String, crate::engine::research_push_watchdog::LaneWatchdogTelemetry>,
+    lanes: std::collections::BTreeMap<
+        String,
+        crate::engine::research_push_watchdog::LaneWatchdogTelemetry,
+    >,
     emitted_fingerprints: std::collections::BTreeMap<String, u64>,
 }
 
@@ -8432,18 +8435,11 @@ pub fn evaluate_lane_watchdog(
 
     let mut all_findings = Vec::new();
     for lane in &lanes {
-        let telemetry = store
-            .lanes
-            .get(&lane.agent_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(
-                    lane.updated_at_ms,
-                )
-            });
-        let mut allowed_scopes = Vec::with_capacity(
-            lane.claimed_files.len() + lane.sparse_cone.len(),
-        );
+        let telemetry = store.lanes.get(&lane.agent_id).cloned().unwrap_or_else(|| {
+            crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(lane.updated_at_ms)
+        });
+        let mut allowed_scopes =
+            Vec::with_capacity(lane.claimed_files.len() + lane.sparse_cone.len());
         allowed_scopes.extend(lane.claimed_files.iter().cloned());
         allowed_scopes.extend(lane.sparse_cone.iter().cloned());
         let findings = crate::engine::research_push_watchdog::evaluate_telemetry(

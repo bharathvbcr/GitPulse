@@ -71,10 +71,9 @@ fn process_cpu_and_rss() -> (f64, f64) {
     if rc != 0 {
         return (0.0, 0.0);
     }
-    let user_ms = (usage.ru_utime.tv_sec as f64) * 1000.0
-        + (usage.ru_utime.tv_usec as f64) / 1000.0;
-    let sys_ms = (usage.ru_stime.tv_sec as f64) * 1000.0
-        + (usage.ru_stime.tv_usec as f64) / 1000.0;
+    let user_ms =
+        (usage.ru_utime.tv_sec as f64) * 1000.0 + (usage.ru_utime.tv_usec as f64) / 1000.0;
+    let sys_ms = (usage.ru_stime.tv_sec as f64) * 1000.0 + (usage.ru_stime.tv_usec as f64) / 1000.0;
     // Linux reports ru_maxrss in KiB; macOS in bytes.
     #[cfg(target_os = "macos")]
     let rss_mib = (usage.ru_maxrss as f64) / (1024.0 * 1024.0);

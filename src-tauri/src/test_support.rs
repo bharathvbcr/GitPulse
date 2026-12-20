@@ -321,6 +321,20 @@ pub(crate) fn git_in(dir: &Path, args: &[&str]) {
     }
 }
 
+/// Runs `git` in `dir` the way [`git_in`] does and returns its stdout, for
+/// fixtures that need an answer back (`rev-parse HEAD`). Panics on failure.
+#[cfg(test)]
+pub(crate) fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let (_, output) = pinned_git(dir, args);
+    assert!(
+        output.status.success(),
+        "git {args:?} failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("git printed UTF-8")
+}
+
 /// Runs a merge (or any command that may stop on a conflict) in `dir` the way
 /// [`git_in`] runs everything, and says whether it conflicted: `false` when it
 /// succeeded, `true` when it failed and left unmerged entries in the index.

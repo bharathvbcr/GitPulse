@@ -12,7 +12,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
-use waylode_lib::campaigns::dag::{CampaignDag, CampaignDagSupervisor, CampaignNode, NodeRole, NodeStatus};
+use waylode_lib::campaigns::dag::{
+    CampaignDag, CampaignDagSupervisor, CampaignNode, NodeRole, NodeStatus,
+};
 use waylode_lib::engine::agent_bus::{
     self, emit_watchdog_advisories, evaluate_lane_watchdog, read_messages,
     record_lane_watchdog_file_edit, record_lane_watchdog_heartbeat, record_lane_watchdog_retry,
@@ -342,12 +344,25 @@ fn agent_bus_watchdog_detects_stale_heartbeat_retry_loop_oscillation_and_scope_d
         assert!(eval_now < LANE_CLAIM_TTL_MS);
 
         let cfg = WatchdogConfig::default();
-        let findings = evaluate_lane_watchdog(&repo_str, eval_now, &cfg).expect("evaluate watchdog");
+        let findings =
+            evaluate_lane_watchdog(&repo_str, eval_now, &cfg).expect("evaluate watchdog");
         let kinds: BTreeSet<WatchdogFindingKind> = findings.iter().map(|f| f.kind).collect();
-        assert!(kinds.contains(&WatchdogFindingKind::StaleHeartbeat), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::RetryLoop), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::EditOscillation), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::ScopeDrift), "{findings:?}");
+        assert!(
+            kinds.contains(&WatchdogFindingKind::StaleHeartbeat),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::RetryLoop),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::EditOscillation),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::ScopeDrift),
+            "{findings:?}"
+        );
 
         // Emit advisories and verify deduplication on repeat emission.
         let mb_root = tempfile::tempdir().expect("mailbox root");
@@ -356,7 +371,10 @@ fn agent_bus_watchdog_detects_stale_heartbeat_retry_loop_oscillation_and_scope_d
         assert_eq!(emitted, 4);
         let emitted_again = emit_watchdog_advisories(&repo_str, &findings, Some(mb_root.path()))
             .expect("emit again");
-        assert_eq!(emitted_again, 0, "duplicate watchdog advisories must be suppressed");
+        assert_eq!(
+            emitted_again, 0,
+            "duplicate watchdog advisories must be suppressed"
+        );
 
         let page = read_messages(&repo_str, Some("claude:drifter"), 0).expect("read bus");
         let wdog_msgs: Vec<_> = page
@@ -429,10 +447,22 @@ fn campaign_dag_supervisor_watchdog_detects_all_four_modes_and_pauses_tripped_no
             .expect("evaluate campaign watchdog");
 
         let kinds: BTreeSet<WatchdogFindingKind> = findings.iter().map(|f| f.kind).collect();
-        assert!(kinds.contains(&WatchdogFindingKind::StaleHeartbeat), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::RetryLoop), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::EditOscillation), "{findings:?}");
-        assert!(kinds.contains(&WatchdogFindingKind::ScopeDrift), "{findings:?}");
+        assert!(
+            kinds.contains(&WatchdogFindingKind::StaleHeartbeat),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::RetryLoop),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::EditOscillation),
+            "{findings:?}"
+        );
+        assert!(
+            kinds.contains(&WatchdogFindingKind::ScopeDrift),
+            "{findings:?}"
+        );
 
         assert!(sup.is_node_watchdog_paused("node-a"));
         let node_a = sup.dag.nodes.iter().find(|n| n.id == "node-a").unwrap();
@@ -468,8 +498,20 @@ fn advisory_hop_limit_enforces_default_max_hops() {
     tel.record_file_edit("src/a.rs", "h1", 200, 6);
     tel.record_file_edit("src/a.rs", "h2", 300, 6);
     tel.record_file_edit("src/a.rs", "h1", 400, 6);
-    let f1 = evaluate_telemetry("lane-x", &tel, &["src/".to_string()], 500, &WatchdogConfig::default());
-    let f2 = evaluate_telemetry("lane-x", &tel, &["src/".to_string()], 500, &WatchdogConfig::default());
+    let f1 = evaluate_telemetry(
+        "lane-x",
+        &tel,
+        &["src/".to_string()],
+        500,
+        &WatchdogConfig::default(),
+    );
+    let f2 = evaluate_telemetry(
+        "lane-x",
+        &tel,
+        &["src/".to_string()],
+        500,
+        &WatchdogConfig::default(),
+    );
     assert_eq!(f1, f2);
     assert_eq!(f1.len(), 1);
     assert_eq!(f1[0].kind, WatchdogFindingKind::EditOscillation);

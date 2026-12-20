@@ -1134,6 +1134,7 @@ pub fn verify_lane_clone_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::git_in;
 
     #[test]
@@ -1703,7 +1704,7 @@ mod tests {
             .args(["add", "work.txt"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(add.status.success());
 
@@ -1716,7 +1717,7 @@ mod tests {
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_COMMITTER_NAME")
             .env_remove("GIT_COMMITTER_EMAIL")
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             commit.status.success(),
@@ -1727,7 +1728,7 @@ mod tests {
         let log_out = std::process::Command::new("git")
             .current_dir(&clone_dir)
             .args(["log", "-1", "--format=%an <%ae>"])
-            .output()
+            .output_locked()
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&log_out.stdout).trim(),
@@ -1740,7 +1741,7 @@ mod tests {
             .args(["push", "origin", "HEAD"])
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", EMPTY_CONFIG_FILE)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             !push.status.success(),
@@ -1825,7 +1826,7 @@ mod tests {
         let remote_sha = std::process::Command::new("git")
             .current_dir(&remote_bare)
             .args(["rev-parse", "--verify", "refs/heads/waylode-lane/sign-1"])
-            .output()
+            .output_locked()
             .unwrap();
         assert!(remote_sha.status.success());
         assert_eq!(

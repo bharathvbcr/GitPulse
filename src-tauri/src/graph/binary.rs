@@ -342,9 +342,9 @@ fn is_lowercase_sha1_hex(s: &str) -> bool {
 #[inline]
 fn write_hex_oid_raw(s: &str, out: &mut Vec<u8>) {
     let bytes = s.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0]).unwrap_or(0);
-        let lo = hex_nibble(pair[1]).unwrap_or(0);
+    for &[high, low] in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(high).unwrap_or(0);
+        let lo = hex_nibble(low).unwrap_or(0);
         out.push((hi << 4) | lo);
     }
 }
@@ -943,8 +943,8 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| BinaryGraphError::new(format!("u32 count overflow for {label}")))?;
         let slice = self.read_slice(byte_len, label)?;
         let mut out = Vec::with_capacity(count);
-        for chunk in slice.chunks_exact(4) {
-            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in slice.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(*chunk));
         }
         Ok(out)
     }
@@ -960,8 +960,8 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| BinaryGraphError::new(format!("u16 count overflow for {label}")))?;
         let slice = self.read_slice(byte_len, label)?;
         let mut out = Vec::with_capacity(count);
-        for chunk in slice.chunks_exact(2) {
-            out.push(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])));
+        for chunk in slice.as_chunks::<2>().0 {
+            out.push(u32::from(u16::from_le_bytes(*chunk)));
         }
         Ok(out)
     }
@@ -973,10 +973,8 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| BinaryGraphError::new(format!("i64 count overflow for {label}")))?;
         let slice = self.read_slice(byte_len, label)?;
         let mut out = Vec::with_capacity(count);
-        for chunk in slice.chunks_exact(8) {
-            out.push(i64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
+        for chunk in slice.as_chunks::<8>().0 {
+            out.push(i64::from_le_bytes(*chunk));
         }
         Ok(out)
     }

@@ -19,6 +19,7 @@
 //! - Broker Unix socket paths are validated against symlinks and path traversal
 //!   before any Seatbelt or bubblewrap allow rule is emitted.
 
+use crate::procguard::LockedSpawn;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -638,7 +639,7 @@ fn sign_with_gpg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
-        .spawn()
+        .spawn_locked()
         .map_err(|e| format!("host gpg spawn failed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -1331,7 +1332,7 @@ mod tests {
                     "-f",
                     key_path.to_str().unwrap(),
                 ])
-                .status()
+                .status_locked()
                 .unwrap();
             assert!(status.success(), "ssh-keygen must succeed");
 
@@ -1433,7 +1434,7 @@ mod tests {
                     "-f",
                     key_path.to_str().unwrap(),
                 ])
-                .status()
+                .status_locked()
                 .unwrap();
             assert!(st.success());
 
@@ -1516,7 +1517,7 @@ with open(buf_path + ".sig", "wb") as f:
                 for (k, v) in lane_env {
                     cmd.env(k, v);
                 }
-                cmd.output().unwrap()
+                cmd.output_locked().unwrap()
             })
             .await
             .unwrap();
@@ -1542,7 +1543,7 @@ with open(buf_path + ".sig", "wb") as f:
                     "verify-commit",
                     "HEAD",
                 ])
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 verify.status.success(),

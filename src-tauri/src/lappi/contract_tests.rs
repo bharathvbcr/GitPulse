@@ -194,9 +194,15 @@ fn rust_lappi_constants_match_canonical_schemas_and_golden_bundle() {
     assert_eq!(RECORD, rec.caller_record.record);
     assert_eq!(RECORD, golden.caller_record_constants.record);
     assert_eq!(RECORD_VERSION, rec.caller_record.record_version);
-    assert_eq!(RECORD_VERSION, golden.caller_record_constants.record_version);
+    assert_eq!(
+        RECORD_VERSION,
+        golden.caller_record_constants.record_version
+    );
     assert_eq!(ADMISSION_NOT_ADMITTED, rec.caller_record.admission);
-    assert_eq!(ADMISSION_NOT_ADMITTED, golden.caller_record_constants.admission);
+    assert_eq!(
+        ADMISSION_NOT_ADMITTED,
+        golden.caller_record_constants.admission
+    );
     assert_eq!(
         STORE_RELATIVE_TO_HOME,
         rec.caller_record.store_relative_to_home
@@ -206,14 +212,20 @@ fn rust_lappi_constants_match_canonical_schemas_and_golden_bundle() {
         golden.caller_record_constants.store_relative_to_home
     );
     assert_eq!(MAX_RECORD_BYTES, rec.caller_record.max_record_bytes);
-    assert_eq!(MAX_RECORD_BYTES, golden.caller_record_constants.max_record_bytes);
+    assert_eq!(
+        MAX_RECORD_BYTES,
+        golden.caller_record_constants.max_record_bytes
+    );
     assert_eq!(MAX_DAY_FILE_BYTES, rec.caller_record.max_day_file_bytes);
     assert_eq!(
         MAX_DAY_FILE_BYTES,
         golden.caller_record_constants.max_day_file_bytes
     );
     assert_eq!(MAX_STORE_BYTES, rec.caller_record.max_store_bytes);
-    assert_eq!(MAX_STORE_BYTES, golden.caller_record_constants.max_store_bytes);
+    assert_eq!(
+        MAX_STORE_BYTES,
+        golden.caller_record_constants.max_store_bytes
+    );
 
     // Every canonical held-out marker must be accepted by Store::new.
     assert_eq!(

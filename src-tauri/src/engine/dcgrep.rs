@@ -956,7 +956,8 @@ mod tests {
             }
             Err(err) if live_dcgrep_required() => {
                 panic!(
-                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but health/resolution failed: {err}"
+                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but health/resolution failed: {}",
+                    err.message()
                 );
             }
             Ok(None) | Err(_) => return,

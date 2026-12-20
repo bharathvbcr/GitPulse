@@ -71,11 +71,11 @@ pub fn require_runtime_flag_value(value: Option<&str>) -> Result<(), PushWatchdo
 }
 
 pub use push_coordinator::{
-    check_advisory_hop_limit, CollisionPushCoordinator, ConflictDedupKey, PushedAdvisory,
-    PushCoordinatorConfig, PushCycleOutcome, PushTrigger,
+    check_advisory_hop_limit, CollisionPushCoordinator, ConflictDedupKey, PushCoordinatorConfig,
+    PushCycleOutcome, PushTrigger, PushedAdvisory,
 };
 pub use watchdog::{
-    evaluate_telemetry, file_within_scopes, LaneWatchdogTelemetry, WatchdogConfig,
-    WatchdogFinding, WatchdogFindingKind, WatchdogSeverity, DEFAULT_OSCILLATION_WINDOW,
+    evaluate_telemetry, file_within_scopes, LaneWatchdogTelemetry, WatchdogConfig, WatchdogFinding,
+    WatchdogFindingKind, WatchdogSeverity, DEFAULT_OSCILLATION_WINDOW,
     DEFAULT_RETRY_LOOP_THRESHOLD, DEFAULT_STALE_HEARTBEAT_MS,
 };

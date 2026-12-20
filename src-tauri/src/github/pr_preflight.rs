@@ -550,7 +550,7 @@ pub fn verify_merge_preflight(
 mod tests {
     use super::*;
     use crate::engine::provenance::{write_verification_note, VerificationNote};
-    use crate::test_support::{git_in, init_repo};
+    use crate::test_support::{git_in, git_repo};
     use std::fs;
 
     fn make_commit(dir: &Path, file: &str, content: &str, msg: &str) -> String {
@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn local_preflight_reports_ready_with_clean_tree_passing_note_and_clean_merge() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         make_commit(root, "base.txt", "v1\n", "base");
         let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn local_preflight_blocks_on_merge_conflict_and_preserves_working_tree() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         make_commit(root, "shared.txt", "line1\n", "base");
         let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn local_preflight_warns_on_dirty_working_tree_and_missing_ci_note() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         make_commit(root, "a.txt", "1\n", "base");
         let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])

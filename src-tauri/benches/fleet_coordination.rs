@@ -189,9 +189,8 @@ fn build_fleet_fixture(branches: usize) -> FleetFixture {
     // so collision radar detects deterministic collisions across worktrees.
     let wt_count = LINKED_WORKTREES_PER_FIXTURE.min(branches);
     let mut worktrees = Vec::with_capacity(wt_count);
-    for w in 0..wt_count {
+    for (w, branch) in branch_names.iter().take(wt_count).enumerate() {
         let wt_dir = tmp.path().join(format!("wt-{w:02}"));
-        let branch = &branch_names[w];
         git(
             &main,
             &[
