@@ -397,7 +397,7 @@ the commit you had just selected.
 
 ### 3.1 Graph
 
-- **GPU Canvas Rendering**: Canvas commit graph. Synthetic 100,000-row histories take `34.51 ms` (linear) or `22.94 ms` (merge-heavy) to lane-solve and about `58 ms` to assemble (minimum timings; git walk, `28.20 ms` serialize, and `137.45 ms` decode are separate; see [performance notes](PERFORMANCE.md)).
+- **GPU Canvas Rendering**: Canvas commit graph. On `local-macos-aarch64`, a synthetic 100,000-row history takes `34.51 ms` (linear) or `22.94 ms` (merge-heavy) to lane-solve and `57.94 ms` to assemble (minimum timings; git walk, `28.20 ms` serialize, and `137.45 ms` decode are separate; see [performance notes](PERFORMANCE.md)).
 - **Topological Lane Solver**: Rust-powered stable-column lane solving with nogap lookback guarantees to avoid visual discontinuities. The default branch (`main`, or the repository's own default; `origin/main` when it is ahead) is pinned to the leftmost column in one colour for the whole loaded window, so merged feature branches peel off and close back into a straight mainline instead of displacing it. Hovering the rail names the branch it belongs to.
 - **Author Avatars & Badges**: Automatic display of GitHub author avatars (`src-tauri/src/github/avatars.rs`, `AuthorAvatar.svelte`) or initials fallback with one-click filter isolation.
 - **Branch & Tag Ref Badges**: Visual indicators for local heads, tracking remotes, and release tags. The sidebar tag list names a failed or capped read rather than presenting a partial set as the whole history.

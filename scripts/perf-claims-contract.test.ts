@@ -45,14 +45,23 @@ function baselineMs(bench: string, row: string): number {
   return entry.min_ns / 1e6;
 }
 
+/** Strip generated perf-table blocks (verified separately by perf-docs-contract.test.ts across all host classes). */
+function stripGeneratedPerfTables(text: string): string {
+  return text.replace(
+    /<!--\s*perf-table:start\s+[a-z0-9-]+\s*-->[\s\S]*?<!--\s*perf-table:end\s*-->/g,
+    "",
+  );
+}
+
 /** Extract numeric ms values paired with "linear" or "merge-heavy" near 100k lane-solve claims. */
 function extractLaneSolveClaims(text: string, kind: "linear" | "merge-heavy"): number[] {
+  const prose = stripGeneratedPerfTables(text);
   const pattern = new RegExp(
     String.raw`(?:~|about\s+)?\`?(\d+(?:\.\d+)?)\s*ms\`?\s*\(?${kind}\)?|\(?${kind}\)?[^.\n]{0,40}?(?:~|about\s+)?\`?(\d+(?:\.\d+)?)\s*ms\`?`,
     "gi",
   );
   const values: number[] = [];
-  for (const match of text.matchAll(pattern)) {
+  for (const match of prose.matchAll(pattern)) {
     const raw = match[1] ?? match[2];
     if (!raw) continue;
     const value = Number(raw);
@@ -160,7 +169,11 @@ describe("published performance claims match committed baselines", () => {
     const workflow = read(".github/workflows/benches.yml");
     const match = /BENCHES:\s*(.+)/.exec(workflow);
     expect(match, ".github/workflows/benches.yml must define BENCHES").toBeTruthy();
-    const workflowBenches = match![1].trim().split(/\s+/).sort();
+    const listed = match![1].trim().split(/\s+/);
+    const extended = [...workflow.matchAll(/--bench\s+([a-z0-9_]+)/g)]
+      .map((m) => m[1])
+      .filter((name) => name !== "bench");
+    const workflowBenches = [...new Set([...listed, ...extended])].sort();
     expect(workflowBenches).toEqual(sharedBenches);
   });
 });

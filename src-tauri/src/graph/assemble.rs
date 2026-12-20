@@ -1,17 +1,18 @@
-//! Commit graph assembly: the payload, mainline anchoring, and lane solving.
+//! Pure commit-graph assembly: payload, mainline anchoring, and lane solving.
 //!
-//! Kept in `crate::graph` (rather than `gui`-only `crate::commands`) so pure
-//! assembly benchmarks and headless consumers can run without the Tauri shell.
+//! Kept in `crate::graph` (rather than `crate::commands`) so headless builds
+//! and benchmarks (`graph_window`, `real_repo_commit_graph`) can assemble and
+//! serialize commit graphs without linking the `gui` / Tauri shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyzer::CommitFilter;
 use crate::graph::{
     coarsen_history, decode_graph_binary, encode_graph_binary, mainline_chain_ids,
-    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneSolver,
-    MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
+    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneHint,
+    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,9 +48,9 @@ pub struct CommitGraphPayload {
     #[serde(default)]
     pub mainline_name: Option<String>,
     /// Names the state this page was drawn from, for the client to hand back
-    /// on its next reload of the same view. `None` whenever the load cannot
-    /// vouch for it: a revision or paged read, a degraded facet, or refs
-    /// written too recently to tell apart.
+    /// on its next reload of the same view (see `commands::graph_token`). `None`
+    /// whenever the load cannot vouch for it: a revision or paged read, a
+    /// degraded facet, or refs written too recently to tell apart.
     #[serde(default)]
     pub graph_token: Option<String>,
     /// True when the client's token still names the repository's state: the
@@ -83,18 +84,6 @@ pub struct CommitGraphPayload {
 
 /// What a graph load has to say about itself, in the two kinds that must not
 /// be confused.
-///
-/// They were one `Vec<String>` and every entry went to the diagnostics ring —
-/// the app's crash log. That put a *true statement about the repository*
-/// ("36 commits live in `refs/cmux` and this scope does not draw them") in the
-/// same place as a *malfunction*, once per repository per launch, and since
-/// the sentence embeds a commit count it minted a fresh entry every time a
-/// harness wrote another checkpoint. A bounded fault log filling with correct
-/// statements is how the one real failure in it stops being visible.
-///
-/// The rule for which list an entry belongs in: `warnings` is "GitPulse could
-/// not do this", `notices` is "GitPulse did not draw this, and here is how to
-/// change that". Only the first is a fault.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GraphNotes {
     /// A facet that could not be read: a probe that failed, a thread that
@@ -134,16 +123,6 @@ impl ResolvedMainline {
 pub const MAINLINE_NAME_FALLBACKS: [&str; 4] = ["main", "master", "trunk", "develop"];
 
 /// Decides which refs the lane solver keeps straight.
-///
-/// The repository's default branch comes first; the conventional names are
-/// probed only when that is unknown. The FIRST name with any ref supplies
-/// every tip carrying it — the local branch, then each remote-tracking copy
-/// (`origin/main`, `upstream/main`) — so the solver anchors on the user's
-/// own branch and extends the rail through a remote that is ahead of it.
-/// Falling through to a *different* name when the default branch's tips are
-/// not loaded would pin the wrong branch, so that never happens: HEAD is the
-/// only fallback, for windows (single-branch, path-filtered) that hold none
-/// of the mainline's tips.
 pub fn resolve_mainline_hint(
     refs: &[RefDecoration],
     default_branch: Option<&str>,
@@ -168,10 +147,6 @@ pub fn resolve_mainline_hint(
         let remotes: Vec<&RefDecoration> = refs
             .iter()
             .filter(|r| {
-                // The owning remote was decided with the longest-prefix rule
-                // when the ref was listed (`team/fork` owns `team/fork/main`);
-                // the first segment is only the fallback for a decoration
-                // that carries none.
                 r.kind == RefKind::Remote
                     && match r.remote.as_deref() {
                         Some(remote) => r
@@ -185,9 +160,6 @@ pub fn resolve_mainline_hint(
         if locals.is_empty() && remotes.is_empty() {
             continue;
         }
-        // One display name per branch: the local name when the branch exists
-        // locally (a remote that is ahead still reads as "main"), else the
-        // remote-tracking ref so the label says where the rail comes from.
         let has_local = !locals.is_empty();
         for r in locals {
             tips.push((r.commit_id.clone(), r.name.clone()));
@@ -216,15 +188,6 @@ pub fn resolve_mainline_hint(
 }
 
 /// Turns one page of raw history into the graph payload.
-///
-/// `raw_commits` may carry one row past `max_commits` (the has_more probe).
-/// The filter's non-path terms are applied here with git-style history
-/// simplification: dropped rows hand their lineage to their children
-/// ([`crate::graph::simplify_history`]), so survivors stay connected instead of
-/// ending in stubs, and the mainline hint is re-anchored on the first survivor
-/// of the chain it named — the filtered graph keeps the same branch straight
-/// as the unfiltered one. Pure (no git access) so fixtures, smoke checks and
-/// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
     raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
@@ -234,7 +197,7 @@ pub fn assemble_commit_graph(
     head_id: Option<String>,
     notes: GraphNotes,
 ) -> CommitGraphPayload {
-    assemble_commit_graph_with_coarsening(
+    assemble_commit_graph_with_options(
         raw_commits,
         max_commits,
         filter,
@@ -242,6 +205,33 @@ pub fn assemble_commit_graph(
         default_branch,
         head_id,
         notes,
+        &HashMap::new(),
+        &CoarsenOptions::default(),
+    )
+}
+
+/// [`assemble_commit_graph`] with prior `(commit_id -> column, color)` hints
+/// forwarded to [`LaneSolver::solve_with_hints`] for cross-reload continuity.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
         &CoarsenOptions::default(),
     )
 }
@@ -251,11 +241,37 @@ pub fn assemble_commit_graph(
 /// When a query filter is active, [`simplify_history_reporting`] runs first
 /// and coarsening runs on the surviving graph only if it still satisfies
 /// `coarsen.should_activate`. Coarsening runs before
-/// [`LaneSolver::solve_with_mainline`] so every lane invariant holds on the
+/// [`LaneSolver::solve_with_hints`] so every lane invariant holds on the
 /// coarsened topology, and any collapsed-span disclosure is recorded in
 /// [`CommitGraphPayload::notices`].
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_with_coarsening(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    coarsen: &CoarsenOptions,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_options(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        &HashMap::new(),
+        coarsen,
+    )
+}
+
+/// [`assemble_commit_graph`] with both prior [`LaneHint`] continuity hints and
+/// explicit [`CoarsenOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_options(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -263,6 +279,7 @@ pub fn assemble_commit_graph_with_coarsening(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
     coarsen: &CoarsenOptions,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
@@ -272,8 +289,6 @@ pub fn assemble_commit_graph_with_coarsening(
 
     let mainline = resolve_mainline_hint(&refs, default_branch, head_id.as_deref());
     let mut hint = mainline.hint.clone();
-    // The tip whose ref labels the rail once the filter has moved the
-    // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
     if !filter.is_empty() {
         let keep: Vec<bool> = raw_commits
@@ -283,7 +298,6 @@ pub fn assemble_commit_graph_with_coarsening(
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
             let simplified = simplify_history_reporting(&raw_commits, &keep);
-            // The parent cap protects the solver's width; say when it cut.
             notes.notices.extend(simplified.notice());
             raw_commits = simplified.commits;
             let kept: HashSet<&str> = raw_commits.iter().map(|c| c.id.as_str()).collect();
@@ -291,9 +305,6 @@ pub fn assemble_commit_graph_with_coarsening(
             if survivor.is_some() {
                 label_tip = chain.first().cloned();
             }
-            // A chain with no survivor leaves the hint empty on purpose: the
-            // solver then pins the newest survivor's own chain rather than
-            // an unrelated branch that happens to be loaded.
             hint = MainlineHint {
                 branch_tips: survivor.into_iter().collect(),
                 fallback_tip: None,
@@ -306,20 +317,18 @@ pub fn assemble_commit_graph_with_coarsening(
             coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
         notes.notices.extend(coarsened.notice());
 
-        let mut rows = LaneSolver::new(12).solve_with_mainline(coarsened.commits, &hint);
+        let mut solved = LaneSolver::new(12).solve_with_hints(coarsened.commits, &hint, lane_hints);
         if !coarsened.supernodes.is_empty() {
-            for row in &mut rows {
+            for row in &mut solved {
                 if let Some(meta) = coarsened.supernodes.remove(&row.id) {
                     row.supernode = Some(meta);
                 }
             }
         }
-        rows
+        solved
     } else {
-        LaneSolver::new(12).solve_with_mainline(raw_commits, &hint)
+        LaneSolver::new(12).solve_with_hints(raw_commits, &hint, lane_hints)
     };
-    // The solver owns which chain was pinned; the payload only reports it,
-    // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
     let mainline_name = mainline_id.as_deref().and_then(|id| {
         mainline.name_for(id, &refs).or_else(|| {

@@ -1110,6 +1110,59 @@ impl GitReader {
         Ok(commits)
     }
 
+    /// Reads up to `max_count` commits in topological order reachable from
+    /// `new_tips` and not reachable from `old_tips` (`old_tips..new_tips`).
+    ///
+    /// Used by `cmd_get_commit_graph` to incrementally splice a small prefix
+    /// onto a cached window instead of walking the entire repository history
+    /// on every ref move.
+    pub fn read_commit_history_range(
+        repo_path: &str,
+        new_tips: &[String],
+        old_tips: &[String],
+        max_count: usize,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        if new_tips.is_empty() || max_count == 0 {
+            return Ok(Vec::new());
+        }
+        if new_tips.len() > Self::MAX_PASS_TIPS || old_tips.len() > Self::MAX_PASS_TIPS {
+            return Err("too many tips for incremental history range walk".into());
+        }
+        for tip in new_tips.iter().chain(old_tips.iter()) {
+            validate_oid(tip)?;
+        }
+        let count = max_count.clamp(1, Self::MAX_HISTORY_COMMITS.saturating_add(1));
+        let count_arg = format!("-n{count}");
+        let mut args: Vec<&str> = Vec::with_capacity(6 + new_tips.len() + old_tips.len());
+        args.push("log");
+        args.push(&count_arg);
+        args.push("--topo-order");
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00");
+        for tip in new_tips {
+            args.push(tip.as_str());
+        }
+        if !old_tips.is_empty() {
+            args.push("--not");
+            for tip in old_tips {
+                args.push(tip.as_str());
+            }
+        }
+        let stdout = git_cli::git_text_shared(&repo, &args)?;
+        let mut commits = Vec::new();
+        for record in stdout.split('\x00') {
+            let record = record.trim_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            if let Some(node) = parse_history_record(record) {
+                commits.push(node);
+            }
+        }
+        mark_shallow_boundary(&repo, &mut commits)?;
+        Ok(commits)
+    }
+
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
     fn history_chunk(
