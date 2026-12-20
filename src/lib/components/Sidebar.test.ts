@@ -8,40 +8,61 @@ import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const mockRepo = vi.hoisted(() => ({
-  error: null as string | null,
+  currentPath: null as string | null,
+  currentBranch: null as string | null,
   isLoading: false,
+  error: null as string | null,
+  hasHydrated: false,
   statusUnavailableSince: null as number | null,
-  statuses: null as RepoState["statuses"] | null,
+  statuses: [] as RepoState["statuses"],
 }));
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../stores/repoStore")>();
+  const fieldStore = <T,>(read: () => T) => ({
+    subscribe: (run: (value: T) => void) => {
+      run(read());
+      return () => {};
+    },
+  });
+  const merge = (value: RepoState): RepoState => ({
+    ...value,
+    currentPath: mockRepo.currentPath,
+    currentBranch: mockRepo.currentBranch,
+    isLoading: mockRepo.isLoading,
+    error: mockRepo.error,
+    hasHydrated: mockRepo.hasHydrated,
+    statusUnavailableSince: mockRepo.statusUnavailableSince,
+    statuses: mockRepo.statuses,
+  });
+  const viewState = () => real.deriveRepoStatusViewState(merge({} as RepoState));
   return {
     ...real,
+    currentRepoPath: fieldStore(() => mockRepo.currentPath),
+    repoStatusViewState: fieldStore(viewState),
     repoStore: {
       ...real.repoStore,
+      currentPath: fieldStore(() => mockRepo.currentPath),
+      isLoading: fieldStore(() => mockRepo.isLoading),
+      statusUnavailableSince: fieldStore(() => mockRepo.statusUnavailableSince),
+      statuses: fieldStore(() => mockRepo.statuses),
+      repoStatusViewState: fieldStore(viewState),
       subscribe: (run: (value: RepoState) => void) =>
-        real.repoStore.subscribe((value) =>
-          run({
-            ...value,
-            error: mockRepo.error,
-            isLoading: mockRepo.isLoading,
-            statusUnavailableSince: mockRepo.statusUnavailableSince,
-            ...(mockRepo.statuses !== null ? { statuses: mockRepo.statuses } : {}),
-          }),
-        ),
-      statuses: {
-        subscribe: (run: (value: RepoState["statuses"]) => void) =>
-          real.repoStore.statuses.subscribe((value) =>
-            run(mockRepo.statuses !== null ? mockRepo.statuses : value),
-          ),
-      },
+        real.repoStore.subscribe((value) => run(merge(value))),
     },
   };
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { error: null, isLoading: false, statusUnavailableSince: null, statuses: null });
+  Object.assign(mockRepo, {
+    currentPath: null,
+    currentBranch: null,
+    isLoading: false,
+    error: null,
+    hasHydrated: false,
+    statusUnavailableSince: null,
+    statuses: [],
+  });
 });
 
 const source = readFileSync(
@@ -509,92 +530,99 @@ describe("Sidebar change lists", () => {
   });
 });
 
-describe("Sidebar status guards", () => {
-  it("renders empty-state copy when repository status is healthy and empty", () => {
+describe("Sidebar repoStatusViewState guards", () => {
+  it("never renders clean or empty copy while loading", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/loading",
+      currentBranch: "main",
+      isLoading: true,
+      hasHydrated: false,
+    });
     const { body } = render(Sidebar);
-    expect(body).toContain("No staged changes");
-    expect(body).toContain("Working tree clean");
-    expect(body).not.toContain('data-testid="sidebar-staged-error"');
-    expect(body).not.toContain('data-testid="sidebar-staged-loading"');
-    expect(body).not.toContain('data-testid="sidebar-staged-stale"');
-    expect(body).not.toContain('data-testid="sidebar-changes-error"');
-    expect(body).not.toContain('data-testid="sidebar-changes-loading"');
-    expect(body).not.toContain('data-testid="sidebar-changes-stale"');
-  });
-
-  it("renders loading notices instead of clean/empty copy while loading", () => {
-    mockRepo.isLoading = true;
-    const { body } = render(Sidebar);
-    expect(body).toContain('data-testid="sidebar-staged-loading"');
-    expect(body).toContain("Loading staged changes…");
-    expect(body).toContain('data-testid="sidebar-changes-loading"');
-    expect(body).toContain("Loading changes…");
+    expect(body).toContain("Loading status…");
     expect(body).not.toContain("No staged changes");
     expect(body).not.toContain("Working tree clean");
   });
 
-  it("renders error notices with Retry instead of clean/empty copy on read failure", () => {
-    mockRepo.error = "git status failed";
+  it("renders error notices with a refresh action instead of clean copy on read failure", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/error",
+      currentBranch: "main",
+      error: "git status failed",
+      hasHydrated: false,
+    });
     const { body } = render(Sidebar);
-    expect(body).toContain('data-testid="sidebar-staged-error"');
-    expect(body).toContain("Couldn't load staged changes: git status failed");
-    expect(body).toContain('data-testid="sidebar-changes-error"');
-    expect(body).toContain("Couldn't load changes: git status failed");
-    expect(body).toContain(">Retry<");
+    expect(body).toContain("Status unavailable");
+    expect(body).toContain("Try again");
+    expect(body).not.toContain("No staged changes");
+    expect(body).not.toContain("Working tree clean");
+    expect(source).toContain("onclick={() => void repoStore.refresh()}");
+  });
+
+  it("renders stale warnings with a refresh action instead of clean copy when status polls stall", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/stale",
+      currentBranch: "main",
+      hasHydrated: true,
+      statusUnavailableSince: 1_700_000_000_000,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("Status stale");
+    expect(body).toContain("Refresh");
     expect(body).not.toContain("No staged changes");
     expect(body).not.toContain("Working tree clean");
   });
 
-  it("renders stale notices with Retry instead of clean/empty copy when statusUnavailableSince is set", () => {
-    mockRepo.statusUnavailableSince = Date.UTC(2026, 9, 31, 12, 0, 0);
-    const { body } = render(Sidebar);
-    expect(body).toContain('data-testid="sidebar-staged-stale"');
-    expect(body).toContain('data-testid="sidebar-changes-stale"');
-    expect(body).toContain("Status unavailable — may be out of date");
-    expect(body).toContain(">Retry<");
-    expect(body).not.toContain("No staged changes");
-    expect(body).not.toContain("Working tree clean");
-  });
-
-  it("enforces error > isLoading > statusUnavailableSince precedence and wires Retry to repoStore.refresh", () => {
-    mockRepo.error = "boom";
-    mockRepo.isLoading = true;
-    mockRepo.statusUnavailableSince = 12345;
+  it("enforces error > loading > stale precedence via repoStatusViewState", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/precedence",
+      currentBranch: "main",
+      error: "boom",
+      isLoading: true,
+      hasHydrated: true,
+      statusUnavailableSince: 12345,
+    });
     const errBody = render(Sidebar).body;
-    expect(errBody).toContain('data-testid="sidebar-staged-error"');
-    expect(errBody).toContain('data-testid="sidebar-changes-error"');
-    expect(errBody).not.toContain('data-testid="sidebar-staged-loading"');
-    expect(errBody).not.toContain('data-testid="sidebar-staged-stale"');
+    expect(errBody).toContain("Status unavailable");
+    expect(errBody).not.toContain("Loading status…");
+    expect(errBody).not.toContain("Status stale");
 
     mockRepo.error = null;
     const loadBody = render(Sidebar).body;
-    expect(loadBody).toContain('data-testid="sidebar-staged-loading"');
-    expect(loadBody).toContain('data-testid="sidebar-changes-loading"');
-    expect(loadBody).not.toContain('data-testid="sidebar-staged-stale"');
-
-    expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(loadBody).toContain("Loading status…");
+    expect(loadBody).not.toContain("Status stale");
   });
 
-  it("keeps populated staged and unstaged file lists visible when error, isLoading, or statusUnavailableSince is set", () => {
-    mockRepo.statuses = [
-      { path: "src/staged.ts", is_staged: true, status_code: "M", is_conflicted: false, additions: 1, deletions: 0 },
-      { path: "src/unstaged.ts", is_staged: false, status_code: "??", is_conflicted: false, additions: 2, deletions: 1 },
-    ];
-    mockRepo.error = "revocation denied";
-    mockRepo.isLoading = true;
-    mockRepo.statusUnavailableSince = 12345;
+  it("keeps populated staged and unstaged file lists visible when degraded", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/populated",
+      currentBranch: "main",
+      hasHydrated: true,
+      error: "revocation denied",
+      isLoading: true,
+      statusUnavailableSince: 12345,
+      statuses: [
+        { path: "src/staged.ts", is_staged: true, status_code: "M", is_conflicted: false, additions: 1, deletions: 0 },
+        { path: "src/unstaged.ts", is_staged: false, status_code: "??", is_conflicted: false, additions: 2, deletions: 1 },
+      ],
+    });
 
     const { body } = render(Sidebar);
     expect(body).toContain("Staged Changes (1)");
     expect(body).toContain("Changes (1)");
     expect(body).toContain('style="height: 30px"');
-    expect(body).not.toContain('data-testid="sidebar-staged-error"');
-    expect(body).not.toContain('data-testid="sidebar-staged-loading"');
-    expect(body).not.toContain('data-testid="sidebar-staged-stale"');
-    expect(body).not.toContain('data-testid="sidebar-changes-error"');
-    expect(body).not.toContain('data-testid="sidebar-changes-loading"');
-    expect(body).not.toContain('data-testid="sidebar-changes-stale"');
     expect(body).not.toContain("No staged changes");
     expect(body).not.toContain("Working tree clean");
+  });
+
+  it("renders normal clean copy when hydrated, healthy, and empty", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/clean",
+      currentBranch: "main",
+      hasHydrated: true,
+    });
+    const { body } = render(Sidebar);
+    expect(body).toContain("No staged changes");
+    expect(body).toContain("Working tree clean");
   });
 });

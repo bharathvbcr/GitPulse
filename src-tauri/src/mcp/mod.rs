@@ -700,6 +700,9 @@ tool_args! {
     struct ChangeContextArgs {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to describe; defaults to repo_path"),
+        include_blast: Option<bool> = Spec::flag(
+            "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        ),
     }
 }
 
@@ -2272,7 +2275,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
         ),
     }
 }
@@ -2999,6 +3002,61 @@ fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": names })
 }
 
+/// Opt-in bounded DevMap blast summary returned inside `waylode_change_context`
+/// when `include_blast: true`.
+fn change_context_blast_output() -> Value {
+    let freshness = json!({
+        "type": "object",
+        "properties": {
+            "available": { "type": "boolean" },
+            "is_fresh": { "type": ["boolean", "null"] },
+            "source_freshness": { "type": ["boolean", "null"] },
+            "analyzer_freshness": { "type": ["boolean", "null"] },
+            "pending_count": { "type": ["integer", "null"] },
+            "generation_id": { "type": ["integer", "null"] },
+            "freshness_reason": { "type": "string" },
+            "reason": { "type": "string" }
+        },
+        "required": [
+            "available",
+            "is_fresh",
+            "source_freshness",
+            "analyzer_freshness",
+            "pending_count",
+            "generation_id"
+        ]
+    });
+    json!({
+        "type": "object",
+        "description": "Opt-in bounded DevMap blast summary (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`). Present only when `include_blast: true` and the store is available.",
+        "properties": {
+            "change": { "type": "string" },
+            "complete": { "type": "boolean" },
+            "truncated": { "type": "boolean" },
+            "seeds_count": { "type": "integer", "minimum": 0 },
+            "impacted_count": { "type": "integer", "minimum": 0 },
+            "unattributed_count": { "type": "integer", "minimum": 0 },
+            "impacted": { "type": "array" },
+            "unattributed": { "type": "array" },
+            "affected_tests": { "type": "array" },
+            "walk_incomplete": { "type": "string" },
+            "freshness": freshness
+        },
+        "required": [
+            "change",
+            "complete",
+            "truncated",
+            "seeds_count",
+            "impacted_count",
+            "unattributed_count",
+            "impacted",
+            "unattributed",
+            "affected_tests",
+            "freshness"
+        ]
+    })
+}
+
 /// The collision facet ([`insights::CollisionRisk`]): the answer of
 /// `waylode_collision_risk`, and the `collisions` field of
 /// `waylode_change_context`, which carries the whole facet so its rows keep
@@ -3296,7 +3354,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_change_context",
             "Change context",
-            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, and collisions that involve it.",
+            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, and an optional bounded DevMap blast summary when `include_blast: true`.",
             ChangeContextArgs::properties(),
             &ChangeContextArgs::required(),
             json!({
@@ -3341,6 +3399,9 @@ fn build_tools() -> Vec<Value> {
                     },
                     "impact_ok": { "type": "boolean" },
                     "impact_error": { "type": "string" },
+                    "blast": change_context_blast_output(),
+                    "blast_ok": { "type": "boolean" },
+                    "blast_error": { "type": "string" },
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 },
@@ -6161,12 +6222,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_change_context" => {
             let a: ChangeContextArgs = parse(name, arguments)?;
+            let include_blast = a.include_blast.unwrap_or(false);
             Ok(with_production_retry(|retry| {
                 read_insights(
                     || {
-                        json!(insights::change_context(
+                        json!(insights::change_context_with_options(
                             &a.repo_path,
-                            a.worktree_path.as_deref()
+                            a.worktree_path.as_deref(),
+                            include_blast,
                         ))
                     },
                     retry,
@@ -8639,7 +8702,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -12391,7 +12454,8 @@ mod tests {
                 "lanes": [{
                     "branch": "feat/schema-batch",
                     "worktree_path": wt_batch_path,
-                    "squash": true
+                    "squash": true,
+                    "verify_in_scratch": false
                 }],
                 "remove_worktrees": true
             }),
@@ -19193,6 +19257,112 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_change_context_respects_include_blast_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+
+        let default_res = handle_tool_call("waylode_change_context", &json!({ "repo_path": root }))
+            .expect("default change_context");
+        assert!(default_res.get("blast").is_none(), "{default_res}");
+        assert!(default_res.get("blast_ok").is_none(), "{default_res}");
+        assert!(default_res.get("blast_error").is_none(), "{default_res}");
+
+        let explicit_false = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": false }),
+        )
+        .expect("explicit false change_context");
+        assert!(explicit_false.get("blast").is_none(), "{explicit_false}");
+        assert!(explicit_false.get("blast_ok").is_none(), "{explicit_false}");
+
+        let with_blast = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": true }),
+        )
+        .expect("include_blast true change_context");
+        assert_eq!(with_blast["blast_ok"], json!(false), "{with_blast}");
+        assert!(
+            with_blast["blast_error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{with_blast}"
+        );
+        assert!(with_blast.get("blast").is_none(), "{with_blast}");
+    }
+
+    #[test]
+    fn mcp_worktree_merge_batch_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/mcp-verify", &base_oid],
+        );
+        std::fs::write(repo.join("mcp.txt"), "mcp\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "mcp.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "mcp feat"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+        let repo_path = repo.to_string_lossy().to_string();
+
+        // Omitting verify_in_scratch must default to true and fail closed without CI manifests.
+        let default_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                }],
+            }),
+        )
+        .expect("mcp merge batch returns per-lane outcome");
+        assert_eq!(
+            default_res["outcomes"][0]["status"], "failed",
+            "default verify_in_scratch=true must fail closed without CI manifests: {default_res}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // Explicit verify_in_scratch: false must opt out and land cleanly.
+        let opt_out_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                    "verify_in_scratch": false,
+                }],
+            }),
+        )
+        .expect("explicit opt-out lands");
+        assert_eq!(
+            opt_out_res["outcomes"][0]["status"], "landed",
+            "explicit verify_in_scratch=false must land: {opt_out_res}"
+        );
     }
 
     #[test]

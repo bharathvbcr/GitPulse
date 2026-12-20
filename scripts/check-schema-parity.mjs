@@ -498,6 +498,9 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 /** The contract Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
+/** The sidecar manifest golden fixture DevCouncil owns and Waylode copies, relative to either checkout. */
+export const SIDECAR_MANIFEST_GOLDEN = path.join("protocols", "sidecar-manifest", "golden.v1.json");
+
 /**
  * @typedef {"DevCouncil" | "Manvi" | "GitPulse"} ContractRepo
  * @typedef {{ repo: ContractRepo, path: string, reader: string }} ContractConsumer
@@ -1065,6 +1068,7 @@ export async function collect({ app, timeoutMs, sourceOnly = false, env = proces
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(manifestFormatsRow(devcouncil, REPO_ROOT));
   rows.push(...sharedContractRows({ DevCouncil: devcouncil, Manvi: manvi, GitPulse: REPO_ROOT }));
+  rows.push(contractRow("Waylode copy of DevCouncil's sidecar manifest golden fixture", path.join(REPO_ROOT, SIDECAR_MANIFEST_GOLDEN), devcouncil, SIDECAR_MANIFEST_GOLDEN));
   rows.push(...pinnedContractRows({ gitpulseRoot: REPO_ROOT, devcouncilRoot: devcouncil, manviRoot: manvi }));
   rows.push(localChecksumsRow(REPO_ROOT));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));

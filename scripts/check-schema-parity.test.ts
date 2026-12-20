@@ -10,6 +10,7 @@ import {
   CONTRACT_OWNERSHIP,
   SCHEMAS,
   SERVE_CONTRACT,
+  SIDECAR_MANIFEST_GOLDEN,
   contractRow,
   devmapReading,
   gitpulseToolNames,
@@ -394,6 +395,20 @@ describe("contractRow", () => {
     const { copy, owner } = fixture("{}\n", null);
     expect(contractRow("serve", copy, owner).verdict).toBe("unverifiable");
     expect(contractRow("serve", copy, null).verdict).toBe("absent");
+  });
+
+  it("checks DevCouncil's sidecar manifest golden fixture byte for byte", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-sidecar-golden-"));
+    tempDirs.push(root);
+    const copy = path.join(root, "ours.json");
+    writeFileSync(copy, '{"schema_version":1}\n');
+    const dc = path.join(root, "DevCouncil");
+    const owned = path.join(dc, SIDECAR_MANIFEST_GOLDEN);
+    mkdirSync(path.dirname(owned), { recursive: true });
+    writeFileSync(owned, '{"schema_version":1}\n');
+    expect(contractRow("sidecar golden", copy, dc, SIDECAR_MANIFEST_GOLDEN).verdict).toBe("match");
+    writeFileSync(owned, '{"schema_version":2}\n');
+    expect(contractRow("sidecar golden", copy, dc, SIDECAR_MANIFEST_GOLDEN).verdict).toBe("stale");
   });
 });
 

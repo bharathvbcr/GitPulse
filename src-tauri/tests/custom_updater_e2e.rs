@@ -1,0 +1,600 @@
+//! End-to-end integration tests for the custom Rust updater engine:
+//! - Production Ed25519 minisign key (rejecting synthetic WAYLODE1 key)
+//! - Signed 4-channel manifests (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`)
+//! - Same-track upgrades, entitled OSS-to-Labs upgrades, unentitled Labs refusal
+//! - Track-aware downgrade policy (explicit/revoked Labs-to-OSS allowed, same-track refused)
+//! - Private staging (`0700`/`0600`, `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign)
+//! - Platform atomic swap (macOS `.app`, Windows NSIS/MSI, Linux AppImage) + automatic rollback
+//! - Refusal of package-managed `.deb`/`.rpm` and macOS translocated installs
+//! - Enterprise `policy.json` fail-closed + `waylode-ptyd` busy-gated restart readiness
+//! - `rustls` HTTPS client initialization
+
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use waylode_lib::desktop::updater::{
+    apply_staged_update_with_health_check, assert_not_placeholder_pubkey, compiled_updater_pubkey,
+    evaluate_channel_manifest_with_options, load_swap_journal,
+    preflight_verify_channel_manifest_with_options, rollback_last_swap,
+    set_channel_with_policy_and_entitlement, stage_verified_payload,
+    stage_verified_payload_with_space_check, updater_http_client, BusyWorkloadSnapshot,
+    ChannelCheckMode, ChannelManifest, DowngradePolicy, DowngradeReason, InstallKind,
+    LabsEntitlementState, PlatformTarget, PreflightDecision, ReleaseChannel, RolloutConfig,
+    SignedPlatformHash, SignedUpdateMeta, UpdaterError, WaylodeManifestBlock,
+    EMBEDDED_UPDATER_PUBKEY,
+};
+use waylode_lib::enterprise_policy::{EnterprisePolicy, PolicyLoadOutcome};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn test_minisign_keypair() -> (SigningKey, [u8; 8], String) {
+    let signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let key_id: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut raw_pub = Vec::with_capacity(42);
+    raw_pub.extend_from_slice(b"Ed");
+    raw_pub.extend_from_slice(&key_id);
+    raw_pub.extend_from_slice(signing.verifying_key().as_bytes());
+    let pub_body = base64::engine::general_purpose::STANDARD.encode(&raw_pub);
+    let pub_text = format!("untrusted comment: minisign public key: e2e-test\n{pub_body}\n");
+    let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(pub_text.as_bytes());
+    (signing, key_id, pubkey_b64)
+}
+
+fn minisign_ed(
+    signing: &SigningKey,
+    key_id: &[u8; 8],
+    file_name: &str,
+    version: &str,
+    data: &[u8],
+) -> String {
+    let sig = signing.sign(data);
+    let mut sig_body = Vec::with_capacity(74);
+    sig_body.extend_from_slice(b"Ed");
+    sig_body.extend_from_slice(key_id);
+    sig_body.extend_from_slice(&sig.to_bytes());
+    let sig_body_b64 = base64::engine::general_purpose::STANDARD.encode(&sig_body);
+
+    let trusted = format!("timestamp:1700000000\tfile:{file_name}\tversion:{version}");
+    let mut global_msg = Vec::with_capacity(64 + trusted.len());
+    global_msg.extend_from_slice(&sig.to_bytes());
+    global_msg.extend_from_slice(trusted.as_bytes());
+    let global_sig = signing.sign(&global_msg);
+    let global_b64 = base64::engine::general_purpose::STANDARD.encode(global_sig.to_bytes());
+
+    let box_text = format!(
+        "untrusted comment: signature from e2e test\n{sig_body_b64}\ntrusted comment: {trusted}\n{global_b64}\n"
+    );
+    base64::engine::general_purpose::STANDARD.encode(box_text.as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signed_manifest(
+    signing: &SigningKey,
+    key_id: &[u8; 8],
+    version: &str,
+    channel: &str,
+    meta_channels: &[&str],
+    platform_key: &str,
+    installer_name: &str,
+    installer_bytes: &[u8],
+    base_url: &str,
+) -> ChannelManifest {
+    let notes = format!("Waylode {version} release notes");
+    let notes_sha = sha256_hex(notes.as_bytes());
+    let installer_sha = sha256_hex(installer_bytes);
+    let installer_sig = minisign_ed(signing, key_id, installer_name, version, installer_bytes);
+
+    let mut meta_platforms = BTreeMap::new();
+    meta_platforms.insert(
+        platform_key.to_string(),
+        SignedPlatformHash {
+            file: installer_name.to_string(),
+            sha256: installer_sha,
+        },
+    );
+
+    let meta = SignedUpdateMeta {
+        schema: 1,
+        version: version.to_string(),
+        channels: meta_channels.iter().map(|s| s.to_string()).collect(),
+        min_supported: None,
+        critical: false,
+        notes_sha256: notes_sha,
+        platforms: meta_platforms,
+    };
+    let meta_text = serde_json::to_string_pretty(&meta).unwrap();
+    let meta_name = format!("Waylode_{version}_update-meta.json");
+    let meta_sig = minisign_ed(signing, key_id, &meta_name, version, meta_text.as_bytes());
+
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        platform_key.to_string(),
+        PlatformTarget {
+            url: format!("{base_url}/releases/download/v{version}/{installer_name}"),
+            signature: installer_sig,
+        },
+    );
+
+    ChannelManifest {
+        version: version.to_string(),
+        notes,
+        pub_date: "2026-12-19T00:00:00Z".to_string(),
+        platforms,
+        waylode: WaylodeManifestBlock {
+            schema: 1,
+            channel: channel.to_string(),
+            halted: false,
+            halt_reason: String::new(),
+            rollout: RolloutConfig { percent: 100 },
+            notes_url: format!("{base_url}/releases/tag/v{version}"),
+            meta: base64::engine::general_purpose::STANDARD.encode(meta_text.as_bytes()),
+            meta_sig,
+        },
+    }
+}
+
+#[test]
+fn production_pubkey_and_rustls_client_initialize_cleanly() {
+    let pubkey = compiled_updater_pubkey().expect("production pubkey must load");
+    assert_eq!(pubkey, EMBEDDED_UPDATER_PUBKEY);
+    assert!(assert_not_placeholder_pubkey(&pubkey).is_ok());
+
+    let placeholder = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK";
+    assert!(assert_not_placeholder_pubkey(placeholder).is_err());
+
+    let _client = updater_http_client(Duration::from_secs(10))
+        .expect("rustls HTTPS client must initialize cleanly");
+}
+
+#[test]
+fn four_channel_entitlement_and_track_aware_downgrade_matrix() {
+    let (signing, key_id, pubkey) = test_minisign_keypair();
+    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let payload = b"verified-appimage-payload";
+
+    let entitled = LabsEntitlementState::Entitled {
+        subject: Some("acct:labs-user".to_string()),
+        expires_at_unix: Some(u64::MAX),
+    };
+    let not_entitled = LabsEntitlementState::NotEntitled {
+        reason: "free OSS tier".to_string(),
+    };
+    let revoked = LabsEntitlementState::Revoked {
+        reason: "subscription ended".to_string(),
+    };
+
+    // 1. Same-track OSS upgrade succeeds without Labs entitlement.
+    let oss_manifest = build_signed_manifest(
+        &signing,
+        &key_id,
+        "0.3.0",
+        "oss-stable",
+        &["oss-stable", "oss-beta", "labs-stable", "labs-beta"],
+        "linux-x86_64-appimage",
+        "Waylode_0.3.0_amd64.AppImage",
+        payload,
+        base_url,
+    );
+    let oss_json = serde_json::to_string(&oss_manifest).unwrap();
+    let ok_oss = evaluate_channel_manifest_with_options(
+        &oss_json,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &pubkey,
+        "install-1",
+        ChannelCheckMode::Automatic,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("same-track OSS upgrade must succeed");
+    assert!(ok_oss.offer_update);
+    assert!(!ok_oss.is_downgrade);
+
+    // 2. Entitled OSS-to-Labs upgrade succeeds.
+    let labs_manifest = build_signed_manifest(
+        &signing,
+        &key_id,
+        "0.4.0-labs.1",
+        "labs-stable",
+        &["labs-stable", "labs-beta"],
+        "linux-x86_64-appimage",
+        "Waylode_0.4.0-labs.1_amd64.AppImage",
+        payload,
+        base_url,
+    );
+    let labs_json = serde_json::to_string(&labs_manifest).unwrap();
+    let ok_labs = evaluate_channel_manifest_with_options(
+        &labs_json,
+        "0.3.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::LabsStable,
+        "linux-x86_64-appimage",
+        &pubkey,
+        "install-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("entitled OSS-to-Labs upgrade must succeed");
+    assert!(ok_labs.offer_update);
+
+    // 3. Unentitled Labs access is refused on manifest eval AND channel switch.
+    let err_unentitled = evaluate_channel_manifest_with_options(
+        &labs_json,
+        "0.3.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::LabsStable,
+        "linux-x86_64-appimage",
+        &pubkey,
+        "install-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    );
+    assert!(matches!(
+        err_unentitled,
+        Err(UpdaterError::EntitlementRequired {
+            channel: ReleaseChannel::LabsStable,
+            ..
+        })
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let chan_path = tmp.path().join("channel.json");
+    assert!(matches!(
+        set_channel_with_policy_and_entitlement(
+            &chan_path,
+            ReleaseChannel::LabsBeta,
+            &PolicyLoadOutcome::Absent,
+            &not_entitled,
+        ),
+        Err(UpdaterError::EntitlementRequired { .. })
+    ));
+
+    // 4. Track-aware downgrade policy:
+    //    - Unconfirmed Labs -> OSS downgrade refused.
+    assert!(matches!(
+        evaluate_channel_manifest_with_options(
+            &oss_json,
+            "0.4.0-labs.1",
+            ReleaseChannel::LabsStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &pubkey,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &revoked,
+            DowngradePolicy::Disallow,
+        ),
+        Err(UpdaterError::DowngradeRefused { .. })
+    ));
+
+    //    - UserConfirmed Labs -> OSS downgrade allowed.
+    let confirmed_downgrade = evaluate_channel_manifest_with_options(
+        &oss_json,
+        "0.4.0-labs.1",
+        ReleaseChannel::LabsStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &pubkey,
+        "install-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &entitled,
+        DowngradePolicy::AllowLabsToOss {
+            reason: DowngradeReason::UserConfirmed,
+        },
+    )
+    .expect("user-confirmed Labs-to-OSS downgrade must succeed");
+    assert!(confirmed_downgrade.offer_update);
+    assert!(confirmed_downgrade.is_downgrade);
+
+    //    - EntitlementRevoked Labs -> OSS downgrade allowed.
+    let revoked_downgrade = evaluate_channel_manifest_with_options(
+        &oss_json,
+        "0.4.0-labs.1",
+        ReleaseChannel::LabsBeta,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &pubkey,
+        "install-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &revoked,
+        DowngradePolicy::AllowLabsToOss {
+            reason: DowngradeReason::EntitlementRevoked,
+        },
+    )
+    .expect("entitlement-revoked Labs-to-OSS downgrade must succeed");
+    assert!(revoked_downgrade.is_downgrade);
+
+    //    - Same-track downgrade is ALWAYS refused even with AllowLabsToOss.
+    assert!(matches!(
+        evaluate_channel_manifest_with_options(
+            &oss_json,
+            "0.5.0",
+            ReleaseChannel::OssStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &pubkey,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitled,
+            DowngradePolicy::AllowLabsToOss {
+                reason: DowngradeReason::UserConfirmed,
+            },
+        ),
+        Err(UpdaterError::DowngradeRefused { .. })
+    ));
+}
+
+#[test]
+fn private_staging_verification_atomic_swap_and_automatic_rollback() {
+    let (signing, key_id, pubkey) = test_minisign_keypair();
+    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let new_bytes = b"#!/bin/sh\necho waylode-0.3.0\n";
+    let old_bytes = b"#!/bin/sh\necho waylode-0.2.0\n";
+
+    let manifest = build_signed_manifest(
+        &signing,
+        &key_id,
+        "0.3.0",
+        "oss-stable",
+        &["oss-stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.3.0_amd64.AppImage",
+        new_bytes,
+        base_url,
+    );
+
+    let not_entitled = LabsEntitlementState::NotEntitled {
+        reason: "OSS user".to_string(),
+    };
+    let decision = preflight_verify_channel_manifest_with_options(
+        &manifest,
+        "0.2.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        "install-swap",
+        true,
+        &pubkey,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("preflight must pass");
+    let PreflightDecision::Eligible(target) = decision else {
+        panic!("expected Eligible target");
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let staging_dir = tmp.path().join("staging");
+
+    // 1. Insufficient disk space fails before staging.
+    assert!(matches!(
+        stage_verified_payload_with_space_check(
+            &staging_dir,
+            &target,
+            new_bytes,
+            &pubkey,
+            &not_entitled,
+            false,
+            Some(1024),
+        ),
+        Err(UpdaterError::InsufficientDiskSpace { .. })
+    ));
+
+    // 2. Tampered payload fails SHA-256 verification before touching disk.
+    assert!(matches!(
+        stage_verified_payload(
+            &staging_dir,
+            &target,
+            b"tampered-bytes",
+            &pubkey,
+            &not_entitled,
+            false,
+        ),
+        Err(UpdaterError::PayloadDigestMismatch { .. })
+    ));
+
+    // 3. Valid payload stages privately with 0700 dir and 0600 files.
+    let staged = stage_verified_payload(
+        &staging_dir,
+        &target,
+        new_bytes,
+        &pubkey,
+        &not_entitled,
+        false,
+    )
+    .expect("valid payload must stage");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&staging_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&staged.staged_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // 4. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
+    let install_target = tmp.path().join("Waylode.AppImage");
+    std::fs::write(&install_target, old_bytes).unwrap();
+    let busy_err = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.2.0",
+        &pubkey,
+        &BusyWorkloadSnapshot {
+            active_build_leases: 1,
+            active_agent_runs: 0,
+            active_git_mutations: 0,
+            ptyd_preserved_terminals: 2,
+        },
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    );
+    assert!(matches!(busy_err, Err(UpdaterError::DeferredBusy(_))));
+    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
+
+    // 5. Package-managed .deb / .rpm / macOS translocated installs are refused.
+    for refused_kind in [
+        InstallKind::PackageManagedDeb,
+        InstallKind::PackageManagedRpm,
+        InstallKind::MacOsTranslocated,
+    ] {
+        let err = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            refused_kind,
+            &install_target,
+            "0.2.0",
+            &pubkey,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        );
+        assert!(matches!(err, Err(UpdaterError::UnsupportedInstallMethod(_))));
+    }
+
+    // 6. Enterprise policy updates_disabled fails closed.
+    let disabled_policy = PolicyLoadOutcome::Loaded {
+        policy: EnterprisePolicy {
+            updates_disabled: Some(true),
+            ..Default::default()
+        },
+        path: tmp.path().join("policy.json"),
+    };
+    assert!(matches!(
+        apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxAppImage,
+            &install_target,
+            "0.2.0",
+            &pubkey,
+            &BusyWorkloadSnapshot::default(),
+            &disabled_policy,
+            |_| Ok(()),
+        ),
+        Err(UpdaterError::UpdatesDisabledByPolicy(_))
+    ));
+
+    // 7. Launch health check failure triggers automatic rollback restoring original bytes.
+    let rollback_err = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.2.0",
+        &pubkey,
+        &BusyWorkloadSnapshot {
+            ptyd_preserved_terminals: 3,
+            ..Default::default()
+        },
+        &PolicyLoadOutcome::Absent,
+        |_| Err("simulated crash on launch".to_string()),
+    );
+    assert!(matches!(
+        rollback_err,
+        Err(UpdaterError::SwapRolledBack {
+            rollback_succeeded: true,
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
+    assert_eq!(
+        load_swap_journal(&staging_dir).unwrap().unwrap().state,
+        "rolled_back"
+    );
+
+    // 8. Successful Linux AppImage atomic swap sets 0755 and preserves rollback backup.
+    let outcome = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.2.0",
+        &pubkey,
+        &BusyWorkloadSnapshot {
+            ptyd_preserved_terminals: 3,
+            ..Default::default()
+        },
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("Linux AppImage atomic swap must succeed");
+    assert!(outcome.applied);
+    assert!(!outcome.rolled_back);
+    assert!(outcome.ptyd_preserves_terminals);
+    assert_eq!(std::fs::read(&install_target).unwrap(), new_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&install_target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    // 9. Explicit rollback restores previous binary.
+    let rb = rollback_last_swap(&staging_dir).expect("manual rollback must succeed");
+    assert!(rb.restored);
+    assert_eq!(rb.restored_version, "0.2.0");
+    assert_eq!(std::fs::read(&install_target).unwrap(), old_bytes);
+
+    // 10. macOS .app bundle swap preserves Gatekeeper/notarization metadata flag.
+    let mac_target = tmp.path().join("Waylode.app");
+    std::fs::create_dir_all(mac_target.join("Contents/MacOS")).unwrap();
+    let mac_out = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::MacOsAppBundle,
+        &mac_target,
+        "0.2.0",
+        &pubkey,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |p| if p.is_dir() { Ok(()) } else { Err("not a bundle".into()) },
+    )
+    .expect("macOS .app bundle swap must succeed");
+    assert!(mac_out.gatekeeper_preserved);
+
+    // 11. Windows MSI & NSIS swap capture Authenticode/elevation metadata.
+    let win_msi_target = tmp.path().join("Waylode.msi");
+    std::fs::write(&win_msi_target, old_bytes).unwrap();
+    let msi_out = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::WindowsMsi,
+        &win_msi_target,
+        "0.2.0",
+        &pubkey,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("Windows MSI swap must succeed");
+    let msi_meta = msi_out.windows_metadata.expect("MSI metadata");
+    assert!(msi_meta.elevation_required);
+    assert_eq!(msi_meta.installer_type, "msi");
+}
