@@ -4211,6 +4211,84 @@ describe("repoStore tag actions", () => {
     expect(outcome.ok).toBe(true);
     expect(calls[0]).toEqual({ repoPath: "/r/a", tagName: "v1.0.0" });
   });
+
+  it("passes sign and signingKey through cmd_create_tag when signing is requested", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_create_tag: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: null } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.createTag("v2.0.0", "abc123", "Signed release", undefined, {
+      sign: true,
+      signingKey: "KEY123",
+    });
+    expect(outcome.ok).toBe(true);
+    expect(calls[0]).toEqual({
+      repoPath: "/r/a",
+      tagName: "v2.0.0",
+      commitId: "abc123",
+      message: "Signed release",
+      sign: true,
+      signingKey: "KEY123",
+    });
+  });
+
+  it("passes sign and signingKey through cmd_publish_release when signing is requested", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_publish_release: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return {
+            policy: null,
+            output: { tag: "v2.1.0", remote: "origin", created_tag: true, tag_policy: null, output: "" },
+          } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.publishRelease("v2.1.0", "Release v2.1.0", false, {
+      sign: true,
+      signingKey: "SSHKEY",
+    });
+    expect(outcome.ok).toBe(true);
+    expect(calls[0]).toEqual({
+      repoPath: "/r/a",
+      tag: "v2.1.0",
+      message: "Release v2.1.0",
+      sign: true,
+      signingKey: "SSHKEY",
+    });
+  });
+
+  it("verifies a tag signature through cmd_verify_tag_signature and caches the verdict in tagSignatures", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const verdict = {
+      signature: "ssh",
+      status: "good",
+      key: "SHA256:abc123",
+      signer: "dev@example.com",
+    };
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_verify_tag_signature: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return verdict as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const check = await store.verifyTagSignature("v2.0.0");
+    expect(check).toEqual(verdict);
+    expect(calls[0]).toEqual({ repoPath: "/r/a", tagName: "v2.0.0" });
+    expect(get(store.tagSignatures)["v2.0.0"]).toEqual(verdict);
+    expect(get(store.verifyingTags)["v2.0.0"]).toBeUndefined();
+  });
 });
 
 describe("repoStore stash actions", () => {

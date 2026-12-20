@@ -2462,19 +2462,55 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
-    /// Git's argv for creating a tag (annotated when `message` is given),
+    /// Validates a GPG/SSH signing key identifier passed to `git tag -u <keyid>`.
+    /// Rejects empty strings, leading `-` (flag injection), NUL bytes, and ASCII
+    /// control characters before building argv.
+    pub(crate) fn validate_signing_key(key: &str) -> Result<(), CommandError> {
+        if key.is_empty() || key.trim().is_empty() {
+            return Err("Signing key cannot be empty".into());
+        }
+        if key.starts_with('-') {
+            return Err("Signing key cannot start with '-'".into());
+        }
+        if key.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            return Err("Signing key contains invalid control characters".into());
+        }
+        Ok(())
+    }
+
+    /// Git's argv for creating a tag (lightweight, annotated, or signed),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
         tag_name: &str,
         commit_id: Option<&str>,
         message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
     ) -> Result<Vec<String>, CommandError> {
         validate_short_ref_name(tag_name)?;
         if let Some(cid) = commit_id {
             validate_oid(cid)?;
         }
+        if let Some(key) = signing_key {
+            Self::validate_signing_key(key)?;
+        }
         let mut argv: Vec<String> = vec!["git".into(), "tag".into()];
-        if let Some(msg) = message {
+        if sign || signing_key.is_some() {
+            let msg = message
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| CommandError::from("Signed tags require a non-empty tag message"))?;
+            if let Some(key) = signing_key {
+                argv.extend([
+                    "-u".into(),
+                    key.into(),
+                    tag_name.into(),
+                    "-m".into(),
+                    msg.into(),
+                ]);
+            } else {
+                argv.extend(["-s".into(), tag_name.into(), "-m".into(), msg.into()]);
+            }
+        } else if let Some(msg) = message {
             argv.extend(["-a".into(), tag_name.into(), "-m".into(), msg.into()]);
         } else {
             argv.push(tag_name.into());
@@ -4247,15 +4283,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         tag_name: &str,
         commit_id: Option<&str>,
         message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let argv = Self::create_tag_argv(tag_name, commit_id, message)?;
-        // An annotated tag records the configured identity as its tagger.
-        if message.is_some() {
+        let argv = Self::create_tag_argv(tag_name, commit_id, message, sign, signing_key)?;
+        // An annotated or signed tag records the configured identity as its tagger.
+        if message.is_some() || sign || signing_key.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;
         }
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
@@ -5549,7 +5587,7 @@ pub fn validate_agent_ref_name(name: &str) -> Result<(), CommandError> {
 
 /// Validates an unqualified branch/tag name where Git will prepend
 /// `refs/heads/` or `refs/tags/`, preventing `refs/heads/refs/...` DWIM decoys.
-fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
     validate_agent_ref_name(name)?;
     if name == "refs"
         || name.starts_with("refs/")
@@ -7776,7 +7814,14 @@ mod tests {
         assert_refused(
             dir.path(),
             "annotated tag",
-            GitWriter::create_tag(repo, "v9.9.9", None, Some("release")).map(|()| String::new()),
+            GitWriter::create_tag(repo, "v9.9.9", None, Some("release"), false, None)
+                .map(|()| String::new()),
+        );
+        assert_refused(
+            dir.path(),
+            "signed tag",
+            GitWriter::create_tag(repo, "v9.9.10", None, Some("signed release"), true, None)
+                .map(|()| String::new()),
         );
         assert_refused(
             dir.path(),
@@ -7815,7 +7860,8 @@ mod tests {
     fn writers_that_record_no_identity_still_run_under_a_fixture_config() {
         let (dir, side) = guarded_checkout_with_a_fixture_identity();
         let repo = dir.path().to_str().unwrap();
-        GitWriter::create_tag(repo, "light", None, None).expect("a lightweight tag has no tagger");
+        GitWriter::create_tag(repo, "light", None, None, false, None)
+            .expect("a lightweight tag has no tagger");
         GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
@@ -7923,7 +7969,7 @@ mod tests {
         assert!(GitWriter::create_branch_argv("refs/gitpulse/ops/1", None).is_err());
         assert!(GitWriter::delete_branch_argv("refs/gitpulse/ops/1", true).is_err());
         assert!(GitWriter::create_branch_argv("refs/heads/main", None).is_err());
-        assert!(GitWriter::create_tag_argv("refs/heads/main", None, None).is_err());
+        assert!(GitWriter::create_tag_argv("refs/heads/main", None, None, false, None).is_err());
         assert!(GitWriter::delete_tag_argv("refs/gitpulse/ops/1").is_err());
         assert!(GitWriter::create_branch_argv(&"b".repeat(1025), None).is_err());
         assert!(GitWriter::push_tag_argv("origin", "refs/heads/v1").is_err());
@@ -7937,6 +7983,134 @@ mod tests {
             &mut |_| Ok(())
         )
         .is_err());
+    }
+
+    #[test]
+    fn create_tag_argv_supports_signing_flags_and_rejects_injection() {
+        let oid = "a".repeat(40);
+
+        // Unsigned lightweight and annotated stay unchanged.
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.0.0", None, None, false, None).unwrap(),
+            vec!["git", "tag", "v1.0.0"]
+        );
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.0.0", Some(&oid), Some("Release v1.0.0"), false, None)
+                .unwrap(),
+            vec!["git", "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", &oid]
+        );
+
+        // Signed with default key (-s).
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.1.0", None, Some("Signed release"), true, None).unwrap(),
+            vec!["git", "tag", "-s", "v1.1.0", "-m", "Signed release"]
+        );
+
+        // Signed with explicit key (-u <keyid>).
+        assert_eq!(
+            GitWriter::create_tag_argv(
+                "v1.2.0",
+                Some(&oid),
+                Some("Keyed release"),
+                true,
+                Some("DEADBEEF12345678")
+            )
+            .unwrap(),
+            vec![
+                "git",
+                "tag",
+                "-u",
+                "DEADBEEF12345678",
+                "v1.2.0",
+                "-m",
+                "Keyed release",
+                &oid
+            ]
+        );
+
+        // Explicit signing key implies signing even if sign=false.
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.3.0", None, Some("Keyed"), false, Some("KEY123"))
+                .unwrap(),
+            vec!["git", "tag", "-u", "KEY123", "v1.3.0", "-m", "Keyed"]
+        );
+
+        // Signed tags require a non-empty message.
+        assert!(GitWriter::create_tag_argv("v1.4.0", None, None, true, None).is_err());
+        assert!(GitWriter::create_tag_argv("v1.4.0", None, Some("   "), true, None).is_err());
+
+        // Reject empty, flag-injection, NUL, and control-char signing keys.
+        for bad_key in [
+            "",
+            "   ",
+            "-f",
+            "--force",
+            "key\0id",
+            "key\nid",
+            "key\rid",
+            "key\x1bid",
+        ] {
+            assert!(
+                GitWriter::create_tag_argv("v1.5.0", None, Some("msg"), true, Some(bad_key))
+                    .is_err(),
+                "expected bad signing_key {bad_key:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_tag_creates_ssh_signed_tag_via_git_config() {
+        use crate::procguard::LockedSpawn;
+        let repo = init_repo_with_commit();
+        let path = repo_path(&repo);
+        let key_dir = tempfile::tempdir().unwrap();
+        let key_path = key_dir.path().join("id_ed25519");
+        let status = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                key_path.to_str().unwrap(),
+            ])
+            .status_locked()
+            .expect("ssh-keygen should be available");
+        assert!(status.success(), "ssh-keygen failed");
+        let pub_key_path = key_dir.path().join("id_ed25519.pub");
+
+        git_ok(repo.path(), &["config", "gpg.format", "ssh"]);
+        git_ok(
+            repo.path(),
+            &["config", "user.signingkey", pub_key_path.to_str().unwrap()],
+        );
+
+        // Default signed tag (-s) using repo's gpg.format=ssh and user.signingkey.
+        GitWriter::create_tag(&path, "v2.0.0", None, Some("SSH signed v2.0.0"), true, None)
+            .expect("SSH signed tag should succeed");
+        let raw_s = git_stdout(repo.path(), &["cat-file", "-p", "refs/tags/v2.0.0"]);
+        assert!(
+            raw_s.contains("-----BEGIN SSH SIGNATURE-----"),
+            "expected SSH signature armor in tag object: {raw_s}"
+        );
+
+        // Explicit key signed tag (-u <pub_key_path>).
+        GitWriter::create_tag(
+            &path,
+            "v2.0.1",
+            None,
+            Some("SSH signed v2.0.1"),
+            true,
+            Some(pub_key_path.to_str().unwrap()),
+        )
+        .expect("SSH signed tag with explicit key should succeed");
+        let raw_u = git_stdout(repo.path(), &["cat-file", "-p", "refs/tags/v2.0.1"]);
+        assert!(
+            raw_u.contains("-----BEGIN SSH SIGNATURE-----"),
+            "expected SSH signature armor in explicit-key tag object: {raw_u}"
+        );
     }
 
     /// Every row is `(name, git accepts it)`. A name is refused here when git
