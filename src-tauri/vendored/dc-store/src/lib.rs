@@ -1090,7 +1090,7 @@ impl Store {
         // Which requirement a task satisfies is not discovered that way — it is
         // the planner's judgement about why the task exists — and a task able
         // to append to this list could discharge a requirement by claiming it.
-        const COLUMNS: [&str; 9] = [
+        const COLUMNS: [&str; 11] = [
             "scope.planned_files",
             "task_scope_appends.planned_files_json",
             "scope.allowed_commands",
@@ -1100,24 +1100,49 @@ impl Store {
             "scope.forbidden_changes",
             "scope.requirement_ids",
             "scope.acceptance_criterion_ids",
+            "scope.planned_symbols",
+            "task_scope_appends.planned_symbols_json",
         ];
+        // Older read-only stores opened via `Store::open_readonly` have not
+        // been migrated and may lack `task_scope_appends.planned_symbols_json`.
+        // Detect the column before selecting so legacy databases still read
+        // cleanly with an empty appended-symbols array.
+        let has_appended_symbols: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_scope_appends') WHERE name = 'planned_symbols_json')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|flag| flag != 0)
+            .map_err(StoreError::Sql)?;
+        let appended_symbols_expr = if has_appended_symbols {
+            "coalesce(a.planned_symbols_json, '[]')"
+        } else {
+            "'[]'"
+        };
+        let sql = format!(
+            "SELECT i.id, i.title, i.status, json_extract(i.body, '$.scope.difficulty'),
+                    coalesce(json_extract(i.body, '$.scope.planned_files'), '[]'),
+                    coalesce(a.planned_files_json, '[]'),
+                    coalesce(json_extract(i.body, '$.scope.allowed_commands'), '[]'),
+                    coalesce(a.allowed_commands_json, '[]'),
+                    coalesce(json_extract(i.body, '$.scope.expected_tests'), '[]'),
+                    coalesce(a.expected_tests_json, '[]'),
+                    coalesce(json_extract(i.body, '$.scope.forbidden_changes'), '[]'),
+                    coalesce(json_extract(i.body, '$.scope.requirement_ids'), '[]'),
+                    coalesce(json_extract(i.body, '$.scope.acceptance_criterion_ids'), '[]'),
+                    coalesce(json_extract(i.body, '$.scope.planned_symbols'), '[]'),
+                    {appended_symbols_expr},
+                    (SELECT count(*) FROM gaps g WHERE g.task_id = i.id AND g.blocking = 1)
+             FROM work_items i
+             LEFT JOIN task_scope_appends a ON a.task_id = i.id
+             WHERE i.id = ?1 AND i.deleted = 0 AND i.primary_repository_id = ?2"
+        );
         let row = self
             .conn
             .query_row(
-                "SELECT i.id, i.title, i.status, json_extract(i.body, '$.scope.difficulty'),
-                        coalesce(json_extract(i.body, '$.scope.planned_files'), '[]'),
-                        coalesce(a.planned_files_json, '[]'),
-                        coalesce(json_extract(i.body, '$.scope.allowed_commands'), '[]'),
-                        coalesce(a.allowed_commands_json, '[]'),
-                        coalesce(json_extract(i.body, '$.scope.expected_tests'), '[]'),
-                        coalesce(a.expected_tests_json, '[]'),
-                        coalesce(json_extract(i.body, '$.scope.forbidden_changes'), '[]'),
-                        coalesce(json_extract(i.body, '$.scope.requirement_ids'), '[]'),
-                        coalesce(json_extract(i.body, '$.scope.acceptance_criterion_ids'), '[]'),
-                        (SELECT count(*) FROM gaps g WHERE g.task_id = i.id AND g.blocking = 1)
-                 FROM work_items i
-                 LEFT JOIN task_scope_appends a ON a.task_id = i.id
-                 WHERE i.id = ?1 AND i.deleted = 0 AND i.primary_repository_id = ?2",
+                &sql,
                 params![task_id, workbench::LOCAL_REPOSITORY_ID],
                 |r| {
                     let mut scope: Vec<String> = Vec::with_capacity(COLUMNS.len());
@@ -1130,7 +1155,7 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         scope,
-                        r.get::<_, i64>(13)?,
+                        r.get::<_, i64>(4 + COLUMNS.len())?,
                     ))
                 },
             )
@@ -1165,6 +1190,8 @@ impl Store {
             expected_tests_json: merge_json_arrays(&scope[4], &scope[5]),
             forbidden_changes_json: scope[6].clone(),
             agent_appended_planned_files_json: scope[1].clone(),
+            planned_symbols_json: scope[9].clone(),
+            agent_appended_symbols_json: scope[10].clone(),
             requirement_ids_json: scope[7].clone(),
             acceptance_criterion_ids_json: scope[8].clone(),
             blocking_gap_count,
@@ -1300,6 +1327,81 @@ impl Store {
                 return Err(StoreError::BadScope {
                     reason: format!(
                         "task {task_id}'s stored appended scope is not a JSON array: {why}"
+                    ),
+                });
+            }
+            return Ok(ScopeWrite::Stale { current });
+        }
+        Ok(ScopeWrite::Written)
+    }
+
+    /// Replaces a task's agent-appended symbols, for the holder of its lease,
+    /// if the column still holds what the caller last read.
+    ///
+    /// Mirrors [`Store::set_agent_appended_planned_files`] so an executor that
+    /// widens its symbol scope while working in a worktree records the
+    /// addition separately from planner-authored `planned_symbols`.
+    pub fn set_agent_appended_symbols(
+        &self,
+        task_id: &str,
+        token: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<ScopeWrite> {
+        let replacement = json::trim_ws(replacement);
+        let expected = json::trim_ws(expected);
+        if replacement.len() > MAX_AGENT_APPENDED_SCOPE_BYTES {
+            return Err(StoreError::BadScope {
+                reason: format!(
+                    "{} bytes exceeds the {MAX_AGENT_APPENDED_SCOPE_BYTES}-byte ceiling on one task's appended scope",
+                    replacement.len()
+                ),
+            });
+        }
+        if let Err(why) = json::check_array(replacement) {
+            return Err(StoreError::BadScope {
+                reason: format!("{replacement:?} is not a list of symbols: {why}"),
+            });
+        }
+        write_transaction(&self.conn, |_| {
+            self.swap_agent_appended_symbols(task_id, token, expected, replacement)
+        })
+    }
+
+    fn swap_agent_appended_symbols(
+        &self,
+        task_id: &str,
+        token: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<ScopeWrite> {
+        if !tasks::is_local_item(&self.conn, task_id)? {
+            return Ok(ScopeWrite::NoTask);
+        }
+        let code = self.diagnose(task_id, token)?;
+        if code != LeaseCode::Valid {
+            return Ok(ScopeWrite::NotLeased(code));
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO task_scope_appends (task_id) VALUES (?1)",
+            params![task_id],
+        )?;
+        let updated = self.conn.execute(
+            "UPDATE task_scope_appends SET planned_symbols_json = ?1
+             WHERE task_id = ?2
+               AND trim(planned_symbols_json, char(32, 9, 10, 13)) = ?3",
+            params![replacement, task_id, expected],
+        )?;
+        if updated == 0 {
+            let current: String = self.conn.query_row(
+                "SELECT planned_symbols_json FROM task_scope_appends WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )?;
+            if let Err(why) = json::check_array(&current) {
+                return Err(StoreError::BadScope {
+                    reason: format!(
+                        "task {task_id}'s stored appended symbols is not a JSON array: {why}"
                     ),
                 });
             }
@@ -1723,6 +1825,10 @@ pub struct Task {
     /// [`Store::set_agent_appended_planned_files`], which compares stored text
     /// — so it is the untouched column, never a re-serialisation of it.
     pub agent_appended_planned_files_json: String,
+    /// Symbols the plan authorises, kept apart from `agent_appended_symbols_json`.
+    pub planned_symbols_json: String,
+    /// Symbols an executor added to its own scope while holding a lease.
+    pub agent_appended_symbols_json: String,
     /// The requirements this task exists to satisfy, as the planner linked
     /// them.
     ///
@@ -2516,5 +2622,111 @@ mod tests {
                 .expect("append"),
             ScopeWrite::NoTask
         );
+        assert_eq!(
+            store
+                .set_agent_appended_symbols("TASK-NOPE", "t", "[]", r#"["foo"]"#)
+                .expect("append symbols"),
+            ScopeWrite::NoTask
+        );
+    }
+
+    /// Planned symbols and agent-appended symbols stay separate and round-trip
+    /// through workbench scope validation and lease-guarded CAS widening.
+    #[test]
+    fn planned_and_agent_appended_symbols_stay_separate() {
+        let store = Store::open_in_memory().expect("open store");
+        store.ensure_local_repository().expect("local repository");
+        let req = format!(
+            r#"{{"request_id":"sym-1","id":"TASK-SYM","expected_revision":0,"title":"Symbol task","status":"ready","repository_ids":["{repo}"],"primary_repository_id":"{repo}","scope":{{"planned_files":["src/a.rs"],"planned_symbols":["alpha::run"]}}}}"#,
+            repo = workbench::LOCAL_REPOSITORY_ID
+        );
+        store
+            .workbench_request("items.put", &req)
+            .expect("put item with planned_symbols");
+
+        let before = store.task("TASK-SYM").expect("task").expect("present");
+        assert_eq!(before.planned_symbols_json, r#"["alpha::run"]"#);
+        assert_eq!(before.agent_appended_symbols_json, "[]");
+
+        let lease = store
+            .acquire(&AcquireRequest {
+                task_id: "TASK-SYM".to_string(),
+                owner: "agent-1".to_string(),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            })
+            .expect("acquire");
+
+        // Wrong token is refused.
+        assert!(matches!(
+            store
+                .set_agent_appended_symbols("TASK-SYM", "wrong-token", "[]", r#"["beta::helper"]"#)
+                .expect("wrong token"),
+            ScopeWrite::NotLeased(_)
+        ));
+
+        // Holder widens symbol scope.
+        assert_eq!(
+            store
+                .set_agent_appended_symbols("TASK-SYM", &lease.token, "[]", r#"["beta::helper"]"#)
+                .expect("append symbols"),
+            ScopeWrite::Written
+        );
+
+        // Stale expected value returns current.
+        assert_eq!(
+            store
+                .set_agent_appended_symbols("TASK-SYM", &lease.token, "[]", r#"["gamma"]"#)
+                .expect("stale cas"),
+            ScopeWrite::Stale {
+                current: r#"["beta::helper"]"#.to_string()
+            }
+        );
+
+        let after = store.task("TASK-SYM").expect("task").expect("present");
+        assert_eq!(after.planned_symbols_json, r#"["alpha::run"]"#);
+        assert_eq!(after.agent_appended_symbols_json, r#"["beta::helper"]"#);
+    }
+
+    /// A legacy read-only database whose `task_scope_appends` table lacks
+    /// `planned_symbols_json` must still read cleanly and default both symbol
+    /// lists to `"[]"`.
+    #[test]
+    fn legacy_readonly_store_without_symbol_column_defaults_to_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "dc_store_legacy_sym_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.sqlite");
+
+        {
+            let store = Store::open(&path).expect("open rw");
+            plant_task(&store, "TASK-OLD", r#"["src/old.rs"]"#, "[]");
+            // Recreate task_scope_appends without planned_symbols_json to simulate an older DB.
+            store
+                .connection()
+                .execute_batch(
+                    "DROP TABLE task_scope_appends;
+                     CREATE TABLE task_scope_appends (
+                         task_id VARCHAR NOT NULL,
+                         planned_files_json VARCHAR NOT NULL DEFAULT '[]',
+                         allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
+                         expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+                         PRIMARY KEY (task_id)
+                     );",
+                )
+                .expect("downgrade task_scope_appends");
+        }
+
+        let ro = Store::open_readonly(&path).expect("open readonly");
+        let task = ro.task("TASK-OLD").expect("read task").expect("present");
+        assert_eq!(task.planned_symbols_json, "[]");
+        assert_eq!(task.agent_appended_symbols_json, "[]");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -279,6 +279,7 @@
     "allow-cmd-last-fetch-at",
     "allow-cmd-launch-mergetool",
     "allow-cmd-launch-preflight",
+    "allow-cmd-plan-wave-batch",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-sync",
     "allow-cmd-ledger-tail",

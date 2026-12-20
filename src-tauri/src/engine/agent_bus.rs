@@ -933,6 +933,71 @@ pub struct LaunchPreflightVerdict {
     pub scan_errors: Vec<RadarScanError>,
 }
 
+/// Maximum number of ranked candidates evaluated by the conflict-graph wave
+/// batch planner (matches `waveLaunch.ts`'s top-20 candidate slice).
+pub const MAX_WAVE_PLANNER_CANDIDATES: usize = 20;
+
+/// One queued candidate task submitted to [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchCandidate {
+    pub id: String,
+    pub title: String,
+    pub rank: usize,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+/// Input parameters for [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchPlanRequest {
+    pub repo_path: String,
+    pub max_batch_size: usize,
+    #[serde(default)]
+    pub candidates: Vec<WaveBatchCandidate>,
+}
+
+/// One conflict edge between two queued candidates in the wave conflict graph.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchConflictEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// A queued candidate deferred from wave 1 because it conflicts with a chosen
+/// wave-1 task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchDeferred {
+    pub id: String,
+    pub title: String,
+    pub blocked_by_id: String,
+    pub blocked_by_title: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+/// One conflict-free wave in the ordered batch partition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchWave {
+    pub wave_index: usize,
+    pub candidate_ids: Vec<String>,
+}
+
+/// Deterministic conflict-graph schedule returned by [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchPlanResult {
+    pub chosen_ids: Vec<String>,
+    pub waves: Vec<WaveBatchWave>,
+    pub deferred: Vec<WaveBatchDeferred>,
+    pub edges: Vec<WaveBatchConflictEdge>,
+    pub csr_graph_available: bool,
+    pub degraded: bool,
+    pub degraded_notice: Option<String>,
+}
+
 /// Per-worktree dirty-node scan results, tallied so a failed scan is never counted as done.
 #[derive(Default)]
 struct OverlayScan {
@@ -7110,6 +7175,83 @@ fn compute_semantic_conflicts(
     conflicts
 }
 
+/// Study 009 double-gated multi-hop semantic collision prediction extending
+/// [`compute_semantic_conflicts`] with bounded k-hop CSR blast-radius intersection,
+/// colliding symbol names, edge paths, and optional DevMap MCP AST checks.
+#[cfg(feature = "research-semantic-collision")]
+pub fn compute_semantic_conflicts_multihop(
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::compute_multihop_semantic_conflicts(
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 009 double-gated multi-hop preflight check extending `preflight_lane_change`
+/// with bounded k-hop CSR blast-radius intersection and colliding symbol metadata.
+#[cfg(feature = "research-semantic-collision")]
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_lane_change_multihop(
+    checkout_ref: &str,
+    cand_branch: Option<&str>,
+    cand_bits: &RoaringBitmap,
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::preflight_multihop_lane_change(
+        checkout_ref,
+        cand_branch,
+        cand_bits,
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 010 double-gated complexity-adaptive provider-class fan-out extending
+/// [`resolve_provider_class`] with deterministic local-metric target capping.
+#[cfg(feature = "research-task-routing")]
+pub fn resolve_provider_class_adaptive(
+    peers: &[ReconciledPeer],
+    target: &str,
+    from_peer: &str,
+    metrics: &crate::engine::research_task_routing::RepoComplexityMetrics,
+) -> Result<
+    (
+        Vec<ReconciledPeer>,
+        crate::engine::research_task_routing::BusFanoutRecommendation,
+    ),
+    crate::engine::research_task_routing::TaskRoutingError,
+> {
+    let mut matched = resolve_provider_class(peers, target, from_peer).map_err(|e| {
+        crate::engine::research_task_routing::TaskRoutingError::OperationFailed(format!("{e:?}"))
+    })?;
+    matched.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
+    let rec =
+        crate::engine::research_task_routing::recommend_agent_bus_fanout(metrics, matched.len())?;
+    matched.truncate(rec.max_targets);
+    Ok((matched, rec))
+}
+
 fn merge_file_claims_into_radar_holders(
     repo: &Path,
     lanes: &[AgentLaneClaim],
@@ -8929,6 +9071,28 @@ fn build_preflight_summary(
         let preview: Vec<&str> = holding_lanes.iter().take(3).map(String::as_str).collect();
         summary.push_str(&format!(" Held by: {}.", preview.join(", ")));
     }
+    let overlapping_symbols: Vec<&str> = {
+        let mut set = BTreeSet::new();
+        for hit in claim_hits {
+            for sym in &hit.overlapping_symbols {
+                set.insert(sym.as_str());
+            }
+        }
+        set.into_iter().collect()
+    };
+    if !overlapping_symbols.is_empty() {
+        let preview: Vec<&str> = overlapping_symbols.iter().take(3).copied().collect();
+        let extra = overlapping_symbols.len().saturating_sub(preview.len());
+        summary.push_str(&format!(
+            " Symbols: {}{}.",
+            preview.join(", "),
+            if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
     summary
 }
 
@@ -8938,6 +9102,476 @@ pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
         "{} Resolve the conflict or explicitly override preflight to proceed.",
         verdict.summary
     )
+}
+
+/// Deterministic conflict-graph batch planner for Wave Launch.
+///
+/// Builds a conflict graph over up to [`MAX_WAVE_PLANNER_CANDIDATES`] queued
+/// candidates using:
+/// 1. Fail-closed unknown-scope conflicts (a candidate with no valid file or
+///    symbol scope conflicts with every other candidate so it runs alone).
+/// 2. Normalized repo-relative file path overlap (`paths_overlap`).
+/// 3. Shared symbol overlap (`planned_symbols` + `agent_appended_symbols`).
+/// 4. Local DevMap CSR node overlap and 1-hop caller/callee edges via
+///    [`map_candidate_scope_to_csr_nodes`], with directed CSR edges providing
+///    topological ordering hints.
+///
+/// When no `.devmap` store or CSR sidecar exists, falls back cleanly to file
+/// and symbol overlap edges and emits a degraded coverage notice.
+pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult, CommandError> {
+    let anchor_path = crate::ledger::bindings::repository_address(&req.repo_path)
+        .map(|addr| PathBuf::from(addr.anchor))
+        .unwrap_or_else(|_| Path::new(&req.repo_path).to_path_buf());
+    let csr_reader = crate::codeintel::open_local_indexed_store(&anchor_path)
+        .ok()
+        .and_then(|store| store.open_latest_csr_sidecar().ok().flatten());
+
+    let mut normalized_candidates = prepare_wave_candidates(&req.candidates);
+    let csr_graph_available = csr_reader.is_some();
+    let mut csr_nodes: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); normalized_candidates.len()];
+    if csr_reader.is_some() {
+        for (idx, cand) in normalized_candidates.iter().enumerate() {
+            if cand.unknown_scope {
+                continue;
+            }
+            if let Some(bits) =
+                map_candidate_scope_to_csr_nodes(&anchor_path, &cand.files, &cand.symbols)
+            {
+                csr_nodes[idx] = bits;
+            }
+        }
+    }
+
+    let result = plan_wave_batch_core(
+        &mut normalized_candidates,
+        req.max_batch_size,
+        csr_graph_available,
+        &csr_nodes,
+        |node_id| {
+            csr_reader
+                .as_ref()
+                .map(|csr| csr.outgoing_edges(node_id).to_vec())
+                .unwrap_or_default()
+        },
+    );
+    Ok(result)
+}
+
+#[derive(Debug, Clone)]
+struct PreparedWaveCandidate {
+    id: String,
+    title: String,
+    rank: usize,
+    files: Vec<String>,
+    symbols: Vec<String>,
+    unknown_scope: bool,
+}
+
+fn prepare_wave_candidates(raw: &[WaveBatchCandidate]) -> Vec<PreparedWaveCandidate> {
+    let mut seen = BTreeSet::new();
+    let mut indexed: Vec<(usize, &WaveBatchCandidate)> = Vec::new();
+    for (pos, cand) in raw.iter().enumerate() {
+        if seen.insert(cand.id.as_str()) {
+            indexed.push((pos, cand));
+        }
+    }
+    indexed.sort_by(|(pos_a, a), (pos_b, b)| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| pos_a.cmp(pos_b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    indexed.truncate(MAX_WAVE_PLANNER_CANDIDATES);
+
+    indexed
+        .into_iter()
+        .map(|(_, cand)| {
+            let mut has_invalid_file = false;
+            let mut file_set = BTreeSet::new();
+            for raw_file in &cand.files {
+                match normalize_preflight_rel_path(raw_file) {
+                    Some(norm) => {
+                        file_set.insert(norm);
+                    }
+                    None => {
+                        has_invalid_file = true;
+                    }
+                }
+            }
+            let mut sym_set = BTreeSet::new();
+            for raw_sym in &cand.symbols {
+                let trimmed = raw_sym.trim();
+                if !trimmed.is_empty() {
+                    sym_set.insert(trimmed.to_string());
+                }
+            }
+            let files: Vec<String> = file_set.into_iter().collect();
+            let symbols: Vec<String> = sym_set.into_iter().collect();
+            let unknown_scope = has_invalid_file || (files.is_empty() && symbols.is_empty());
+            PreparedWaveCandidate {
+                id: cand.id.clone(),
+                title: cand.title.clone(),
+                rank: cand.rank,
+                files,
+                symbols,
+                unknown_scope,
+            }
+        })
+        .collect()
+}
+
+fn plan_wave_batch_core<F>(
+    candidates: &mut [PreparedWaveCandidate],
+    max_batch_size: usize,
+    csr_graph_available: bool,
+    csr_nodes: &[RoaringBitmap],
+    outgoing_edges: F,
+) -> WaveBatchPlanResult
+where
+    F: Fn(u32) -> Vec<u32>,
+{
+    let n = candidates.len();
+    let degraded = !csr_graph_available;
+    let degraded_notice = if degraded {
+        Some(
+            "DevMap CSR graph unavailable (.devmap store missing); scheduled using file-overlap and symbol-overlap edges only."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    if n == 0 || max_batch_size == 0 {
+        return WaveBatchPlanResult {
+            chosen_ids: Vec::new(),
+            waves: Vec::new(),
+            deferred: Vec::new(),
+            edges: Vec::new(),
+            csr_graph_available,
+            degraded,
+            degraded_notice,
+        };
+    }
+
+    let mut conflict_mask: Vec<u32> = vec![0; n];
+    // prereq_mask[caller] has bit `callee` set when CSR has a directed 1-hop
+    // edge caller -> callee (and not vice versa), hinting callee should run first.
+    let mut prereq_mask: Vec<u32> = vec![0; n];
+    let mut edges: Vec<WaveBatchConflictEdge> = Vec::new();
+    // Map (i, j) -> (kind, detail) for deterministic deferred reason lookup.
+    let mut pair_reason: std::collections::BTreeMap<(usize, usize), (String, String)> =
+        std::collections::BTreeMap::new();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let mut found: Option<(&'static str, String)> = None;
+
+            if candidates[i].unknown_scope || candidates[j].unknown_scope {
+                found = Some((
+                    "unknown_scope",
+                    "unknown scope cannot run in parallel".to_string(),
+                ));
+            } else if let Some(path) =
+                first_overlapping_path(&candidates[i].files, &candidates[j].files)
+            {
+                found = Some(("file_overlap", path));
+            } else if let Some(sym) =
+                first_overlapping_symbol(&candidates[i].symbols, &candidates[j].symbols)
+            {
+                found = Some(("symbol_overlap", sym));
+            } else if csr_graph_available && !csr_nodes[i].is_empty() && !csr_nodes[j].is_empty() {
+                let i_nodes = csr_nodes[i].to_vec();
+                let j_nodes = csr_nodes[j].to_vec();
+                let direct = i_nodes
+                    .iter()
+                    .filter(|&&u| csr_nodes[j].contains(u))
+                    .count();
+                if direct > 0 {
+                    found = Some((
+                        "csr_direct",
+                        format!(
+                            "{direct} shared DevMap CSR symbol node{}",
+                            if direct == 1 { "" } else { "s" }
+                        ),
+                    ));
+                } else {
+                    let mut i_calls_j = 0usize;
+                    for &u in &i_nodes {
+                        for target in outgoing_edges(u) {
+                            if target != u && csr_nodes[j].contains(target) {
+                                i_calls_j += 1;
+                            }
+                        }
+                    }
+                    let mut j_calls_i = 0usize;
+                    for &v in &j_nodes {
+                        for target in outgoing_edges(v) {
+                            if target != v && csr_nodes[i].contains(target) {
+                                j_calls_i += 1;
+                            }
+                        }
+                    }
+                    let total_1hop = i_calls_j + j_calls_i;
+                    if total_1hop > 0 {
+                        if i_calls_j > 0 && j_calls_i == 0 {
+                            prereq_mask[i] |= 1u32 << j;
+                        } else if j_calls_i > 0 && i_calls_j == 0 {
+                            prereq_mask[j] |= 1u32 << i;
+                        }
+                        found = Some((
+                            "csr_1hop",
+                            format!(
+                                "{total_1hop} 1-hop DevMap CSR caller/callee link{}",
+                                if total_1hop == 1 { "" } else { "s" }
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            if let Some((kind, detail)) = found {
+                conflict_mask[i] |= 1u32 << j;
+                conflict_mask[j] |= 1u32 << i;
+                edges.push(WaveBatchConflictEdge {
+                    from_id: candidates[i].id.clone(),
+                    to_id: candidates[j].id.clone(),
+                    kind: kind.to_string(),
+                    detail: detail.clone(),
+                });
+                pair_reason.insert((i, j), (kind.to_string(), detail));
+            }
+        }
+    }
+
+    // Partition all candidates into ordered conflict-free waves using exact
+    // priority-weighted independent set selection (N <= 20).
+    let mut remaining_mask: u32 = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+    let mut waves: Vec<WaveBatchWave> = Vec::new();
+    let mut wave_index = 1usize;
+
+    while remaining_mask != 0 {
+        // Compute per-node weights for this wave:
+        // - Packing weight (100_000) maximizes safe parallel throughput per wave.
+        // - Rank priority weight ((n - i) * 1_000) keeps higher-ranked candidates first.
+        // - Topological hint (+250) prefers candidates with no remaining CSR
+        //   prerequisites that unblock other remaining candidates (breaks equal-rank
+        //   ties in favor of callees without overriding strict rank priority).
+        let mut weights = vec![0u64; n];
+        for i in 0..n {
+            if (remaining_mask & (1u32 << i)) == 0 {
+                continue;
+            }
+            let base = 100_000u64 + ((n - i) as u64) * 1_000;
+            let has_unmet_prereq = (prereq_mask[i] & remaining_mask) != 0;
+            let unblocks_other = (0..n).any(|other| {
+                other != i
+                    && (remaining_mask & (1u32 << other)) != 0
+                    && (prereq_mask[other] & (1u32 << i)) != 0
+            });
+            let topo_bonus = if !has_unmet_prereq && unblocks_other {
+                250u64
+            } else {
+                0u64
+            };
+            weights[i] = base + topo_bonus;
+        }
+
+        let best_mask = select_best_independent_set(
+            n,
+            remaining_mask,
+            max_batch_size,
+            &conflict_mask,
+            &weights,
+        );
+        let mut wave_indices: Vec<usize> =
+            (0..n).filter(|&i| (best_mask & (1u32 << i)) != 0).collect();
+        wave_indices.sort_unstable();
+
+        waves.push(WaveBatchWave {
+            wave_index,
+            candidate_ids: wave_indices
+                .iter()
+                .map(|&i| candidates[i].id.clone())
+                .collect(),
+        });
+        remaining_mask &= !best_mask;
+        wave_index += 1;
+    }
+
+    let chosen_ids = waves
+        .first()
+        .map(|w| w.candidate_ids.clone())
+        .unwrap_or_default();
+    let chosen_indices: Vec<usize> = (0..n)
+        .filter(|&i| chosen_ids.iter().any(|id| id == &candidates[i].id))
+        .collect();
+
+    let mut deferred = Vec::new();
+    for i in 0..n {
+        if chosen_indices.contains(&i) {
+            continue;
+        }
+        // Find the highest-ranked chosen wave-1 candidate that conflicts with i.
+        if let Some(&blocker) = chosen_indices
+            .iter()
+            .find(|&&c| (conflict_mask[i] & (1u32 << c)) != 0)
+        {
+            let key = if i < blocker {
+                (i, blocker)
+            } else {
+                (blocker, i)
+            };
+            let (kind, detail) = pair_reason
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ("conflict".to_string(), String::new()));
+            let blocker_title = &candidates[blocker].title;
+            let reason = match kind.as_str() {
+                "unknown_scope" => {
+                    format!("its scope is unknown next to \"{blocker_title}\"")
+                }
+                "file_overlap" => {
+                    format!("its files overlap \"{blocker_title}\" on {detail}")
+                }
+                "symbol_overlap" => {
+                    format!("its symbol scope overlaps \"{blocker_title}\" on {detail}")
+                }
+                "csr_direct" => {
+                    format!("shares DevMap CSR symbol graph with \"{blocker_title}\" ({detail})")
+                }
+                "csr_1hop" => {
+                    format!("1-hop DevMap CSR dependency with \"{blocker_title}\" ({detail})")
+                }
+                _ => format!("conflicts with \"{blocker_title}\""),
+            };
+            deferred.push(WaveBatchDeferred {
+                id: candidates[i].id.clone(),
+                title: candidates[i].title.clone(),
+                blocked_by_id: candidates[blocker].id.clone(),
+                blocked_by_title: blocker_title.clone(),
+                kind,
+                reason,
+            });
+        }
+    }
+
+    WaveBatchPlanResult {
+        chosen_ids,
+        waves,
+        deferred,
+        edges,
+        csr_graph_available,
+        degraded,
+        degraded_notice,
+    }
+}
+
+fn first_overlapping_path(a: &[String], b: &[String]) -> Option<String> {
+    for x in a {
+        for y in b {
+            if paths_overlap(x, y) {
+                return Some(if x.len() >= y.len() {
+                    x.clone()
+                } else {
+                    y.clone()
+                });
+            }
+        }
+    }
+    None
+}
+
+fn first_overlapping_symbol(a: &[String], b: &[String]) -> Option<String> {
+    let b_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    a.iter().find(|s| b_set.contains(s.as_str())).cloned()
+}
+
+/// Exact branch-and-bound maximum priority-weighted independent set of size
+/// `<= max_size` over `eligible_mask` (`n <= 20`). Ties break deterministically
+/// in favor of the lexicographically smaller rank index sequence.
+fn select_best_independent_set(
+    n: usize,
+    eligible_mask: u32,
+    max_size: usize,
+    conflict_mask: &[u32],
+    weights: &[u64],
+) -> u32 {
+    struct Search<'a> {
+        n: usize,
+        max_size: usize,
+        conflict_mask: &'a [u32],
+        weights: &'a [u64],
+        best_score: u64,
+        best_mask: u32,
+    }
+
+    impl Search<'_> {
+        fn better_tie(&self, cand_mask: u32, best_mask: u32) -> bool {
+            // Compare lowest differing bit index: smaller index = higher rank.
+            let diff = cand_mask ^ best_mask;
+            if diff == 0 {
+                return false;
+            }
+            let lowest = diff.trailing_zeros();
+            (cand_mask & (1u32 << lowest)) != 0
+        }
+
+        fn dfs(&mut self, current_mask: u32, current_score: u64, current_len: usize, avail: u32) {
+            if current_score > self.best_score
+                || (current_score == self.best_score
+                    && current_mask != 0
+                    && (self.best_mask == 0 || self.better_tie(current_mask, self.best_mask)))
+            {
+                self.best_score = current_score;
+                self.best_mask = current_mask;
+            }
+            let slots_left = self.max_size.saturating_sub(current_len);
+            if slots_left == 0 || avail == 0 {
+                return;
+            }
+            // Upper bound: sum of top `slots_left` weights in `avail`.
+            let mut avail_weights: Vec<u64> = Vec::with_capacity(avail.count_ones() as usize);
+            let mut tmp = avail;
+            while tmp != 0 {
+                let idx = tmp.trailing_zeros() as usize;
+                avail_weights.push(self.weights[idx]);
+                tmp &= tmp - 1;
+            }
+            avail_weights.sort_unstable_by(|a, b| b.cmp(a));
+            let optimistic: u64 = avail_weights.into_iter().take(slots_left).sum();
+            if current_score + optimistic < self.best_score {
+                return;
+            }
+
+            let idx = avail.trailing_zeros() as usize;
+            let bit = 1u32 << idx;
+            let rest = avail & !bit;
+
+            // Branch 1: include idx (and prune all neighbors conflicting with idx).
+            let next_avail = rest & !self.conflict_mask[idx];
+            self.dfs(
+                current_mask | bit,
+                current_score + self.weights[idx],
+                current_len + 1,
+                next_avail,
+            );
+
+            // Branch 2: exclude idx.
+            self.dfs(current_mask, current_score, current_len, rest);
+        }
+    }
+
+    let mut search = Search {
+        n,
+        max_size,
+        conflict_mask,
+        weights,
+        best_score: 0,
+        best_mask: 0,
+    };
+    let _ = search.n;
+    search.dfs(0, 0, 0, eligible_mask);
+    search.best_mask
 }
 
 #[cfg(test)]
@@ -14255,6 +14889,138 @@ mod tests {
             .offending_paths
             .iter()
             .any(|p| p == "other.rs"));
+    }
+
+    #[test]
+    fn plan_wave_batch_defers_rank2_on_1hop_csr_conflict_and_packs_independent_tasks() {
+        let raw = vec![
+            WaveBatchCandidate {
+                id: "T1".into(),
+                title: "Rank 1".into(),
+                rank: 1,
+                files: vec!["src/a.rs".into()],
+                symbols: vec!["a::fn1".into()],
+            },
+            WaveBatchCandidate {
+                id: "T2".into(),
+                title: "Rank 2".into(),
+                rank: 2,
+                files: vec!["src/b.rs".into()],
+                symbols: vec!["b::fn2".into()],
+            },
+            WaveBatchCandidate {
+                id: "T3".into(),
+                title: "Rank 3".into(),
+                rank: 3,
+                files: vec!["src/c.rs".into()],
+                symbols: vec!["c::fn3".into()],
+            },
+            WaveBatchCandidate {
+                id: "T4".into(),
+                title: "Rank 4".into(),
+                rank: 4,
+                files: vec!["src/d.rs".into()],
+                symbols: vec!["d::fn4".into()],
+            },
+            WaveBatchCandidate {
+                id: "T5".into(),
+                title: "Rank 5".into(),
+                rank: 5,
+                files: vec!["src/e.rs".into()],
+                symbols: vec!["e::fn5".into()],
+            },
+        ];
+        let mut prepared = prepare_wave_candidates(&raw);
+        let mut nodes = vec![RoaringBitmap::new(); 5];
+        nodes[0].insert(10); // T1
+        nodes[1].insert(20); // T2
+        nodes[2].insert(30); // T3
+        nodes[3].insert(40); // T4
+        nodes[4].insert(50); // T5
+
+        // 1-hop CSR edge between T1 (node 10) and T2 (node 20).
+        let plan = plan_wave_batch_core(&mut prepared, 3, true, &nodes, |nid| {
+            if nid == 10 {
+                vec![20]
+            } else {
+                Vec::new()
+            }
+        });
+
+        assert!(plan.csr_graph_available);
+        assert!(!plan.degraded);
+        assert!(plan.degraded_notice.is_none());
+        assert_eq!(plan.chosen_ids, vec!["T1", "T3", "T4"]);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(plan.waves[0].candidate_ids, vec!["T1", "T3", "T4"]);
+        assert_eq!(plan.waves[1].candidate_ids, vec!["T2", "T5"]);
+        assert_eq!(plan.deferred.len(), 1);
+        assert_eq!(plan.deferred[0].id, "T2");
+        assert_eq!(plan.deferred[0].blocked_by_id, "T1");
+        assert_eq!(plan.deferred[0].kind, "csr_1hop");
+        assert!(plan.deferred[0].reason.contains("1-hop DevMap CSR"));
+    }
+
+    #[test]
+    fn plan_wave_batch_falls_back_cleanly_without_devmap_and_enforces_symbol_and_file_edges() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+
+        let req = WaveBatchPlanRequest {
+            repo_path: repo.to_string(),
+            max_batch_size: 3,
+            candidates: vec![
+                WaveBatchCandidate {
+                    id: "A".into(),
+                    title: "Task A".into(),
+                    rank: 1,
+                    files: vec!["src/shared.rs".into()],
+                    symbols: vec!["shared::parse".into()],
+                },
+                WaveBatchCandidate {
+                    id: "B".into(),
+                    title: "Task B".into(),
+                    rank: 2,
+                    files: vec!["src/other.rs".into()],
+                    symbols: vec!["shared::parse".into()],
+                },
+                WaveBatchCandidate {
+                    id: "C".into(),
+                    title: "Task C".into(),
+                    rank: 3,
+                    files: vec!["src/c.rs".into()],
+                    symbols: vec!["c::run".into()],
+                },
+                WaveBatchCandidate {
+                    id: "D".into(),
+                    title: "Task D".into(),
+                    rank: 4,
+                    files: vec![],
+                    symbols: vec![],
+                },
+            ],
+        };
+
+        let plan1 = plan_wave_batch(&req).expect("plan 1");
+        let plan2 = plan_wave_batch(&req).expect("plan 2");
+        assert_eq!(plan1, plan2, "planner must be deterministic");
+        assert!(!plan1.csr_graph_available);
+        assert!(plan1.degraded);
+        assert!(plan1.degraded_notice.is_some());
+        // Wave 1 takes A and C (size 2); B conflicts on symbol shared::parse, D has unknown scope.
+        assert_eq!(plan1.chosen_ids, vec!["A", "C"]);
+        assert!(plan1.deferred.iter().any(|d| d.id == "B"
+            && d.kind == "symbol_overlap"
+            && d.reason.contains("shared::parse")));
+        assert!(plan1
+            .deferred
+            .iter()
+            .any(|d| d.id == "D" && d.kind == "unknown_scope"));
+        // D (unknown scope) must sit in its own wave alone.
+        assert!(plan1
+            .waves
+            .iter()
+            .any(|w| w.candidate_ids == vec!["D".to_string()]));
     }
 
     #[test]
