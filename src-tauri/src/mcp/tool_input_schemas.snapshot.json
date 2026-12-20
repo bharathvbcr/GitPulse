@@ -2490,18 +2490,19 @@
     "additionalProperties": false,
     "properties": {
       "action": {
-        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'drop' a proposal ref via CAS, or 'land' a verified resolved proposal via CAS",
         "enum": [
           "list",
           "read",
           "decide",
-          "drop"
+          "drop",
+          "land"
         ],
         "maxLength": 32,
         "type": "string"
       },
       "branch": {
-        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop) (at most 256 bytes, UTF-8)",
+        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop, or fallback target_branch for land) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2512,8 +2513,26 @@
         "minLength": 1,
         "type": "string"
       },
+      "commit_message": {
+        "description": "Optional commit message subject for action 'land' (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_proposal_commit_oid": {
+        "description": "Optional expected proposal commit OID for CAS check on action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_target_tip_oid": {
+        "description": "Optional expected target branch tip OID for CAS check on action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "held": {
-        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         "type": "boolean"
       },
       "include_blobs": {
@@ -2535,7 +2554,7 @@
         "type": "boolean"
       },
       "ref_name": {
-        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop (at most 256 bytes, UTF-8)",
+        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop/land (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2546,8 +2565,76 @@
         "minLength": 1,
         "type": "string"
       },
+      "requested_by": {
+        "description": "Optional Requested-By trailer value for the landed commit on action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "resolutions": {
+        "description": "Optional per-file resolution choices for action 'land' when building the resolved tree",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "choice": {
+              "description": "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+              "enum": [
+                "accept_proposal",
+                "ours",
+                "theirs"
+              ],
+              "maxLength": 32,
+              "type": "string"
+            },
+            "file_path": {
+              "description": "Repo-relative conflicted file path (at most 1024 bytes, UTF-8)",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "hold_reason": {
+              "description": "Optional non-empty hold reason; any held file blocks landing (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision": {
+              "description": "Optional optimistic-concurrency file revision from proposal snapshot (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "choice"
+          ],
+          "type": "object"
+        },
+        "maxItems": 512,
+        "minItems": 1,
+        "type": "array"
+      },
+      "resolver": {
+        "description": "Optional Resolver trailer value for the landed commit on action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
       "source_oid": {
-        "description": "40-character commit OID for read/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "description": "40-character commit OID for read/drop/land when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target branch to land into for action 'land' (falls back to branch when omitted) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tree_oid": {
+        "description": "Pre-built resolved Git tree OID (40/64-char lowercase hex) for action 'land' (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -4306,7 +4393,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. Passing false is refused on protected branches. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

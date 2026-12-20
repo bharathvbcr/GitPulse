@@ -1245,7 +1245,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// local initializers, TypeScript structural object type aliases, `createContext<T>`,
 /// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
 /// for JS/TS destructured call locals (`makeStore().store`).
-pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
+/// v144 populates `Extraction::dynamic_dispatch` in `pyfacts.rs` for Python
+/// `getattr(receiver, name)(...)` sites (string literals, `"prefix" + expr`,
+/// `f"prefix{expr}"`, and unbounded dynamic names). A v143 Python payload
+/// leaves `dynamic_dispatch` empty.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "144";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1269,7 +1273,7 @@ impl CacheKey {
         Self::for_content_hash(language, crate::source_identity(source))
     }
 
-    fn for_content_hash(language: &str, content_hash: u64) -> Self {
+    pub fn for_content_hash(language: &str, content_hash: u64) -> Self {
         let (grammar_version, analyzer_version) = current_payload_identity(language);
         Self {
             content_hash,

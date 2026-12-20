@@ -2,15 +2,16 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { loadContractJson, loadContractText, verifyLocalChecksums, verifyPinnedConsumer } from "./contracts-package.mjs";
+import { verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { verifyLocalChecksums, verifyPinnedConsumer } from "./contracts-package.mjs";
 
 /**
  * GitPulse is a *consumer* of Manvi's serve seam; Manvi owns it.
  *
- * `contracts/serve.ops.schema.json` is generated from the Go wire types in
- * `manvi/serve` (and held to them by a Go test there). This file holds the
- * Rust side to that contract: what GitPulse sends must be declared, and the
- * ops GitPulse names must be served.
+ * `packages/shared-contracts/serve.ops.schema.json` is generated from the Go
+ * wire types in `manvi/serve` (and pinned by `@bharathvbcr/shared-contracts`
+ * `manifest.json`). This file holds the Rust side to that contract: what
+ * GitPulse sends must be declared, and the ops GitPulse names must be served.
  *
  * It exists because `scope.allowed_commands` was sent by Rust for a release
  * while Go had no field for it. Go ignores unknown fields on purpose (host and
@@ -36,11 +37,7 @@ interface ServeContract {
   types: Record<string, Field>;
 }
 
-const contract: ServeContract = loadContractJson<ServeContract>(
-  "@bharathvbcr/manvi-contracts",
-  "serve.ops.schema.json",
-  REPO,
-);
+const contract: ServeContract = JSON.parse(read("packages", "shared-contracts", "serve.ops.schema.json"));
 const policyRs = read("src-tauri", "src", "harness", "policy.rs");
 const protocolRs = read("src-tauri", "src", "harness", "protocol.rs");
 const sidecarRs = read("src-tauri", "src", "harness", "sidecar.rs");
@@ -233,10 +230,12 @@ describe("the serve contract", () => {
     expect(contract.protocol).toBe(Number(pinned![1]));
   });
 
-  it("is verified against the pinned @bharathvbcr/manvi-contracts package and contracts/CHECKSUMS", () => {
-    const pinnedText = loadContractText("@bharathvbcr/manvi-contracts", "serve.ops.schema.json", REPO);
-    expect(pinnedText).toContain("completeness_envelope");
-    expect(read("contracts", "serve.ops.schema.json")).toBe(pinnedText);
+  it("has a valid @bharathvbcr/shared-contracts manifest.json digest", () => {
+    const verified = verifyManifest(path.join(REPO, "packages", "shared-contracts"));
+    expect(verified.ok, verified.errors.join("\n")).toBe(true);
+  });
+
+  it("verifies pinned contract packages and contracts/CHECKSUMS", () => {
     const consumer = verifyPinnedConsumer(REPO);
     expect(consumer.errors).toEqual([]);
     expect(consumer.ok).toBe(true);
@@ -249,9 +248,7 @@ describe("the serve contract", () => {
     const roots = [process.env.GITPULSE_MANVI_ROOT, path.resolve(REPO, "..", "Manvi"), path.resolve(REPO, "..", "..", "..", "..", "Manvi")];
     const manvi = roots.find((root) => root && existsSync(path.join(root, "contracts", "serve.ops.schema.json")));
     if (!manvi) return; // not checked out: nothing to compare, and the checks below still run
-    expect(loadContractText("@bharathvbcr/manvi-contracts", "serve.ops.schema.json", REPO)).toBe(
-      readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"),
-    );
+    expect(read("packages", "shared-contracts", "serve.ops.schema.json")).toBe(readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"));
   });
 });
 

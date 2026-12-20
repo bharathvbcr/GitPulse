@@ -2,7 +2,6 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
-  import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
   import {
     backdropFade,
@@ -10,13 +9,13 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
+  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown, Loader2 } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -34,6 +33,10 @@
 
   let items = $state<EditableRebaseItem[]>([]);
   let ontoBranch = $state("main");
+  let loadedOnto = $state("");
+  let pendingOnto = $state<string | null>(null);
+  let isLoadingRange = $state(false);
+  let rangeError = $state<string | null>(null);
   let isExecuting = $state(false);
   let errorMsg = $state<string | null>(null);
 
@@ -45,31 +48,161 @@
 
   let wasOpen = false;
   let planDirty = $state(false);
-  let seededSignature = "";
-  const planSignature = (commits: typeof $graphStore.commits) =>
-    commits
-      .slice(0, 12)
-      .map((c) => c.id)
-      .join(",");
+  let loadRequestId = 0;
+  let ontoDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 
   const repoGeneration = $derived($repoStore.generation);
   const defaultBranch = $derived($repoStore.defaultBranch);
+
+  const branchOptions = $derived.by(() => {
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    const add = (name: string | null | undefined) => {
+      const trimmed = name?.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        ordered.push(trimmed);
+      }
+    };
+    add(defaultBranch);
+    for (const branch of $repoStore.branches) {
+      if (!branch.is_remote) add(branch.name);
+    }
+    for (const branch of $repoStore.branches) {
+      if (branch.is_remote) add(branch.name);
+    }
+    return ordered;
+  });
+
+  async function loadRangeCommits(targetOnto: string) {
+    const trimmed = targetOnto.trim();
+    const reqId = ++loadRequestId;
+    const targetRepo = $repoStore.currentPath;
+    const targetGeneration = $repoStore.generation;
+    errorMsg = null;
+
+    if (!trimmed) {
+      items = [];
+      loadedOnto = "";
+      isLoadingRange = false;
+      rangeError = "Enter a target branch or commit revision.";
+      return;
+    }
+
+    if (!targetRepo) {
+      items = [];
+      loadedOnto = trimmed;
+      isLoadingRange = false;
+      rangeError = null;
+      return;
+    }
+
+    isLoadingRange = true;
+    rangeError = null;
+
+    try {
+      const commits = await repoStore.listRebaseCommits(trimmed);
+      if (
+        reqId !== loadRequestId ||
+        !isOpen ||
+        $repoStore.currentPath !== targetRepo ||
+        $repoStore.generation !== targetGeneration ||
+        ontoBranch.trim() !== trimmed
+      ) {
+        return;
+      }
+      items = seedRebasePlan(commits);
+      loadedOnto = trimmed;
+      planDirty = false;
+      pendingOnto = null;
+      rangeError = null;
+    } catch (err: unknown) {
+      if (
+        reqId !== loadRequestId ||
+        !isOpen ||
+        $repoStore.currentPath !== targetRepo ||
+        $repoStore.generation !== targetGeneration ||
+        ontoBranch.trim() !== trimmed
+      ) {
+        return;
+      }
+      items = [];
+      loadedOnto = trimmed;
+      planDirty = false;
+      pendingOnto = null;
+      const failure = describeFailure({ verb: "load", object: `commits for ${trimmed}..HEAD` }, err);
+      const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+      rangeError = raw ? `${failure.headline} ${failure.detail ?? raw}` : failure.headline;
+    } finally {
+      if (reqId === loadRequestId) {
+        isLoadingRange = false;
+      }
+    }
+  }
+
+  function clearOntoDebounce() {
+    if (ontoDebounceTimer !== undefined) {
+      clearTimeout(ontoDebounceTimer);
+      ontoDebounceTimer = undefined;
+    }
+  }
+
+  function handleOntoInput() {
+    clearOntoDebounce();
+    const trimmed = ontoBranch.trim();
+    if (trimmed === loadedOnto) {
+      pendingOnto = null;
+      return;
+    }
+    if (planDirty) {
+      pendingOnto = trimmed;
+      return;
+    }
+    ontoDebounceTimer = setTimeout(() => {
+      ontoDebounceTimer = undefined;
+      void loadRangeCommits(trimmed);
+    }, 250);
+  }
+
+  function confirmOntoChange() {
+    const next = pendingOnto ?? ontoBranch.trim();
+    pendingOnto = null;
+    planDirty = false;
+    void loadRangeCommits(next);
+  }
+
+  function cancelOntoChange() {
+    ontoBranch = loadedOnto;
+    pendingOnto = null;
+  }
+
   $effect(() => {
-    const current = planSignature($graphStore.commits);
-    // Rebuild the plan only when it cannot destroy user work: on opening, or
-    // while pristine and the underlying history actually moved.
-    if ((!wasOpen || planCurrent) && shouldReseed({ isOpen, wasOpen, dirty: planDirty, currentSignature: current, seededSignature })) {
+    if (isOpen && !wasOpen) {
       untrack(() => {
+        clearOntoDebounce();
+        const initialOnto = defaultBranch || "main";
         planRepoPath = $currentRepoPath;
         planGeneration = repoGeneration;
         errorMsg = null;
-        ontoBranch = defaultBranch || "main";
-        items = seedRebasePlan($graphStore.commits);
-        seededSignature = current;
+        rangeError = null;
+        pendingOnto = null;
+        ontoBranch = initialOnto;
+        loadedOnto = "";
+        items = [];
         planDirty = false;
+        void loadRangeCommits(initialOnto);
+      });
+    } else if (!isOpen && wasOpen) {
+      untrack(() => {
+        clearOntoDebounce();
+        loadRequestId += 1;
+        isLoadingRange = false;
       });
     }
     wasOpen = isOpen;
+    return () => {
+      clearOntoDebounce();
+    };
   });
 
   async function executeRebase() {
@@ -77,7 +210,8 @@
     // redirect the completion effects ($repoStore.currentPath re-read after
     // the awaits would target whatever tab is now active).
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
+    const targetOnto = loadedOnto || ontoBranch.trim();
+    if (!repoPath || !targetOnto || items.length === 0 || isExecuting || isLoadingRange || rangeError !== null || pendingOnto !== null || !planCurrent || planProblem !== null) return;
     isExecuting = true;
     errorMsg = null;
 
@@ -91,7 +225,7 @@
         };
       });
 
-      const result = await repoStore.rebaseInteractive(ontoBranch, steps);
+      const result = await repoStore.rebaseInteractive(targetOnto, steps);
       if (!result.ok) {
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
@@ -149,7 +283,7 @@
       out:scale={cardScaleOut()}
       class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 flex items-center justify-between">
+      <div class="p-4 flex items-center justify-between gap-3">
         <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
           <GitMerge size={16} class="text-accent" />
           <span>Interactive rebase</span>
@@ -159,22 +293,40 @@
           <input
             id="rebase-onto"
             type="text"
+            list="rebase-onto-branches"
             bind:value={ontoBranch}
-            class="gp-field w-28! font-mono"
+            oninput={handleOntoInput}
+            disabled={isExecuting}
+            placeholder="Branch or commit"
+            class="gp-field w-40! font-mono"
           />
+          <datalist id="rebase-onto-branches">
+            {#each branchOptions as branch (branch)}
+              <option value={branch}></option>
+            {/each}
+          </datalist>
         </div>
       </div>
 
-      {#if !planCurrent || planProblem || errorMsg}
+      {#if !planCurrent || pendingOnto !== null || planProblem || errorMsg}
         <div class="flex flex-col gap-2 px-4 pb-1">
           {#if !planCurrent}
             <p role="alert" class="gp-notice" data-tone="warn">Repository changed. Close and reopen this plan before rebasing.</p>
+          {/if}
+          {#if pendingOnto !== null}
+            <div class="gp-notice flex-wrap items-center justify-between gap-2" data-tone="warn" data-testid="rebase-dirty-confirm">
+              <span class="min-w-0 flex-1">Target changed to <span class="font-mono">{pendingOnto || "(empty)"}</span>. Loading commits will replace your edits.</span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" onclick={cancelOntoChange} class="gp-btn" data-variant="secondary">Keep edits</button>
+                <button type="button" onclick={confirmOntoChange} class="gp-btn" data-variant="primary">Discard edits &amp; load</button>
+              </div>
+            </div>
           {/if}
           {#if planProblem}
             <p role="alert" class="gp-notice" data-tone="warn">{planProblem}</p>
           {/if}
           {#if errorMsg}
-            <div class="gp-notice" data-tone="danger">
+            <div role="alert" class="gp-notice" data-tone="danger">
               <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
               <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
             </div>
@@ -184,6 +336,25 @@
 
       <div bind:this={listEl}>
       <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        {#if isLoadingRange}
+          <div role="status" aria-live="polite" class="flex items-center justify-center gap-2 py-8 text-textMuted" data-testid="rebase-loading-state">
+            <Loader2 size={14} class="animate-spin shrink-0 text-accent" />
+            <span>Loading commits in <span class="font-mono">{ontoBranch.trim() || "onto"}..HEAD</span>…</span>
+          </div>
+        {:else if rangeError}
+          <div role="alert" class="gp-notice flex-wrap items-center justify-between gap-2" data-tone="danger" data-testid="rebase-range-error">
+            <div class="flex items-center gap-2 min-w-0 flex-1">
+              <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+              <span class="min-w-0 flex-1 break-words">{rangeError}</span>
+            </div>
+            <button type="button" onclick={() => void loadRangeCommits(ontoBranch)} class="gp-btn shrink-0" data-variant="secondary">Try again</button>
+          </div>
+        {:else if items.length === 0}
+          <div class="py-8 text-center text-textMuted space-y-1" data-testid="rebase-empty-state">
+            <p class="text-textPrimary font-medium">No commits in <span class="font-mono">{loadedOnto || ontoBranch.trim() || "onto"}..HEAD</span> to rebase.</p>
+            <p>Choose a different base branch or commit revision in Onto.</p>
+          </div>
+        {:else}
         {#each items as commit}
           {@const idx = items.indexOf(commit)}
           <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
@@ -250,6 +421,7 @@
             />
           </div>
         {/each}
+        {/if}
       </div>
       </div>
 
@@ -258,7 +430,7 @@
         <button
           type="button"
           onclick={executeRebase}
-          disabled={isExecuting || items.length === 0 || !planCurrent || planProblem !== null}
+          disabled={isExecuting || isLoadingRange || rangeError !== null || pendingOnto !== null || items.length === 0 || !planCurrent || planProblem !== null}
           class="gp-btn"
           data-variant="primary"
         >

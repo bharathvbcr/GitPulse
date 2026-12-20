@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyzer::CommitFilter;
 use crate::graph::{
-    coarsen_history, decode_graph_binary, encode_graph_binary, mainline_chain_ids,
-    simplify_history_reporting, BinaryGraphError, CoarsenOptions, GraphPayloadMeta, LaneHint,
-    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, VisualCommitRow,
+    coarsen_history, collapse_linear_runs, decode_graph_binary, encode_graph_binary,
+    mainline_chain_ids, simplify_history_reporting, BinaryGraphError, CoarsenOptions,
+    GraphPayloadMeta, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode,
+    RefDecoration, RefKind, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +273,35 @@ pub fn assemble_commit_graph_with_coarsening(
 /// explicit [`CoarsenOptions`].
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_with_options(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+    coarsen: &CoarsenOptions,
+) -> CommitGraphPayload {
+    assemble_commit_graph_full(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
+        coarsen,
+        &LinearRunCollapseOptions::disabled(),
+    )
+}
+
+/// Full graph assembly supporting prior [`LaneHint`] continuity hints,
+/// supernode coarsening, and virtualized linear-run collapsing before lane
+/// solving.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -281,6 +311,7 @@ pub fn assemble_commit_graph_with_options(
     mut notes: GraphNotes,
     lane_hints: &HashMap<String, LaneHint>,
     coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -312,7 +343,45 @@ pub fn assemble_commit_graph_with_options(
         }
     }
 
-    let rows = if coarsen.should_activate(raw_commits.len()) {
+    // Virtualized linear-run collapsing takes precedence when explicitly
+    // enabled (or when coarsening is off and linear collapse activates);
+    // otherwise supernode coarsening runs when active. Both run before lane
+    // solving so every lane invariant holds on the resulting DAG.
+    let run_linear_collapse = collapse_options.enabled == Some(true)
+        || (!coarsen.should_activate(raw_commits.len())
+            && collapse_options.should_collapse(raw_commits.len()));
+
+    let rows = if run_linear_collapse {
+        let mut pinned_ids: HashSet<&str> =
+            HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
+        for r in &refs {
+            if !r.commit_id.is_empty() {
+                pinned_ids.insert(r.commit_id.as_str());
+            }
+        }
+        if let Some(head) = head_id.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(head);
+        }
+        for tip in &hint.branch_tips {
+            if !tip.is_empty() {
+                pinned_ids.insert(tip.as_str());
+            }
+        }
+        if let Some(fb) = hint.fallback_tip.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(fb);
+        }
+        let collapsed = collapse_linear_runs(&raw_commits, &pinned_ids, collapse_options);
+        if let Some(note) = collapsed.notice() {
+            notes.notices.push(note);
+        }
+        let mut solved = LaneSolver::new(12).solve_with_hints(collapsed.commits, &hint, lane_hints);
+        if collapsed.run_metadata.len() == solved.len() {
+            for (row, meta) in solved.iter_mut().zip(collapsed.run_metadata) {
+                row.collapsed_run = meta;
+            }
+        }
+        solved
+    } else if coarsen.should_activate(raw_commits.len()) {
         let mut coarsened =
             coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
         notes.notices.extend(coarsened.notice());

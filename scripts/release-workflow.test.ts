@@ -482,7 +482,7 @@ function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
   const supplements = supplementNames("1.2.3");
   const checksumsName = supplements.checksums;
-  const excludedFromSums = new Set([supplements.checksums, supplements.checksumsBundle, supplements.spdxBundle, supplements.cargoBundle]);
+  const excludedFromSums = new Set([supplements.checksums, supplements.checksumsBundle, supplements.spdxBundle, supplements.cargoBundle, supplements.suiteLockBundle]);
   const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
