@@ -427,8 +427,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 506 with cmd_verify_tag_signature (plus 4 commands added on main).
     // 510 on main; 512 with cmd_lappi_pr_triage_batch and cmd_plan_wave_batch.
     // 514 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
+    // 516 with the land-queue plan preview: cmd_list_conflict_proposals and cmd_worktree_merge_queue_plan.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(514);
+    expect(found.size).toBe(516);
+    expect(found.has("cmd_list_conflict_proposals")).toBe(true);
+    expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
     expect(found.has("cmd_verify_tag_signature")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);

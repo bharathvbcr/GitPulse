@@ -148,7 +148,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -1907,6 +1907,8 @@ struct WatchState {
     released: Vec<(i32, u64)>,
     /// Why the watchdog thread did not start; the relief reports it.
     start_error: Option<String>,
+    /// Set to stop a watchdog loop cleanly (used by unit tests).
+    stopped: bool,
 }
 
 /// The frozen processes and the tick's pulse, kept where an independent thread
@@ -1918,6 +1920,7 @@ struct WatchState {
 #[derive(Debug, Default)]
 pub(crate) struct Watch {
     state: Mutex<WatchState>,
+    wake: Condvar,
 }
 
 impl Watch {
@@ -1926,13 +1929,63 @@ impl Watch {
     }
 
     fn set(&self, frozen: Vec<Watched>) {
+        let notify = !frozen.is_empty();
         lock(&self.state).frozen = frozen;
+        if notify {
+            self.wake.notify_all();
+        }
     }
 
     /// One more stopped process, added once its stop was delivered: the
     /// watchdog only ever continues what the relief really stopped.
     fn add(&self, watched: Watched) {
         lock(&self.state).frozen.push(watched);
+        self.wake.notify_all();
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
+        self.wake.notify_all();
+    }
+
+    /// Parks indefinitely on [`Self::wake`] while `state.frozen` is empty,
+    /// waking immediately when [`Self::add`] or [`Self::set`] records a frozen
+    /// process and checking every `interval` while frozen entries remain.
+    /// Never holds `self.state` across [`Actuator::signal`] calls.
+    fn run_loop(
+        &self,
+        actuator: &dyn Actuator,
+        interval: Duration,
+        mut on_pass: impl FnMut(&[(i32, u64)]),
+    ) {
+        loop {
+            {
+                let mut state = lock(&self.state);
+                while state.frozen.is_empty() && !state.stopped {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                if state.stopped {
+                    return;
+                }
+            }
+            let freed = self.pass(actuator, Instant::now());
+            on_pass(&freed);
+
+            let state = lock(&self.state);
+            if state.stopped {
+                return;
+            }
+            if !state.frozen.is_empty() {
+                let _ = self
+                    .wake
+                    .wait_timeout(state, interval)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
     }
 
     /// What the watchdog continued since the last call.
@@ -1998,15 +2051,16 @@ fn app_watch() -> std::sync::Arc<Watch> {
     let watch = APP_WATCH.get_or_init(|| {
         let watch = std::sync::Arc::new(Watch::default());
         let looks = watch.clone();
-        let started = crate::supervisor::spawn_loop("relief-watchdog", WATCHDOG_EVERY, move || {
-            let freed = looks.pass(&OsActuator, Instant::now());
-            if !freed.is_empty() {
-                log::warn!(
-                    target: "relief",
-                    "the watchdog continued {} stopped process(es) the sampler had not",
-                    freed.len()
-                );
-            }
+        let started = crate::supervisor::spawn_service("relief-watchdog", move || {
+            looks.run_loop(&OsActuator, WATCHDOG_EVERY, |freed| {
+                if !freed.is_empty() {
+                    log::warn!(
+                        target: "relief",
+                        "the watchdog continued {} stopped process(es) the sampler had not",
+                        freed.len()
+                    );
+                }
+            });
         });
         if let Err(why) = started {
             log::error!(target: "relief", "the relief watchdog did not start: {why}");
