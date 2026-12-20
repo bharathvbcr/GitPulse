@@ -1547,6 +1547,35 @@ pub(crate) fn git_spawn_quarantined_streaming(
     super::process::spawn_streaming(&mut command, &label, timeout)
 }
 
+/// Runs `git` in `repo` with a temporary `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// entry (e.g. a quarantine object directory) so scratch worktrees can check
+/// out speculative commits without migrating objects into `<common>/objects`.
+pub(crate) fn git_text_with_alternates(
+    repo: &Path,
+    args: &[&str],
+    alternate_objects: &Path,
+) -> Result<String, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let mut command = git_command(Some(repo), args);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects);
+    let run = run_bounded_capped(command, &label, DEFAULT_TIMEOUT, None, MAX_OUTPUT_BYTES)?;
+    if let Some(reason) = run.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if !run.success {
+        let stderr = text_from_bytes(run.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("{label} failed (exit {})", run.status_code).into()
+        } else {
+            format!("{label} failed: {msg}").into()
+        });
+    }
+    Ok(text_from_bytes(run.stdout))
+}
+
 /// Runs `git` in `repo` with an explicit deadline instead of
 /// [`DEFAULT_TIMEOUT`].
 ///
