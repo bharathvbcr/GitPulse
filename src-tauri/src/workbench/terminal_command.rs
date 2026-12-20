@@ -885,6 +885,7 @@ pub(crate) fn build_container_spawn_spec(
         provider: norm_provider,
         egress_proxy_addr: None,
         degraded_reason: None,
+        slirp4netns_verified: false,
         scoped_git_signing: policy.scoped_git_signing,
         signing_broker_endpoint: None,
     }
@@ -3317,6 +3318,7 @@ mod model_tests {
             effort: s("high"),
             fallback: Some(vec!["sonnet".into(), "haiku".into()]),
             advisor: s("fable"),
+            ..Default::default()
         }
     }
 
@@ -3914,6 +3916,7 @@ mod model_tests {
                     .contains(&"fallback")
                     .then(|| vec!["probe-fallback".to_owned()]),
                 advisor: fields.contains(&"advisor").then(|| "opus".to_owned()),
+                ..Default::default()
             };
             super::check(
                 &program,

@@ -1531,8 +1531,12 @@
    * untouched; only a real key change re-arms the window.
    */
   const graphScheduler = createGraphFetchScheduler({
-    load: ({ path, query, revision, refScope }) =>
-      void graphStore.loadGraph(path, query, revision, { refScope }),
+    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns }) =>
+      void graphStore.loadGraph(path, query, revision, {
+        refScope,
+        refCap,
+        collapseLinearRuns,
+      }),
     debounceMs: GRAPH_FETCH_DEBOUNCE_MS,
   });
   onDestroy(() => graphScheduler.reset());
@@ -1548,6 +1552,8 @@
       // filter edit. Without it the setting was inert: the key never moved,
       // the scheduler saw an already-served request, and nothing reloaded.
       refScope: $interfaceStore.graphRefScope,
+      refCap: $interfaceStore.graphRefCap,
+      collapseLinearRuns: $interfaceStore.graphCollapseLinearRuns,
     });
   });
 

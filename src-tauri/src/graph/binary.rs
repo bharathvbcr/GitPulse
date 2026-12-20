@@ -13,7 +13,9 @@
 //!
 //! Compiles in both `gui` and `--no-default-features` headless builds.
 
-use crate::graph::{LaneConnection, RefDecoration, SupernodeMetadata, VisualCommitRow};
+use crate::graph::{
+    CollapsedLinearRun, LaneConnection, RefDecoration, SupernodeMetadata, VisualCommitRow,
+};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -79,6 +81,8 @@ struct MetaTail<'a> {
     max_lane: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     supernodes: Vec<(u32, &'a SupernodeMetadata)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collapsed_runs: Vec<(u32, &'a CollapsedLinearRun)>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -105,6 +109,8 @@ struct OwnedMetaTail {
     max_lane: Option<u32>,
     #[serde(default)]
     supernodes: Vec<(u32, SupernodeMetadata)>,
+    #[serde(default)]
+    collapsed_runs: Vec<(u32, CollapsedLinearRun)>,
 }
 
 /// One lane-lifecycle segment replacing per-row `active_lanes` / `active_lane_colors`.
@@ -171,6 +177,7 @@ pub struct DecodedCommitGraph {
     pub override_parent_offsets: Vec<u32>,
     pub override_parent_bytes: Vec<u8>,
     pub supernodes: Vec<(u32, SupernodeMetadata)>,
+    pub collapsed_runs: Vec<(u32, CollapsedLinearRun)>,
 }
 
 impl DecodedCommitGraph {
@@ -202,6 +209,11 @@ impl DecodedCommitGraph {
             FxHashMap::with_capacity_and_hasher(self.supernodes.len(), Default::default());
         for (row_idx, meta) in &self.supernodes {
             supernode_by_row.insert(*row_idx as usize, meta.clone());
+        }
+        let mut collapsed_run_by_row: FxHashMap<usize, CollapsedLinearRun> =
+            FxHashMap::with_capacity_and_hasher(self.collapsed_runs.len(), Default::default());
+        for (row_idx, meta) in &self.collapsed_runs {
+            collapsed_run_by_row.insert(*row_idx as usize, meta.clone());
         }
 
         let mut rows = Vec::with_capacity(n);
@@ -287,6 +299,7 @@ impl DecodedCommitGraph {
                 is_merge: (flags & ROW_FLAG_IS_MERGE) != 0,
                 is_root: (flags & ROW_FLAG_IS_ROOT) != 0,
                 is_mainline: (flags & ROW_FLAG_IS_MAINLINE) != 0,
+                collapsed_run: collapsed_run_by_row.remove(&i),
                 supernode: supernode_by_row.remove(&i),
             });
         }
@@ -583,6 +596,11 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         .enumerate()
         .filter_map(|(i, r)| r.supernode.as_ref().map(|meta| (i as u32, meta)))
         .collect();
+    let collapsed_runs: Vec<(u32, &CollapsedLinearRun)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.collapsed_run.as_ref().map(|meta| (i as u32, meta)))
+        .collect();
     let meta_tail = MetaTail {
         head_id: meta.head_id.as_deref(),
         refs: &meta.refs,
@@ -595,6 +613,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         total_rows: meta.total_rows,
         max_lane: meta.max_lane,
         supernodes,
+        collapsed_runs,
     };
     let meta_json = serde_json::to_vec(&meta_tail).expect("serialize graph metadata tail");
 
@@ -1233,6 +1252,13 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
             )));
         }
     }
+    for &(row_idx, _) in &tail.collapsed_runs {
+        if row_idx as usize >= row_count {
+            return Err(BinaryGraphError::new(format!(
+                "collapsed_run row index out of bounds: {row_idx} >= {row_count}"
+            )));
+        }
+    }
 
     Ok(DecodedCommitGraph {
         meta: GraphPayloadMeta {
@@ -1280,6 +1306,7 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
         override_parent_offsets,
         override_parent_bytes,
         supernodes: tail.supernodes,
+        collapsed_runs: tail.collapsed_runs,
     })
 }
 

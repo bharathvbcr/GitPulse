@@ -53,7 +53,12 @@ describe("visibleGroups", () => {
   it("keeps every group and member when everything is shown", () => {
     const groups = visibleGroups("graph", () => true);
     expect(groups.map((group) => group.label)).toEqual(["Graph", "Authors"]);
-    expect(groups[0].settings.map((entry) => entry.label)).toEqual(["Graph width", "Refs drawn"]);
+    expect(groups[0].settings.map((entry) => entry.label)).toEqual([
+      "Graph width",
+      "Refs drawn",
+      "Branch & remote cap",
+      "Collapse linear runs",
+    ]);
   });
 
   it("drops hidden members, and a group left with none", () => {
@@ -71,14 +76,16 @@ describe("visibleGroups", () => {
 describe("tooltips", () => {
   it("names each setting of a group on its own line", () => {
     const [graph] = visibleGroups("graph", () => true);
-    expect(groupTooltip(graph)).toBe("Graph\n• Graph width\n• Refs drawn");
+    expect(groupTooltip(graph)).toBe(
+      "Graph\n• Graph width\n• Refs drawn\n• Branch & remote cap\n• Collapse linear runs",
+    );
   });
 
   it("summarises a page by group", () => {
     const text = sectionTooltip("Commit graph", visibleGroups("graph", () => true));
     expect(text.split("\n")).toEqual([
       "Commit graph",
-      "Graph: Graph width, Refs drawn",
+      "Graph: Graph width, Refs drawn, Branch & remote cap, Collapse linear runs",
       "Authors: Author avatars, GitHub profile pictures",
     ]);
   });

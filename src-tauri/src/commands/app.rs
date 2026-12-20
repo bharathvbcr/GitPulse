@@ -27,17 +27,14 @@ use crate::ipc_error::CommandError;
 pub async fn cmd_check_app_update(
     include_betas: Option<bool>,
     manual: Option<bool>,
-) -> crate::updates::UpdateCheck {
-    let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
+) -> crate::desktop::updater::UpdateCheck {
+    let channel = match include_betas {
+        Some(true) => crate::desktop::updater::ReleaseChannel::OssBeta,
+        Some(false) | None => crate::desktop::updater::load_channel()
+            .unwrap_or(crate::desktop::updater::ReleaseChannel::OssStable),
+    };
     let manual = manual.unwrap_or(false);
-    off_thread(move || {
-        Ok(crate::updates::check_for_update_with_options(
-            channel, manual,
-        ))
-    })
-    .await
-    .map_err(|e| e.message)
-    .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
+    crate::desktop::updater::check_channel_manifest_async(channel, manual).await
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
