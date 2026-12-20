@@ -2,17 +2,52 @@
 #[path = "build_support/app_commands.rs"]
 mod app_commands;
 
+#[path = "build_support/dist_manifest.rs"]
+mod dist_manifest;
+
 #[path = "build_support/sidecar_pins.rs"]
 mod sidecar_pins;
 
 fn main() {
     emit_engine_label();
+    emit_contract_metadata();
     emit_serve_contract_digest();
     emit_sidecar_pins();
     emit_build_id();
+    dist_manifest::validate_embedded_dist_manifest();
     embed_test_manifest();
     compile_apple_intelligence();
     build_tauri();
+}
+
+/// Embeds the pinned `@bharathvbcr/shared-contracts` version and canonical
+/// SHA-256 manifest digest at compile time so `verify_devmap` and
+/// `verify_manvi` can validate binary compatibility offline at startup.
+fn emit_contract_metadata() {
+    let manifest_path = "../packages/shared-contracts/manifest.json";
+    println!("cargo:rerun-if-changed={manifest_path}");
+    let raw = std::fs::read_to_string(manifest_path).unwrap_or_else(|error| {
+        panic!("cannot read shared contracts manifest at {manifest_path}: {error}")
+    });
+    let extract = |key: &str| -> Option<String> {
+        let needle = format!("\"{key}\"");
+        let (_, after_key) = raw.split_once(&needle)?;
+        let (_, after_colon) = after_key.split_once(':')?;
+        let rest = after_colon.trim_start().strip_prefix('"')?;
+        let (value, _) = rest.split_once('"')?;
+        (!value.trim().is_empty()).then(|| value.to_string())
+    };
+    let version = extract("version").unwrap_or_else(|| {
+        panic!("shared contracts manifest {manifest_path} missing non-empty \"version\"")
+    });
+    let digest = extract("digest").unwrap_or_else(|| {
+        panic!("shared contracts manifest {manifest_path} missing non-empty \"digest\"")
+    });
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("shared contracts manifest {manifest_path} has invalid sha256 digest {digest:?}");
+    }
+    println!("cargo:rustc-env=WAYLODE_CONTRACT_PACKAGE_VERSION={version}");
+    println!("cargo:rustc-env=WAYLODE_CONTRACT_MANIFEST_DIGEST={digest}");
 }
 
 /// Names the build for crash reports: `WAYLODE_BUILD_ID` is the short commit,
@@ -86,11 +121,11 @@ fn emit_engine_label() {
     );
 }
 
-/// Embeds the lowercase hex SHA-256 digest of `contracts/serve.ops.schema.json`
+/// Embeds the lowercase hex SHA-256 digest of `packages/shared-contracts/serve.ops.schema.json`
 /// as `WAYLODE_SERVE_CONTRACT_DIGEST` so the sidecar handshake (`manvi serve`)
 /// can detect contract drift locally without any network call or build-dep.
 fn emit_serve_contract_digest() {
-    let rel = "../contracts/serve.ops.schema.json";
+    let rel = "../packages/shared-contracts/serve.ops.schema.json";
     println!("cargo:rerun-if-changed={rel}");
     let bytes = std::fs::read(rel)
         .unwrap_or_else(|error| panic!("cannot read {rel} to compute contract digest: {error}"));

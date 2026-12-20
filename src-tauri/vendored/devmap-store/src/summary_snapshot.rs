@@ -580,6 +580,68 @@ impl GenerationSummarySnapshot {
             .map_err(|err| format!("zstd summary snapshot compress failed: {err}"))
     }
 
+    /// Fast path when file metadata, distinct symbol names, and unattributed
+    /// unresolved call sites are unchanged between `expected_prev_gen` and
+    /// `new_gen`: validates the compressed `DMSS` header, updates the 4-byte
+    /// `generation_id`, and recompresses with a fresh zstd checksum.
+    pub fn patch_snapshot_header_generation(
+        compressed: &[u8],
+        expected_prev_gen: u32,
+        new_gen: u32,
+    ) -> Result<Vec<u8>, String> {
+        let declared = zstd::zstd_safe::get_frame_content_size(compressed)
+            .map_err(|_| "corrupt zstd frame header in summary snapshot".to_string())?
+            .ok_or_else(|| "summary snapshot zstd frame missing content size".to_string())?;
+        let declared = usize::try_from(declared)
+            .map_err(|_| "summary snapshot content size overflows usize".to_string())?;
+        if !(16..=MAX_SUMMARY_SNAPSHOT_BYTES).contains(&declared) {
+            return Err(format!(
+                "summary snapshot content size {declared} is out of valid bounds"
+            ));
+        }
+        let mut decompressor = zstd::bulk::Decompressor::new()
+            .map_err(|err| format!("zstd decompressor init failed: {err}"))?;
+        let mut raw = decompressor
+            .decompress(compressed, declared)
+            .map_err(|err| format!("zstd summary snapshot decompress failed: {err}"))?;
+        if raw.len() != declared || raw.len() < 16 {
+            return Err(format!(
+                "summary snapshot decompressed to {} bytes, expected {declared}",
+                raw.len()
+            ));
+        }
+        if raw[0..4] != SUMMARY_SNAPSHOT_MAGIC {
+            return Err("invalid summary snapshot magic".to_string());
+        }
+        let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if version != SUMMARY_SNAPSHOT_FORMAT_VERSION {
+            return Err(format!("unsupported summary snapshot version {version}"));
+        }
+        let prev_gen = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if prev_gen != expected_prev_gen {
+            return Err(format!(
+                "summary snapshot generation {prev_gen} != expected {expected_prev_gen}"
+            ));
+        }
+        let sites_per_key = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        if sites_per_key as usize != SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+            return Err(format!(
+                "summary snapshot sites_per_key {sites_per_key} != expected {SUMMARY_UNATTRIBUTED_SITES_PER_KEY}"
+            ));
+        }
+
+        raw[8..12].copy_from_slice(&new_gen.to_le_bytes());
+
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
+            .map_err(|err| format!("zstd compressor init failed: {err}"))?;
+        compressor
+            .include_checksum(true)
+            .map_err(|err| format!("zstd checksum enable failed: {err}"))?;
+        compressor
+            .compress(&raw)
+            .map_err(|err| format!("zstd summary snapshot recompress failed: {err}"))
+    }
+
     /// Decode and strictly validate a binary snapshot blob produced by
     /// [`Self::encode_snapshot`].
     pub fn decode_snapshot(compressed: &[u8], expected_generation: u32) -> Result<Self, String> {
@@ -1025,5 +1087,23 @@ mod tests {
         let mut corrupt = blob.clone();
         *corrupt.last_mut().unwrap() ^= 0xFF;
         assert!(GenerationSummarySnapshot::decode_snapshot(&corrupt, 7).is_err());
+
+        // Header-only generation patch matches a fresh encode for generation 8.
+        let patched_blob = GenerationSummarySnapshot::patch_snapshot_header_generation(&blob, 7, 8)
+            .expect("header patch");
+        let rebuilt_gen8 = GenerationSummarySnapshot::build(
+            8,
+            &live_files,
+            ["target_fn", "other_fn"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            &unresolved,
+        )
+        .unwrap()
+        .encode_snapshot()
+        .unwrap();
+        assert_eq!(patched_blob, rebuilt_gen8);
+        assert!(GenerationSummarySnapshot::patch_snapshot_header_generation(&blob, 99, 8).is_err());
     }
 }

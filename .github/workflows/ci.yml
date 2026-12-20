@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
+  DEVMAP_REV: 16e0926224bb537b1d18ffaee1f6bcc63293dc6a
   # The Manvi commit the MANVI gate tests run against (see the manvi steps),
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
@@ -102,6 +102,10 @@ jobs:
       - name: IPC Contract Check
         if: ${{ !cancelled() }}
         run: bun run check:ipc
+
+      - name: Shared Contracts Check
+        if: ${{ !cancelled() }}
+        run: bun run check:contracts
 
       - name: Coverage Type Contract Check
         if: ${{ !cancelled() }}
