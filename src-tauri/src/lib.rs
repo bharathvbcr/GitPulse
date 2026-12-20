@@ -22,6 +22,7 @@ pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
+pub mod cli;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;

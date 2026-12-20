@@ -1,9 +1,9 @@
 //! `waylode daemon --serve-stdio [--repo <path>]` entrypoint.
 
+use crate::daemon::{serve_stdio, DaemonConfig};
+use crate::engine::git_cli::validate_repo;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use waylode_lib::daemon::{serve_stdio, DaemonConfig};
-use waylode_lib::engine::git_cli::validate_repo;
 
 fn validate_startup_repo(raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {

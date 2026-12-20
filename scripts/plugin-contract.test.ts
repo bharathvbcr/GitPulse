@@ -534,7 +534,7 @@ describe("the package's executables are installable", () => {
     }
   });
 
-  it("pins the five [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
+  it("pins the six [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
     // release.yml's verify step requires exactly these names inside each
     // installer (check-release-assets.mjs reads them from this same manifest),
     // so a binary a plugin spawns that is not a [[bin]] would never ship, and a

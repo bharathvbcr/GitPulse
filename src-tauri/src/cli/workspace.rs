@@ -1,13 +1,13 @@
 //! `waylode workspace <pack|unpack|export|import|rebind>` CLI subcommands.
 
-use std::ffi::OsString;
-use std::io::Write;
-use std::path::PathBuf;
-use waylode_lib::workspace::migrate::{
+use crate::workspace::migrate::{
     export_workspace, import_workspace, rebind_workspace, ExportOptions, ImportOptions,
     RebindOptions,
 };
-use waylode_lib::workspace_pack::{pack_workspace, unpack_workspace, PackOptions, UnpackOptions};
+use crate::workspace_pack::{pack_workspace, unpack_workspace, PackOptions, UnpackOptions};
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
 
 pub const WORKSPACE_USAGE: &str = "\
 waylode workspace - Offline portable workspace pack/unpack and archive export, import, and rebinding
@@ -361,7 +361,7 @@ fn resolve_pack_repo(repo: Option<&str>) -> Result<PathBuf, String> {
 fn resolve_profile_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
     match explicit {
         Some(path) => Ok(PathBuf::from(path)),
-        None => waylode_lib::tool_config::default_config_dir()
+        None => crate::tool_config::default_config_dir()
             .ok_or_else(|| "cannot resolve Waylode profile directory".to_owned()),
     }
 }
@@ -372,7 +372,7 @@ fn resolve_repo_root(repo: Option<&str>) -> Result<PathBuf, String> {
     } else {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("failed to read current directory: {e}"))?;
-        waylode_lib::engine::find_git_root(&cwd).ok_or_else(|| {
+        crate::engine::find_git_root(&cwd).ok_or_else(|| {
             "not inside a Git repository; pass `--repo <path>` explicitly".to_string()
         })
     }
@@ -382,7 +382,7 @@ fn resolve_config_dir(override_dir: Option<&str>) -> Result<PathBuf, String> {
     if let Some(raw) = override_dir {
         Ok(PathBuf::from(raw))
     } else {
-        waylode_lib::tool_config::default_config_dir().ok_or_else(|| {
+        crate::tool_config::default_config_dir().ok_or_else(|| {
             "cannot resolve Waylode profile directory; pass `--config-dir <dir>`".to_string()
         })
     }
