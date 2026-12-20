@@ -2275,7 +2275,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. Passing false is refused on protected branches. The check can take as long as the repository's gate (default true)",
         ),
     }
 }
@@ -19310,6 +19310,7 @@ mod deferral_retry_tests {
             .trim()
             .to_string();
 
+        crate::test_support::git_in(repo, &["branch", "scratch/opt-out", &base_oid]);
         crate::test_support::git_in(
             repo,
             &["checkout", "-q", "-b", "lane/mcp-verify", &base_oid],
@@ -19345,8 +19346,8 @@ mod deferral_retry_tests {
             base_oid
         );
 
-        // Explicit verify_in_scratch: false must opt out and land cleanly.
-        let opt_out_res = handle_tool_call(
+        // Explicit verify_in_scratch: false on protected `main` must be rejected.
+        let refused_res = handle_tool_call(
             "waylode_worktree_merge_batch",
             &json!({
                 "repo_path": repo_path,
@@ -19358,10 +19359,35 @@ mod deferral_retry_tests {
                 }],
             }),
         )
-        .expect("explicit opt-out lands");
+        .expect("refusal returns per-lane outcome");
+        assert_eq!(
+            refused_res["outcomes"][0]["status"], "rejected",
+            "explicit verify_in_scratch=false on protected main must be rejected: {refused_res}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // Explicit verify_in_scratch: false on a non-protected branch must opt out and land cleanly.
+        let opt_out_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "scratch/opt-out",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                    "verify_in_scratch": false,
+                }],
+            }),
+        )
+        .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(
             opt_out_res["outcomes"][0]["status"], "landed",
-            "explicit verify_in_scratch=false must land: {opt_out_res}"
+            "explicit verify_in_scratch=false on non-protected branch must land: {opt_out_res}"
         );
     }
 

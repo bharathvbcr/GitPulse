@@ -307,12 +307,14 @@ fn find_go_modules(repo_root: &Path) -> Vec<Option<String>> {
 }
 
 /// Optional `[land_queue]` section in `.waylode/ci.toml` controlling how
-/// scratch verification treats narrowed (`"passed-affected"`) verdicts.
+/// scratch verification treats narrowed (`"passed-affected"`) verdicts and
+/// which target branches require scratch verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarativeLandQueueConfig {
     pub scratch_verification_policy: Option<crate::engine::land_queue::ScratchVerificationPolicy>,
     pub target_branch_policies:
         std::collections::BTreeMap<String, crate::engine::land_queue::ScratchVerificationPolicy>,
+    pub protected_branches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -757,6 +759,19 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                     .get_or_insert_with(DeclarativeLandQueueConfig::default);
                 if key == "scratch_verification_policy" {
                     lq.scratch_verification_policy = Some(parse_policy_value(val, line_no)?);
+                } else if key == "protected_branches" {
+                    let branches = parse_toml_string_array(val)?;
+                    for branch in branches {
+                        let trimmed = branch.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!(
+                                "Empty branch name in [land_queue].protected_branches on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into());
+                        }
+                        lq.protected_branches.push(trimmed.to_string());
+                    }
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -3892,6 +3907,7 @@ nextest = true
 
 [land_queue]
 scratch_verification_policy = "accept_narrowed"
+protected_branches = ["release/*", "qa"]
 target_branch_policies.staging = "promote_to_full_suite"
 
 [land_queue.target_branch_policies]
@@ -3911,6 +3927,7 @@ args = ["check"]
             lq.scratch_verification_policy,
             Some(ScratchVerificationPolicy::AcceptNarrowed)
         );
+        assert_eq!(lq.protected_branches, vec!["release/*", "qa"]);
         assert_eq!(
             lq.target_branch_policies.get("main"),
             Some(&ScratchVerificationPolicy::RequireFullSuite)
@@ -3929,6 +3946,7 @@ args = ["check"]
         for bad_toml in [
             "[land_queue]\nscratch_verification_policy = \"allow_all\"\n",
             "[land_queue]\nscratch_verification_policy = \"\"\n",
+            "[land_queue]\nprotected_branches = [\"\"]\n",
             "[land_queue]\nunknown_opt = \"accept_narrowed\"\n",
             "[land_queue.target_branch_policies]\nmain = \"full_suite\"\n",
             "[land_queue.branches]\n\"\" = \"require_full_suite\"\n",
