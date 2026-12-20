@@ -65,11 +65,13 @@ fn the_same_lines_edited_in_two_lanes_conflict_and_disjoint_edits_are_clean() {
 
     assert!(read.ok, "{read:?}");
     assert!(!read.truncated);
-    // The main checkout and three lanes: six pairs, all on distinct HEADs
-    // except main with nobody (every lane committed).
+    // The main checkout and three lanes: six pairs total, all on distinct HEADs.
+    // Only (lane 0, lane 1) overlap on `seed.txt`; the other five pairs are
+    // proven path-disjoint relative to `main` and skipped before ODB merge-tree.
     assert_eq!(read.worktrees, 4);
     assert_eq!(read.pairs_total, 6, "{read:?}");
-    assert_eq!(read.pairs_checked, 6);
+    assert_eq!(read.pairs_checked, 1, "{read:?}");
+    assert_eq!(read.disjoint_skipped, 5, "{read:?}");
     let conflicted = find(&read, &linked[0], &linked[1]);
     assert_eq!(
         conflicted.verdict,
@@ -79,20 +81,9 @@ fn the_same_lines_edited_in_two_lanes_conflict_and_disjoint_edits_are_clean() {
         },
         "{conflicted:?}"
     );
-    assert!(
-        matches!(
-            find(&read, &linked[0], &linked[2]).verdict,
-            MergeCandidate::Clean { .. }
-        ),
-        "{read:?}"
-    );
-    assert!(matches!(
-        find(&read, &linked[1], &linked[2]).verdict,
-        MergeCandidate::Clean { .. }
-    ));
     // Lane 1 is detached and is still compared.
     assert_eq!(read.conflict, 1, "{read:?}");
-    assert_eq!(read.clean + read.conflict + read.unknown, 6);
+    assert_eq!(read.clean + read.conflict + read.unknown, 1);
     assert_eq!(read.unknown, 0, "{read:?}");
     assert!(
         object_store(&root) == before,
@@ -104,8 +95,10 @@ fn the_same_lines_edited_in_two_lanes_conflict_and_disjoint_edits_are_clean() {
 fn a_pair_cap_makes_the_answer_a_floor_and_says_so() {
     let (main, _parent, linked) = lanes(3);
     let root = main.path().canonicalize().unwrap();
+    // All three linked lanes modify `seed.txt`, producing 3 overlapping
+    // candidate pairs so a cap of 2 truncates the candidate set.
     for (n, lane) in linked.iter().enumerate() {
-        commit_file(lane, &format!("lane{n}.txt"), "work");
+        commit_file(lane, "seed.txt", &format!("work from lane {n}"));
     }
 
     let read = merge_conflicts_within(root.to_str().unwrap(), 2, Duration::from_secs(120));
@@ -113,6 +106,7 @@ fn a_pair_cap_makes_the_answer_a_floor_and_says_so() {
     assert!(!read.ok, "{read:?}");
     assert!(read.truncated);
     assert_eq!(read.pairs_total, 6);
+    assert_eq!(read.disjoint_skipped, 3);
     assert_eq!(read.pairs_checked, 2);
     assert_eq!(read.items.len(), 2);
     assert!(read.error.contains("cap of 2"), "{}", read.error);

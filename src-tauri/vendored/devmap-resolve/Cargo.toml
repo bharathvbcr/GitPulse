@@ -44,3 +44,8 @@ parse = ["devmap-extract/parse"]
 # than failing the build; `every_test_target_declares_its_grammar_need` reads
 # those lines.
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"

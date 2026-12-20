@@ -10,6 +10,7 @@ pub mod effective;
 pub mod egress_bridge;
 pub mod egress_proxy;
 pub mod git_boundary;
+pub mod git_signing_broker;
 pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
@@ -31,7 +32,9 @@ pub use egress_proxy::{
 pub use egress_proxy::{start_egress_proxy_unix_with_audit, EgressProxyUnixHandle};
 pub use git_boundary::{
     default_container_lane_root, fetch_lane_back_to_host, prepare_isolated_shallow_clone,
-    validate_container_mounts, verify_lane_clone_clean, CloneCleanReport, IsolatedGitLane,
+    read_host_git_identity, resign_and_push_lane_on_host, validate_container_mounts,
+    verify_lane_clone_clean, CloneCleanReport, HostResignPushRequest, HostResignPushResult,
+    IsolatedGitLane,
 };
 pub use os_sandbox::{sanitized_os_sandbox_env, wrap_command, OsSandboxCommand};
 pub use policy::{

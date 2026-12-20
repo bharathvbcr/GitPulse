@@ -45,7 +45,7 @@ describe("compare selection", () => {
     const state = get(store);
     expect(calls.at(-1)).toEqual({
       cmd: "cmd_get_compare_diff",
-      args: { repoPath: "/r/compare", from: "base1", to: "target1", filePath: null },
+      args: { repoPath: "/r/compare", from: "base1", to: "target1", filePath: null, ignoreWhitespace: false },
     });
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCommitId).toBe("target1");

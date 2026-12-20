@@ -1,16 +1,16 @@
 //! `waylode status [--repo <path>] [--json]` implementation.
 
+use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 use serde::Serialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use waylode_lib::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 
 #[derive(Debug, Serialize)]
 pub struct RepoStatusSummary {
     pub path: String,
-    pub codeintel: waylode_lib::codeintel::CodeintelStatus,
-    pub manvi_grants: waylode_lib::grants::GrantView,
-    pub capability_grants: Vec<waylode_lib::grants::CapabilityGrant>,
+    pub codeintel: crate::codeintel::CodeintelStatus,
+    pub manvi_grants: crate::grants::GrantView,
+    pub capability_grants: Vec<crate::grants::CapabilityGrant>,
 }
 
 #[derive(Debug, Serialize)]
@@ -18,8 +18,8 @@ pub struct WaylodeStatusReport {
     pub ok: bool,
     pub version: &'static str,
     pub sandbox: SandboxSupport,
-    pub harness: waylode_lib::harness::HarnessStatus,
-    pub mcp: waylode_lib::insights::McpInfo,
+    pub harness: crate::harness::HarnessStatus,
+    pub mcp: crate::insights::McpInfo,
     pub repo: Option<RepoStatusSummary>,
     pub error: Option<String>,
 }
@@ -39,14 +39,14 @@ fn absolutize(raw: &str) -> Result<PathBuf, String> {
 
 pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
     let sandbox = probe_sandbox_support();
-    let harness = waylode_lib::harness::HarnessStatus::probe();
-    let mcp = waylode_lib::insights::mcp_info();
+    let harness = crate::harness::HarnessStatus::probe();
+    let mcp = crate::insights::mcp_info();
 
     let resolved_repo = match repo_arg {
         Some(raw) => match absolutize(raw) {
             Ok(abs) => {
                 let s = abs.to_string_lossy().into_owned();
-                match waylode_lib::engine::git_cli::validate_repo_path(&s) {
+                match crate::engine::git_cli::validate_repo_path(&s) {
                     Ok(canon) => Ok(Some(canon)),
                     Err(e) => Err(e),
                 }
@@ -57,7 +57,7 @@ pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
             let cwd = std::env::current_dir().ok();
             let found = cwd
                 .as_deref()
-                .and_then(waylode_lib::engine::find_git_root)
+                .and_then(crate::engine::find_git_root)
                 .and_then(|p| p.canonicalize().ok());
             Ok(found)
         }
@@ -66,10 +66,10 @@ pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
     match resolved_repo {
         Ok(Some(canon_repo)) => {
             let repo_str = canon_repo.to_string_lossy().into_owned();
-            let codeintel = waylode_lib::codeintel::status(&repo_str);
-            let manvi_grants = waylode_lib::grants::view(&repo_str);
+            let codeintel = crate::codeintel::status(&repo_str);
+            let manvi_grants = crate::grants::view(&repo_str);
             let capability_grants =
-                waylode_lib::grants::list_active_grants(&repo_str).unwrap_or_default();
+                crate::grants::list_active_grants(&repo_str).unwrap_or_default();
             WaylodeStatusReport {
                 ok: true,
                 version: env!("CARGO_PKG_VERSION"),
@@ -180,7 +180,7 @@ pub fn run(repo_arg: Option<&str>, json: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waylode_lib::procguard::LockedSpawn;
+    use crate::procguard::LockedSpawn;
 
     #[test]
     fn status_report_for_git_repo_serializes_cleanly() {

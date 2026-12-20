@@ -764,6 +764,8 @@ pub(crate) fn build_container_spawn_spec(
         egress_proxy_addr: None,
         egress_proxy_bridge_socket: None,
         degraded_reason: None,
+        scoped_git_signing: policy.scoped_git_signing,
+        signing_broker_endpoint: None,
     }
 }
 

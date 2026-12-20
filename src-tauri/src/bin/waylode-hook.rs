@@ -53,6 +53,17 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // Thin Git signing helper (`waylode-hook git-sign ...`) invoked by Git via
+    // `gpg.ssh.program` or `gpg.program` inside opt-in sandboxed lanes.
+    {
+        let mut raw_args = std::env::args().skip(1);
+        if raw_args.next().as_deref() == Some("git-sign") {
+            let helper_args: Vec<String> = raw_args.collect();
+            let code =
+                waylode_lib::isolation::git_signing_broker::run_git_sign_helper(&helper_args);
+            std::process::exit(code);
+        }
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();
@@ -177,6 +188,14 @@ fn decide() -> i32 {
 
     if subcommand == "term" {
         return run_term_cli(&args[1..]);
+    }
+
+    if subcommand == "plugin" {
+        return run_plugin_cli(&args[1..]);
+    }
+
+    if subcommand == "install" {
+        return run_install_cli(&args[1..]);
     }
 
     if !SUBCOMMANDS.contains(&subcommand.as_str()) {
@@ -1202,7 +1221,7 @@ fn dispatch_term_call(
     #[cfg(target_os = "macos")]
     {
         static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = waylode_lib::tool_config::default_config_dir()
+        let profile = waylode_lib::path_layout::runtime_dir()
             .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
         let owner = waylode_lib::desktop::instance::reach_owner(
             &profile,
@@ -1284,6 +1303,151 @@ fn run_term_cli(args: &[String]) -> i32 {
             emit_stderr(format!("waylode-hook term: {error}\n"));
             1
         }
+    }
+}
+
+fn plugin_cli_usage() -> &'static str {
+    "waylode-hook plugin: manage offline cross-agent Waylode plugin bundles.\n\n\
+     Usage:\n\
+       waylode-hook plugin <install|status|uninstall> [options]\n\n\
+     Options:\n\
+       --agents <list>              Comma-separated targets: all, claude, codex, cursor, antigravity (default: all)\n\
+       --all-agents                 Shorthand for --agents all\n\
+       --claude-config-dir <path>   Target a specific CLAUDE_CONFIG_DIR profile (repeatable)\n\
+       --all-claude-profiles        Discover and target all Claude Code profiles under HOME\n\
+       --dry-run                    Print the plan without modifying files or agent registries\n\
+       --json                       Emit the outcome as JSON on stdout\n\
+       -h, --help                   Show this help text\n"
+}
+
+fn parse_plugin_cli(
+    args: &[String],
+) -> Result<Option<waylode_lib::plugin_bundle::PluginOptions>, String> {
+    use std::path::PathBuf;
+    use waylode_lib::plugin_bundle::{PluginOperation, PluginOptions, PluginTarget};
+
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    if HELP_FLAGS.contains(&first) {
+        return Ok(None);
+    }
+    let operation = match first {
+        "install" => PluginOperation::Install,
+        "status" => PluginOperation::Status,
+        "uninstall" => PluginOperation::Uninstall,
+        other => {
+            return Err(format!(
+                "unknown plugin subcommand `{other}`; expected install, status, or uninstall"
+            ));
+        }
+    };
+
+    let mut opts = PluginOptions {
+        operation,
+        ..Default::default()
+    };
+    let mut iter = args[1..].iter();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (raw.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(None),
+            "--all-agents" => {
+                if inline.is_some() {
+                    return Err("--all-agents takes no value".into());
+                }
+                opts.agents = PluginTarget::ALL.to_vec();
+            }
+            "--agents" => {
+                let value = match inline {
+                    Some(v) => v.to_string(),
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| "--agents requires a value".to_string())?,
+                };
+                opts.agents = PluginTarget::parse_list(&value)?;
+            }
+            "--claude-config-dir" => {
+                let value = match inline {
+                    Some(v) => v.to_string(),
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| "--claude-config-dir requires a path".to_string())?,
+                };
+                let path = PathBuf::from(&value);
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "--claude-config-dir must be an absolute path: {value}"
+                    ));
+                }
+                opts.claude_config_dirs.push(path);
+            }
+            "--all-claude-profiles" => {
+                if inline.is_some() {
+                    return Err("--all-claude-profiles takes no value".into());
+                }
+                opts.all_claude_profiles = true;
+            }
+            "--dry-run" => {
+                if inline.is_some() {
+                    return Err("--dry-run takes no value".into());
+                }
+                opts.dry_run = true;
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json takes no value".into());
+                }
+                opts.json = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown option `{other}` for `waylode-hook plugin`"
+                ));
+            }
+        }
+    }
+    Ok(Some(opts))
+}
+
+fn run_plugin_cli(args: &[String]) -> i32 {
+    let opts = match parse_plugin_cli(args) {
+        Ok(Some(opts)) => opts,
+        Ok(None) => {
+            emit(plugin_cli_usage().to_string());
+            return 0;
+        }
+        Err(err) => {
+            emit_stderr(format!("waylode-hook plugin: {err}\n"));
+            return 2;
+        }
+    };
+    let outcome = waylode_lib::plugin_bundle::run_for_this_host(&opts);
+    if opts.json {
+        match serde_json::to_string_pretty(&outcome) {
+            Ok(mut text) => {
+                text.push('\n');
+                emit(text);
+            }
+            Err(err) => {
+                emit_stderr(format!(
+                    "waylode-hook plugin: could not serialize JSON: {err}\n"
+                ));
+                return 1;
+            }
+        }
+    } else {
+        emit(waylode_lib::plugin_bundle::format_outcome_text(&outcome));
+    }
+    if outcome.all_ok() {
+        0
+    } else {
+        1
     }
 }
 
@@ -1682,5 +1846,870 @@ mod tests {
             strip_host_agy_flag(&vec_args(&["peer-inbox"])),
             (false, vec_args(&["peer-inbox"]))
         );
+    }
+
+    #[test]
+    fn parse_plugin_cli_supports_all_flags() {
+        use waylode_lib::plugin_bundle::{PluginOperation, PluginTarget};
+
+        let opts = parse_plugin_cli(&vec_args(&[
+            "install",
+            "--all-agents",
+            "--all-claude-profiles",
+            "--dry-run",
+            "--json",
+        ]))
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(opts.operation, PluginOperation::Install);
+        assert_eq!(opts.agents, PluginTarget::ALL.to_vec());
+        assert!(opts.all_claude_profiles);
+        assert!(opts.dry_run);
+        assert!(opts.json);
+
+        let scoped = parse_plugin_cli(&vec_args(&[
+            "uninstall",
+            "--agents",
+            "claude,cursor",
+            "--claude-config-dir",
+            "/tmp/claude-work",
+        ]))
+        .unwrap()
+        .expect("parsed");
+        assert_eq!(scoped.operation, PluginOperation::Uninstall);
+        assert_eq!(
+            scoped.agents,
+            vec![PluginTarget::Claude, PluginTarget::Cursor]
+        );
+        assert_eq!(
+            scoped.claude_config_dirs,
+            vec![std::path::PathBuf::from("/tmp/claude-work")]
+        );
+
+        let help = parse_plugin_cli(&vec_args(&["--help"])).unwrap();
+        assert!(help.is_none());
+
+        assert!(parse_plugin_cli(&vec_args(&["install", "--agents", "bogus"])).is_err());
+        assert!(parse_plugin_cli(&vec_args(&[
+            "install",
+            "--claude-config-dir",
+            "relative/dir"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn parse_install_cli_defaults_and_flags() {
+        use waylode_lib::agent_connect::CommandMode;
+        let defaults = parse_install_cli(&[]).unwrap();
+        assert!(defaults.install_hooks);
+        assert!(!defaults.install_mcp);
+        assert_eq!(defaults.scope, InstallScope::User);
+        assert_eq!(defaults.command_mode, CommandMode::Portable);
+        assert!(!defaults.allow_missing_path);
+        assert!(!defaults.all_claude_profiles);
+        assert!(!defaults.dry_run);
+        assert!(!defaults.uninstall);
+        assert!(defaults.agents.is_empty());
+
+        let combined = parse_install_cli(&vec_args(&[
+            "--with-mcp",
+            "--agents",
+            "claude,codex",
+            "--path-mode",
+            "absolute",
+            "--allow-missing-path",
+            "--claude-config-dir",
+            "/tmp/claude-a",
+            "--claude-config-dir",
+            "/tmp/claude-b",
+            "--all-claude-profiles",
+            "--dry-run",
+        ]))
+        .unwrap();
+        assert!(combined.install_hooks);
+        assert!(combined.install_mcp);
+        assert_eq!(combined.agents, vec!["claude", "codex"]);
+        assert_eq!(combined.command_mode, CommandMode::Absolute);
+        assert!(combined.allow_missing_path);
+        assert_eq!(
+            combined.claude_config_dirs,
+            vec!["/tmp/claude-a", "/tmp/claude-b"]
+        );
+        assert!(combined.all_claude_profiles);
+        assert!(combined.dry_run);
+
+        let mcp_only = parse_install_cli(&vec_args(&["--mcp-only"])).unwrap();
+        assert!(!mcp_only.install_hooks);
+        assert!(mcp_only.install_mcp);
+
+        let project = parse_install_cli(&vec_args(&[
+            "--scope",
+            "project",
+            "--path-mode",
+            "absolute",
+        ]))
+        .unwrap();
+        assert_eq!(project.scope, InstallScope::Project);
+        assert_eq!(project.effective_command_mode(), CommandMode::Portable);
+
+        assert!(parse_install_cli(&vec_args(&["--mcp-only", "--hooks-only"])).is_err());
+        assert!(parse_install_cli(&vec_args(&["--agents", "bogus"])).is_err());
+        assert!(parse_install_cli(&vec_args(&["--path-mode", "relative"])).is_err());
+        assert!(parse_install_cli(&vec_args(&["--scope", "global"])).is_err());
+    }
+
+    #[test]
+    fn install_project_scope_writes_bare_waylode_hook_commands_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        let mut args = parse_install_cli(&vec_args(&["--scope", "project"])).unwrap();
+        args.project_dir = Some(dir.path().to_path_buf());
+        let code = execute_install_cli(&args, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+
+        let settings_path = dir.path().join(".claude/settings.json");
+        let raw = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(
+            !raw.contains("/Users/") && !raw.contains("/home/") && !raw.contains("/tmp/"),
+            "project settings must not contain host paths:\n{raw}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let hooks = parsed["hooks"].as_object().unwrap();
+        assert!(!hooks.is_empty());
+        for (event, groups) in hooks {
+            for group in groups.as_array().unwrap() {
+                for handler in group["hooks"].as_array().unwrap() {
+                    let cmd = handler["command"].as_str().unwrap();
+                    assert!(
+                        cmd.starts_with("waylode-hook "),
+                        "{event} must use bare waylode-hook: {cmd}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_connect_path_probe_multi_profile_and_uninstall_contract() {
+        use std::cell::RefCell;
+        use std::ffi::OsStr;
+        use waylode_lib::agent_connect::{
+            apply, apply_uninstall, build_plan, probe_local_bin_path, CliRun, CliRunner,
+            CommandMode, ConnectActionState, ConnectEnv, PathProbeStatus, BARE_MCP_COMMAND,
+        };
+        use waylode_lib::workbench::claude_hook::{
+            merge_settings_hooks_in_file, radar_settings_hooks_for,
+            remove_waylode_hooks_from_settings,
+        };
+
+        struct RecordingRunner {
+            adds: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
+            removes: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
+            registered_cmd: RefCell<Option<String>>,
+        }
+        impl CliRunner for RecordingRunner {
+            fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+                self.run_with_env(program, args, &[])
+            }
+            fn run_with_env(
+                &self,
+                program: &str,
+                args: &[String],
+                env_overrides: &[(&str, &OsStr)],
+            ) -> Result<CliRun, String> {
+                let envs: Vec<(String, String)> = env_overrides
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), v.to_string_lossy().into_owned()))
+                    .collect();
+                if args.first().map(String::as_str) == Some("plugin") {
+                    return Ok(CliRun {
+                        success: true,
+                        output: "[]".into(),
+                    });
+                }
+                if args.get(1).map(String::as_str) == Some("list") {
+                    return Ok(CliRun {
+                        success: true,
+                        output: "NAME  TYPE  STATUS  COMMAND/URL\n".into(),
+                    });
+                }
+                if args.get(1).map(String::as_str) == Some("get") {
+                    if args.get(2).map(String::as_str) == Some("waylode") {
+                        if let Some(cmd) = self.registered_cmd.borrow().clone() {
+                            return Ok(CliRun {
+                                success: true,
+                                output: format!(
+                                    "waylode:\n  Scope: User config\n  Command: {cmd}\n"
+                                ),
+                            });
+                        }
+                    }
+                    return Ok(CliRun {
+                        success: false,
+                        output: "No MCP server named \"waylode\"".into(),
+                    });
+                }
+                if args.get(1).map(String::as_str) == Some("remove") {
+                    self.removes
+                        .borrow_mut()
+                        .push((program.into(), args.to_vec(), envs));
+                    *self.registered_cmd.borrow_mut() = None;
+                    return Ok(CliRun {
+                        success: true,
+                        output: String::new(),
+                    });
+                }
+                if args.get(1).map(String::as_str) == Some("add") {
+                    self.adds
+                        .borrow_mut()
+                        .push((program.into(), args.to_vec(), envs));
+                    *self.registered_cmd.borrow_mut() = args.last().cloned();
+                    return Ok(CliRun {
+                        success: true,
+                        output: String::new(),
+                    });
+                }
+                Ok(CliRun {
+                    success: true,
+                    output: String::new(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        let prof_a = home.join(".claude-work");
+        let prof_b = home.join(".claude-alt");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&prof_a).unwrap();
+        std::fs::create_dir_all(&prof_b).unwrap();
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(
+            home.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"foreign":{"command":"/usr/local/bin/other"}}}"#,
+        )
+        .unwrap();
+        let mcp = bundle.join("waylode-mcp");
+        let hook = bundle.join("waylode-hook");
+        std::fs::write(&mcp, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&hook, b"#!/bin/sh\n").unwrap();
+
+        // 1. PATH probe: Missing & Shadowed
+        let missing_probe = probe_local_bin_path(
+            &home,
+            Some(OsStr::new("/usr/bin:/bin")),
+            &home.join(".cargo/bin"),
+            Some(&mcp),
+            Some(&hook),
+        );
+        assert_eq!(missing_probe.status, PathProbeStatus::Missing);
+        assert!(!missing_probe.remediation_commands.is_empty());
+
+        let shadow_dir = dir.path().join("shadow");
+        std::fs::create_dir_all(&shadow_dir).unwrap();
+        std::fs::write(shadow_dir.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        let shadow_path =
+            std::env::join_paths([shadow_dir.as_path(), &home.join(".local/bin")]).unwrap();
+        let shadow_probe = probe_local_bin_path(
+            &home,
+            Some(&shadow_path),
+            &home.join(".cargo/bin"),
+            Some(&mcp),
+            Some(&hook),
+        );
+        assert_eq!(shadow_probe.status, PathProbeStatus::Shadowed);
+
+        // 2. Multi-profile CLAUDE_CONFIG_DIR + legacy absolute migration to bare `waylode-mcp`
+        let runner = RecordingRunner {
+            adds: RefCell::new(Vec::new()),
+            removes: RefCell::new(Vec::new()),
+            registered_cmd: RefCell::new(Some(mcp.to_string_lossy().into_owned())),
+        };
+        let find_claude = |name: &str| (name == "claude").then(|| "/fake/bin/claude".to_string());
+        let env = ConnectEnv {
+            home: home.clone(),
+            antigravity_home: None,
+            cargo_bin: home.join(".cargo/bin"),
+            mcp: Ok(mcp.clone()),
+            hook: Ok(hook.clone()),
+            find_tool: &find_claude,
+            runner: &runner,
+            command_mode: CommandMode::Portable,
+            path_env: Some(home.join(".local/bin").into_os_string()),
+            allow_missing_path: false,
+            agents_filter: None,
+            claude_profiles: vec![Some(prof_a.clone()), Some(prof_b.clone())],
+        };
+        let plan = build_plan(&env);
+        assert_eq!(
+            plan.actions
+                .iter()
+                .find(|a| a.id == format!("register:claude:{}", prof_a.display()))
+                .unwrap()
+                .state,
+            ConnectActionState::Todo
+        );
+        let outcome = apply(&env);
+        assert!(
+            outcome.results.iter().all(|r| r.ok),
+            "{:?}",
+            outcome.results
+        );
+        assert_eq!(runner.removes.borrow().len(), 1);
+        assert_eq!(runner.adds.borrow().len(), 2);
+        for (_, args, envs) in runner.adds.borrow().iter() {
+            assert_eq!(args.last().map(String::as_str), Some(BARE_MCP_COMMAND));
+            assert!(envs.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
+        }
+
+        // 3. Claude settings.json hook merge preserves foreign hooks and uninstall removes only Waylode hooks
+        let settings_path = prof_a.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"/usr/local/bin/my-linter"}]}]}}"#,
+        )
+        .unwrap();
+        let hooks = radar_settings_hooks_for(&hook, false, CommandMode::Portable).unwrap();
+        let merged = merge_settings_hooks_in_file(&settings_path, &hooks, false).unwrap();
+        assert!(merged.changed);
+        let after = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(after.contains("/usr/local/bin/my-linter"));
+        assert!(after.contains("waylode-hook command-gate"));
+        let removed = remove_waylode_hooks_from_settings(&settings_path, false).unwrap();
+        assert!(removed.changed && removed.removed > 0);
+        let after_rm = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(after_rm.contains("/usr/local/bin/my-linter"));
+        assert!(!after_rm.contains("waylode-hook"));
+
+        // 4. Symmetric MCP uninstall preserves foreign Cursor server
+        let u_out = apply_uninstall(&env);
+        assert!(u_out.results.iter().all(|r| r.ok), "{:?}", u_out.results);
+        let cursor_after = std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
+        assert!(cursor_after.contains("foreign"));
+        assert!(!cursor_after.contains("waylode"));
+    }
+}
+
+const INSTALL_USAGE: &str = "\
+Usage: waylode-hook install [options]
+
+Headless Waylode bootstrap for Claude Code hooks, ~/.local/bin symlinks, and
+MCP registration across Claude Code, Codex, Cursor, and Antigravity.
+
+Mode options:
+  --hooks-only                Install Claude Code hooks only (default)
+  --with-mcp                  Install hooks, ~/.local/bin symlinks, and MCP registrations
+  --mcp-only                  Install ~/.local/bin symlinks and MCP registrations only
+  --uninstall                 Remove Waylode hooks (and MCP/symlinks when paired with --with-mcp or --mcp-only)
+
+Scope & command mode options:
+  --scope <user|project>      Target user profile(s) (default) or ./.claude/settings.json
+  --path-mode <portable|absolute>
+                              Emit bare PATH commands (default) or absolute binary paths.
+                              Project scope always emits portable bare commands.
+  --allow-missing-path        Allow portable bare commands even when ~/.local/bin is not on PATH
+
+Target selection:
+  --agents <list>             all (default) or comma-separated/repeatable subset of:
+                              claude, codex, cursor, antigravity
+  --claude-config-dir <path>  Target a specific Claude Code profile directory (repeatable)
+  --all-claude-profiles       Target every discovered Claude Code profile (~/.claude + ~/.claude-*)
+
+Inspection:
+  --dry-run                   Print the full plan without modifying any files or registries
+  -h, --help                  Show this help text
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallScope {
+    User,
+    Project,
+}
+
+#[derive(Debug, Clone)]
+struct InstallCliArgs {
+    install_hooks: bool,
+    install_mcp: bool,
+    scope: InstallScope,
+    command_mode: waylode_lib::agent_connect::CommandMode,
+    allow_missing_path: bool,
+    agents: Vec<String>,
+    claude_config_dirs: Vec<String>,
+    all_claude_profiles: bool,
+    dry_run: bool,
+    uninstall: bool,
+    show_help: bool,
+    project_dir: Option<std::path::PathBuf>,
+}
+
+impl InstallCliArgs {
+    fn effective_command_mode(&self) -> waylode_lib::agent_connect::CommandMode {
+        match self.scope {
+            InstallScope::Project => waylode_lib::agent_connect::CommandMode::Portable,
+            InstallScope::User => self.command_mode,
+        }
+    }
+
+    fn connect_options(&self) -> waylode_lib::agent_connect::ConnectOptions {
+        waylode_lib::agent_connect::ConnectOptions {
+            command_mode: self.effective_command_mode(),
+            allow_missing_path: self.allow_missing_path,
+            agents: (!self.agents.is_empty()).then(|| self.agents.clone()),
+            claude_config_dirs: (!self.claude_config_dirs.is_empty())
+                .then(|| self.claude_config_dirs.clone()),
+            all_claude_profiles: self.all_claude_profiles,
+        }
+    }
+}
+
+fn parse_install_cli(args: &[String]) -> Result<InstallCliArgs, String> {
+    let mut with_mcp = false;
+    let mut mcp_only = false;
+    let mut hooks_only = false;
+    let mut scope = InstallScope::User;
+    let mut command_mode = waylode_lib::agent_connect::CommandMode::Portable;
+    let mut allow_missing_path = false;
+    let mut agents: Vec<String> = Vec::new();
+    let mut claude_config_dirs: Vec<String> = Vec::new();
+    let mut all_claude_profiles = false;
+    let mut dry_run = false;
+    let mut uninstall = false;
+    let mut show_help = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_value = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => show_help = true,
+            "--with-mcp" => with_mcp = true,
+            "--mcp-only" => mcp_only = true,
+            "--hooks-only" => hooks_only = true,
+            "--allow-missing-path" => allow_missing_path = true,
+            "--all-claude-profiles" => all_claude_profiles = true,
+            "--dry-run" => dry_run = true,
+            "--uninstall" => uninstall = true,
+            "--scope" => {
+                let val = next_value(&mut i, "--scope")?;
+                scope = match val.as_str() {
+                    "user" => InstallScope::User,
+                    "project" => InstallScope::Project,
+                    other => {
+                        return Err(format!(
+                            "invalid --scope `{other}` (expected `user` or `project`)"
+                        ));
+                    }
+                };
+            }
+            "--path-mode" => {
+                let val = next_value(&mut i, "--path-mode")?;
+                command_mode = match val.as_str() {
+                    "portable" => waylode_lib::agent_connect::CommandMode::Portable,
+                    "absolute" => waylode_lib::agent_connect::CommandMode::Absolute,
+                    other => {
+                        return Err(format!(
+                            "invalid --path-mode `{other}` (expected `portable` or `absolute`)"
+                        ));
+                    }
+                };
+            }
+            "--agents" => {
+                let val = next_value(&mut i, "--agents")?;
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        agents.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "--claude-config-dir" => {
+                let val = next_value(&mut i, "--claude-config-dir")?;
+                if val.trim().is_empty() {
+                    return Err("--claude-config-dir cannot be empty".into());
+                }
+                claude_config_dirs.push(val);
+            }
+            other => {
+                return Err(format!(
+                    "unknown option `{other}` (run `waylode-hook install --help`)"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    if mcp_only && hooks_only {
+        return Err("cannot combine --mcp-only and --hooks-only".into());
+    }
+    if mcp_only && with_mcp {
+        return Err("cannot combine --mcp-only and --with-mcp".into());
+    }
+    if hooks_only && with_mcp {
+        return Err("cannot combine --hooks-only and --with-mcp".into());
+    }
+    if !agents.is_empty() {
+        waylode_lib::agent_connect::parse_agents_filter(&agents)?;
+    }
+
+    let (install_hooks, install_mcp) = if mcp_only {
+        (false, true)
+    } else if with_mcp {
+        (true, true)
+    } else {
+        (true, false)
+    };
+
+    Ok(InstallCliArgs {
+        install_hooks,
+        install_mcp,
+        scope,
+        command_mode,
+        allow_missing_path,
+        agents,
+        claude_config_dirs,
+        all_claude_profiles,
+        dry_run,
+        uninstall,
+        show_help,
+        project_dir: None,
+    })
+}
+
+fn run_install_cli(args: &[String]) -> i32 {
+    let parsed = match parse_install_cli(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            emit_stderr(format!("waylode-hook install: {err}\n"));
+            return 2;
+        }
+    };
+    if parsed.show_help {
+        emit(INSTALL_USAGE.to_owned());
+        return 0;
+    }
+    let mut out = String::new();
+    let mut err = String::new();
+    let code = execute_install_cli(&parsed, &mut out, &mut err);
+    if !out.is_empty() {
+        emit(out);
+    }
+    if !err.is_empty() {
+        emit_stderr(err);
+    }
+    code
+}
+
+fn format_plan_lines(out: &mut String, plan: &waylode_lib::agent_connect::ConnectPlan) {
+    use std::fmt::Write;
+    if let Some(probe) = &plan.path_probe {
+        let status = match probe.status {
+            waylode_lib::agent_connect::PathProbeStatus::Ok => "ok",
+            waylode_lib::agent_connect::PathProbeStatus::Missing => "missing",
+            waylode_lib::agent_connect::PathProbeStatus::Shadowed => "shadowed",
+        };
+        let _ = writeln!(out, "PATH probe ({status}): {}", probe.detail);
+        for cmd in &probe.remediation_commands {
+            let _ = writeln!(out, "  hint: {cmd}");
+        }
+    }
+    if !plan.available && !plan.reason.is_empty() {
+        let _ = writeln!(out, "Unavailable: {}", plan.reason);
+        return;
+    }
+    for action in &plan.actions {
+        let tag = match action.state {
+            waylode_lib::agent_connect::ConnectActionState::Todo => "TODO",
+            waylode_lib::agent_connect::ConnectActionState::Done => "DONE",
+            waylode_lib::agent_connect::ConnectActionState::Blocked => "BLOCKED",
+        };
+        let _ = writeln!(
+            out,
+            "  [{tag}] {} ({}): {}",
+            action.id, action.target, action.detail
+        );
+        for cmd in &action.commands {
+            let _ = writeln!(out, "        run: {cmd}");
+        }
+    }
+}
+
+fn execute_install_cli(args: &InstallCliArgs, out: &mut String, err: &mut String) -> i32 {
+    use std::fmt::Write;
+    use waylode_lib::agent_connect::{
+        apply_for_this_app_with_options, apply_uninstall_for_this_app_with_options, link_local_bin,
+        plan_for_this_app_with_options, plan_uninstall_for_this_app_with_options,
+        probe_local_bin_path, resolve_claude_profiles, unlink_local_bin, CommandMode,
+        ConnectActionState, PathProbeStatus,
+    };
+    use waylode_lib::workbench::claude_hook::{
+        claude_settings_path, merge_settings_hooks_in_file, project_claude_settings_path,
+        radar_settings_hooks_for, remove_waylode_hooks_from_settings,
+    };
+
+    let mut had_error = false;
+    let effective_mode = args.effective_command_mode();
+    let options = args.connect_options();
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let hook_binary = std::env::var_os("WAYLODE_HOOK_PATH")
+        .or_else(|| std::env::var_os("GITPULSE_HOOK_PATH"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("waylode-hook"));
+
+    // Resolve target Claude settings.json files when hooks are enabled.
+    let settings_targets: Vec<std::path::PathBuf> = if args.install_hooks {
+        match args.scope {
+            InstallScope::Project => {
+                let dir = match &args.project_dir {
+                    Some(d) => d.clone(),
+                    None => match std::env::current_dir() {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let _ = writeln!(err, "could not determine working directory: {e}");
+                            return 1;
+                        }
+                    },
+                };
+                vec![project_claude_settings_path(&dir)]
+            }
+            InstallScope::User => {
+                let profiles = resolve_claude_profiles(&options);
+                if profiles.is_empty() {
+                    match claude_settings_path(None) {
+                        Ok(path) => vec![path],
+                        Err(e) => {
+                            let _ = writeln!(err, "{e}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    let mut out_paths = Vec::new();
+                    for profile in profiles {
+                        match claude_settings_path(profile.as_deref()) {
+                            Ok(path) => out_paths.push(path),
+                            Err(e) => {
+                                let _ = writeln!(err, "{e}");
+                                return 1;
+                            }
+                        }
+                    }
+                    out_paths
+                }
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if args.uninstall {
+        let prefix = if args.dry_run { "[dry-run] " } else { "" };
+        for path in &settings_targets {
+            match remove_waylode_hooks_from_settings(path, args.dry_run) {
+                Ok(change) => {
+                    if change.changed {
+                        let _ = writeln!(
+                            out,
+                            "{prefix}Removed {} Waylode hook(s) from {}",
+                            change.removed,
+                            change.path.display()
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{prefix}No Waylode hooks found in {}",
+                            change.path.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "hook uninstall failed for {}: {e}", path.display());
+                    had_error = true;
+                }
+            }
+        }
+        if args.install_mcp {
+            if args.dry_run {
+                let plan = plan_uninstall_for_this_app_with_options(&options);
+                let _ = writeln!(out, "{prefix}MCP uninstall plan:");
+                format_plan_lines(out, &plan);
+            } else {
+                let outcome = apply_uninstall_for_this_app_with_options(&options);
+                let _ = writeln!(out, "MCP uninstall results:");
+                for r in &outcome.results {
+                    let status = if r.ok { "OK" } else { "SKIP/ERR" };
+                    let _ = writeln!(out, "  [{status}] {}: {}", r.id, r.message);
+                }
+                if outcome.results.iter().any(|r| !r.ok) {
+                    had_error = true;
+                }
+            }
+        } else if args.scope == InstallScope::User && !args.dry_run && home.is_absolute() {
+            // Hooks-only user uninstall: also clean up waylode-hook / gitpulse-hook symlinks if Waylode-owned.
+            for name in ["waylode-hook", "gitpulse-hook"] {
+                match unlink_local_bin(&home, name) {
+                    Ok(true) => {
+                        let _ = writeln!(out, "Removed ~/.local/bin/{name} symlink");
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        let _ = writeln!(out, "Left ~/.local/bin/{name} alone: {e}");
+                    }
+                }
+            }
+        }
+        return if had_error { 1 } else { 0 };
+    }
+
+    // Install path.
+    let prefix = if args.dry_run { "[dry-run] " } else { "" };
+    if args.scope == InstallScope::Project && args.command_mode == CommandMode::Absolute {
+        let _ = writeln!(
+            out,
+            "Note: --scope project always writes portable bare `waylode-hook` commands."
+        );
+    }
+
+    // For user-scoped hooks-only portable mode, verify PATH and link waylode-hook into ~/.local/bin.
+    let mut hooks_blocked_by_path = false;
+    if args.install_hooks
+        && args.scope == InstallScope::User
+        && effective_mode == CommandMode::Portable
+        && home.is_absolute()
+    {
+        let cargo_bin = std::env::var_os("CARGO_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".cargo"))
+            .join("bin");
+        if !args.install_mcp && !args.dry_run {
+            for name in ["waylode-hook", "gitpulse-hook"] {
+                if let Err(e) = link_local_bin(&home, &hook_binary, name) {
+                    let _ = writeln!(err, "could not link {name}: {e}");
+                    had_error = true;
+                }
+            }
+        }
+        let probe = probe_local_bin_path(
+            &home,
+            std::env::var_os("PATH").as_deref(),
+            &cargo_bin,
+            None,
+            Some(&hook_binary),
+        );
+        if !args.allow_missing_path && probe.status != PathProbeStatus::Ok {
+            hooks_blocked_by_path = true;
+            let _ = writeln!(out, "{prefix}Portable mode blocked: {}", probe.detail);
+            for cmd in &probe.remediation_commands {
+                let _ = writeln!(out, "  hint: {cmd}");
+            }
+            if !args.dry_run {
+                had_error = true;
+            }
+        }
+    }
+
+    if args.install_hooks && !hooks_blocked_by_path {
+        match radar_settings_hooks_for(&hook_binary, cfg!(windows), effective_mode) {
+            Ok(hooks_json) => {
+                for path in &settings_targets {
+                    match merge_settings_hooks_in_file(path, &hooks_json, args.dry_run) {
+                        Ok(change) => {
+                            let mode_label = match effective_mode {
+                                CommandMode::Portable => "portable",
+                                CommandMode::Absolute => "absolute",
+                            };
+                            if change.changed {
+                                let _ = writeln!(
+                                    out,
+                                    "{prefix}Updated {} ({} hook event(s), mode={mode_label}, migrated={})",
+                                    change.path.display(),
+                                    change.events_written,
+                                    change.migrated_legacy
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "{prefix}Already up to date: {} (mode={mode_label})",
+                                    change.path.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ =
+                                writeln!(err, "hook install failed for {}: {e}", path.display());
+                            had_error = true;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(err, "could not generate hook definitions: {e}");
+                had_error = true;
+            }
+        }
+    }
+
+    if args.install_mcp {
+        if args.dry_run {
+            let plan = plan_for_this_app_with_options(&options);
+            let _ = writeln!(
+                out,
+                "{prefix}MCP connect plan (mode={:?}):",
+                plan.command_mode
+            );
+            format_plan_lines(out, &plan);
+        } else {
+            let outcome = apply_for_this_app_with_options(&options);
+            let _ = writeln!(
+                out,
+                "MCP connect results (mode={:?}):",
+                outcome.plan.command_mode
+            );
+            for r in &outcome.results {
+                let status = if r.ok { "OK" } else { "BLOCKED/ERR" };
+                let _ = writeln!(out, "  [{status}] {}: {}", r.id, r.message);
+            }
+            if !outcome.plan.available {
+                let _ = writeln!(err, "{}", outcome.plan.reason);
+                had_error = true;
+            } else if outcome
+                .plan
+                .actions
+                .iter()
+                .any(|a| a.state == ConnectActionState::Blocked)
+            {
+                if let Some(probe) = &outcome.plan.path_probe {
+                    if probe.status != PathProbeStatus::Ok && !args.allow_missing_path {
+                        for cmd in &probe.remediation_commands {
+                            let _ = writeln!(out, "  hint: {cmd}");
+                        }
+                        had_error = true;
+                    }
+                }
+            }
+            if outcome.results.iter().any(|r| !r.ok) {
+                had_error = true;
+            }
+        }
+    }
+
+    if had_error {
+        1
+    } else {
+        0
     }
 }
