@@ -46,6 +46,7 @@
     "check:dist-manifest": "node scripts/sync-sidecar-manifest.mjs --check",
     "check:sidecar-smoke": "node scripts/check-sidecar-smoke.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
+    "check:suite-lock": "node scripts/check-suite-lock.mjs",
     "gen:docs": "node scripts/gen-docs.mjs",
     "check:docs": "node scripts/gen-docs.mjs --check",
     "check:edition-parity": "node scripts/check-edition-parity.mjs",

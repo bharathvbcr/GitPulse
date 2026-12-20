@@ -288,7 +288,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(42); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 3 supplements + 3 Sigstore bundles
+    expect(betaDraft).toHaveLength(44); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
