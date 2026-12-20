@@ -15,14 +15,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use waylode_lib::desktop::updater::{
-    apply_staged_update_with_health_check, assert_not_placeholder_pubkey, compiled_updater_pubkey,
-    evaluate_channel_manifest_with_options, load_swap_journal,
-    preflight_verify_channel_manifest_with_options, rollback_last_swap,
+    apply_staged_update_with_health_check, assert_not_placeholder_pubkey,
+    compiled_updater_endpoints, compiled_updater_keyring, compiled_updater_pubkey,
+    evaluate_channel_manifest_with_keyring, evaluate_channel_manifest_with_options,
+    load_swap_journal, preflight_verify_channel_manifest_with_options, rollback_last_swap,
     set_channel_with_policy_and_entitlement, stage_verified_payload,
     stage_verified_payload_with_space_check, updater_http_client, BusyWorkloadSnapshot,
     ChannelCheckMode, ChannelManifest, DowngradePolicy, DowngradeReason, InstallKind,
     LabsEntitlementState, PlatformTarget, PreflightDecision, ReleaseChannel, RolloutConfig,
-    SignedPlatformHash, SignedUpdateMeta, UpdaterError, WaylodeManifestBlock,
+    SignedPlatformHash, SignedUpdateMeta, UpdaterError, UpdaterKeyring, WaylodeManifestBlock,
     EMBEDDED_UPDATER_PUBKEY,
 };
 use waylode_lib::enterprise_policy::{EnterprisePolicy, PolicyLoadOutcome};
@@ -614,4 +615,102 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     let msi_meta = msi_out.windows_metadata.expect("MSI metadata");
     assert!(msi_meta.elevation_required);
     assert_eq!(msi_meta.installer_type, "msi");
+}
+
+#[test]
+fn keyring_rotation_and_compiled_endpoints_contract() {
+    let keyring = compiled_updater_keyring().expect("production keyring must load");
+    assert_eq!(keyring.active, EMBEDDED_UPDATER_PUBKEY);
+
+    let endpoints = compiled_updater_endpoints().expect("compiled endpoints must load");
+    assert!(
+        endpoints.len() >= 4,
+        "expected canonical 4-channel HTTPS endpoints"
+    );
+    for ep in &endpoints {
+        assert!(ep.starts_with("https://"), "endpoint must be HTTPS: {ep}");
+    }
+
+    // Active + next key rotation: manifest signed with the `next` key verifies seamlessly.
+    let (active_signing, active_key_id, active_pub) = test_minisign_keypair();
+    let next_signing = SigningKey::from_bytes(&[0x7Cu8; 32]);
+    let next_key_id: [u8; 8] = [0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+    let mut next_raw_pub = Vec::with_capacity(42);
+    next_raw_pub.extend_from_slice(b"Ed");
+    next_raw_pub.extend_from_slice(&next_key_id);
+    next_raw_pub.extend_from_slice(next_signing.verifying_key().as_bytes());
+    let next_pub_body = base64::engine::general_purpose::STANDARD.encode(&next_raw_pub);
+    let next_pub_text =
+        format!("untrusted comment: minisign public key: e2e-next\n{next_pub_body}\n");
+    let next_pub = base64::engine::general_purpose::STANDARD.encode(next_pub_text.as_bytes());
+
+    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub))
+        .expect("rotated keyring with active + next must construct");
+
+    let base_url = "https://github.com/bharathvbcr/GitPulse";
+    let payload = b"rotated-key-appimage-payload";
+
+    // Signed with `next` key -> accepted by keyring, rejected by single active key.
+    let next_manifest = build_signed_manifest(
+        &next_signing,
+        &next_key_id,
+        "0.5.0",
+        "oss-stable",
+        &["oss-stable", "oss-beta"],
+        "linux-x86_64-appimage",
+        "Waylode_0.5.0_amd64.AppImage",
+        payload,
+        base_url,
+    );
+    let next_json = serde_json::to_string(&next_manifest).unwrap();
+    let not_entitled = LabsEntitlementState::NotEntitled {
+        reason: "free OSS tier".to_string(),
+    };
+
+    let decision = evaluate_channel_manifest_with_keyring(
+        &next_json,
+        "0.4.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &rotated_keyring,
+        "install-rot-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("manifest signed with rotated `next` key must verify");
+    assert!(decision.offer_update);
+    assert_eq!(decision.validated.version, "0.5.0");
+
+    // Signed with `active` key -> also accepted by the same keyring.
+    let active_manifest = build_signed_manifest(
+        &active_signing,
+        &active_key_id,
+        "0.5.1",
+        "oss-stable",
+        &["oss-stable", "oss-beta"],
+        "linux-x86_64-appimage",
+        "Waylode_0.5.1_amd64.AppImage",
+        payload,
+        base_url,
+    );
+    let active_json = serde_json::to_string(&active_manifest).unwrap();
+    let active_decision = evaluate_channel_manifest_with_keyring(
+        &active_json,
+        "0.5.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        &rotated_keyring,
+        "install-rot-1",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("manifest signed with `active` key must also verify");
+    assert!(active_decision.offer_update);
+    assert_eq!(active_decision.validated.version, "0.5.1");
 }

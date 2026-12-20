@@ -3,12 +3,13 @@
 use super::*;
 use crate::desktop::updater::{
     apply_staged_update_with_health_check, channel_status,
-    check_channel_manifest_with_options_async, compiled_updater_pubkey, default_staging_dir,
-    detect_install_method, download_and_stage_update, evaluate_update_readiness, load_channel,
-    load_staged_update, rollback_last_swap, set_channel_with_entitlement, ApplySwapOutcome,
-    BusyWorkloadSnapshot, DowngradePolicy, DowngradeReason, InstallKind, LabsEntitlementState,
-    ReleaseChannel, RollbackOutcome, StagedUpdate, UpdateCheck, UpdateReadiness,
-    UpdaterChannelStatus, ValidatedUpdate, VerifiedUpdaterTarget,
+    check_channel_manifest_with_options_async, compiled_updater_keyring, compiled_updater_pubkey,
+    default_staging_dir, detect_install_method, download_and_stage_update_with_keyring,
+    evaluate_update_readiness, load_channel, load_staged_update, rollback_last_swap,
+    set_channel_with_entitlement, ApplySwapOutcome, BusyWorkloadSnapshot, DowngradePolicy,
+    DowngradeReason, InstallKind, LabsEntitlementState, ReleaseChannel, RollbackOutcome,
+    StagedUpdate, UpdateCheck, UpdateReadiness, UpdaterChannelStatus, ValidatedUpdate,
+    VerifiedUpdaterTarget,
 };
 use crate::enterprise_policy::load_enterprise_policy;
 use std::path::PathBuf;
@@ -72,13 +73,13 @@ pub async fn cmd_updater_download_and_stage(
     is_downgrade: Option<bool>,
 ) -> Result<StagedUpdate, IpcError> {
     let staging_dir = default_staging_dir().map_err(|e| IpcError::from(e.to_string()))?;
-    let pubkey = compiled_updater_pubkey().map_err(|e| IpcError::from(e.to_string()))?;
+    let keyring = compiled_updater_keyring().map_err(|e| IpcError::from(e.to_string()))?;
     let policy = load_enterprise_policy();
     let entitlement = oss_entitlement_state();
-    download_and_stage_update(
+    download_and_stage_update_with_keyring(
         &staging_dir,
         &target,
-        &pubkey,
+        &keyring,
         &policy,
         &entitlement,
         is_downgrade.unwrap_or(false),
