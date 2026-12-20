@@ -1111,6 +1111,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lappi_settings,
             cmd_lappi_settings_save,
             cmd_lappi_pr_triage,
+            cmd_lappi_pr_triage_batch,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,

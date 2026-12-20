@@ -62,10 +62,11 @@ pub struct Consulted {
 }
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
+static PR_TRIAGE_PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 static STORE: OnceLock<Option<Store>> = OnceLock::new();
 
 /// The process's store, or `None` when `$HOME` is unset.
-fn default_store() -> Option<&'static Store> {
+pub(crate) fn default_store() -> Option<&'static Store> {
     STORE
         .get_or_init(|| {
             let dir = Store::default_dir()?;
@@ -332,6 +333,108 @@ pub fn observe_commit(
         }
     };
     append(store, &created_at, &line)
+}
+
+/// Key pairing a `gitpulse.pr_triage` decision with a later review or merge on the same PR.
+pub(crate) fn pr_triage_pending_key(repo_path: &str, pr_number: u64) -> String {
+    format!("{}#pr:{pr_number}", repo_key(repo_path))
+}
+
+/// Records a `gitpulse.pr_triage` decision line and remembers its `record_id`
+/// (when `pr_number` is `Some`) for pairing with a later review or merge outcome.
+pub(crate) fn record_pr_triage_decision(
+    store: &Store,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    pr_number: Option<u64>,
+    input: &record::PrTriageDecisionInput<'_>,
+) -> Option<Appended> {
+    let line = match record::pr_triage_decision_line(input) {
+        Ok(line) => line,
+        Err(error) => {
+            log_failure(store, &error.to_string());
+            return None;
+        }
+    };
+    let appended = append(store, input.created_at, &line)?;
+    if appended == Appended::Written {
+        if let Some(number) = pr_number {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remember(
+                    &pr_triage_pending_key(repo_path, number),
+                    input.record_id.to_string(),
+                    Instant::now(),
+                );
+        }
+    }
+    Some(appended)
+}
+
+/// The production PR review/merge hook: pairs a review or merge action with
+/// its prior `gitpulse.pr_triage` decision when recording is on. A failure
+/// here never fails the PR action.
+pub fn record_pr_triage_outcome(
+    repo_path: &str,
+    pr_number: u64,
+    observed: &record::PrTriageObserved,
+) {
+    record_pr_triage_outcome_gated(
+        &crate::tool_config::lappi_settings(),
+        record::collect_forced_off(),
+        default_store,
+        &PR_TRIAGE_PENDING,
+        repo_path,
+        pr_number,
+        observed,
+    );
+}
+
+pub(crate) fn record_pr_triage_outcome_gated<'a>(
+    settings: &crate::tool_config::LappiSettings,
+    collect_forced_off: bool,
+    open_store: impl FnOnce() -> Option<&'a Store>,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    pr_number: u64,
+    observed: &record::PrTriageObserved,
+) -> Option<Appended> {
+    let store = if settings.record_caller_data && !collect_forced_off {
+        open_store()
+    } else {
+        None
+    };
+    observe_pr_triage_outcome(store, pending, repo_path, pr_number, observed)
+}
+
+/// Writes the outcome line for `(repo_path, pr_number)`'s pending triage decision,
+/// if one exists. Consumes the pending entry regardless of whether recording is on.
+pub fn observe_pr_triage_outcome(
+    store: Option<&Store>,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    pr_number: u64,
+    observed: &record::PrTriageObserved,
+) -> Option<Appended> {
+    let record_id = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take(&pr_triage_pending_key(repo_path, pr_number), Instant::now())?;
+    let store = store?;
+    let created_at = now_rfc3339();
+    let line = match record::pr_triage_outcome_line(&record_id, &created_at, observed) {
+        Ok(line) => line,
+        Err(error) => {
+            log_failure(store, &error.to_string());
+            return None;
+        }
+    };
+    append(store, &created_at, &line)
+}
+
+pub(crate) fn pr_triage_pending() -> &'static Mutex<Pending> {
+    &PR_TRIAGE_PENDING
 }
 
 fn append(store: &Store, created_at: &str, line: &[u8]) -> Option<Appended> {

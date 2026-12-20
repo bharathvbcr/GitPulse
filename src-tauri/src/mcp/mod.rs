@@ -2720,6 +2720,34 @@ tool_args! {
 }
 
 tool_args! {
+    struct PrTriageArgs {
+        repo_path: String = repo_spec(),
+        number: Option<u64> = Spec::int(
+            "Optional pull request number for single-PR local triage (resolves refs/waylode/pr/<n>/head and refs/remotes/pr/<n>)",
+            1,
+            u32::MAX as u64,
+        ),
+        pr_numbers: Option<Vec<String>> = Spec::bytes_array(
+            "Optional list of pull request numbers as decimal strings for budgeted local batch triage",
+            crate::lappi::pr_triage::MAX_BATCH_PRS,
+            32,
+        ),
+        base_ref: Option<String> = path_spec(
+            "Optional local base branch or ref name (e.g. 'main')",
+        ),
+        head_ref: Option<String> = path_spec(
+            "Optional local head branch or ref name",
+        ),
+        head_oid: Option<String> = path_spec(
+            "Optional local head commit OID",
+        ),
+        batch: Option<bool> = Spec::flag(
+            "Run budgeted batch local triage over pr_numbers or all locally fetched PR refs (default false)",
+        ),
+    }
+}
+
+tool_args! {
     struct PrCreateArgs {
         repo_path: String = repo_spec(),
         title: String = Spec::chars("Pull request title", 1, 256),
@@ -5639,6 +5667,33 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "available", "truncated", "devmap_available", "order", "conflicts", "dependencies", "cycles", "warnings"]
             }),
         ),
+        tool(
+            "waylode_pr_triage",
+            "Run local-first PR triage (single or batch)",
+            "Compute deterministic local PR or branch risk, cross-worktree collisions, local cross-PR ref overlap (refs/waylode/pr/<n>/head), DevMap blast radius, and optional local Lappi advisor status with zero network calls. Supports single-PR/branch triage or budgeted batch triage.",
+            PrTriageArgs::properties(),
+            &PrTriageArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string" },
+                    "deterministic_risk": { "type": "string" },
+                    "reasons": { "type": "array", "items": { "type": "string" } },
+                    "diff": { "type": "object" },
+                    "collisions": { "type": "object" },
+                    "stack_conflicts": { "type": "object" },
+                    "impact": { "type": "object" },
+                    "advisor": { "type": "object" },
+                    "items": { "type": "array", "items": { "type": "object" } },
+                    "triaged_count": { "type": "integer" },
+                    "budget_exhausted": { "type": "boolean" },
+                    "truncated": { "type": "boolean" },
+                    "elapsed_ms": { "type": "integer" },
+                    "generated_at": { "type": "string" }
+                },
+                "required": ["mode", "generated_at"]
+            }),
+        ),
         mutating_tool(
             "waylode_pr_create",
             "Create GitHub pull request",
@@ -8056,6 +8111,73 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             serde_json::to_value(report)
                 .map_err(|e| format!("Failed to serialize PR order report: {e}"))
         }
+        "waylode_pr_triage" => {
+            let a: PrTriageArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let is_batch = a.batch.unwrap_or(false) || a.pr_numbers.is_some();
+            if is_batch {
+                let batch_inputs: Vec<crate::lappi::pr_triage::PrTriageBatchItemInput> =
+                    if let Some(ref raw) = a.pr_numbers {
+                        let mut inputs = Vec::with_capacity(raw.len());
+                        for item in raw {
+                            let n = item.trim().parse::<u64>().map_err(|_| {
+                                format!("invalid PR number {item:?}: expected a positive integer")
+                            })?;
+                            if n == 0 {
+                                return Err("PR numbers must be >= 1".to_string());
+                            }
+                            inputs.push(crate::lappi::pr_triage::PrTriageBatchItemInput {
+                                number: n,
+                                base_ref: a.base_ref.clone(),
+                                head_ref: None,
+                                head_oid: None,
+                            });
+                        }
+                        inputs
+                    } else {
+                        let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
+                            .map_err(CommandError::into_message)?;
+                        let local_refs = crate::github::orchestrate::discover_local_pr_refs(&repo)
+                            .unwrap_or_default();
+                        local_refs
+                            .into_iter()
+                            .map(|(number, (_refname, oid))| {
+                                crate::lappi::pr_triage::PrTriageBatchItemInput {
+                                    number,
+                                    base_ref: a.base_ref.clone(),
+                                    head_ref: None,
+                                    head_oid: Some(oid),
+                                }
+                            })
+                            .collect()
+                    };
+                let report = crate::lappi::pr_triage::triage_pr_batch(&a.repo_path, &batch_inputs)
+                    .map_err(CommandError::into_message)?;
+                let mut value = serde_json::to_value(report)
+                    .map_err(|e| format!("Failed to serialize PR batch triage report: {e}"))?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("mode".to_string(), json!("batch"));
+                }
+                Ok(value)
+            } else {
+                let req = crate::lappi::pr_triage::PrTriageRequest {
+                    pr_number: a.number,
+                    base_ref: a.base_ref.as_deref(),
+                    head_ref: a.head_ref.as_deref(),
+                    head_oid: a.head_oid.as_deref(),
+                    paths: None,
+                };
+                let report = crate::lappi::pr_triage::triage_pr(&a.repo_path, &req)
+                    .map_err(CommandError::into_message)?;
+                let mut value = serde_json::to_value(report)
+                    .map_err(|e| format!("Failed to serialize PR triage report: {e}"))?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("mode".to_string(), json!("single"));
+                }
+                Ok(value)
+            }
+        }
         "waylode_pr_create" => {
             let a: PrCreateArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -8107,6 +8229,21 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv)
                 .map_err(CommandError::into_message)?;
+            let verdict_str = match verdict {
+                crate::github::PrReviewVerdict::Approve => "approve",
+                crate::github::PrReviewVerdict::RequestChanges => "request_changes",
+                crate::github::PrReviewVerdict::Comment => "comment",
+            };
+            crate::lappi::record_pr_triage_outcome(
+                &a.repo_path,
+                a.number,
+                &crate::lappi::record::PrTriageObserved {
+                    action: "review",
+                    verdict: Some(verdict_str),
+                    merge_method: None,
+                    override_preflight: None,
+                },
+            );
             Ok(json!({
                 "ok": true,
                 "output": output,
@@ -8148,6 +8285,21 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
             let output = crate::github::run_pr_action(&a.repo_path, &argv)
                 .map_err(CommandError::into_message)?;
+            let method_str = match method {
+                crate::github::PrMergeMethod::Merge => "merge",
+                crate::github::PrMergeMethod::Squash => "squash",
+                crate::github::PrMergeMethod::Rebase => "rebase",
+            };
+            crate::lappi::record_pr_triage_outcome(
+                &a.repo_path,
+                a.number,
+                &crate::lappi::record::PrTriageObserved {
+                    action: "merge",
+                    verdict: None,
+                    merge_method: Some(method_str),
+                    override_preflight: Some(override_preflight),
+                },
+            );
             Ok(json!({
                 "ok": true,
                 "output": output,

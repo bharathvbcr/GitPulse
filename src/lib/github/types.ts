@@ -205,6 +205,8 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Head commit OID reported by `gh pr list --json headRefOid`; empty when unavailable. */
+  head_oid?: string;
 }
 
 /** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */

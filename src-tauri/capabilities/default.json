@@ -270,6 +270,7 @@
     "allow-cmd-keybindings-write",
     "allow-cmd-land-resolved-proposal",
     "allow-cmd-lappi-pr-triage",
+    "allow-cmd-lappi-pr-triage-batch",
     "allow-cmd-lappi-settings",
     "allow-cmd-lappi-settings-save",
     "allow-cmd-last-fetch-at",

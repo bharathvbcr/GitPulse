@@ -27,7 +27,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
-use super::request::{APP, COMMIT_TYPE_TASK};
+use super::request::{APP, COMMIT_TYPE_TASK, PR_TRIAGE_TASK};
 use crate::ai::commit_brief::{self, CommitDraft};
 
 pub const RECORD: &str = "lappi.caller_record";
@@ -251,7 +251,123 @@ pub fn decision_line(input: &DecisionInput<'_>) -> Result<Vec<u8>, BuildError> {
             latency_ms: input.outcome.asked().then_some(input.latency_ms).flatten(),
         },
     };
-    finish("decision", input.record_id, input.created_at, body)
+    finish(
+        "decision",
+        DECISION_POINT,
+        input.record_id,
+        input.created_at,
+        body,
+    )
+}
+
+/// Structural facts recorded for a `gitpulse.pr_triage` decision (no paths or patch text).
+#[derive(Debug, Clone, Serialize)]
+pub struct PrTriageFacts {
+    pub diff_source: String,
+    pub file_count: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    pub diff_truncated: bool,
+    pub collision_scan_ok: bool,
+    pub overlapping_pr_files: u32,
+    pub worktrees_involved: u32,
+    pub stack_scanned_prs: u32,
+    pub stack_conflicting_prs: u32,
+    pub stack_overlapping_files: u32,
+    pub impact_available: bool,
+    pub total_impacted_files: u32,
+    pub total_impacted_edges: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PrTriageAppChoice<'a> {
+    deterministic_risk: &'a str,
+    advisory_label: Option<&'a str>,
+    stack_conflict_label: Option<&'a str>,
+    reviewer_route_label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PrTriageDecisionBody<'a> {
+    facts: &'a PrTriageFacts,
+    app_choice: PrTriageAppChoice<'a>,
+    lappi: LappiBlock<'a>,
+}
+
+/// Inputs for writing a `gitpulse.pr_triage` decision line.
+pub struct PrTriageDecisionInput<'a> {
+    pub record_id: &'a str,
+    pub created_at: &'a str,
+    pub facts: &'a PrTriageFacts,
+    pub deterministic_risk: &'a str,
+    pub advisory_label: Option<&'a str>,
+    pub stack_conflict_label: Option<&'a str>,
+    pub reviewer_route_label: Option<&'a str>,
+    pub outcome: &'a Outcome,
+    pub latency_ms: Option<u64>,
+}
+
+/// Observed review or merge action paired with a prior `gitpulse.pr_triage` decision.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PrTriageObserved {
+    /// `"review"` or `"merge"`.
+    pub action: &'static str,
+    /// Review verdict (`"approve"`, `"request_changes"`, `"comment"`) when `action == "review"`.
+    pub verdict: Option<&'static str>,
+    /// Merge method (`"merge"`, `"squash"`, `"rebase"`) when `action == "merge"`.
+    pub merge_method: Option<&'static str>,
+    /// Whether the user explicitly overrode local preflight on merge.
+    pub override_preflight: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PrTriageOutcomeBody<'a> {
+    observed: &'a PrTriageObserved,
+}
+
+/// The `gitpulse.pr_triage` decision line, newline excluded.
+pub fn pr_triage_decision_line(input: &PrTriageDecisionInput<'_>) -> Result<Vec<u8>, BuildError> {
+    let answer = input.outcome.answer();
+    let body = PrTriageDecisionBody {
+        facts: input.facts,
+        app_choice: PrTriageAppChoice {
+            deterministic_risk: input.deterministic_risk,
+            advisory_label: input.advisory_label,
+            stack_conflict_label: input.stack_conflict_label,
+            reviewer_route_label: input.reviewer_route_label,
+        },
+        lappi: LappiBlock {
+            asked: input.outcome.asked(),
+            task: input.outcome.asked().then_some(PR_TRIAGE_TASK),
+            reading: input.outcome.reading(),
+            kind: input.outcome.kind(),
+            backend: answer.map(|(backend, _)| backend),
+            slots: answer.map(|(_, slots)| slots),
+            latency_ms: input.outcome.asked().then_some(input.latency_ms).flatten(),
+        },
+    };
+    finish(
+        "decision",
+        PR_TRIAGE_TASK,
+        input.record_id,
+        input.created_at,
+        body,
+    )
+}
+
+/// The `gitpulse.pr_triage` outcome line for a review or merge action, newline excluded.
+pub fn pr_triage_outcome_line(
+    record_id: &str,
+    created_at: &str,
+    observed: &PrTriageObserved,
+) -> Result<Vec<u8>, BuildError> {
+    finish(
+        "outcome",
+        PR_TRIAGE_TASK,
+        record_id,
+        created_at,
+        PrTriageOutcomeBody { observed },
+    )
 }
 
 /// The outcome line for a commit whose final message is `message`.
@@ -287,7 +403,13 @@ pub fn outcome_line(
             conventional: false,
         },
     };
-    finish("outcome", record_id, created_at, OutcomeBody { observed })
+    finish(
+        "outcome",
+        DECISION_POINT,
+        record_id,
+        created_at,
+        OutcomeBody { observed },
+    )
 }
 
 /// A `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer, per Conventional Commits.
@@ -300,6 +422,7 @@ fn has_breaking_footer(message: &str) -> bool {
 
 fn finish<B: Serialize>(
     kind: &'static str,
+    decision_point: &'static str,
     record_id: &str,
     created_at: &str,
     body: B,
@@ -311,7 +434,7 @@ fn finish<B: Serialize>(
         record_id,
         app: APP,
         app_version: env!("CARGO_PKG_VERSION"),
-        decision_point: DECISION_POINT,
+        decision_point,
         created_at,
         admission: ADMISSION_NOT_ADMITTED,
         body,

@@ -69,6 +69,21 @@ export interface PrTriageCollisionSummary {
   items: PrTriageCollisionItem[];
 }
 
+export interface PrTriageStackConflictItem {
+  pr_number: number;
+  ref_name: string;
+  overlapping_files: number;
+  paths: string[];
+}
+
+export interface PrTriageStackConflictSummary {
+  scanned_prs: number;
+  conflicting_prs: number;
+  overlapping_files: number;
+  truncated: boolean;
+  items: PrTriageStackConflictItem[];
+}
+
 export interface PrTriageImpactItem {
   path: string;
   impacted_edges: number;
@@ -91,6 +106,8 @@ export interface PrTriageAdvisor {
   status: string;
   reason: string | null;
   advisory_label: string | null;
+  stack_conflict_label?: string | null;
+  reviewer_route_label?: string | null;
   backend: string | null;
   latency_ms: number | null;
 }
@@ -100,8 +117,45 @@ export interface PrTriageReport {
   reasons: string[];
   diff: PrTriageDiffScope;
   collisions: PrTriageCollisionSummary;
+  stack_conflicts?: PrTriageStackConflictSummary;
   impact: PrTriageImpactSummary;
   advisor: PrTriageAdvisor;
+  generated_at: string;
+}
+
+export interface PrTriageBatchItemInput {
+  number: number;
+  base_ref?: string | null;
+  head_ref?: string | null;
+  head_oid?: string | null;
+}
+
+export interface PrTriageBatchEntry {
+  number: number;
+  head_oid: string | null;
+  deterministic_risk: string;
+  reasons: string[];
+  diff_source: string;
+  file_count: number;
+  additions: number;
+  deletions: number;
+  overlapping_pr_files: number;
+  stack_conflict_prs: number;
+  stack_conflict_files: number;
+  impact_available: boolean;
+  total_impacted_files: number;
+  total_impacted_edges: number;
+  budget_exhausted: boolean;
+  advisor_status: string;
+  advisory_label: string | null;
+}
+
+export interface PrTriageBatchReport {
+  items: PrTriageBatchEntry[];
+  triaged_count: number;
+  budget_exhausted: boolean;
+  truncated: boolean;
+  elapsed_ms: number;
   generated_at: string;
 }
 
@@ -122,6 +176,89 @@ const EMPTY: LappiView = {
 };
 
 const store = writable<LappiView>(EMPTY);
+const triageCacheStore = writable<Record<string, PrTriageBatchEntry>>({});
+
+/** Cache key for per-PR triage summaries, invalidated when `head_oid` changes. */
+export function prTriageCacheKey(
+  repoPath: string,
+  number: number,
+  headOid?: string | null,
+): string {
+  return `${repoPath}#${number}@${(headOid ?? "").trim()}`;
+}
+
+/** Maps a deterministic PR risk level to its `gp-chip` `data-tone`. */
+export function triageRiskTone(risk: string | null | undefined): string {
+  if (risk === "high") return "danger";
+  if (risk === "medium") return "warn";
+  if (risk === "low") return "ok";
+  return "unknown";
+}
+
+/** Sort priority for deterministic risk levels (`high` first, `unknown` last). */
+export function triageRiskRank(risk: string | null | undefined): number {
+  if (risk === "high") return 0;
+  if (risk === "medium") return 1;
+  if (risk === "low") return 2;
+  return 3;
+}
+
+/** Caches a batch of local PR triage entries keyed by `(repoPath, number, head_oid)`. */
+export function cachePrTriageBatch(
+  repoPath: string,
+  entries: readonly PrTriageBatchEntry[],
+  requestedHeadOids?: ReadonlyMap<number, string>,
+): void {
+  if (entries.length === 0) return;
+  triageCacheStore.update((current) => {
+    const next = { ...current };
+    for (const entry of entries) {
+      const oid = requestedHeadOids?.get(entry.number) ?? entry.head_oid ?? "";
+      next[prTriageCacheKey(repoPath, entry.number, oid)] = entry;
+      if (entry.head_oid && entry.head_oid !== oid) {
+        next[prTriageCacheKey(repoPath, entry.number, entry.head_oid)] = entry;
+      }
+    }
+    return next;
+  });
+}
+
+/** Caches a single detailed `PrTriageReport` into the shared PR list triage cache. */
+export function cachePrTriageReport(
+  repoPath: string,
+  number: number,
+  headOid: string | null | undefined,
+  report: PrTriageReport,
+): void {
+  const entry: PrTriageBatchEntry = {
+    number,
+    head_oid: headOid ?? null,
+    deterministic_risk: report.deterministic_risk,
+    reasons: report.reasons,
+    diff_source: report.diff.source,
+    file_count: report.diff.file_count,
+    additions: report.diff.additions,
+    deletions: report.diff.deletions,
+    overlapping_pr_files: report.collisions.overlapping_pr_files,
+    stack_conflict_prs: report.stack_conflicts?.conflicting_prs ?? 0,
+    stack_conflict_files: report.stack_conflicts?.overlapping_files ?? 0,
+    impact_available: report.impact.available,
+    total_impacted_files: report.impact.total_impacted_files,
+    total_impacted_edges: report.impact.total_impacted_edges,
+    budget_exhausted: false,
+    advisor_status: report.advisor.status,
+    advisory_label: report.advisor.advisory_label,
+  };
+  triageCacheStore.update((current) => ({
+    ...current,
+    [prTriageCacheKey(repoPath, number, headOid)]: entry,
+  }));
+}
+
+/** Clears cached PR triage summaries (used in tests or repository reset). */
+export function clearPrTriageCache(): void {
+  triageCacheStore.set({});
+}
 
 /** Reads the switches, socket availability, and what recording has done. */
 export async function refreshLappi(): Promise<LappiView> {
@@ -144,15 +281,35 @@ export async function saveLappi(settings: LappiSettings): Promise<LappiView> {
 /** Runs deterministic local-first PR triage (with optional local qd advisor). */
 export async function runPrTriage(params: {
   repoPath: string;
+  prNumber?: number | null;
   baseRef?: string | null;
   headRef?: string | null;
+  headOid?: string | null;
   paths?: string[] | null;
 }): Promise<PrTriageReport> {
-  return invoke<PrTriageReport>("cmd_lappi_pr_triage", {
+  const payload: Record<string, unknown> = {
     repoPath: params.repoPath,
     baseRef: params.baseRef ?? null,
     headRef: params.headRef ?? null,
     paths: params.paths ?? null,
+  };
+  if (params.prNumber != null) {
+    payload.prNumber = params.prNumber;
+  }
+  if (params.headOid != null && params.headOid.trim() !== "") {
+    payload.headOid = params.headOid.trim();
+  }
+  return invoke<PrTriageReport>("cmd_lappi_pr_triage", payload);
+}
+
+/** Runs budgeted local-first batch PR triage over open PRs (zero network calls). */
+export async function runPrTriageBatch(
+  repoPath: string,
+  prs: readonly PrTriageBatchItemInput[],
+): Promise<PrTriageBatchReport> {
+  return invoke<PrTriageBatchReport>("cmd_lappi_pr_triage_batch", {
+    repoPath,
+    prs,
   });
 }
 
@@ -169,3 +326,6 @@ export function extractPatchPaths(patch: string): string[] {
 }
 
 export const lappi: Readable<LappiView> = { subscribe: store.subscribe };
+export const prTriageCache: Readable<Record<string, PrTriageBatchEntry>> = {
+  subscribe: triageCacheStore.subscribe,
+};
