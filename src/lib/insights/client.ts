@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { invoke } from "../ipc/invoke";
-import type { LaunchPreflightParams, LaunchPreflightVerdict } from "./preflightTypes";
+import type {
+  LaunchPreflightParams,
+  LaunchPreflightVerdict,
+  WaveBatchPlanParams,
+  WaveBatchPlanResult,
+} from "./preflightTypes";
 import type { CollisionRisk, InsightsSnapshot, McpInfo } from "./types";
 
 export function getInsightsSnapshot(repoPath: string): Promise<InsightsSnapshot> {
@@ -21,6 +26,14 @@ export function getLaunchPreflight(params: LaunchPreflightParams): Promise<Launc
     candidateFiles: params.candidateFiles ?? null,
     candidateSymbols: params.candidateSymbols ?? null,
     isolateWorktree: params.isolateWorktree ?? false,
+  });
+}
+
+export function planWaveBatch(params: WaveBatchPlanParams): Promise<WaveBatchPlanResult> {
+  return invoke<WaveBatchPlanResult>("cmd_plan_wave_batch", {
+    repoPath: params.repoPath,
+    maxBatchSize: params.maxBatchSize,
+    candidates: params.candidates,
   });
 }
 

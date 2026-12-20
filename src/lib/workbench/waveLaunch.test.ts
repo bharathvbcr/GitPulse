@@ -1114,3 +1114,132 @@ describe("DAG readiness ordering", () => {
     expect(w.posts).toEqual([{ id: "a", post: { base: "t0", head: "t1" } }]);
   });
 });
+
+describe("conflict-graph batch scheduling and symbol scopes", () => {
+  it("packs rank 1 with non-conflicting lower-ranked tasks in wave 1 and defers rank 2 on a 1-hop CSR conflict with explicit reason", async () => {
+    const queue = [task("t1"), task("t2"), task("t3"), task("t4"), task("t5")];
+    const w = world({
+      candidates: [queue, [task("t2")]],
+      scopes: {
+        t1: ["src/auth.rs"],
+        t2: ["src/session.rs"],
+        t3: ["src/ui.ts"],
+        t4: ["src/metrics.rs"],
+        t5: ["src/docs.md"],
+      },
+    });
+    const graphCalls: Array<{ candidateIds: string[]; maxBatchSize: number }> = [];
+    w.deps.symbolScopes = async (ids) =>
+      new Map(ids.map((id) => [id, id === "t1" ? ["auth::verify_token"] : []]));
+    const preflightCalls: Array<{ id: string; symbols: readonly string[] }> = [];
+    w.deps.preflight = async (candidates) => {
+      const out = new Map<string, { blocked: boolean; reason: string }>();
+      for (const c of candidates) {
+        preflightCalls.push({ id: c.id, symbols: c.symbols ?? [] });
+        out.set(c.id, { blocked: false, reason: "No conflicts detected." });
+      }
+      return out;
+    };
+    w.deps.planBatchGraph = async (candidates, maxBatchSize) => {
+      graphCalls.push({
+        candidateIds: candidates.map((c) => c.id),
+        maxBatchSize,
+      });
+      if (candidates.some((c) => c.id === "t1")) {
+        return {
+          chosen_ids: ["t1", "t3", "t4"],
+          waves: [
+            { wave_index: 1, candidate_ids: ["t1", "t3", "t4"] },
+            { wave_index: 2, candidate_ids: ["t2", "t5"] },
+          ],
+          deferred: [
+            {
+              id: "t2",
+              title: "Task t2",
+              blocked_by_id: "t1",
+              blocked_by_title: "Task t1",
+              kind: "csr_1hop",
+              reason: "1-hop CSR dependency conflict with Task t1 (auth::verify_token -> session::validate)",
+            },
+          ],
+          edges: [
+            {
+              from_id: "t1",
+              to_id: "t2",
+              kind: "csr_1hop",
+              detail: "auth::verify_token -> session::validate",
+            },
+          ],
+          csr_graph_available: true,
+          degraded: false,
+          degraded_notice: null,
+        };
+      }
+      return {
+        chosen_ids: ["t2"],
+        waves: [{ wave_index: 1, candidate_ids: ["t2"] }],
+        deferred: [],
+        edges: [],
+        csr_graph_available: true,
+        degraded: false,
+        degraded_notice: null,
+      };
+    };
+
+    const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
+    expect(done.state).toBe("done");
+    expect(graphCalls).toEqual([{ candidateIds: ["t1", "t2", "t3", "t4", "t5"], maxBatchSize: 3 }]);
+    expect(w.launched).toEqual(["t1", "t3", "t4"]);
+    expect(done.note).toMatch(/1-hop CSR dependency conflict with Task t1/);
+    expect(preflightCalls.find((c) => c.id === "t1")?.symbols).toEqual(["auth::verify_token"]);
+  });
+
+  it("surfaces a degraded coverage notice when the conflict-graph planner runs without .devmap", async () => {
+    const w = world({
+      candidates: [[task("a"), task("b")]],
+      scopes: { a: ["src/a.rs"], b: ["src/b.rs"] },
+    });
+    w.deps.planBatchGraph = async () => ({
+      chosen_ids: ["a", "b"],
+      waves: [{ wave_index: 1, candidate_ids: ["a", "b"] }],
+      deferred: [],
+      edges: [],
+      csr_graph_available: false,
+      degraded: true,
+      degraded_notice: "DevMap index unavailable; conflict graph used file and symbol overlap only.",
+    });
+
+    const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
+    expect(done.state).toBe("done");
+    expect(w.launched).toEqual(["a", "b"]);
+    expect(done.note).toContain("DevMap index unavailable; conflict graph used file and symbol overlap only.");
+  });
+
+  it("keeps unknown-scope tasks solo even if graphPlan proposes pairing them", () => {
+    const scopes = new Map<string, string[]>([
+      ["a", []],
+      ["b", ["src/b.ts"]],
+    ]);
+    const plan = planBatch(
+      [task("a"), task("b")],
+      scopes,
+      2,
+      new Set(),
+      { caseInsensitive: false },
+      [],
+      undefined,
+      undefined,
+      {
+        chosen_ids: ["a", "b"],
+        waves: [{ wave_index: 1, candidate_ids: ["a", "b"] }],
+        deferred: [],
+        edges: [],
+        csr_graph_available: true,
+        degraded: false,
+        degraded_notice: null,
+      },
+    );
+    expect(plan.chosen.map((c) => c.id)).toEqual(["a"]);
+  });
+});
+

@@ -112,6 +112,21 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     }
   }
 
+  // Verify compat.rs derives COMPAT_MANIFEST_DIGEST from build.rs rather than hardcoding a hex digest
+  const compatPath = path.join(root, "src-tauri", "src", "tool_install", "compat.rs");
+  if (!existsSync(compatPath)) {
+    errors.push(`missing ${compatPath}`);
+  } else {
+    const compatSrc = readFileSync(compatPath, "utf8");
+    const derivedPattern =
+      /pub\s+const\s+COMPAT_MANIFEST_DIGEST:\s*&str\s*=\s*env!\(\s*"WAYLODE_COMPAT_MANIFEST_DIGEST"\s*\)\s*;/;
+    if (!derivedPattern.test(compatSrc)) {
+      errors.push(
+        'src-tauri/src/tool_install/compat.rs must derive COMPAT_MANIFEST_DIGEST from env!("WAYLODE_COMPAT_MANIFEST_DIGEST") instead of hardcoding a hex digest',
+      );
+    }
+  }
+
   // Verify Waylode MCP TOOL_NAMES is a subset of devmap-tools.json upstream_tools
   const parityPath = path.join(root, "src-tauri", "src", "mcp", "devmap_parity.rs");
   if (!existsSync(parityPath)) {

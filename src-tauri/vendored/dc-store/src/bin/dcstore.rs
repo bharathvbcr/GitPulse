@@ -472,6 +472,61 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
             }
         }
 
+        "scope-append-symbols" => {
+            let outcome = store
+                .set_agent_appended_symbols(
+                    required("task")?,
+                    required("token")?,
+                    required("expected")?,
+                    required("appended")?,
+                )
+                .map_err(|e| Failure::Fatal(e.to_string()))?;
+            match outcome {
+                ScopeWrite::Written => Ok(object(&[
+                    ("ok", &json_bool(true)),
+                    ("written", &json_bool(true)),
+                ])),
+                ScopeWrite::NoTask => Ok(object(&[
+                    ("ok", &json_bool(false)),
+                    ("written", &json_bool(false)),
+                    ("code", &quote("no_task")),
+                    (
+                        "error",
+                        &quote(
+                            "no such task; scope cannot be widened onto a task that does not exist",
+                        ),
+                    ),
+                ])),
+                ScopeWrite::NotLeased(code) => {
+                    let mut fields: Vec<(&str, String)> = vec![
+                        ("ok", json_bool(false)),
+                        ("written", json_bool(false)),
+                        ("code", quote(code.as_str())),
+                        (
+                            "error",
+                            quote("only the holder of this task's lease may widen its scope"),
+                        ),
+                    ];
+                    if let Some((action, tool)) = code.recovery() {
+                        fields.push(("suggested_action", quote(action)));
+                        fields.push(("suggested_tool", quote(tool)));
+                    }
+                    let pairs: Vec<(&str, &String)> = fields.iter().map(|(k, v)| (*k, v)).collect();
+                    Ok(object(&pairs))
+                }
+                ScopeWrite::Stale { current } => Ok(object(&[
+                    ("ok", &json_bool(false)),
+                    ("written", &json_bool(false)),
+                    ("code", &quote("scope_stale")),
+                    (
+                        "error",
+                        &quote("appended symbols changed since they were read; re-read and retry"),
+                    ),
+                    ("current", &current),
+                ])),
+            }
+        }
+
         // scope-append is the durable half of the override seam. A grant makes
         // one blocked write accountable and expires; this makes the *argument*
         // the grant recorded outlive it, by writing the path into the task's
@@ -1531,6 +1586,8 @@ fn task_json(t: &dc_store::Task) -> String {
             "agent_appended_planned_files",
             &t.agent_appended_planned_files_json,
         ),
+        ("planned_symbols", &t.planned_symbols_json),
+        ("agent_appended_symbols", &t.agent_appended_symbols_json),
         ("allowed_commands", &t.allowed_commands_json),
         ("expected_tests", &t.expected_tests_json),
         ("forbidden_changes", &t.forbidden_changes_json),

@@ -13,6 +13,7 @@ const DEVCOUNCIL_LAPPI_DIR = path.resolve(REPO_ROOT, "..", "DevCouncil", "protoc
 
 const LAPPI_CONTRACT_MIRRORS: ReadonlyArray<{ local: string; canonical: string }> = [
   { local: "lappi.wire.schema.json", canonical: "wire.schema.json" },
+  { local: "lappi.tasks.schema.json", canonical: "tasks.schema.json" },
   { local: "lappi.caller-record.schema.json", canonical: "caller-record.schema.json" },
   { local: "lappi.golden.v1.json", canonical: "golden.v1.json" },
 ];
@@ -74,5 +75,15 @@ describe("mirrored Lappi contract bundle", () => {
     );
 
     expect(golden.caller_record_constants).toEqual(record["x-lappi-caller-record"]);
+
+    const tasks = JSON.parse(readFileSync(path.join(CONTRACTS_DIR, "lappi.tasks.schema.json"), "utf8"));
+    expect(golden.task_registry).toEqual(tasks["x-lappi-tasks"]);
+    expect(tasks["x-lappi-tasks"].tasks["code.defect_class"]).toBeDefined();
+    expect(tasks["x-lappi-tasks"].tasks["pr.triage.v1"]).toBeDefined();
+    expect(wire.$defs.task_code_defect_class).toBeDefined();
+    expect(wire.$defs.task_pr_triage_v1).toBeDefined();
+    expect(golden.pr_triage_vectors.request_vectors.length).toBeGreaterThan(0);
+    expect(golden.pr_triage_vectors.reply_vectors.length).toBeGreaterThan(0);
+    expect(golden.pr_triage_vectors.caller_record_vectors.length).toBeGreaterThan(0);
   });
 });
