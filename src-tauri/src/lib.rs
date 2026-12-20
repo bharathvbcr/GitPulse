@@ -664,26 +664,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
-            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
-            // preserving user config checksums and keychain inventory for handoff to the
-            // Developer ID signed unified Waylode release.
-            match desktop::bridge_migration::run_bridge_handoff_default() {
-                Ok(receipt) => {
-                    log::info!(
-                        target: "setup",
-                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
-                        receipt.source_signing_mode,
-                        receipt.config_checksums.len(),
-                        receipt.keychain_services.len()
-                    );
-                }
-                Err(error) => {
-                    log::warn!(
-                        target: "setup",
-                        "bridge migration receipt skipped: {error}"
-                    );
-                }
-            }
+            // Bridge migration receipt handoff (`~/.config/waylode/migration-state.json`)
+            // runs off the setup thread inside `startup::spawn_post_webview_tasks`.
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
