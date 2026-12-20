@@ -2001,19 +2001,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::commit_with_session(repo_path, message, amend, SecretPolicy::Enforce, None)
+        Self::commit_with_session(
+            repo_path,
+            message,
+            amend,
+            SecretPolicy::Enforce,
+            false,
+            None,
+        )
     }
 
-    /// [`Self::commit`] with the secret gate's policy named. The staged
-    /// changes are scanned under the mutation lock, so the index that was
-    /// scanned is the index this process commits; a refusal leaves it as it was.
+    /// [`Self::commit`] with the secret gate's policy and hook-bypass flag named.
+    /// The staged changes are scanned under the mutation lock, so the index that
+    /// was scanned is the index this process commits; a refusal leaves it as it
+    /// was. `no_verify` only passes `--no-verify` to `git commit` and never
+    /// bypasses [`SecretPolicy::Enforce`].
     pub fn commit_with_policy(
         repo_path: &str,
         message: &str,
         amend: bool,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
-        Self::commit_with_session(repo_path, message, amend, secrets, None)
+        Self::commit_with_session(repo_path, message, amend, secrets, no_verify, None)
     }
 
     /// [`Self::commit_with_policy`] with an optional verified session context.
@@ -2026,6 +2036,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         amend: bool,
         secrets: SecretPolicy,
+        no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -2039,7 +2050,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard_staged_secrets(&repo, &[], secrets)?;
-            let output = Self::commit_inner(&repo, message, amend)?;
+            let output = Self::commit_inner(&repo, message, amend, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2053,7 +2064,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(output)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        no_verify: bool,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
         let mut args = vec!["commit"];
         if amend && message.is_empty() {
@@ -2065,6 +2081,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             if amend {
                 args.push("--amend");
             }
+        }
+        if no_verify {
+            args.push("--no-verify");
         }
         git_text(repo, &args)
     }
@@ -2082,18 +2101,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, None)
+        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, false, None)
     }
 
-    /// [`Self::quick_commit`] with the secret gate's policy named. The scan
-    /// runs after `add --all`, so it reads what the commit will record. A
-    /// refusal leaves those files staged and nothing committed.
+    /// [`Self::quick_commit`] with the secret gate's policy and hook-bypass flag
+    /// named. The scan runs after `add --all`, so it reads what the commit will
+    /// record. A refusal leaves those files staged and nothing committed, even
+    /// when `no_verify` is true.
     pub fn quick_commit_with_policy(
         repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
-        Self::quick_commit_with_session(repo_path, message, secrets, None)
+        Self::quick_commit_with_session(repo_path, message, secrets, no_verify, None)
     }
 
     /// [`Self::quick_commit_with_policy`] with an optional verified session context.
@@ -2105,6 +2126,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -2116,7 +2138,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let output = Self::quick_commit_inner(&repo, message, secrets)?;
+            let output = Self::quick_commit_inner(&repo, message, secrets, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2134,6 +2156,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo: &Path,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -2142,7 +2165,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, false, no_verify)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -3033,7 +3056,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true)?;
+                        Self::commit_inner(&repo, "", true, false)?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -3055,7 +3078,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
+                        Self::commit_inner(&repo, &message, true, false)?;
                     }
                 }
             }
@@ -10891,6 +10914,106 @@ mod tests {
             err = err.message()
         );
         assert_eq!(head_oid(&dir), before);
+    }
+
+    /// `--no-verify` bypasses a failing pre-commit hook for both staged commits
+    /// and quick commits, while `SecretPolicy::Enforce` still blocks staged
+    /// secrets regardless of `no_verify`.
+    #[test]
+    fn no_verify_bypasses_failing_pre_commit_hook_but_still_enforces_secret_scan() {
+        let dir = init_repo_with_commit();
+        install_hook(dir.path(), "pre-commit", "echo 'hook refused' >&2\nexit 1");
+
+        // 1. Staged commit fails when no_verify is false, succeeds when true.
+        std::fs::write(dir.path().join("tracked.txt"), "staged change\n").unwrap();
+        git_in(dir.path(), &["add", "tracked.txt"]);
+        let before = head_oid(&dir);
+        let err = GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: blocked by hook",
+            false,
+            SecretPolicy::Enforce,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("hook refused"),
+            "expected pre-commit hook failure, got: {}",
+            err.message()
+        );
+        assert_eq!(head_oid(&dir), before);
+
+        GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: bypass hook",
+            false,
+            SecretPolicy::Enforce,
+            true,
+        )
+        .expect("commit_with_policy with no_verify=true should bypass pre-commit hook");
+        let after_staged = head_oid(&dir);
+        assert_ne!(after_staged, before);
+
+        // 2. Quick commit fails when no_verify is false, succeeds when true.
+        std::fs::write(dir.path().join("tracked.txt"), "quick change\n").unwrap();
+        let err = GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick blocked by hook",
+            SecretPolicy::Enforce,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("hook refused"),
+            "expected pre-commit hook failure on quick commit, got: {}",
+            err.message()
+        );
+        assert_eq!(head_oid(&dir), after_staged);
+
+        GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick bypass hook",
+            SecretPolicy::Enforce,
+            true,
+        )
+        .expect("quick_commit_with_policy with no_verify=true should bypass pre-commit hook");
+        let after_quick = head_oid(&dir);
+        assert_ne!(after_quick, after_staged);
+
+        // 3. SecretPolicy::Enforce still blocks staged secrets even when no_verify is true.
+        let synthetic_token = format!("{}_{}", "ghp", "0123456789abcdef0123456789abcdef0123");
+        std::fs::write(
+            dir.path().join("secret.env"),
+            format!("TOKEN={synthetic_token}\n"),
+        )
+        .unwrap();
+        git_in(dir.path(), &["add", "secret.env"]);
+        let secret_err = GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: should still block secret",
+            false,
+            SecretPolicy::Enforce,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            secret_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert_eq!(head_oid(&dir), after_quick);
+
+        let quick_secret_err = GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick should still block secret",
+            SecretPolicy::Enforce,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            quick_secret_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert_eq!(head_oid(&dir), after_quick);
     }
 
     /// The user can stop a slow hook from the UI; the commit does not land
