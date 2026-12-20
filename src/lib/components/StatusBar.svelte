@@ -32,6 +32,7 @@
   import { diagnostics } from "../diagnostics/diagnostics";
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
+  import ExtensionSlot from "./ExtensionSlot.svelte";
   import { loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
@@ -197,6 +198,7 @@
       <span class="truncate max-w-[140px] font-mono text-meta">{currentBranch}</span>
     </div>
     {@render modSlot("statusbar:left")}
+    <ExtensionSlot slot="statusbar:left-overlay" props={{ repoPath: $currentRepoPath }} />
 
     <!-- Live-update health. Absent when the watcher is working, which is
          the overwhelmingly common case. -->
@@ -403,6 +405,7 @@
       {/if}
     {/if}
     {@render modSlot("statusbar:right")}
+    <ExtensionSlot slot="statusbar:right-overlay" props={{ repoPath: $currentRepoPath }} />
   </div>
 </footer>
 {/if}
