@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { whenMainReady } from "./bootReady";
 import { harnessStore } from "../stores/harnessStore";
 import { refreshToolsStatus } from "../tools/onboardingStore";
 
@@ -69,6 +70,35 @@ export function schedulePostReadyIdle(
   return () => {
     cancelled = true;
     clearTimeout(timer);
+  };
+}
+
+/**
+ * Defers a non-critical startup task until `cmd_main_ready` has resolved
+ * (`whenMainReady()`) and the main thread is idle (`schedulePostReadyIdle`).
+ * Returns a cancel handle safe to call from Svelte `onMount`/`$effect` teardown.
+ */
+export function deferUntilMainReadyIdle(
+  callback: () => void,
+  deps: {
+    whenReady?: () => Promise<void>;
+    scheduleIdle?: (cb: () => void) => () => void;
+  } = {},
+): () => void {
+  let disposed = false;
+  let cancelIdle: (() => void) | null = null;
+  const wait = deps.whenReady ?? whenMainReady;
+  const schedule = deps.scheduleIdle ?? schedulePostReadyIdle;
+  void wait().then(() => {
+    if (disposed) return;
+    cancelIdle = schedule(() => {
+      if (disposed) return;
+      callback();
+    });
+  });
+  return () => {
+    disposed = true;
+    cancelIdle?.();
   };
 }
 

@@ -489,7 +489,16 @@ export async function runVerify(tool: ExternalTool) {
 export async function cloneSource(tool: ExternalTool, parentDir: string): Promise<string> {
   try {
     const result = await cloneToolSource(tool, parentDir);
-    return result.ok ? `Cloned to ${result.path}` : (result.reason ?? "Clone failed");
+    if (result.ok) {
+      await refreshToolsStatus();
+      await refreshToolConfig();
+      const w = get(wizard);
+      if (w.open && w.tool === tool) {
+        await loadLadderAndPreflight(tool);
+      }
+      return `Cloned to ${result.path}`;
+    }
+    return result.reason ?? "Clone failed";
   } catch (e) {
     return `Clone failed: ${formatError(e)}`;
   }

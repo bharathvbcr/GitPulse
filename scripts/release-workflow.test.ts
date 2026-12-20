@@ -288,6 +288,23 @@ describe("release workflow contracts", () => {
     }
   });
 
+  it("builds and stages manvi-desktop from Manvi/native with musl-gcc on Linux musl", () => {
+    const headlessSuite = job("headless-suite");
+    const suiteSteps = steps(headlessSuite);
+    const buildManvi = suiteSteps.find((step) => step.includes("- name: Build Manvi Binaries")) ?? "";
+    const stageSuite = suiteSteps.find((step) => step.includes("- name: Stage Unified Headless Suite Archive")) ?? "";
+
+    expect(buildManvi).toContain('if [[ "$TARGET" == *-linux-musl ]]; then');
+    expect(buildManvi).toContain('export CC="musl-gcc"');
+    expect(buildManvi).toContain(
+      'cargo build --manifest-path _suite_deps/Manvi/native/Cargo.toml --locked --release --target "$TARGET" -p manvi-desktop --bin manvi-desktop',
+    );
+    expect(stageSuite).toContain(
+      'cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"',
+    );
+    expect(headlessSuite).not.toContain("_suite_deps/Manvi/crates/manvi-desktop");
+  });
+
   it("uses exact asset-manifest verification after the matrix completes", () => {
     expect(stateScript).toContain("inspectReleaseAssets({ tag, json: release })");
     expect(workflow).not.toContain("grep -qE");

@@ -64,6 +64,54 @@ pub fn cmd_preview_conflict(document: ConflictDocument) -> Result<String, IpcErr
     ConflictResolver::render_preview(&document).map_err(IpcError::from)
 }
 
+#[tauri::command(async)]
+pub async fn cmd_get_mergetool_config(
+    repo_path: String,
+) -> Result<crate::engine::git_writer::MergetoolConfig, IpcError> {
+    off_thread(move || GitWriter::get_mergetool_config(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_launch_mergetool(
+    repo_path: String,
+    file_path: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let policy = guard(
+            &repo_path,
+            &["git", "mergetool", "--no-prompt", "--", &file_path],
+        )?;
+        let output = GitWriter::launch_mergetool(&repo_path, &file_path)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_bulk_resolve_conflicts(
+    repo_path: String,
+    paths: Vec<String>,
+    side: crate::engine::git_writer::BulkResolveSide,
+) -> Result<Guarded<crate::engine::git_writer::BulkResolveConflictsOutcome>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let side_flag = match side {
+            crate::engine::git_writer::BulkResolveSide::Ours => "--ours",
+            crate::engine::git_writer::BulkResolveSide::Theirs => "--theirs",
+        };
+        let mut argv: Vec<&str> = Vec::with_capacity(paths.len() + 4);
+        argv.extend(["git", "checkout", side_flag, "--"]);
+        for path in &paths {
+            argv.push(path.as_str());
+        }
+        let policy = guard(&repo_path, &argv)?;
+        let output = GitWriter::bulk_resolve_conflicts(&repo_path, &paths, side)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProposalResolutionChoiceInput {
     AcceptProposal,

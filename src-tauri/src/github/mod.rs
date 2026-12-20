@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::analyzer::deps::severity_rank;
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, validate_repo, validate_repo_git_safe};
 use crate::engine::process::{
     capture_command, capture_command_with_stdin, classify_tool_probe, run_command_in,
     CapturedOutput, RunError, ToolProbe,
@@ -72,6 +72,9 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Head commit OID as reported by `gh pr list --json headRefOid`; empty when unavailable.
+    #[serde(default)]
+    pub head_oid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -727,6 +730,16 @@ pub fn discover_github_remote(repo_path: &str) -> Result<Option<GitHubRepoRef>, 
     Ok(pick_github_remote(&stdout))
 }
 
+/// Read-only variant of [`discover_github_remote`] that accepts inert
+/// repositories (such as fresh CI checkouts) because it only runs `git remote -v`.
+pub fn discover_github_remote_git_safe(
+    repo_path: &str,
+) -> Result<Option<GitHubRepoRef>, CommandError> {
+    let repo = validate_repo_git_safe(repo_path)?;
+    let stdout = git_text(&repo, &["remote", "-v"])?;
+    Ok(pick_github_remote(&stdout))
+}
+
 #[derive(Debug, Deserialize)]
 struct GhPullRequest {
     number: u64,
@@ -734,6 +747,8 @@ struct GhPullRequest {
     state: String,
     #[serde(rename = "headRefName")]
     head_ref_name: String,
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: String,
     #[serde(rename = "baseRefName")]
     base_ref_name: String,
     url: String,
@@ -1166,7 +1181,7 @@ pub fn list_pull_requests_for_repo(
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         Some(&repo),
@@ -1191,7 +1206,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         None,
@@ -1278,6 +1293,7 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            head_oid: pr.head_ref_oid,
         })
         .collect();
     Ok((prs, truncated))
@@ -3523,30 +3539,28 @@ pub fn build_radar_check_request(
     })
 }
 
-/// Publishes a local-first collision radar result to a GitHub pull request
-/// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
-/// Waylode server.
-pub fn publish_radar_pr_check(
-    repo_path: &str,
-    head_sha: &str,
-    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
-    target: RadarCheckTarget,
-    options: &RadarCheckOptions,
-) -> Result<Value, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
+/// Result of publishing a collision radar PR check, including whether the
+/// publisher fell back from Check Runs to Commit Statuses (for example on a
+/// fork PR token without `checks: write`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadarPublishOutcome {
+    pub target: RadarCheckTarget,
+    pub endpoint: String,
+    pub fallback_from_error: Option<String>,
+    pub response: Value,
+}
+
+fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, CommandError> {
     let stdin_bytes = serde_json::to_vec(&request.payload)
         .map_err(|e| format!("could not serialize radar PR check payload: {e}"))?;
     let refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
+    // Pass `cwd = None` so `gh api` runs from a neutral directory (the volume
+    // root under `repository_trust::check_command`) and never reads repository
+    // config or requires full repository execution trust.
     let out = capture_command_with_stdin(
         "gh",
         &refs,
-        Some(&repo),
+        None,
         Duration::from_secs(30),
         &[],
         &stdin_bytes,
@@ -3563,6 +3577,103 @@ pub fn publish_radar_pr_check(
     }
     serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("could not parse gh api {} response: {e}", request.endpoint).into())
+}
+
+/// Publishes a local-first collision radar result to a GitHub pull request
+/// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
+/// Waylode server.
+pub fn publish_radar_pr_check(
+    repo_path: &str,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, CommandError> {
+    let _repo = validate_repo_git_safe(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote_git_safe(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
+    execute_radar_check_request(&request)
+}
+
+/// Pure transport-injected helper that publishes a radar check via Check Runs
+/// and falls back to Commit Statuses when Check Runs fails (such as restricted
+/// fork PR tokens lacking `checks: write`).
+pub fn publish_radar_pr_check_with_transport<F>(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    options: &RadarCheckOptions,
+    mut send: F,
+) -> Result<RadarPublishOutcome, CommandError>
+where
+    F: FnMut(&RadarCheckRequest) -> Result<Value, CommandError>,
+{
+    let check_req = build_radar_check_request(
+        remote,
+        head_sha,
+        report,
+        RadarCheckTarget::CheckRun,
+        options,
+    )?;
+    match send(&check_req) {
+        Ok(response) => Ok(RadarPublishOutcome {
+            target: RadarCheckTarget::CheckRun,
+            endpoint: check_req.endpoint,
+            fallback_from_error: None,
+            response,
+        }),
+        Err(check_err) => {
+            let check_err_msg = check_err.into_message();
+            let status_req = build_radar_check_request(
+                remote,
+                head_sha,
+                report,
+                RadarCheckTarget::CommitStatus,
+                options,
+            )?;
+            match send(&status_req) {
+                Ok(response) => Ok(RadarPublishOutcome {
+                    target: RadarCheckTarget::CommitStatus,
+                    endpoint: status_req.endpoint,
+                    fallback_from_error: Some(check_err_msg),
+                    response,
+                }),
+                Err(status_err) => Err(format!(
+                    "check-run publish failed ({check_err_msg}); commit-status fallback also failed ({})",
+                    status_err.into_message()
+                )
+                .into()),
+            }
+        }
+    }
+}
+
+/// Publishes a local-first collision radar result to GitHub using Check Runs,
+/// automatically falling back to Commit Statuses when Check Runs is rejected
+/// (e.g., fork PR tokens without `checks: write`).
+pub fn publish_radar_pr_check_with_fallback(
+    repo_path: &str,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    options: &RadarCheckOptions,
+) -> Result<RadarPublishOutcome, CommandError> {
+    let _repo = validate_repo_git_safe(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote_git_safe(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    publish_radar_pr_check_with_transport(
+        &remote,
+        head_sha,
+        report,
+        options,
+        execute_radar_check_request,
+    )
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -7404,5 +7515,69 @@ mod non_ascii_tail_tests {
             &opts
         )
         .is_err());
+    }
+
+    #[test]
+    fn publish_radar_pr_check_with_transport_falls_back_from_check_run_to_commit_status() {
+        use crate::engine::agent_bus::{OdbPairConflict, ParallelAgentRadarReport};
+
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let report = ParallelAgentRadarReport {
+            worktrees_scanned: 1,
+            worktrees_unscanned: 0,
+            lanes_registered: 0,
+            csr_graph_available: false,
+            csr_generation: None,
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: vec![OdbPairConflict {
+                worktree_a: "/tmp/a".into(),
+                branch_a: Some("feat/pr-1".into()),
+                worktree_b: "peer-ref:refs/waylode/pr/2/head".into(),
+                branch_b: Some("refs/waylode/pr/2/head".into()),
+                state: "conflict".into(),
+                paths: vec!["src/lib.rs".into()],
+                paths_total: 1,
+                reason: None,
+            }],
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+        let opts = RadarCheckOptions::default();
+
+        let mut seen_endpoints = Vec::new();
+        let outcome = publish_radar_pr_check_with_transport(&remote, sha, &report, &opts, |req| {
+            seen_endpoints.push(req.endpoint.clone());
+            if req.endpoint.ends_with("/check-runs") {
+                assert_eq!(req.payload["conclusion"], "failure");
+                Err(CommandError::plain(
+                    "403 Resource not accessible by integration",
+                ))
+            } else {
+                assert_eq!(req.payload["state"], "failure");
+                assert_eq!(req.payload["context"], "waylode/collision-radar");
+                Ok(serde_json::json!({ "id": 99, "state": "failure" }))
+            }
+        })
+        .expect("commit status fallback should succeed");
+
+        assert_eq!(
+            seen_endpoints,
+            vec![
+                "repos/acme/repo/check-runs".to_string(),
+                format!("repos/acme/repo/statuses/{sha}"),
+            ]
+        );
+        assert_eq!(outcome.target, RadarCheckTarget::CommitStatus);
+        assert!(outcome
+            .fallback_from_error
+            .as_deref()
+            .is_some_and(|e| e.contains("403")));
+        assert_eq!(outcome.response["id"], 99);
     }
 }

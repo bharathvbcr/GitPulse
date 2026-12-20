@@ -10,12 +10,15 @@ import {
   filterReleases,
   issueSearchText,
   PR_FACETS,
+  PR_SORT_LABELS,
+  PR_SORT_ORDERS,
   prFacetCounts,
   prInFacet,
   prIsFailing,
   prSearchText,
   relativeAge,
   runsOnBranch,
+  sortPullRequestsByRisk,
 } from "./remoteFilter";
 
 const NOW = Date.parse("2026-09-04T12:00:00Z");
@@ -129,6 +132,36 @@ describe("filterPullRequests", () => {
 
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
+  });
+});
+
+describe("sortPullRequestsByRisk", () => {
+  const rows = [
+    pr(1, { head_oid: "aaa" }),
+    pr(2, { head_oid: "bbb" }),
+    pr(3, { head_oid: "ccc" }),
+    pr(4, { head_oid: "ddd" }),
+    pr(5, { head_oid: "eee" }),
+  ];
+
+  it("exposes default and risk sort options with labels", () => {
+    expect(PR_SORT_ORDERS).toEqual(["default", "risk"]);
+    expect(PR_SORT_LABELS.default).toBe("Default");
+    expect(PR_SORT_LABELS.risk).toBe("Risk");
+  });
+
+  it("sorts high -> medium -> low -> unknown while preserving original order on ties", () => {
+    const riskByPr: Record<number, string | undefined> = {
+      1: "low",
+      2: undefined,
+      3: "high",
+      4: "medium",
+      5: "high",
+    };
+    const sorted = sortPullRequestsByRisk(rows, (p) => riskByPr[p.number]);
+    expect(sorted.map((p) => p.number)).toEqual([3, 5, 4, 1, 2]);
+    // Input array is not mutated.
+    expect(rows.map((p) => p.number)).toEqual([1, 2, 3, 4, 5]);
   });
 });
 

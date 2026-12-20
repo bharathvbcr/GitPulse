@@ -194,37 +194,268 @@ fn rgb_to_hsla(c: RgbColor) -> Hsla {
     })
 }
 
+const BRACKETED_PASTE_START: &str = "\x1b[200~";
+const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+/// Removes embedded bracketed-paste markers (`\x1b[200~` and `\x1b[201~`) to a
+/// fixed point so crafted clipboard content cannot break out of a bracketed paste.
+fn strip_bracketed_paste_markers(text: &str) -> String {
+    let mut current = text.to_owned();
+    loop {
+        let next = current
+            .replace(BRACKETED_PASTE_START, "")
+            .replace(BRACKETED_PASTE_END, "");
+        if next.len() == current.len() {
+            return current;
+        }
+        current = next;
+    }
+}
+
+/// Encodes clipboard text for PTY paste, wrapping it in `\x1b[200~` / `\x1b[201~`
+/// when `bracketed_paste` is enabled and sanitizing embedded paste-end markers.
+pub fn encode_paste_to_pty(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let sanitized = strip_bracketed_paste_markers(text);
+    if bracketed_paste {
+        let mut out = Vec::with_capacity(
+            BRACKETED_PASTE_START.len() + sanitized.len() + BRACKETED_PASTE_END.len(),
+        );
+        out.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
+        out.extend_from_slice(sanitized.as_bytes());
+        out.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
+        out
+    } else {
+        sanitized.into_bytes()
+    }
+}
+
+/// Computes the xterm CSI modifier parameter (`1 + shift + 2*alt + 4*ctrl`) when
+/// any modifier is held, or `None` when unmodified.
+fn xterm_csi_modifier(shift: bool, alt: bool, control: bool) -> Option<u8> {
+    let mask = u8::from(shift) | (u8::from(alt) << 1) | (u8::from(control) << 2);
+    if mask == 0 {
+        None
+    } else {
+        Some(1 + mask)
+    }
+}
+
+fn encode_csi_or_ss3_cursor(
+    final_byte: u8,
+    app_cursor: bool,
+    shift: bool,
+    alt: bool,
+    control: bool,
+) -> Vec<u8> {
+    if let Some(m) = xterm_csi_modifier(shift, alt, control) {
+        format!("\x1b[1;{m}{}", final_byte as char).into_bytes()
+    } else if app_cursor {
+        vec![0x1b, b'O', final_byte]
+    } else {
+        vec![0x1b, b'[', final_byte]
+    }
+}
+
+fn encode_tilde_key(code: u8, shift: bool, alt: bool, control: bool) -> Vec<u8> {
+    if let Some(m) = xterm_csi_modifier(shift, alt, control) {
+        format!("\x1b[{code};{m}~").into_bytes()
+    } else {
+        format!("\x1b[{code}~").into_bytes()
+    }
+}
+
+fn encode_ss3_fn_key(final_byte: u8, shift: bool, alt: bool, control: bool) -> Vec<u8> {
+    if let Some(m) = xterm_csi_modifier(shift, alt, control) {
+        format!("\x1b[1;{m}{}", final_byte as char).into_bytes()
+    } else {
+        vec![0x1b, b'O', final_byte]
+    }
+}
+
 /// Encodes a GPUI keystroke into raw PTY input bytes.
 ///
-/// GPUI 0.3.0 leaves `key_char` as `None` for Control-modified keys on macOS
-/// and Linux, so `Ctrl+a..=z` is mapped explicitly to control bytes `0x01..=0x1a`
-/// (e.g., `Ctrl+C` -> `0x03` to interrupt foreground processes).
+/// Supports `DECCKM` application vs. normal cursor arrows, navigation keys
+/// (`Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Insert`), function keys
+/// `F1..F12`, `Shift+Tab` (`\x1b[Z`), `Ctrl+a..=z` control bytes, and
+/// `Alt+<key>` ESC-prefixed Meta sequences.
 pub fn encode_key_to_pty(
     key: &str,
     key_char: Option<&str>,
     control: bool,
     alt: bool,
+    shift: bool,
     platform: bool,
+    app_cursor: bool,
 ) -> Option<Vec<u8>> {
+    if platform {
+        return None;
+    }
+
     match key {
-        "enter" => Some(b"\r".to_vec()),
-        "backspace" => Some(b"\x7f".to_vec()),
-        "tab" => Some(b"\t".to_vec()),
+        "enter" => Some(if alt {
+            b"\x1b\r".to_vec()
+        } else {
+            b"\r".to_vec()
+        }),
+        "backspace" => Some(if alt {
+            b"\x1b\x7f".to_vec()
+        } else {
+            b"\x7f".to_vec()
+        }),
+        "tab" => {
+            if shift {
+                Some(b"\x1b[Z".to_vec())
+            } else if alt {
+                Some(b"\x1b\t".to_vec())
+            } else {
+                Some(b"\t".to_vec())
+            }
+        }
         "escape" => Some(b"\x1b".to_vec()),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        k if control && !platform && !alt && k.len() == 1 => {
-            let byte = k.as_bytes()[0].to_ascii_lowercase();
-            if byte.is_ascii_lowercase() {
-                Some(vec![byte - b'a' + 1])
+        "up" => Some(encode_csi_or_ss3_cursor(
+            b'A', app_cursor, shift, alt, control,
+        )),
+        "down" => Some(encode_csi_or_ss3_cursor(
+            b'B', app_cursor, shift, alt, control,
+        )),
+        "right" => Some(encode_csi_or_ss3_cursor(
+            b'C', app_cursor, shift, alt, control,
+        )),
+        "left" => Some(encode_csi_or_ss3_cursor(
+            b'D', app_cursor, shift, alt, control,
+        )),
+        "home" => Some(encode_csi_or_ss3_cursor(
+            b'H', app_cursor, shift, alt, control,
+        )),
+        "end" => Some(encode_csi_or_ss3_cursor(
+            b'F', app_cursor, shift, alt, control,
+        )),
+        "insert" => Some(encode_tilde_key(2, shift, alt, control)),
+        "delete" => Some(encode_tilde_key(3, shift, alt, control)),
+        "pageup" => Some(encode_tilde_key(5, shift, alt, control)),
+        "pagedown" => Some(encode_tilde_key(6, shift, alt, control)),
+        "f1" => Some(encode_ss3_fn_key(b'P', shift, alt, control)),
+        "f2" => Some(encode_ss3_fn_key(b'Q', shift, alt, control)),
+        "f3" => Some(encode_ss3_fn_key(b'R', shift, alt, control)),
+        "f4" => Some(encode_ss3_fn_key(b'S', shift, alt, control)),
+        "f5" => Some(encode_tilde_key(15, shift, alt, control)),
+        "f6" => Some(encode_tilde_key(17, shift, alt, control)),
+        "f7" => Some(encode_tilde_key(18, shift, alt, control)),
+        "f8" => Some(encode_tilde_key(19, shift, alt, control)),
+        "f9" => Some(encode_tilde_key(20, shift, alt, control)),
+        "f10" => Some(encode_tilde_key(21, shift, alt, control)),
+        "f11" => Some(encode_tilde_key(23, shift, alt, control)),
+        "f12" => Some(encode_tilde_key(24, shift, alt, control)),
+        k if control => {
+            let ctrl_byte = if k.len() == 1 {
+                let b = k.as_bytes()[0].to_ascii_lowercase();
+                if b.is_ascii_lowercase() {
+                    Some(b - b'a' + 1)
+                } else {
+                    match b {
+                        b'@' => Some(0x00),
+                        b'[' => Some(0x1b),
+                        b'\\' => Some(0x1c),
+                        b']' => Some(0x1d),
+                        b'^' | b'6' => Some(0x1e),
+                        b'_' | b'-' => Some(0x1f),
+                        _ => None,
+                    }
+                }
+            } else if k == "space" {
+                Some(0x00)
+            } else {
+                None
+            };
+            if let Some(byte) = ctrl_byte {
+                if alt {
+                    Some(vec![0x1b, byte])
+                } else {
+                    Some(vec![byte])
+                }
             } else {
                 key_char.map(|s| s.as_bytes().to_vec())
             }
         }
+        k if alt => {
+            if let Some(ch) = key_char.filter(|s| s.len() == 1 && s.is_ascii()) {
+                Some(vec![0x1b, ch.as_bytes()[0]])
+            } else if k.len() == 1 && k.is_ascii() {
+                let b = k.as_bytes()[0];
+                let out = if shift && b.is_ascii_alphabetic() {
+                    b.to_ascii_uppercase()
+                } else {
+                    b
+                };
+                Some(vec![0x1b, out])
+            } else if k == "space" {
+                Some(vec![0x1b, b' '])
+            } else {
+                None
+            }
+        }
         _ => key_char.map(|s| s.as_bytes().to_vec()),
     }
+}
+
+fn sgr_mouse_button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+fn sgr_mouse_modifier_bits(alt: bool, control: bool) -> u8 {
+    let mut bits = 0u8;
+    if alt {
+        bits |= 8;
+    }
+    if control {
+        bits |= 16;
+    }
+    bits
+}
+
+/// Encodes a mouse button press or release in SGR 1006 format (`\x1b[<b;x;yM` or `\x1b[<b;x;ym`).
+pub fn encode_sgr_mouse_button(
+    button: MouseButton,
+    pressed: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Option<Vec<u8>> {
+    let code = sgr_mouse_button_code(button)? | sgr_mouse_modifier_bits(alt, control);
+    let suffix = if pressed { 'M' } else { 'm' };
+    Some(format!("\x1b[<{code};{col_1based};{row_1based}{suffix}").into_bytes())
+}
+
+/// Encodes a mouse drag or motion event in SGR 1006 format (`\x1b[<b;x;yM`).
+pub fn encode_sgr_mouse_motion(
+    pressed_button: Option<MouseButton>,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Vec<u8> {
+    let base = pressed_button.and_then(sgr_mouse_button_code).unwrap_or(3);
+    let code = (base + 32) | sgr_mouse_modifier_bits(alt, control);
+    format!("\x1b[<{code};{col_1based};{row_1based}M").into_bytes()
+}
+
+/// Encodes a mouse wheel tick in SGR 1006 format (`\x1b[<64;x;yM` up, `\x1b[<65;x;yM` down).
+pub fn encode_sgr_mouse_wheel(
+    scroll_up: bool,
+    col_1based: usize,
+    row_1based: usize,
+    alt: bool,
+    control: bool,
+) -> Vec<u8> {
+    let base = if scroll_up { 64u8 } else { 65u8 };
+    let code = base | sgr_mouse_modifier_bits(alt, control);
+    format!("\x1b[<{code};{col_1based};{row_1based}M").into_bytes()
 }
 
 /// Coalesced cross-thread wake signal used by the `waylode-ptyd` reader thread
@@ -298,6 +529,13 @@ impl Future for RepaintWaitFuture {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionDragMode {
+    Cell(GridPoint),
+    Word(SelectionRange),
+    Line(SelectionRange),
+}
+
 /// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
@@ -306,7 +544,9 @@ pub struct TerminalPaneView {
     pty_resize: PtyResizeCallback,
     resize_controller: ResizeController,
     pending_resize_flush: Option<Task<()>>,
-    drag_anchor: Option<GridPoint>,
+    selection_drag: Option<SelectionDragMode>,
+    mouse_reported_down: Option<MouseButton>,
+    last_mouse_cell: Option<(usize, usize)>,
     last_bounds: Bounds<Pixels>,
 }
 
@@ -402,7 +642,9 @@ impl TerminalPaneView {
                 Duration::from_millis(PTY_RESIZE_DEBOUNCE_MS),
             ),
             pending_resize_flush: None,
-            drag_anchor: None,
+            selection_drag: None,
+            mouse_reported_down: None,
+            last_mouse_cell: None,
             last_bounds: Bounds::default(),
         }
     }
@@ -465,6 +707,17 @@ impl TerminalPaneView {
         }
     }
 
+    fn pixel_to_screen_cell_1based(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
+        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
+        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
+        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
+        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
+        let row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
+        (col + 1, row + 1)
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -485,6 +738,48 @@ impl TerminalPaneView {
             };
             if let Some(text) = selected.filter(|s| !s.is_empty()) {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+            return;
+        }
+
+        // Explicit Paste action: Cmd+V (macOS) or Ctrl+Shift+V (Linux/Windows).
+        // Pastes into the find bar when open; otherwise forwards to PTY with
+        // bracketed-paste framing and embedded ESC[201~ sanitization.
+        if key.eq_ignore_ascii_case("v")
+            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+        {
+            let Some(text) = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+
+            let (find_open, bracketed_paste) = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.find_bar.open {
+                    let mut q = state.find_bar.query.clone();
+                    for ch in text.chars() {
+                        if ch != '\r' && ch != '\n' {
+                            q.push(ch);
+                        }
+                    }
+                    state.find_bar.set_query(&q);
+                    state.run_search();
+                    (true, false)
+                } else {
+                    (false, state.bracketed_paste_mode())
+                }
+            };
+
+            if find_open {
+                cx.notify();
+            } else {
+                let payload = encode_paste_to_pty(&text, bracketed_paste);
+                if !payload.is_empty() {
+                    (self.pty_write)(&payload);
+                }
             }
             return;
         }
@@ -543,13 +838,36 @@ impl TerminalPaneView {
             }
         }
 
+        // Shift+PageUp / Shift+PageDown scroll the primary screen viewport by one page
+        // and leave the alternate screen untouched.
+        if mods.shift
+            && !mods.control
+            && !mods.alt
+            && !mods.platform
+            && (key == "pageup" || key == "pagedown")
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.is_alt_screen() {
+                let delta_pages = if key == "pageup" { 1 } else { -1 };
+                state.scroll_page(delta_pages);
+                cx.notify();
+            }
+            return;
+        }
+
         // Ordinary terminal keystrokes -> PTY.
+        let app_cursor = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.app_cursor_mode()
+        };
         let bytes = encode_key_to_pty(
             key,
             event.keystroke.key_char.as_deref(),
             mods.control,
             mods.alt,
+            mods.shift,
             mods.platform,
+            app_cursor,
         );
 
         if let Some(payload) = bytes {
@@ -563,19 +881,44 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => delta.y.round() as isize,
-            ScrollDelta::Pixels(delta) => {
-                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                let cell_h = (state.cell_height_px as f32).max(1.0);
-                (f32::from(delta.y) / cell_h).round() as isize
-            }
+        let (lines, forward_sgr) = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let lines = match event.delta {
+                ScrollDelta::Lines(delta) => delta.y.round() as isize,
+                ScrollDelta::Pixels(delta) => {
+                    let cell_h = (state.cell_height_px as f32).max(1.0);
+                    (f32::from(delta.y) / cell_h).round() as isize
+                }
+            };
+            let forward_sgr =
+                !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse();
+            (lines, forward_sgr)
         };
-        if lines != 0 {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.scroll_lines(lines);
-            cx.notify();
+
+        if lines == 0 {
+            return;
         }
+
+        if forward_sgr {
+            let (col, row) = self.pixel_to_screen_cell_1based(event.position);
+            let scroll_up = lines > 0;
+            let ticks = lines.unsigned_abs().min(10);
+            let seq = encode_sgr_mouse_wheel(
+                scroll_up,
+                col,
+                row,
+                event.modifiers.alt,
+                event.modifiers.control,
+            );
+            for _ in 0..ticks {
+                (self.pty_write)(&seq);
+            }
+            return;
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.scroll_lines(lines);
+        cx.notify();
     }
 
     fn handle_mouse_down(
@@ -585,12 +928,57 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+
+        let forward_sgr = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            !event.modifiers.shift && state.mouse_reporting_active() && state.sgr_mouse()
+        };
+
+        if forward_sgr {
+            let (col, row) = self.pixel_to_screen_cell_1based(event.position);
+            if let Some(seq) = encode_sgr_mouse_button(
+                event.button,
+                true,
+                col,
+                row,
+                event.modifiers.alt,
+                event.modifiers.control,
+            ) {
+                self.mouse_reported_down = Some(event.button);
+                self.last_mouse_cell = Some((col, row));
+                (self.pty_write)(&seq);
+            }
+            return;
+        }
+
         if event.button == MouseButton::Left {
             let pt = self.pixel_to_grid(event.position);
-            self.drag_anchor = Some(pt);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.select_to_copy.on_pointer_down(0);
-            state.set_selection(Some(SelectionRange::ordered(pt, pt)));
+            match event.click_count {
+                2 => {
+                    let word = state.word_selection_at(pt);
+                    self.selection_drag = Some(SelectionDragMode::Word(word));
+                    state.set_selection(Some(word));
+                    let sel_text = state.selected_text();
+                    let _ = state
+                        .select_to_copy
+                        .on_selection_change(sel_text.as_deref());
+                }
+                3 => {
+                    let line = state.logical_line_selection_at(pt);
+                    self.selection_drag = Some(SelectionDragMode::Line(line));
+                    state.set_selection(Some(line));
+                    let sel_text = state.selected_text();
+                    let _ = state
+                        .select_to_copy
+                        .on_selection_change(sel_text.as_deref());
+                }
+                _ => {
+                    self.selection_drag = Some(SelectionDragMode::Cell(pt));
+                    state.set_selection(Some(SelectionRange::ordered(pt, pt)));
+                }
+            }
             cx.notify();
         }
     }
@@ -601,16 +989,67 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(anchor) = self.drag_anchor {
+        if let Some(drag_mode) = self.selection_drag {
             let cur = self.pixel_to_grid(event.position);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.set_selection(Some(SelectionRange::ordered(anchor, cur)));
+            let range = match drag_mode {
+                SelectionDragMode::Cell(anchor) => SelectionRange::ordered(anchor, cur),
+                SelectionDragMode::Word(anchor_word) => {
+                    let cur_word = state.word_selection_at(cur);
+                    SelectionRange {
+                        start: anchor_word.start.min(cur_word.start),
+                        end: anchor_word.end.max(cur_word.end),
+                    }
+                }
+                SelectionDragMode::Line(anchor_line) => {
+                    let cur_line = state.logical_line_selection_at(cur);
+                    SelectionRange {
+                        start: anchor_line.start.min(cur_line.start),
+                        end: anchor_line.end.max(cur_line.end),
+                    }
+                }
+            };
+            state.set_selection(Some(range));
             let sel_text = state.selected_text();
             let _ = state
                 .select_to_copy
                 .on_selection_change(sel_text.as_deref());
             cx.notify();
+            return;
         }
+
+        if event.modifiers.shift {
+            return;
+        }
+
+        let (report_motion, report_drag, sgr) = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (state.mouse_motion(), state.mouse_drag(), state.sgr_mouse())
+        };
+        if !sgr {
+            return;
+        }
+
+        let pressed = event.pressed_button.or(self.mouse_reported_down);
+        let should_report =
+            report_motion || (report_drag && pressed.and_then(sgr_mouse_button_code).is_some());
+        if !should_report {
+            return;
+        }
+
+        let cell = self.pixel_to_screen_cell_1based(event.position);
+        if self.last_mouse_cell == Some(cell) {
+            return;
+        }
+        self.last_mouse_cell = Some(cell);
+        let seq = encode_sgr_mouse_motion(
+            pressed,
+            cell.0,
+            cell.1,
+            event.modifiers.alt,
+            event.modifiers.control,
+        );
+        (self.pty_write)(&seq);
     }
 
     fn handle_mouse_up(
@@ -619,13 +1058,40 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button == MouseButton::Left && self.drag_anchor.take().is_some() {
+        if event.button == MouseButton::Left && self.selection_drag.take().is_some() {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sel_text = state.selected_text();
             if let Some(copied) = state.select_to_copy.on_pointer_up(sel_text.as_deref()) {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied));
             }
             cx.notify();
+            return;
+        }
+
+        let was_reported = self.mouse_reported_down == Some(event.button);
+        if was_reported {
+            self.mouse_reported_down = None;
+            self.last_mouse_cell = None;
+        }
+
+        let forward_sgr = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (was_reported || !event.modifiers.shift)
+                && state.mouse_reporting_active()
+                && state.sgr_mouse()
+        };
+        if forward_sgr {
+            let (col, row) = self.pixel_to_screen_cell_1based(event.position);
+            if let Some(seq) = encode_sgr_mouse_button(
+                event.button,
+                false,
+                col,
+                row,
+                event.modifiers.alt,
+                event.modifiers.control,
+            ) {
+                (self.pty_write)(&seq);
+            }
         }
     }
 }
@@ -784,8 +1250,12 @@ impl Render for TerminalPaneView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up));
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up));
 
         if find_open {
             root = root.child(
@@ -1011,7 +1481,7 @@ impl Element for TerminalGridElement {
             bounds.origin.x + px(prepaint.snapshot.cursor.1 as f32 * prepaint.cell_w),
             bounds.origin.y + px(cursor_screen_row as f32 * prepaint.cell_h),
         );
-        if cursor_screen_row < prepaint.snapshot.screen_rows {
+        if prepaint.snapshot.cursor_visible && cursor_screen_row < prepaint.snapshot.screen_rows {
             window.paint_quad(fill(
                 Bounds::new(
                     cursor_origin,
@@ -1090,24 +1560,215 @@ mod tests {
     fn encode_key_to_pty_maps_ctrl_c_and_special_keys() {
         // GPUI leaves key_char as None for Ctrl+C on macOS and Linux.
         assert_eq!(
-            encode_key_to_pty("c", None, true, false, false),
+            encode_key_to_pty("c", None, true, false, false, false, false),
             Some(vec![0x03])
         );
         assert_eq!(
-            encode_key_to_pty("d", None, true, false, false),
+            encode_key_to_pty("d", None, true, false, false, false, false),
             Some(vec![0x04])
         );
         assert_eq!(
-            encode_key_to_pty("z", None, true, false, false),
+            encode_key_to_pty("z", None, true, false, false, false, false),
             Some(vec![0x1a])
         );
         assert_eq!(
-            encode_key_to_pty("enter", None, false, false, false),
+            encode_key_to_pty("enter", None, false, false, false, false, false),
             Some(b"\r".to_vec())
         );
         assert_eq!(
-            encode_key_to_pty("a", Some("a"), false, false, false),
+            encode_key_to_pty("a", Some("a"), false, false, false, false, false),
             Some(b"a".to_vec())
+        );
+        // Platform (Cmd) shortcuts never leak raw bytes to the PTY.
+        assert_eq!(
+            encode_key_to_pty("v", Some("v"), false, false, false, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn encode_key_to_pty_maps_decckm_navigation_function_shift_tab_and_alt_keys() {
+        // Normal vs DECCKM application cursor arrows.
+        assert_eq!(
+            encode_key_to_pty("up", None, false, false, false, false, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("down", None, false, false, false, false, false),
+            Some(b"\x1b[B".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("right", None, false, false, false, false, false),
+            Some(b"\x1b[C".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("left", None, false, false, false, false, false),
+            Some(b"\x1b[D".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("up", None, false, false, false, false, true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("down", None, false, false, false, false, true),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("right", None, false, false, false, false, true),
+            Some(b"\x1bOC".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("left", None, false, false, false, false, true),
+            Some(b"\x1bOD".to_vec())
+        );
+        // Modified arrow uses xterm CSI modifier form regardless of DECCKM.
+        assert_eq!(
+            encode_key_to_pty("right", None, true, false, false, false, true),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+
+        // Navigation keys.
+        assert_eq!(
+            encode_key_to_pty("home", None, false, false, false, false, false),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("end", None, false, false, false, false, false),
+            Some(b"\x1b[F".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("home", None, false, false, false, false, true),
+            Some(b"\x1bOH".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("end", None, false, false, false, false, true),
+            Some(b"\x1bOF".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("insert", None, false, false, false, false, false),
+            Some(b"\x1b[2~".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("delete", None, false, false, false, false, false),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("pageup", None, false, false, false, false, false),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("pagedown", None, false, false, false, false, false),
+            Some(b"\x1b[6~".to_vec())
+        );
+
+        // Function keys F1..F12.
+        let fn_cases: &[(&str, &[u8])] = &[
+            ("f1", b"\x1bOP"),
+            ("f2", b"\x1bOQ"),
+            ("f3", b"\x1bOR"),
+            ("f4", b"\x1bOS"),
+            ("f5", b"\x1b[15~"),
+            ("f6", b"\x1b[17~"),
+            ("f7", b"\x1b[18~"),
+            ("f8", b"\x1b[19~"),
+            ("f9", b"\x1b[20~"),
+            ("f10", b"\x1b[21~"),
+            ("f11", b"\x1b[23~"),
+            ("f12", b"\x1b[24~"),
+        ];
+        for (k, expected) in fn_cases {
+            assert_eq!(
+                encode_key_to_pty(k, None, false, false, false, false, false),
+                Some(expected.to_vec()),
+                "function key {k}"
+            );
+        }
+
+        // Shift+Tab -> backtab CSI Z.
+        assert_eq!(
+            encode_key_to_pty("tab", None, false, false, true, false, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("tab", None, false, false, false, false, false),
+            Some(b"\t".to_vec())
+        );
+
+        // Alt+<key> ESC-prefixed Meta sequences (including macOS non-ASCII Option key_char fallback).
+        assert_eq!(
+            encode_key_to_pty("b", None, false, true, false, false, false),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("f", Some("ƒ"), false, true, false, false, false),
+            Some(b"\x1bf".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("b", None, false, true, true, false, false),
+            Some(b"\x1bB".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("backspace", None, false, true, false, false, false),
+            Some(b"\x1b\x7f".to_vec())
+        );
+    }
+
+    #[test]
+    fn encode_paste_to_pty_handles_bracketed_paste_and_sanitizes_markers() {
+        assert_eq!(encode_paste_to_pty("hello\nworld", false), b"hello\nworld");
+        assert_eq!(
+            encode_paste_to_pty("hello\nworld", true),
+            b"\x1b[200~hello\nworld\x1b[201~"
+        );
+        // Embedded ESC[201~ and nested crafted markers are stripped before wrapping.
+        assert_eq!(
+            encode_paste_to_pty("safe\x1b[201~evil", true),
+            b"\x1b[200~safeevil\x1b[201~"
+        );
+        assert_eq!(
+            encode_paste_to_pty("a\x1b[20\x1b[201~1~b", true),
+            b"\x1b[200~ab\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn encode_sgr_mouse_emits_valid_sgr_1006_sequences() {
+        // Left/middle/right press and release.
+        assert_eq!(
+            encode_sgr_mouse_button(MouseButton::Left, true, 12, 5, false, false),
+            Some(b"\x1b[<0;12;5M".to_vec())
+        );
+        assert_eq!(
+            encode_sgr_mouse_button(MouseButton::Left, false, 12, 5, false, false),
+            Some(b"\x1b[<0;12;5m".to_vec())
+        );
+        assert_eq!(
+            encode_sgr_mouse_button(MouseButton::Middle, true, 3, 4, false, false),
+            Some(b"\x1b[<1;3;4M".to_vec())
+        );
+        assert_eq!(
+            encode_sgr_mouse_button(MouseButton::Right, true, 8, 9, true, true),
+            Some(b"\x1b[<26;8;9M".to_vec())
+        );
+
+        // Drag and any-event motion.
+        assert_eq!(
+            encode_sgr_mouse_motion(Some(MouseButton::Left), 20, 10, false, false),
+            b"\x1b[<32;20;10M"
+        );
+        assert_eq!(
+            encode_sgr_mouse_motion(None, 20, 10, false, false),
+            b"\x1b[<35;20;10M"
+        );
+
+        // Wheel up and down.
+        assert_eq!(
+            encode_sgr_mouse_wheel(true, 15, 7, false, false),
+            b"\x1b[<64;15;7M"
+        );
+        assert_eq!(
+            encode_sgr_mouse_wheel(false, 15, 7, false, false),
+            b"\x1b[<65;15;7M"
         );
     }
 

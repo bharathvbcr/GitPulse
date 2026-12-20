@@ -753,7 +753,7 @@ fn shell_metacharacter_ref_names_are_inert_through_the_git_writer() {
             .unwrap_or_else(|e| panic!("delete {renamed:?}: {e}", e = e.message()));
         assert!(!branches().contains(&renamed));
 
-        GitWriter::create_tag(&path, name, None, None)
+        GitWriter::create_tag(&path, name, None, None, false, None)
             .unwrap_or_else(|e| panic!("tag {name:?}: {e}", e = e.message()));
         assert!(
             tags().iter().any(|t| t == name),

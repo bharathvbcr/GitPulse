@@ -17,9 +17,20 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 import type { PullRequestInfo, WorkflowRunInfo } from "./types";
 import { isAwaitingFirstReview } from "./prVelocity";
+import { triageRiskRank } from "../stores/lappiStore";
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
+
+/** How the visible pull requests are ordered. */
+export type PrSortOrder = "default" | "risk";
+
+export const PR_SORT_ORDERS: readonly PrSortOrder[] = ["default", "risk"] as const;
+
+export const PR_SORT_LABELS: Readonly<Record<PrSortOrder, string>> = {
+  default: "Default",
+  risk: "Risk",
+};
 
 export const PR_FACETS: readonly PrFacet[] = [
   "all",
@@ -88,6 +99,20 @@ export function filterPullRequests(
   return pullRequests.filter(
     (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
   );
+}
+
+/**
+ * Stable sort of pull requests by local deterministic triage risk
+ * (`high`, `medium`, `low`, `unknown`), preserving payload order on ties.
+ */
+export function sortPullRequestsByRisk(
+  pullRequests: readonly PullRequestInfo[],
+  getRisk: (pr: PullRequestInfo) => string | null | undefined,
+): PullRequestInfo[] {
+  return pullRequests
+    .map((pr, index) => ({ pr, index, rank: triageRiskRank(getRisk(pr)) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.pr);
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */

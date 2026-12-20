@@ -1177,12 +1177,7 @@ report prints the host-load ratio next to every bench; **a time failure on a hos
 the JSON shows loaded (ratio above 1) is a reason to re-run, not a finding**.
 Counter failures are not load-dependent.
 
-Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2). `ubuntu-latest` and
-`macos-latest` have **no committed baseline yet**; until the first
-`workflow_dispatch` seeds them, the scheduled job runs every bench in smoke mode
-(which has to pass), prints a notice that no baseline is committed, and compares
-nothing (`benches.yml`, `4797eb40`). The `bench-<runner>` artifact is that run's
-measurement.
+Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2, plus `graph_window` and `commit_graph_history` rows), `linux-x86_64` (mapped from `ubuntu-latest` in `benches.yml`), and `macos-latest` (counter-only seed mapped from `macos-latest` in `benches.yml` so deterministic work counters are gated without cross-comparing local developer timings). A missing baseline file now fails the workflow unless an explicit `workflow_dispatch` run sets `bootstrap_baseline=true`, in which case it prints a notice and exits 0 after uploading the `bench-<os>` artifact (which includes `bench-results/**/*.json` core and extended reports).
 
 ### What each bench measures, and the audit card it is the baseline for
 
@@ -1231,18 +1226,23 @@ only where a row lists `git_processes`.
 | Runner class | OS / Arch | Benches | Total rows | Sample commit(s) | Smoke? |
 | --- | --- | ---: | ---: | --- | --- |
 | `linux-x86_64` | `linux/x86_64` | 21 | 205 | `20ffb148` | smoke (N=3) |
-| `local-macos-aarch64` | `macos/aarch64` | 12 | 91 | `011ac9a2`, `c462eda6`, `43f54d7f`, `920c25c3` | full |
+| `local-macos-aarch64` | `macos/aarch64` | 14 | 103 | `011ac9a2`, `c462eda6`, `43f54d7f`, `920c25c3` | full |
+| `macos-latest` | `macos/aarch64` | 6 | 87 | `20ffb148` | smoke (N=3), counter-only |
 
-| Host class | Commit | Bench | Row | min-of-N | Counters |
-| --- | --- | --- | --- | ---: | --- |
-| `linux-x86_64` | `20ffb148` | `graph_diff` | `lane_solver linear 100k` | 203.55 ms | connections=99999, merges=0, rows=100000, width=1 |
-| `linux-x86_64` | `20ffb148` | `graph_diff` | `lane_solver merge-heavy 100k` | 184.51 ms | connections=83000, merges=16600, rows=99601, width=4 |
-| `linux-x86_64` | `20ffb148` | `graph_window` | `assemble 100k` | 237.83 ms | connections=108332, rows=100000 |
-| `linux-x86_64` | `20ffb148` | `graph_window` | `serialize 100k` | 120.26 ms | payload_bytes=52395766, rows=100000 |
-| `linux-x86_64` | `20ffb148` | `graph_window` | `decode 100k` | 917.65 ms | payload_bytes=52395766 |
-| `linux-x86_64` | `20ffb148` | `commit_graph_history` | `window 100k graph-on shipped: one cold walk (read and parse)` | 1.84 s | rows=100001 |
-| `local-macos-aarch64` | `43f54d7f` | `graph_diff` | `lane_solver linear 100k` | 34.51 ms | connections=99999, merges=0, rows=100000, width=1 |
-| `local-macos-aarch64` | `43f54d7f` | `graph_diff` | `lane_solver merge-heavy 100k` | 22.94 ms | connections=83000, merges=16600, rows=99601, width=4 |
+| Host class | Mode | Commit | Bench | Row | min-of-N | Counters |
+| --- | --- | --- | --- | --- | ---: | --- |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_diff` | `lane_solver linear 100k` | 203.55 ms | connections=99999, merges=0, rows=100000, width=1 |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_diff` | `lane_solver merge-heavy 100k` | 184.51 ms | connections=83000, merges=16600, rows=99601, width=4 |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_window` | `assemble 100k` | 237.83 ms | connections=108332, rows=100000 |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_window` | `serialize 100k` | 120.26 ms | payload_bytes=52395766, rows=100000 |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_window` | `decode 100k` | 917.65 ms | payload_bytes=52395766 |
+| `linux-x86_64` | smoke (N=3) | `20ffb148` | `commit_graph_history` | `window 100k graph-on shipped: one cold walk (read and parse)` | 1.84 s | rows=100001 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_diff` | `lane_solver linear 100k` | 34.51 ms | connections=99999, merges=0, rows=100000, width=1 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_diff` | `lane_solver merge-heavy 100k` | 22.94 ms | connections=83000, merges=16600, rows=99601, width=4 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `assemble 100k` | 57.94 ms | connections=108332, rows=100000 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `serialize 100k` | 28.20 ms | payload_bytes=52395766, rows=100000 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `decode 100k` | 137.45 ms | payload_bytes=52395766 |
+| `local-macos-aarch64` | full (N=7) | `43f54d7f` | `commit_graph_history` | `window 100k graph-on shipped: one cold walk (read and parse)` | 606.00 ms | rows=100001 |
 
 _Generated by `node scripts/generate-perf-docs.mjs` from `src-tauri/benches/baselines/*.json`. Full methodology, host load, and real-repository / soak harnesses live in [docs/PERFORMANCE.md](docs/PERFORMANCE.md)._
 <!-- perf-table:end -->
