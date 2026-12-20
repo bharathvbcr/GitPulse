@@ -888,6 +888,14 @@ fn default_cloud_relay_url_uses_owned_domain_and_refuses_retired_hosts() {
     }
 }
 
+#[test]
+fn default_cloud_relay_url_uses_owned_host_and_never_retired_hosts() {
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://waylode-relay.vbcr.dev");
+    for retired in ["relay.gitpulse.dev", "relay.waylode.dev"] {
+        assert!(!DEFAULT_CLOUD_RELAY_URL.contains(retired), "{retired}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4. ptyd Handoff drain-race test (Opus R5) & pty.input RCE gate (Opus P0-7)
 // ---------------------------------------------------------------------------
